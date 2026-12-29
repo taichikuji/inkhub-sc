@@ -740,6 +740,15 @@ pub fn spawn(helper: &str, job: &Job) -> std::io::Result<Child> {
         .spawn()
 }
 
+/// Only the active pairing's address and exactly six digits may reach the UI.
+pub fn pairing_message(contents: &str, address: &str) -> Option<String> {
+    let mut lines = contents.lines();
+    if !lines.next()?.eq_ignore_ascii_case(address) { return None; }
+    let code = lines.next()?;
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) || lines.next().is_some() { return None; }
+    Some(format!("Type {code} on your Bluetooth keyboard, then press Enter."))
+}
+
 /// Stop a run of the helper, and everything it started.
 ///
 /// SIGTERM TO THE GROUP, which is why [`spawn`] asks for one. `libra2-bt scan 8`
@@ -1558,6 +1567,17 @@ pub fn publish(ui: &crate::MainWindow, page: &Page) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_code_is_bound_to_the_active_device() {
+        let address = "11:22:33:44:55:66";
+        assert_eq!(pairing_message("11:22:33:44:55:66\n001234\n", address),
+            Some("Type 001234 on your Bluetooth keyboard, then press Enter.".into()));
+        for text in ["different\n001234", "11:22:33:44:55:66\n12345", "11:22:33:44:55:66\n1234567",
+            "11:22:33:44:55:66\nabcdef", "11:22:33:44:55:66\n123456\nextra"] {
+            assert!(pairing_message(text, address).is_none());
+        }
+    }
 
     #[test]
     fn alias_is_one_argument_and_only_verified_success_updates_the_name() {

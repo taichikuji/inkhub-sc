@@ -123,7 +123,11 @@ int main(int argc, char **argv) {
         using Sync = void (*)(void *);
         auto instance = reinterpret_cast<Instance>(vendor.resolve("_ZN13EPFramebuffer8instanceEv"));
         auto sync = reinterpret_cast<Sync>(vendor.resolve("_ZN19EPFramebufferSwtcon4syncEv"));
-        if (!instance || !sync) return 2;
+        // Exported by both checksum-pinned engines. The inspected mode-map
+        // constructor uses this enum as the default for each new frame.
+        auto uiMode = reinterpret_cast<int *>(vendor.resolve("_ZN15EPScreenModeMap12uiScreenModeE"));
+        if (!instance || !sync || !uiMode || *uiMode != 4) return 2;
+        const int contentMode = *uiMode;
         auto *framebuffer = static_cast<QObject *>(instance());
         if (!framebuffer || framebuffer->metaObject()->indexOfMethod("scheduleGhostRemoval()") < 0)
             return 2;
@@ -209,10 +213,15 @@ Image {
             if (fields[0] == "SYNC") {
                 sync(instance());
                 if (!reply("OK " + QByteArray::number(requested) + '\n')) app.exit(4);
-            } else if (fields[0] == "UPDATE" || fields[0] == "FULL") {
+            } else if (fields[0] == "UPDATE" || fields[0] == "FULL" || fields[0] == "FAST") {
                 bridgeWakeLock(true);
                 marker = requested; updating = true; input.setEnabled(false);
                 full = fields[0] == "FULL";
+                // FAST remains accepted for READY 4 clients, but it is an input
+                // hint, not permission to use the vendor's animation waveform.
+                // That mode reduced queue time but left visible ghosts in use.
+                // Keep changed-pixel batching and the normal content waveform.
+                *uiMode = contentMode;
                 driveTime.start();
                 // In the checksum-pinned driver this sets the next-swap
                 // ghost-removal flag. swapBuffers expands it to QImage::rect,
@@ -236,7 +245,7 @@ Image {
                 view.update();
             } else { app.exit(4); }
         });
-        if (!reply("READY 3\n")) return 4;
+        if (!reply("READY 4\n")) return 4;
         result = app.exec();
         // Qt's vendor destructors drain the final drive and park the panel.
     }

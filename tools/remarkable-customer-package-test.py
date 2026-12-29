@@ -132,7 +132,9 @@ class CustomerPackages(unittest.TestCase):
                         archive.extractall(extracted, filter='data')
                     tree = extracted / 'InkHub-Installer'
                     readme = (tree / 'README.txt').read_text()
-                    self.assertIn('Linux device-flow testing is pending; this is not yet a validated Linux release.', readme)
+                    self.assertIn('Linux installation is supported.', readme)
+                    self.assertIn('Paper Pure on Arch Linux with Chromium', readme)
+                    self.assertIn('individual Linux distributions may need USB setup.', readme)
                     self.assertNotIn('\u2014', readme)
                 else:
                     self.package('mac', output, app=variant == 'mac-app')

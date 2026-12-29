@@ -11,8 +11,10 @@ const KEEP: usize = 24;
 pub fn path(dir: &Path, source: &Path) -> Option<PathBuf> {
     let m=source.metadata().ok()?;
     if !m.is_file() { return None; }
-    Some(dir.join(format!("{}-{}-{}-{}-{}-{}-{}-{}.pgm",
-        libra2_ui::store::digest_of(source),m.dev(),m.ino(),m.len(),
+    // FAT inode numbers change on remount. File identity is the path plus
+    // size and modification/change timestamps, so a reboot reuses artwork.
+    Some(dir.join(format!("{}-{}-{}-{}-{}-{}.pgm",
+        libra2_ui::store::digest_of(source),m.len(),
         m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())))
 }
 fn valid(path: &Path) -> bool {

@@ -223,14 +223,14 @@ impl Terminal {
         self.full = true;
     }
 
-    /// Write the grid into the surface, and say whether anything changed.
-    ///
-    /// The whole grid, not the damaged rectangles, and that is this board's
-    /// own answer rather than a shortcut: the session drives WHOLE-PANEL
-    /// frames, so the rectangles would save writes and no panel time at all,
-    /// and one arithmetic is easier to be right about than two. What the
-    /// damage IS still used for is the question that matters here: whether a
-    /// frame goes out at all.
+    /// Avoid copying the whole framebuffer while a terminal sits at a prompt.
+    pub fn has_damage(&self) -> bool {
+        self.session.as_ref().is_some_and(|s|
+            self.full || !term::damage(&self.shown, &s.snapshot()).is_empty())
+    }
+
+    /// Compose the grid into the scene. The session compares final pixels and
+    /// submits only changed regions, including keyboard feedback, in one paint.
     pub fn overlay(&mut self, pixels: &mut [Rgb565Pixel], stride: usize, dark: bool) -> bool {
         let Some(s) = self.session.as_ref() else { return false };
         let grid = s.snapshot();

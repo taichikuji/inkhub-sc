@@ -365,7 +365,7 @@ fn run() -> i32 {
     inhibit.arm(Instant::now());
     let mut admitted = false;
 
-    calcview::draw(&window, &panel, &mut frame, lw, refresh::Reason::ScreenChange);
+    calcview::draw(&window, &panel, &mut frame, lw, refresh::Reason::ScreenChange, win.get_light_open());
     say!(
         "libra2-calculator: open on a {lw}x{lh} surface, {} keys over {} rows of {} px",
         pad.caps.len(),
@@ -525,6 +525,7 @@ fn run() -> i32 {
                                     &mut frame,
                                     lw,
                                     panel.take_refresh(Some(refresh::Reason::Orientation)).unwrap(),
+                                    win.get_light_open(),
                                 );
                                 shown = calcpaint::shown(&calc, down);
                                 say!(
@@ -551,7 +552,7 @@ fn run() -> i32 {
             calcview::publish(&win, &calc);
             calcview::press_keys(&win, &pad, down);
             shown = after;
-            calcview::draw(&window, &panel, &mut frame, lw, reason);
+            calcview::draw(&window, &panel, &mut frame, lw, reason, win.get_light_open());
             let took = began.elapsed().as_millis();
             if took > SLOW_PASS_MS {
                 say!(

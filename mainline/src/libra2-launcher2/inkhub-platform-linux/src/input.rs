@@ -212,6 +212,14 @@ pub enum MediaKey {
     VolumeDown,
     Mute,
 }
+
+/// Raw Linux key transitions, preserving repeats and the originating device.
+/// Reset clears held modifiers when a keyboard disconnects or loses events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyboardEvent {
+    Key { device: String, code: u16, value: i32 },
+    Reset { device: String },
+}
 fn media_key(code: u16) -> Option<MediaKey> {
     Some(match code {
         164 => MediaKey::Toggle,
@@ -238,6 +246,8 @@ fn media_key(code: u16) -> Option<MediaKey> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watch {
     PagesAndTouch,
+    /// Text applications receive keyboard events separately, never as page turns.
+    WithKeyboard,
     WithPower,
     /// Listen owns power and receives media buttons separately from page turns.
     WithMedia,
@@ -857,6 +867,8 @@ struct Device {
     /// is read by [`TURNER_KEYS`] and by nothing else, so the keys the device's
     /// own buttons use never reach it and cannot be shadowed by it.
     turner: bool,
+    keyboard: bool,
+    keyboard_dropped: bool,
     touch_state: Touch,
     /// This node's own quiet. Armed only on a touch node of the board whose
     /// controller blanks; see [`Silence`].
@@ -1048,6 +1060,8 @@ fn open_node(path: &str, watch: Watch) -> Option<Device> {
     let c = caps(&f)?;
     let keys = has_bit(&c.keys, KEY_PAGEUP as usize) || has_bit(&c.keys, KEY_PAGEDOWN as usize);
     let touch = has_bit(&c.abs, ABS_MT_POSITION_X as usize);
+    let keyboard = watch == Watch::WithKeyboard && !touch
+        && [30, 44, 28].iter().all(|code| has_bit(&c.keys, *code));
     let pen = if crate::platform::capabilities().pen
         && has_bit(&c.keys, 320) && has_bit(&c.abs, 0) && has_bit(&c.abs, 1) {
         let mut axes = [AbsInfo::default(); 2];
@@ -1084,7 +1098,7 @@ fn open_node(path: &str, watch: Watch) -> Option<Device> {
                 && [164, 200, 207, 119, 201, 128, 166, 163, 165, 115, 114, 113]
                     .iter()
                     .any(|code| has_bit(&c.keys, *code))));
-    if !keys && !touch && !power && !turner && !home && pen.is_none() {
+    if !keys && !touch && !power && !turner && !home && !keyboard && pen.is_none() {
         return None;
     }
 
@@ -1123,7 +1137,10 @@ fn open_node(path: &str, watch: Watch) -> Option<Device> {
             name_of(&f)
         );
     }
-    if turner && !keys {
+    if keyboard {
+        say!("libra2-input: keyboard {} {:?}", path, name_of(&f));
+    }
+    if turner && !keys && !keyboard {
         // Not for a node that already carries this device's own page keys:
         // that one is the hardware, it has its own line above, and calling it
         // a page turner as well would be two names for one thing.
@@ -1157,6 +1174,8 @@ fn open_node(path: &str, watch: Watch) -> Option<Device> {
         pointer_owned: false,
         power,
         turner,
+        keyboard,
+        keyboard_dropped: false,
         touch_state,
         // ARMED FROM THE PROFILE, and on a touch node only. The pen's own
         // node goes quiet whenever the pen is not near the glass, which is
@@ -1212,6 +1231,7 @@ fn open_hotplug() -> Option<File> {
 pub struct Input {
     pen_block_until: Option<std::time::Instant>,
     media: Vec<MediaKey>,
+    keyboard_events: Vec<KeyboardEvent>,
     devices: Vec<Device>,
     /// Axis ranges read off the node itself rather than assumed. The tree says
     /// they match the fb's 1680x1264 (DEVIATIONS 5858), but a value read is
@@ -1264,6 +1284,13 @@ pub struct Input {
 }
 
 impl Input {
+    pub fn take_keyboard_events(&mut self) -> Vec<KeyboardEvent> {
+        std::mem::take(&mut self.keyboard_events)
+    }
+
+    pub fn keyboard_connected(&self) -> bool {
+        self.devices.iter().any(|d| d.keyboard && !d.read_error_logged)
+    }
     pub fn take_media_keys(&mut self) -> Vec<MediaKey> {
         std::mem::take(&mut self.media)
     }
@@ -1283,6 +1310,7 @@ impl Input {
         Input {
             pen_block_until: None,
             media: Vec::new(),
+            keyboard_events: Vec::new(),
             devices,
             x_min: 0,
             x_max: 0,
@@ -1478,6 +1506,7 @@ impl Input {
                 let n = match self.devices[i].file.read(&mut buf) {
                     Ok(n) if n >= EVENT_SIZE => n,
                     Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         // WouldBlock is the whole point of O_NONBLOCK and
                         // means "nothing waiting". Anything else is a node
@@ -1485,6 +1514,9 @@ impl Input {
                         if e.kind() != std::io::ErrorKind::WouldBlock
                             && !self.devices[i].read_error_logged
                         {
+                            if self.devices[i].keyboard {
+                                self.keyboard_events.push(KeyboardEvent::Reset { device: self.devices[i].path.clone() });
+                            }
                             self.devices[i].read_error_logged = true;
                             say!(
                                 "libra2-launcher2: input {}: read failed: {e}. Said once \
@@ -1518,6 +1550,9 @@ impl Input {
         // has to be noticed rather than received. `wait` below is what makes
         // sure this call happens while the buttons are still down instead of
         // whenever the next finger lands.
+        // A disconnected keyboard fd can remain poll-readable with EIO.
+        // Drop it after this drain rather than spinning until inotify catches up.
+        self.devices.retain(|d| !d.keyboard || !d.read_error_logged);
         self.chord_at(std::time::Instant::now(), &mut out);
         out
     }
@@ -1583,6 +1618,9 @@ impl Input {
                 Decided::Opened(true)
             }
             NodeChange::Gone(path) => {
+                if self.devices.iter().any(|d| d.path == path && d.keyboard) {
+                    self.keyboard_events.push(KeyboardEvent::Reset { device: path.clone() });
+                }
                 let before = self.devices.len();
                 self.devices.retain(|d| d.path != path);
                 if self.devices.len() == before {
@@ -1615,6 +1653,18 @@ impl Input {
         now: std::time::Instant,
         out: &mut Vec<Event>,
     ) {
+        if self.devices.get(dev).is_some_and(|d| d.keyboard) {
+            let d = &mut self.devices[dev];
+            if type_ == EV_SYN && code == SYN_DROPPED {
+                d.keyboard_dropped = true;
+                self.keyboard_events.push(KeyboardEvent::Reset { device: d.path.clone() });
+            } else if d.keyboard_dropped {
+                if type_ == EV_SYN && code == SYN_REPORT { d.keyboard_dropped = false; }
+            } else if type_ == EV_KEY && (0..=2).contains(&value) {
+                self.keyboard_events.push(KeyboardEvent::Key { device: d.path.clone(), code, value });
+            }
+            return;
+        }
         // THE NODE'S OWN QUIET, BEFORE ANY OF THE DECODE. Timed on the raw
         // record, because a blanking that swallowed the rest of a stroke
         // produces no decoded event to hang a timestamp off; gated on the
@@ -2353,6 +2403,7 @@ mod tests {
             pen: None, pen_pump: None,
             pointer_owned: false,            power,
             turner: false,
+            keyboard: false, keyboard_dropped: false,
             touch_state: Touch::default(),
             silence: Silence::off(),
             read_error_logged: false,
@@ -2806,6 +2857,33 @@ mod chord_tests {
 #[cfg(test)]
 mod turner_tests {
     #[test]
+    fn typing_preserves_repeats_and_never_turns_pages() {
+        let mut d = remote(); d.keyboard = true;
+        let mut i = Input::over(vec![d], Watch::WithKeyboard);
+        let mut pages = vec![];
+        for code in [30, KEY_SPACE, KEY_ENTER, KEY_HOME, KEY_LEFT] {
+            for value in [1,2,0] { i.feed(0, EV_KEY, code, value, &mut pages); }
+        }
+        assert!(pages.is_empty());
+        assert_eq!(i.take_keyboard_events().len(), 15);
+        assert!(i.take_keyboard_events().is_empty());
+    }
+    #[test]
+    fn keyboard_overflow_and_unplug_reset_modifiers() {
+        let mut d = remote(); d.keyboard = true;
+        let mut i = Input::over(vec![d], Watch::WithKeyboard);
+        let mut pages=vec![];
+        i.feed(0, EV_SYN, SYN_DROPPED, 0, &mut pages);
+        i.feed(0, EV_KEY, 30, 1, &mut pages);
+        i.feed(0, EV_SYN, SYN_REPORT, 0, &mut pages);
+        i.feed(0, EV_KEY, 31, 1, &mut pages);
+        assert!(matches!(i.take_keyboard_events().as_slice(), [KeyboardEvent::Reset { .. }, KeyboardEvent::Key { code:31, .. }]));
+        assert!(i.keyboard_connected());
+        i.node_changed(NodeChange::Gone("/dev/input/event9".into()));
+        assert!(!i.keyboard_connected());
+        assert!(matches!(i.take_keyboard_events().as_slice(), [KeyboardEvent::Reset { .. }]));
+    }
+    #[test]
     fn media_mode_keeps_volume_out_of_page_turns_and_ignores_releases() {
         let mut i = with_remote();
         i.watch = Watch::WithMedia;
@@ -2843,6 +2921,7 @@ mod turner_tests {
             pen: None, pen_pump: None,
             pointer_owned: false,            power: false,
             turner: true,
+            keyboard: false, keyboard_dropped: false,
             touch_state: Touch::default(),
             silence: Silence::off(),
             read_error_logged: false,
@@ -3137,6 +3216,7 @@ mod hotplug_tests {
             pen: None, pen_pump: None,
             pointer_owned: false,            power: false,
             turner: true,
+            keyboard: false, keyboard_dropped: false,
             touch_state: Touch::default(),
             silence: Silence::off(),
             read_error_logged: false,
@@ -3355,6 +3435,7 @@ mod silence_tests {
             pointer_owned: false,
             power: false,
             turner: false,
+            keyboard: false, keyboard_dropped: false,
             touch_state: Touch { protocol_b: true, ..Touch::default() },
             silence: Silence::armed(),
             read_error_logged: false,

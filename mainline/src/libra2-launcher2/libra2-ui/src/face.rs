@@ -504,6 +504,7 @@ pub fn compose(card: &Card) -> Grey {
         if let Some(cover) = card.cover {
             let (x, y, w, h) = if card.full_screen { plate::plate_box() } else { framed::mount_box() };
             place_cover(&mut g, cover, x, y, w, h);
+            dither_artwork(&mut g, x, y, w, h);
         }
     } else if card.full_screen {
         compose_plate(&mut g, card);
@@ -533,7 +534,10 @@ fn compose_framed(g: &mut Grey, card: &Card) {
 
     let (bx, by, bw, bh) = mount_box();
     match card.cover {
-        Some(cover) => place_cover(g, cover, bx, by, bw, bh),
+        Some(cover) => {
+            place_cover(g, cover, bx, by, bw, bh);
+            dither_artwork(g, bx, by, bw, bh);
+        },
         None => book_words(g, card.facts, bx, by, bw, bh),
     }
 
@@ -568,6 +572,8 @@ fn compose_plate(g: &mut Grey, card: &Card) {
     // The wash, then the rules, then the words: stock's own order, and the one
     // that puts pure black rules on top of a 75 % pad rather than under it.
     wash(g, 0, rules.top - WASH_INFLATE, CARD_RIGHT + WASH_INFLATE, rules.bottom + WASH_INFLATE);
+    // Fit and tint first, then convert artwork to panel tones before captions.
+    if card.cover.is_some() { dither_artwork(g, bx, by, bw, bh); }
     hairline(g, 0, rules.top, CARD_RIGHT, rules.top);
     hairline(g, 0, rules.bottom, CARD_RIGHT, rules.bottom);
     hairline(g, CARD_RIGHT, rules.top, CARD_RIGHT, rules.bottom);
@@ -722,6 +728,20 @@ fn place_cover(g: &mut Grey, cover: &Grey, bx: i32, by: i32, bw: i32, bh: i32) {
             g.px[ty as usize * g.w + tx as usize] = scaled.px[y * dw + x];
         }
     }
+}
+
+/// Convert the fitted artwork after any translucent wash, before captions.
+fn dither_artwork(g: &mut Grey, bx: i32, by: i32, bw: i32, bh: i32) {
+    let x = bx.max(0) as usize;
+    let y = by.max(0) as usize;
+    let right = (bx + bw).clamp(0, g.w as i32) as usize;
+    let bottom = (by + bh).clamp(0, g.h as i32) as usize;
+    if right <= x || bottom <= y { return; }
+    let (w, h) = (right - x, bottom - y);
+    let mut pixels = Vec::with_capacity(w * h);
+    for row in y..bottom { pixels.extend_from_slice(&g.px[row*g.w+x..row*g.w+right]); }
+    let pixels = crate::cover_render::render(&pixels, w, h, w, h);
+    for row in 0..h { g.px[(y+row)*g.w+x..(y+row)*g.w+right].copy_from_slice(&pixels[row*w..(row+1)*w]); }
 }
 
 /// The title and the author, set where the cover would have been.
@@ -1041,6 +1061,7 @@ impl Made {
         format!(
             "# libra2-linux: what {OFF_FILE} beside this file was made from.\n\
              # Written by whichever program composed it, the reader or the launcher.\n\
+             artwork-render=2\n\
              digest={}\n\
              percent={}\n\
              covers-full-screen={}\n\
@@ -1083,6 +1104,8 @@ impl Made {
 /// made one.
 pub fn made(into: &Path) -> Option<Made> {
     let text = std::fs::read_to_string(made_path(into)).ok()?;
+    // Old faces contain undithered gradients and must be composed once again.
+    if !text.lines().any(|line| line.trim() == "artwork-render=2") { return None; }
     Some(Made::parse(&text))
 }
 
@@ -1371,6 +1394,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sleep_and_off_cover_gradients_use_panel_tones_after_fitting() {
+        let source = Grey { w: 32, h: 32, px: vec![120; 32 * 32] };
+        let mut dest = Grey::paper(64, 64);
+        place_cover(&mut dest, &source, 8, 8, 48, 48);
+        dither_artwork(&mut dest, 8, 8, 48, 48);
+        assert!(dest.px.iter().all(|p| p % 17 == 0));
+        let mean = (8..56).flat_map(|y| (8..56).map(move |x| y * 64 + x))
+            .map(|i| dest.px[i] as f64).sum::<f64>() / (48 * 48) as f64;
+        assert!((mean - 120.0).abs() < 1.0);
+        assert_eq!(dest.at(0, 0), 255);
+    }
+
+    #[test]
+    fn old_undithered_face_cache_is_invalidated_once() {
+        let s = Scratch::new("render-version");
+        let record = Made { digest: "book".into(), ..Made::default() };
+        std::fs::write(made_path(&s.0), record.render().replace("artwork-render=2\n", "")).unwrap();
+        assert!(made(&s.0).is_none());
+        std::fs::write(made_path(&s.0), record.render()).unwrap();
+        assert_eq!(made(&s.0), Some(record));
+    }
+
+    #[test]
     fn sleep_status_distinguishes_full_from_charging() {
         assert_eq!(Power::from_battery(Some(98), Some("Full")).line().as_deref(), Some("Charged"));
         assert!(Power::Charged.on_cable());
@@ -1486,11 +1532,11 @@ mod tests {
                     for power in [Power::Unknown, Power::Battery(72), Power::Charging(99), Power::Charged] {
                         let grey = compose(&Card { word, power, facts: &facts, cover, full_screen, without_text: true });
                         assert_eq!(grey.px.len(), PANEL_W * PANEL_H);
-                        // A synthetic cover has only its own grey and the paper:
-                        // any caption, progress line, frame or wash adds another tone.
+                        // A flat cover uses its two surrounding panel tones and paper.
+                        // Captions or rules would introduce black into these fixtures.
                         let tone = cover.map(|g| g.px[0]).unwrap_or(255);
-                        assert!(grey.px.iter().all(|&p| p == 255 || p == tone));
-                        if cover.is_some() { assert!(grey.px.contains(&tone)); }
+                        assert!(grey.px.iter().all(|&p| p == 255 || p == tone / 17 * 17 || p == tone.div_ceil(17) * 17));
+                        if cover.is_some() { assert!(grey.px.iter().any(|&p| p != 255)); }
                         if let Some(old) = &baseline { assert_eq!(&grey.px, old); }
                         else { baseline = Some(grey.px); }
                         count += 1;
@@ -1691,8 +1737,8 @@ mod tests {
         // the arithmetic says and not a pixel either side of it.
         assert_eq!(g.at((x0 - 2) as usize, (my + 40) as usize), 255);
         assert_eq!(g.at((x0 + dw as i32 + 1) as usize, (my + 40) as usize), 255);
-        // The middle of it is the probe's own flat grey, untouched.
-        assert_eq!(g.at((x0 + dw as i32 / 2) as usize, (my + mh / 2) as usize), 128);
+        // The middle uses native tones either side of the source grey.
+        assert!([119, 136].contains(&g.at((x0 + dw as i32 / 2) as usize, (my + mh / 2) as usize)));
         // And paper between the mount and the rule, on every side.
         assert_eq!(g.at((FRAME_X + 8) as usize, 800), 255);
         assert_eq!(g.at(640, (FRAME_TOP + 8) as usize), 255);
@@ -1789,15 +1835,15 @@ mod tests {
         );
         // The cover under the wash is mid grey 128, so the wash over it is
         // 128 * 0.25 + 255 * 0.75 = 223.
-        assert_eq!(g.at(200, (TWO.top + 40) as usize), 223);
+        assert!([221, 238].contains(&g.at(200, (TWO.top + 40) as usize)));
         // And over the cover's own black border it is 191, photos.md's own
         // measurement of the darkest pixel inside stock's wash.
         let (px, py, pw, ph) = plate_box();
         let (dw, _dh) = fit(c.w, c.h, pw, ph);
         let cover_x0 = px + (pw - dw as i32) / 2;
-        assert_eq!(g.at(cover_x0 as usize, (TWO.top + 40) as usize), 191);
+        assert!([187, 204].contains(&g.at(cover_x0 as usize, (TWO.top + 40) as usize)));
         // Outside the wash, to the right of it, the cover is untouched.
-        assert_eq!(g.at((CARD_RIGHT + WASH_INFLATE + 2) as usize, (TWO.top + 40) as usize), 128);
+        assert!([119, 136].contains(&g.at((CARD_RIGHT + WASH_INFLATE + 2) as usize, (TWO.top + 40) as usize)));
 
         // The plate: the panel inset 80 on every side, height limited here.
         assert_eq!((px, py, pw, ph), (80, 80, 1104, 1520));

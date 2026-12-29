@@ -1125,6 +1125,9 @@ export component MainWindow inherits Window {
     in property <bool> carousel-has-outer-before: false;
     in property <HomeBook> carousel-outer-after;
     in property <bool> carousel-has-outer-after: false;
+    in property <HomeBook> carousel-wide-hero;
+    in property <HomeBook> carousel-wide-before;
+    in property <HomeBook> carousel-wide-after;
     in property <length> carousel-wide-hero-x: Theme.home-wide-hero-x;
     in property <length> carousel-wide-hero-w: Theme.home-wide-hero-w;
     in property <length> carousel-wide-before-x: Theme.home-wide-inner-x-before;
@@ -2199,6 +2202,9 @@ export component MainWindow inherits Window {
         carousel-has-outer-before: root.carousel-has-outer-before;
         carousel-outer-after: root.carousel-outer-after;
         carousel-has-outer-after: root.carousel-has-outer-after;
+        carousel-wide-hero: root.carousel-wide-hero;
+        carousel-wide-before: root.carousel-wide-before;
+        carousel-wide-after: root.carousel-wide-after;
         carousel-wide-hero-x: root.carousel-wide-hero-x;
         carousel-wide-hero-w: root.carousel-wide-hero-w;
         carousel-wide-before-x: root.carousel-wide-before-x;

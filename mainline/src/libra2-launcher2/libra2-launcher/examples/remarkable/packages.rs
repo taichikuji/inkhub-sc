@@ -171,7 +171,9 @@ pub fn attach(ui:&MainWindow,root:&Path)->Rc<RefCell<Packages>> {
     ui.set_addapps_lines(slint::ModelRc::new(slint::VecModel::from(vec!["Copy signed reMarkable app packages to Books/Updates using USB or Wi-Fi Share.".into()])));
     {let s=state.clone();let w=ui.as_weak();ui.on_update_open(move ||if let Some(ui)=w.upgrade() {ui.set_screen("update".into());s.borrow_mut().scan(&ui);});}
     {let s=state.clone();let w=ui.as_weak();ui.on_addapps_open(move ||if let Some(ui)=w.upgrade() {ui.set_screen("addapps".into());s.borrow_mut().scan(&ui);});}
-    {let s=state.clone();let w=ui.as_weak();ui.on_update_check(move ||if let Some(ui)=w.upgrade() {let mut s=s.borrow_mut();s.scan(&ui);if super::ota::configured(&s.root) {s.begin_network(&ui,false);} else if let Some(i)=s.offers.iter().position(|o|o.manifest.kind=="runtime") {s.begin(&ui,i,false);}});}
+    // A copied update must remain verifiable offline even when an OTA feed is configured.
+    // Scan reads previews only; begin(false) still verifies the signature and every file.
+    {let s=state.clone();let w=ui.as_weak();ui.on_update_check(move ||if let Some(ui)=w.upgrade() {let mut s=s.borrow_mut();s.scan(&ui);if let Some(i)=s.offers.iter().position(|o|o.manifest.kind=="runtime" && !s.installed(o)) {s.begin(&ui,i,false);} else if super::ota::configured(&s.root) {s.begin_network(&ui,false);}});}
     {let s=state.clone();let w=ui.as_weak();ui.on_update_download(move ||if let Some(ui)=w.upgrade() {s.borrow_mut().begin_network(&ui,true);});}
     {let s=state.clone();let w=ui.as_weak();ui.on_update_install(move ||if let Some(ui)=w.upgrade() {let mut s=s.borrow_mut();if let Some(i)=s.offers.iter().position(|o|o.manifest.kind=="runtime") {s.begin(&ui,i,true);}});}
     {let s=state.clone();let w=ui.as_weak();ui.on_addapps_chosen(move |row|if let Some(ui)=w.upgrade() {let mut s=s.borrow_mut();let index=s.offers.iter().enumerate().filter(|(_,o)|o.manifest.kind=="app").nth(row.max(0) as usize).map(|(i,_)|i);if let Some(i)=index {let install=s.offers[i].verified;s.begin(&ui,i,install);}});}

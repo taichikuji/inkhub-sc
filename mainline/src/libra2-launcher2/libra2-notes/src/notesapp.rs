@@ -314,6 +314,8 @@ pub const NO_CARD: &str =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sheet {
     None,
+    /// A title for the open note, with the unsaved editor buffer retained.
+    Title { text: String },
     /// Rename the note at this index, with the identity it had when the list
     /// was drawn.
     Rename { row: usize, from: String, id: crate::files::FileId },
@@ -330,6 +332,7 @@ impl Sheet {
     pub fn kind(&self) -> &'static str {
         match self {
             Sheet::None => "",
+            Sheet::Title { .. } => "title",
             Sheet::Rename { .. } => "name",
             Sheet::Confirm { .. } => "confirm",
         }
@@ -733,7 +736,7 @@ impl App {
     /// which is the first two second pause with something typed in it.
     pub fn start_note(&mut self) {
         self.open = None;
-        self.loaded = String::new();
+        self.loaded = store::empty_note();
         self.open_title = store::UNTITLED.to_string();
         self.screen = Screen::Editor;
         self.menu = Menu::None;
@@ -742,6 +745,11 @@ impl App {
 
     /// Save whatever is in `text`, if it is not already what is on the card.
     ///
+    /// Distinguish a failed write from unchanged text or an empty new note.
+    pub fn has_unsaved(&self, text: &str) -> bool {
+        text != self.loaded && (self.open.is_some() || !text.trim().is_empty())
+    }
+
     /// Returns `true` when the card was written. `false` is the common answer
     /// and it is the point: this runs on every two second pause and on every
     /// way out of the editor, and a note nobody has touched must not be
@@ -810,7 +818,7 @@ impl App {
         if (self.read_col_w - col).abs() < 0.01 {
             return;
         }
-        self.read_doc = crate::notesread::lay_out(&self.read, col);
+        self.read_doc = crate::notesread::lay_out(&store::reading_text(&self.read), col);
         self.read_col_w = col;
     }
 
@@ -941,6 +949,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_save_keeps_the_old_snapshot_and_unsaved_text_is_detectable() {
+        let path = std::env::temp_dir().join(format!("notes-save-refusal-{}", std::process::id()));
+        // A regular file cannot contain a note, even when tests run as root.
+        std::fs::write(&path, b"not a directory").unwrap();
+        let mut a = App::new(path.clone(), true);
+        assert!(!a.has_unsaved("  "));
+        a.open = Some("kept.md".into());
+        a.loaded = "Original".into();
+        assert!(!a.save("Changed", 0));
+        assert_eq!(a.loaded, "Original");
+        assert!(a.has_unsaved("Changed"));
+        assert!(a.has_unsaved(""), "clearing an existing note is an edit");
+        assert!(!a.has_unsaved("Original"));
+        assert!(!a.notice.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn app() -> App {
         App::new(PathBuf::from("/mnt/onboard/libra2-linux/notes"), true)
@@ -1229,6 +1255,25 @@ mod tests {
         assert!(!a.toggle_task(0, 2));
         assert!(!a.toggle_task(-1, 2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_toggling_keeps_the_separate_title_and_uses_document_line_numbers() {
+        let dir = std::env::temp_dir().join(format!("libra2-notes-title-task-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = store::with_title("- [ ] one\n", "A separate title").unwrap();
+        std::fs::write(dir.join("a.md"), &original).unwrap();
+        let mut a = App::new(dir.clone(), true);
+        a.rescan(true, PAGE_H);
+        a.open_note(0).unwrap();
+        a.relayout(PAGE_W);
+        let line = a.read_doc.rows.iter().flat_map(|r| &r.marks)
+            .find(|m| m.line >= 0).unwrap().line;
+        assert!(a.toggle_task(line, 1));
+        let saved = std::fs::read_to_string(dir.join("a.md")).unwrap();
+        assert_eq!(saved, original.replace("[ ]", "[x]"));
+        assert_eq!(store::title_of(&saved, "a.md"), "A separate title");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -186,6 +186,7 @@ const SLOW_PASS_MS: u128 = 250;
 struct NotesPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
+    clipboard: RefCell<String>,
 }
 
 impl Platform for NotesPlatform {
@@ -197,6 +198,14 @@ impl Platform for NotesPlatform {
     }
     fn cursor_flash_cycle(&self) -> std::time::Duration {
         std::time::Duration::ZERO
+    }
+    fn set_clipboard_text(&self, text: &str, clipboard: slint::platform::Clipboard) {
+        if matches!(clipboard, slint::platform::Clipboard::DefaultClipboard) {
+            *self.clipboard.borrow_mut() = text.to_owned();
+        }
+    }
+    fn clipboard_text(&self, clipboard: slint::platform::Clipboard) -> Option<String> {
+        matches!(clipboard, slint::platform::Clipboard::DefaultClipboard).then(|| self.clipboard.borrow().clone())
     }
 }
 
@@ -225,6 +234,9 @@ enum Act {
     SheetCommitted,
     SheetCancelled,
     Key(i32),
+    BodyEdited,
+    Title,
+    EditAction(i32),
     /// The toggle in the bar, both ways, and a tap on a task's box in Read.
     ToRead,
     ToEdit,
@@ -258,6 +270,9 @@ fn wire(win: &notesui::NotesWindow, q: &Queue) {
     push!(on_sheet_committed, Act::SheetCommitted);
     push!(on_sheet_cancelled, Act::SheetCancelled);
     push1!(on_key_pressed, Act::Key);
+    push!(on_body_edited, Act::BodyEdited);
+    push!(on_title_pressed, Act::Title);
+    push1!(on_edit_action, Act::EditAction);
     push!(on_to_read, Act::ToRead);
     push!(on_to_edit, Act::ToEdit);
     push1!(on_task_toggled, Act::Task);
@@ -359,6 +374,7 @@ fn run() -> i32 {
     if let Err(e) = slint::platform::set_platform(Box::new(NotesPlatform {
         window: window.clone(),
         start: Instant::now(),
+        clipboard: RefCell::new(String::new()),
     })) {
         say!("libra2-notes: Slint would not take the platform: {e:?}");
         return EXIT_FAILED;
@@ -401,13 +417,17 @@ fn run() -> i32 {
     // when it changes, which happens exactly twice: when the rename sheet goes
     // up and when it comes down. See `notesview::commit_word`.
     let mut commit = notesview::commit_word(&a.sheet);
-    let mut kb = keyboard::Keyboard::on_surface(commit, lw as i32, lh as i32);
+    let mut kb = keyboard::Keyboard::new(commit);
+    kb.fit_editor(lw as i32, lh as i32);
+    let mut physical = libra2_ui::physical_keyboard::Keyboard::default();
+    let mut physical_connected = false;
     let mut down = press::CLEAR;
     let mut settle_at: Option<Instant> = None;
     // When the note is written back, if there is anything to write.
     let mut save_at: Option<Instant> = None;
+    let mut dirty_since: Option<Instant> = None;
 
-    win.set_keyboard_top(kb.top() as f32);
+    win.set_board_top(kb.top() as f32);
     notesview::press_keys(&win, &kb.caps(), press::CLEAR);
 
     // Which quantiser the two-tone zones use, read once: it is a field
@@ -422,7 +442,7 @@ fn run() -> i32 {
     // to invalidate whole. See `notesview::draw`; it is the whole of round
     // 41c-2's answer to 48 per cent.
     let mut last = vec![Rgb565Pixel(0xffff); lw * lh];
-    let mut inputs = match input::Input::open_watching(input::Watch::PagesAndTouch) {
+    let mut inputs = match input::Input::open_watching(input::Watch::WithKeyboard) {
         Ok(inputs) => inputs,
         Err(e) => {
             say!("libra2-notes: cannot read /dev/input: {e}");
@@ -438,7 +458,7 @@ fn run() -> i32 {
     inhibit.arm(Instant::now());
     let mut admitted = false;
 
-    let zones = notesview::zones(&a, kb.top() as f32, dither, lw, lh);
+    let zones = notesview::zones(&a, win.get_keyboard_top(), dither, lw, lh);
     let mut in_flight = notesview::draw(
         &window,
         &panel,
@@ -475,11 +495,14 @@ fn run() -> i32 {
             if a.screen == notesapp::Screen::Editor {
                 a.save(&notesview::typed(&win), now_secs());
                 save_at = None;
+                dirty_since = None;
             }
         }) {
             Ok(libra2_ui::appsleep::Wake::Idle) => false,
             Ok(libra2_ui::appsleep::Wake::Stopped) => break 'writing,
             Ok(libra2_ui::appsleep::Wake::Resumed) => {
+                physical.reset();
+                let _ = inputs.take_keyboard_events();
                 admitted = false;
                 went_down = None;
                 down = press::CLEAR;
@@ -598,10 +621,58 @@ fn run() -> i32 {
             }
         }
 
+        let connected = inputs.keyboard_connected();
+        if connected != physical_connected {
+            physical_connected = connected;
+            win.set_physical_keyboard(connected);
+            win.set_keyboard_visible(!connected);
+            owed = owed.max(notesapp::Frame::Screen);
+        }
+        for event in inputs.take_keyboard_events() {
+            if let Some(stroke) = physical.feed(event) {
+                if a.screen == notesapp::Screen::Editor || matches!(a.sheet, notesapp::Sheet::Rename { .. }) {
+                    stroke.dispatch(win.window());
+                    owed = owed.max(notesapp::Frame::InPage);
+                }
+            }
+        }
+
         // --- what the taps asked for ----------------------------------------
-        let acts: Vec<Act> = queue.borrow_mut().drain(..).collect();
-        for act in acts {
+        loop {
+            let act = queue.borrow_mut().pop_front();
+            let Some(act) = act else { break };
             match act {
+                Act::BodyEdited => {
+                    if a.screen == notesapp::Screen::Editor {
+                        let now = Instant::now();
+                        let first = *dirty_since.get_or_insert(now);
+                        // Continuous typing still reaches durable storage.
+                        save_at = Some((now + SAVE_PAUSE).min(first + Duration::from_secs(30)));
+                        win.set_save_status("Unsaved changes".into());
+                        owed = owed.max(notesapp::Frame::InPage);
+                    }
+                }
+                Act::Title => {
+                    if a.screen == notesapp::Screen::List { continue; }
+                    let text = if a.screen == notesapp::Screen::Editor { notesview::typed(&win) } else { a.read.clone() };
+                    win.set_sheet_text(notestore::title_of(&text, "").into());
+                    a.sheet_notice.clear();
+                    a.sheet = notesapp::Sheet::Title { text };
+                    inhibit.arm(Instant::now());
+                }
+                Act::EditAction(i) => {
+                    if a.screen != notesapp::Screen::Editor { continue; }
+                    if i == 5 {
+                        win.set_keyboard_visible(!win.get_keyboard_visible());
+                    } else if i == 6 {
+                        use libra2_ui::physical_keyboard::Layout;
+                        physical.layout = if physical.layout == Layout::Us { Layout::Uk } else { Layout::Us };
+                        win.set_keyboard_layout(if physical.layout == Layout::Us { "US" } else { "UK" }.into());
+                    } else if let Some(stroke) = editor_shortcut(i) {
+                        stroke.dispatch(win.window());
+                    }
+                    owed = owed.max(notesapp::Frame::InPage);
+                }
                 Act::LightOpened => {
                     win.set_light_open(!win.get_light_open());
                     owed = owed.max(notesapp::Frame::Screen);
@@ -673,7 +744,13 @@ fn run() -> i32 {
                         if a.save(&typed, now_secs()) {
                             a.rescan(notesview::card_is_mounted(), lh as f32);
                         }
+                        if a.has_unsaved(&typed) {
+                            win.set_save_status(format!("Not saved: {}", a.notice).into());
+                            owed = owed.max(notesapp::Frame::InPage);
+                            continue;
+                        }
                         save_at = None;
+                        dirty_since = None;
                         a.set_read_text(&typed);
                         a.screen = notesapp::Screen::Read;
                         a.menu = notesapp::Menu::None;
@@ -736,6 +813,25 @@ fn run() -> i32 {
                 }
                 Act::SheetCommitted => {
                     let done = match &a.sheet {
+                        notesapp::Sheet::Title { text } => {
+                            match notestore::with_title(text, &win.get_sheet_text()) {
+                                Err(message) => { a.sheet_notice = message.into(); false }
+                                Ok(text) => {
+                                    a.save(&text, now_secs());
+                                    if a.has_unsaved(&text) {
+                                        a.sheet_notice = a.notice.clone();
+                                        false
+                                    } else {
+                                        notesview::open_editor(&win, &text);
+                                        a.set_read_text(&text);
+                                        a.sheet = notesapp::Sheet::None;
+                                        save_at = None;
+                                        dirty_since = None;
+                                        true
+                                    }
+                                }
+                            }
+                        }
                         notesapp::Sheet::Rename { .. } => {
                             a.commit_rename(&win.get_sheet_text().to_string())
                         }
@@ -766,13 +862,8 @@ fn run() -> i32 {
                     notesview::press_keys(&win, &kb.caps(), down);
                     keyboard::dispatch(win.window(), &emit);
                     settle_at = Some(Instant::now() + press::IDLE);
-                    // AND THE CLOCK ON THE SAVE STARTS AGAIN, which is the
-                    // whole of "on every pause of two seconds": the pause is
-                    // measured from the LAST key and not from the first, so a
-                    // reader typing steadily is never interrupted by a write.
-                    if a.screen == notesapp::Screen::Editor {
-                        save_at = Some(Instant::now() + SAVE_PAUSE);
-                    }
+                    // TextInput's edited callback schedules saves for every
+                    // input source, including undo, paste and hardware keys.
                     owed = owed.max(notesapp::Frame::InPage);
                 }
                 // --- the toggle in the bar, and a task turned over ----------
@@ -792,7 +883,13 @@ fn run() -> i32 {
                         if a.save(&typed, now_secs()) {
                             a.rescan(notesview::card_is_mounted(), lh as f32);
                         }
+                        if a.has_unsaved(&typed) {
+                            win.set_save_status(format!("Not saved: {}", a.notice).into());
+                            owed = owed.max(notesapp::Frame::InPage);
+                            continue;
+                        }
                         save_at = None;
+                        dirty_since = None;
                         a.set_read_text(&typed);
                         a.screen = notesapp::Screen::Read;
                         inhibit.arm(Instant::now());
@@ -815,7 +912,8 @@ fn run() -> i32 {
         let want = notesview::commit_word(&a.sheet);
         if want != commit {
             commit = want;
-            let mut fresh = keyboard::Keyboard::on_surface(commit, lw as i32, lh as i32);
+            let mut fresh = keyboard::Keyboard::new(commit);
+            fresh.fit_editor(lw as i32, lh as i32);
             // The layer and the latches are the reader's, not the sheet's: a
             // board that dropped out of the symbol layer because a sheet went
             // up would be a board that loses a half-typed name.
@@ -839,6 +937,7 @@ fn run() -> i32 {
         if let Some(at) = save_at {
             if Instant::now() >= at {
                 save_at = None;
+                dirty_since = None;
                 let typed = notesview::typed(&win);
                 if a.save(&typed, now_secs()) {
                     // The list under the editor has moved: a new note has a
@@ -847,6 +946,14 @@ fn run() -> i32 {
                     // comes back to is the list the card holds.
                     a.rescan(notesview::card_is_mounted(), lh as f32);
                 }
+                if a.has_unsaved(&typed) {
+                    win.set_save_status(format!("Not saved: {}", a.notice).into());
+                } else {
+                    dirty_since = None;
+                    let words = notestore::body(&typed).split_whitespace().count();
+                    win.set_save_status(format!("Saved · {words} {}", if words == 1 { "word" } else { "words" }).into());
+                }
+                owed = owed.max(notesapp::Frame::InPage);
             }
         }
 
@@ -873,8 +980,8 @@ fn run() -> i32 {
                         // the editor is untouched, because a reader who turns
                         // the device has turned the device, not stopped
                         // writing.
-                        kb.resize(lw as i32, lh as i32);
-                        win.set_keyboard_top(kb.top() as f32);
+                        kb.fit_editor(lw as i32, lh as i32);
+                        win.set_board_top(kb.top() as f32);
                         notesview::press_keys(&win, &kb.caps(), down);
                         let pages = notesapp::pages(
                             a.notes.len(),
@@ -884,7 +991,7 @@ fn run() -> i32 {
                             a.page = pages - 1;
                         }
                         notesview::publish(&win, &mut a, lw as f32, lh as f32);
-                        let zones = notesview::zones(&a, kb.top() as f32, dither, lw, lh);
+                        let zones = notesview::zones(&a, win.get_keyboard_top(), dither, lw, lh);
                         in_flight = notesview::draw(
                             &window,
                             &panel,
@@ -944,7 +1051,7 @@ fn run() -> i32 {
                     say!("libra2-notes: the page changed, so the whole panel is cleaned");
                 }
                 notesview::publish(&win, &mut a, lw as f32, lh as f32);
-                let zones = notesview::zones(&a, kb.top() as f32, dither, lw, lh);
+                let zones = notesview::zones(&a, win.get_keyboard_top(), dither, lw, lh);
                 let (sent, marker) = notesview::draw(
                     &window,
                     &panel,
@@ -1006,10 +1113,98 @@ fn run() -> i32 {
 /// the focused `TextInput` owns the caret, so an arrow key is handed to it as
 /// the key it really is and the wrapping, the line height and the UTF-8
 /// boundaries are all its.
+pub fn editor_shortcut(action: i32) -> Option<libra2_ui::physical_keyboard::Stroke> {
+    let text = *["z", "Z", "c", "v", "a"].get(usize::try_from(action).ok()?)?;
+    Some(libra2_ui::physical_keyboard::Stroke {
+        text: text.into(), control: true, shift: action == 1, alt: false, meta: false,
+    })
+}
+
 fn caret_by_a_line(window: &slint::Window, key: slint::platform::Key) {
     let text: slint::SharedString = char::from(key).to_string().into();
     window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
     window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+#[cfg(test)]
+mod editor_workflow_tests {
+    use super::*;
+
+    #[test]
+    fn typing_toolbar_undo_clipboard_and_external_selection_edit_the_real_input() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        slint::platform::set_platform(Box::new(NotesPlatform {
+            window: window.clone(), start: Instant::now(), clipboard: RefCell::new(String::new()),
+        })).unwrap();
+        let win = notesui::NotesWindow::new().unwrap();
+        window.set_size(slint::PhysicalSize::new(1264, 1680));
+        win.set_screen("edit".into());
+        win.set_board_top(920.0);
+        let edits=Rc::new(std::cell::Cell::new(0));
+        { let edits=edits.clone(); win.on_body_edited(move || edits.set(edits.get()+1)); }
+        let weak=win.as_weak();
+        win.on_edit_action(move |i| {
+            let w=weak.unwrap();
+            if let Some(stroke)=editor_shortcut(i) { stroke.dispatch(w.window()); }
+            if i == 5 { w.set_keyboard_visible(!w.get_keyboard_visible()); }
+        });
+        win.show().unwrap();
+        let mut pixels=vec![Rgb565Pixel(0xffff);1264*1680];
+        let mut draw=|| {
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();
+            window.draw_if_needed(|r| { r.render(&mut pixels,1264); });
+        };
+        draw();
+        let type_text=|text: &str| keyboard::dispatch(win.window(),&keyboard::Emit {
+            text:text.into(),ctrl:false,relabelled:false,
+        });
+        type_text("Hello café");
+        assert_eq!(win.get_body(),"Hello café");
+        assert!(edits.get()>0, "physical edits must schedule autosave too");
+        let tap=|index: usize| {
+            let position=slint::LogicalPosition::new(64.0+(index as f32+0.5)*1136.0/6.0,win.get_keyboard_top()-44.0);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position,button:PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position,button:PointerEventButton::Left });
+        };
+        tap(0); assert_eq!(win.get_body(),"");
+        tap(1); assert_eq!(win.get_body(),"Hello café");
+        tap(4); tap(2); // Select all, Copy.
+        type_text("Replacement");
+        tap(4); tap(3); // Selection must not overwrite the explicit clipboard.
+        assert_eq!(win.get_body(),"Hello café");
+        let mut k=libra2_ui::physical_keyboard::Keyboard::default();
+        for (code,value) in [(107,1),(107,0),(42,1),(105,1),(105,0),(42,0),(14,1),(14,0)] {
+            if let Some(s)=k.feed(input::KeyboardEvent::Key { device:"folio".into(),code,value }) { s.dispatch(win.window()); }
+        }
+        assert_eq!(win.get_body(),"Hello caf", "Shift+Left and Backspace select and remove a Unicode character");
+        tap(5); assert!(!win.get_keyboard_visible());
+        assert_eq!(win.get_keyboard_top(),1680.0);
+        tap(5); assert!(win.get_keyboard_visible());
+        assert_eq!(win.get_keyboard_top(),920.0);
+        draw();
+        for (index, face) in [(0, notesread::Face::Body), (1, notesread::Face::Italic),
+            (2, notesread::Face::Bold), (3, notesread::Face::Sub), (4, notesread::Face::Head)] {
+            for text in ["the note of the 123", "Wider headings café 0123456789"] {
+                win.set_probe(text.into());
+                win.set_probe_face(index);
+                let actual = win.get_probe_w();
+                let measured = notesread::width(face, text);
+                assert!((actual - measured).abs() <= 1.0, "face {index}: {text}: renderer {actual}, layout {measured}");
+            }
+        }
+        win.set_sheet_text("A title".into());
+        win.set_sheet("title".into());
+        draw();
+        type_text(" updated");
+        assert!(win.get_sheet_text().contains("updated"), "title sheet receives keyboard input");
+        assert_eq!(win.get_body(), "Hello caf", "title typing must not change the body");
+        win.set_sheet("".into());
+        draw();
+        type_text("again");
+        assert!(win.get_body().contains("again"), "closing title sheet restores editor focus");
+    }
 }
 
 /// Which quarter turn each of the daemon's four words asks for.

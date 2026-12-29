@@ -290,6 +290,18 @@ def assemble(source, binaries, output, device, build, key, keychain, *,
     for name in ('stock-updates.sh', 'package-apply.sh', 'package-finish.sh', 'session.sh'):
         shutil.copy2(ROOT / 'tools/remarkable-startup' / name, payload / 'startup' / name)
     refreshed = refresh_helpers(payload, device)
+    # Newer runtimes couple the display helper and launcher protocol. RM1 and
+    # RM2 share a package, so retain its RM2 helper on both even though RM1
+    # never starts it. Match the signed runtime rather than a cached helper.
+    for entry in runtime['files']:
+        name = entry['path'].removeprefix('bin/')
+        if name not in ('paper-pure-bridge', 'remarkable-vendor-bridge'):
+            continue
+        source = binaries / name
+        if source.is_symlink() or not source.is_file() or audit.digest(source) != entry['sha256']:
+            raise ValueError(f'Display helper differs from signed runtime: {name}')
+        shutil.copy2(source, payload / 'bin' / name)
+        refreshed[entry['path']] = dict(source=str(source), sha256=entry['sha256'])
     # These are mandatory in a complete kit even though historical staging
     # treated KOReader and some helpers as optional.
     required = ['bin/libra2-koreader', 'app-assets/libra2-koreader/koreader/reader.lua',

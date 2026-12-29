@@ -954,3 +954,14 @@ export component BatteryGauge inherits Rectangle {
         }
     }
 }
+
+// Editing controls, in the keyboard accessory strip.
+export component IcUndo inherits Glyph {
+    commands: "M 8 6 L 3 11 L 8 16 M 3 11 L 15 11 A 5 5 0 0 1 15 21";
+}
+export component IcRedo inherits Glyph {
+    commands: "M 16 6 L 21 11 L 16 16 M 21 11 L 9 11 A 5 5 0 0 0 9 21";
+}
+export component IcKeyboardDismiss inherits Glyph {
+    commands: "M 2 3 L 22 3 L 22 15 L 2 15 Z M 5 6 L 7 6 M 10 6 L 12 6 M 15 6 L 17 6 M 5 9 L 7 9 M 10 9 L 12 9 M 15 9 L 17 9 M 6 12 L 18 12 M 8 19 L 12 23 L 16 19";
+}

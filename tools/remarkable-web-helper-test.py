@@ -79,6 +79,21 @@ class Security(unittest.TestCase):
         self.session.expires = time.monotonic()-1
         with self.assertRaises(ValueError): self.pair()
 
+    def test_resumed_token_reads_state_and_sequence_without_repairing_or_replaying(self):
+        auth = 'Bearer '+self.pair()
+        with patch.object(threading.Thread, 'start') as start:
+            self.session.request('/action', {'action': 'preflight', 'sequence': 1}, auth)
+            self.session.busy = False
+            self.session.state = 'ready'
+            status = self.session.request('/status', {}, auth)
+            self.assertEqual(status['state'], 'ready')
+            self.assertEqual(status['sequence'], 1)
+            self.session.request('/action', {'action': 'try', 'sequence': 2}, auth)
+            self.assertEqual(start.call_count, 2)
+            with self.assertRaises(ValueError):
+                self.session.request('/action', {'action': 'try', 'sequence': 2}, auth)
+        with self.assertRaises(ValueError): self.pair()
+
     def test_token_required(self):
         self.pair()
         for token in ('', 'Bearer wrong'):

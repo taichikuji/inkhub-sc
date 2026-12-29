@@ -35,12 +35,13 @@ pub const COMMIT_RENAME: &str = "Rename";
 /// a page of prose would be a key that promises the wrong thing, so the board
 /// is built again when the word changes - which is exactly what the Terminal
 /// page does with `Keyboard::with_strip` and for the same reason.
-pub const COMMIT_NEWLINE: &str = "New line";
+pub const COMMIT_NEWLINE: &str = "Return";
 
 /// Which of the two the board should be carrying right now.
 pub fn commit_word(sheet: &app::Sheet) -> &'static str {
     match sheet {
         app::Sheet::Rename { .. } => COMMIT_RENAME,
+        app::Sheet::Title { .. } => "Save",
         _ => COMMIT_NEWLINE,
     }
 }
@@ -390,6 +391,10 @@ pub fn publish(win: &notesui::NotesWindow, a: &mut app::App, sw: f32, sh: f32) {
     win.set_confirm_box_y(confirm_box_y(sh));
     match &a.sheet {
         app::Sheet::None => {}
+        app::Sheet::Title { .. } => {
+            win.set_sheet_notice(a.sheet_notice.clone().into());
+            win.set_sheet_caret(win.get_sheet_text().len() as i32);
+        }
         app::Sheet::Rename { from, .. } => {
             win.set_sheet_notice(a.sheet_notice.clone().into());
             win.set_sheet_caret(crate::files::stem_bytes(from) as i32);
@@ -406,12 +411,18 @@ pub fn publish(win: &notesui::NotesWindow, a: &mut app::App, sw: f32, sh: f32) {
 /// rather than once per pass, for [`publish`]'s reason: the window is the only
 /// copy of the text while the editor is up.
 pub fn open_editor(win: &notesui::NotesWindow, text: &str) {
-    win.set_body(text.into());
+    let empty = crate::notestore::empty_note();
+    let text = if text.is_empty() { empty.as_str() } else { text };
+    let offset = crate::notestore::body_offset(text);
+    win.set_document_prefix(text[..offset].into());
+    win.set_body(text[offset..].into());
+    let words = text[offset..].split_whitespace().count();
+    win.set_save_status(format!("Saved · {words} {}", if words == 1 { "word" } else { "words" }).into());
 }
 
 /// What the reader has typed, which is the only copy of it.
 pub fn typed(win: &notesui::NotesWindow) -> String {
-    win.get_body().to_string()
+    format!("{}{}", win.get_document_prefix(), win.get_body())
 }
 
 /// Put the board on the window, or put one key under a finger.
@@ -460,10 +471,17 @@ pub fn zones(
 ) -> twotone::Zones {
     let mut z = twotone::Zones::new(mode);
     let board_up = a.screen == app::Screen::Editor
-        || matches!(a.sheet, app::Sheet::Rename { .. });
+        || matches!(a.sheet, app::Sheet::Rename { .. } | app::Sheet::Title { .. });
     if board_up {
         let top = (keyboard_top as usize + 1).min(lh);
         z.add((0, top, lw, lh - top));
+    }
+    if matches!(a.sheet, app::Sheet::Rename { .. } | app::Sheet::Title { .. }) {
+        // RenameSheet uses a centred 880px box, 40px inset, and its field at
+        // y=140, height=96. Keep only the editable field in the fast region.
+        let x = ((lw as f32 - 880.0) / 2.0 + 40.0).max(0.0) as usize;
+        let y = (sheet_box_y(lh as f32, keyboard_top) + 140.0) as usize;
+        z.add((x, y, 800.min(lw.saturating_sub(x)), 96.min(lh.saturating_sub(y))));
     }
     if a.screen == app::Screen::Editor {
         let x = app::BODY_X as usize;
@@ -576,7 +594,20 @@ pub fn draw(
 
     let mut sent = 0usize;
     let mut marker = None;
-    for band in app::bands(&rows, app::BAND_GAP) {
+    let bands = app::bands(&rows, app::BAND_GAP);
+    // Shared-surface owners take an immutable frame per submission. Sending
+    // each band separately serialises complete vendor drives for one key.
+    if panel.panel_is_shared() && !bands.is_empty() {
+        let marker = panel.paint(refresh, |paint| {
+            for &band in &bands {
+                for ((x, y, w, h), mode) in zones.split(band) {
+                    paint.rect_quantised(frame, lw, x, y, w, h, mode);
+                }
+            }
+        });
+        return (1, marker);
+    }
+    for band in bands {
         marker = panel.paint(refresh, |paint| {
             // Cut on the zone boundaries, so the part of the band that
             // repaints under a finger goes down two-tone and the rest keeps

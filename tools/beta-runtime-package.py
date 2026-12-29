@@ -16,6 +16,13 @@ NAMES = ['remarkable-session', 'libra2-reader', 'libra2-calibred'] + [
     'libra2-'+name for name in ('2048', 'blocks', 'calculator', 'chess', 'files', 'fiveletters',
                               'localsend', 'minesweeper', 'notes', 'pomodoro', 'solitaire', 'stats', 'sudoku')]
 
+def runtime_names(platform):
+    # Display protocol changes must travel with the launcher over OTA too.
+    # RM1 does not launch the RM2 helper, but shares the ARMv7 runtime package.
+    helper = ('paper-pure-bridge' if platform == 'remarkable-paper-pure'
+              else 'remarkable-vendor-bridge')
+    return [*NAMES, helper]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -36,7 +43,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='inkhub-beta-runtime-') as directory:
         stage = pathlib.Path(directory)
         (stage/'bin').mkdir()
-        for name in NAMES:
+        for name in runtime_names(args.platform):
             source = args.binaries/name
             if source.is_symlink() or not source.is_file(): raise ValueError('Missing fresh runtime: '+name)
             with source.open('rb') as stream:

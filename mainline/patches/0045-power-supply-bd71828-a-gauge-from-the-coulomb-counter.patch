@@ -144,11 +144,10 @@ masked on a wake source) and each kicks the work: while it is set the
 kick queues nothing and the work function returns at once, so no poll
 runs on an I2C adapter that is going down. The first tick after a
 resume logs "gauge: resumed after N s, counter moved M uAh, rest N s"
-(VBAT_REX_AVG is trusted as a rest anchor only within 150 mV of the
-IR-corrected VBAT: on the bench it read 3.19 V against a 4.2 V pack and
-its one-shot "rest disagreed by -98 points" re-initialised a correct
-counter at the cable pull, 16 September 2026; what that register holds
-on this chip is still to be learned from the datasheet)
+(VBAT_REX_AVG no longer triggers an anchor: a retained 4.087 V sample
+removed nine points from a full pack on 24 September 2026, despite
+only 124 uAh counted through sleep. This driver cannot establish the
+sample's freshness. Anchors require measured rest and use live voltage.)
 (the first tick after a resume waits two seconds: the RTC driver, a
 sibling of this device under the PMIC, injects the sleep time into the
 boot clock in its own resume callback, and a tick queued at once read
@@ -1751,26 +1750,26 @@ and stock's dmesg (RSENS 27000000, dcap 1906, the counter kept at
 +	/*
 +	 * The rest anchor, in a steep region only: half the disagreement at
 +	 * 30 minutes of rest, the rest of it at 60, and again every hour after
-+	 * that; a fresh VBAT_REX_AVG from the chip is a strong one at once. A
++	 * that, using the live voltage after measured rest. A
 +	 * disagreement over a quarter of the pack is not anchored but treated
 +	 * as a counter that is wrong.
 +	 */
 +	if (!full_edge && s_ocv >= 0 && refresh &&
 +	    bd71828_gauge_is_steep(ocv_est)) {
-+		bool rex_new = in->rex_uv != 0 && in->rex_uv != g->last_rex_uv && bd71828_gauge_abs64((s64)in->rex_uv - ocv_est) <= 150000; /* VBAT_REX_AVG read 3.19 V against a 4.2 V pack on the bench, 16 Sep 2026: only a value near the pack is an anchor */
++		/* VBAT_REX_AVG has no freshness evidence here. A retained 4.087 V
++		 * sample removed nine points from a full pack on 24 September.
++		 * Reconcile only after measured rest, against the live voltage. */
 +		bool due = at_rest && g->rest_s >= g->next_anchor_s && g->rest_s >= 1800;
-+		bool strong = rex_new || (due && g->rest_s >= 3600);
++		bool strong = due && g->rest_s >= 3600;
 +		bool weak = !strong && due;
 +
 +		if (strong || weak) {
-+			int v = rex_new ? in->rex_uv : ocv_est;
++			int v = ocv_est;
 +			int soc_v = bd71828_gauge_soc_of_ocv(g, v, temp);
 +			s64 delta = div_s64((s64)(soc_v - soc_cc) * g->c_full, 1000);
 +			s64 applied;
 +			u32 new_cc;
 +
-+			if (rex_new)
-+				g->last_rex_uv = in->rex_uv;
 +			if (bd71828_gauge_abs64(delta) > div_s64((s64)g->c_full, 4)) {
 +				snprintf(why, sizeof(why), "rest disagreed by %d points",
 +					 (soc_v - soc_cc) / 10);

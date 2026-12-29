@@ -62,7 +62,7 @@ assert_contains "libra2-session runs it before it execs the launcher" \
 # shellcheck disable=SC2016  # likewise
 sess_at="$(grep -Fn '"${APPMOUNT}" ||' "${REPO}/mainline/rootfs/usr/sbin/libra2-session" | head -1 | cut -d: -f1)"
 # shellcheck disable=SC2016  # likewise
-exec_at="$(grep -Fn 'exec "${launcher}"' "${REPO}/mainline/rootfs/usr/sbin/libra2-session" | head -1 | cut -d: -f1)"
+exec_at="$(grep -nE '^[[:space:]]*exec "\$\{launcher\}"' "${REPO}/mainline/rootfs/usr/sbin/libra2-session" | head -1 | cut -d: -f1)"
 if [ -n "${sess_at}" ] && [ -n "${exec_at}" ] && [ "${sess_at}" -lt "${exec_at}" ]; then
 	pass "and it runs BEFORE the exec, so the launcher's scan sees the mounts"
 else

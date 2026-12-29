@@ -613,7 +613,9 @@ component Plate inherits Rectangle {
         height: parent.height - 2 * Theme.hairline;
         source: root.cover;
         image-fit: root.hugs ? ImageFit.fill : ImageFit.contain;
-        image-rendering: smooth;
+        // Covers arrive resized and dithered to physical panel pixels.
+        // Preserve those tones at fractional UI-scale boundaries.
+        image-rendering: pixelated;
     }
     Rectangle {
         visible: !root.has-cover;
@@ -801,6 +803,7 @@ component HomeCard inherits Rectangle {
                 height: parent.height;
                 source: root.plate;
                 image-fit: fill;
+                image-rendering: pixelated;
             }
         }
         if root.glyph == 22: IcBook {
@@ -1107,6 +1110,9 @@ export component HomeScreen inherits Rectangle {
     in property <bool> carousel-has-outer-after: false;
     /// And the wide row's own five widths and left edges, which are the same
     /// books at three different heights and so are not the three above.
+    in property <HomeBook> carousel-wide-hero;
+    in property <HomeBook> carousel-wide-before;
+    in property <HomeBook> carousel-wide-after;
     in property <length> carousel-wide-hero-x: Theme.home-wide-hero-x;
     in property <length> carousel-wide-hero-w: Theme.home-wide-hero-w;
     in property <length> carousel-wide-before-x: Theme.home-wide-inner-x-before;
@@ -1586,8 +1592,8 @@ export component HomeScreen inherits Rectangle {
                 y: Theme.home-stack-halo;
                 width: root.carousel-wide-before-w;
                 height: Theme.home-wide-inner-h;
-                cover: root.carousel-before.cover;
-                has-cover: root.carousel-before.has-cover;
+                cover: root.carousel-wide-before.cover;
+                has-cover: root.carousel-wide-before.has-cover;
             }
         }
         if root.carousel-has-before: TouchArea {
@@ -1609,8 +1615,8 @@ export component HomeScreen inherits Rectangle {
                 y: Theme.home-stack-halo;
                 width: root.carousel-wide-after-w;
                 height: Theme.home-wide-inner-h;
-                cover: root.carousel-after.cover;
-                has-cover: root.carousel-after.has-cover;
+                cover: root.carousel-wide-after.cover;
+                has-cover: root.carousel-wide-after.has-cover;
             }
         }
         if root.carousel-has-after: TouchArea {
@@ -1632,8 +1638,8 @@ export component HomeScreen inherits Rectangle {
                 y: Theme.home-stack-halo;
                 width: root.carousel-wide-hero-w;
                 height: Theme.home-wide-hero-h;
-                cover: root.carousel-hero.cover;
-                has-cover: root.carousel-hero.has-cover;
+                cover: root.carousel-wide-hero.cover;
+                has-cover: root.carousel-wide-hero.has-cover;
             }
         }
 
@@ -3534,11 +3540,16 @@ export component WifiScreen inherits Rectangle {
     }
 
     ListRow {
-        y: 638px; label: "Turn off when idle:"; value: root.idle-label;
+        y: 638px; label: "While awake, turn off after:"; value: root.idle-label;
         action: true; chevron: false;
         pressed => { root.idle-changed(); }
     }
 
+    Text {
+        x: Theme.margin; y: 739px; width: Theme.page-w - 2 * Theme.margin; height: 36px;
+        text: "Unused Wi-Fi disconnects sooner when the device sleeps.";
+        font-family: Theme.face-sans; font-size: 24px; color: Theme.ink;
+    }
     Band { y: 776px; label: "Networks"; }
 
     ListRow {

@@ -46,11 +46,13 @@ pub mod orient;
 pub mod panel;
 pub mod refresh;
 pub mod twotone;
+pub mod typing;
 
 // --- the surfaces every binary draws -----------------------------------------
 pub mod clock;
 pub mod face;
 pub mod keyboard;
+pub mod physical_keyboard;
 pub mod listgeom;
 pub mod png;
 pub mod press;
@@ -86,6 +88,7 @@ pub mod bands;
 pub mod conf;
 pub mod geom;
 pub mod grey;
+pub mod cover_render;
 /// A bare page turn in one pass: the engine's bytes straight into the
 /// frame, with the widen and the composite over the page box taken out.
 pub mod fuse;

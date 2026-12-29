@@ -130,6 +130,39 @@ fn draw(window: &MinimalSoftwareWindow, fb: &Framebuffer, pixels: &mut [Rgb565Pi
     });
     result.map(|()|drew)
 }
+/// Keyboard frames use the same focused-field zones as the Kobo launcher.
+/// Compare the rendered pixels so the unchanged space between the field and
+/// key does not turn a fast text update into a whole-page content refresh.
+fn draw_keyboard(window: &MinimalSoftwareWindow, fb: &Framebuffer,
+    pixels: &mut [Rgb565Pixel], width: usize, full: bool,
+    ui: &libra2_launcher::MainWindow, scale: f32) -> std::io::Result<bool> {
+    let mut old = Vec::new();
+    let mut drew = false;
+    window.draw_if_needed(|renderer| {
+        old.extend_from_slice(pixels);
+        renderer.render(pixels, width);
+        drew = true;
+    });
+    if !drew { return Ok(false); }
+    let logical = libra2_launcher::twotone::for_page(ui,
+        libra2_ui::twotone::shipped(), (width as f32 / scale).round() as usize,
+        (pixels.len() as f32 / width as f32 / scale).round() as usize);
+    let zones = logical.scaled(scale);
+    paint_typing_delta(fb, pixels, &old, width, full, &zones)?;
+    Ok(true)
+}
+
+fn paint_typing_delta(fb: &Framebuffer, pixels: &[Rgb565Pixel], old: &[Rgb565Pixel],
+    width: usize, full: bool, zones: &libra2_ui::twotone::Zones) -> std::io::Result<()> {
+    let refresh = libra2_ui::refresh::for_reason(if full {
+        libra2_ui::refresh::Reason::ScreenChange
+    } else { libra2_ui::refresh::Reason::InPage });
+    let marker = libra2_ui::typing::paint_delta(fb, pixels, old, width, refresh,
+        zones, libra2_ui::twotone::Ink::Normal);
+    if let Some(marker) = marker { fb.wait_for_update(marker)?; }
+    Ok(())
+}
+
 /// One frame of the Terminal page: the scene, then the grid over it.
 ///
 /// The grid is written into the SAME surface Slint renders into, after it has
@@ -150,27 +183,32 @@ fn draw_terminal(
     full: bool,
     page: &mut terminal::Terminal,
     dark: bool,
+    ui: &MainWindow,
+    scale: f32,
 ) -> std::io::Result<()> {
+    let mut old = Vec::new();
     let mut painted = false;
     window.draw_if_needed(|renderer| {
+        old.extend_from_slice(pixels);
         renderer.render(pixels, width);
         painted = true;
     });
     if painted {
         page.owe_everything();
     }
+    if !painted {
+        if !page.has_damage() { return Ok(()); }
+        old.extend_from_slice(pixels);
+    }
     let grid = page.overlay(pixels, width, dark);
     if !painted && !grid {
         return Ok(());
     }
-    let refresh = Refresh {
-        waveform: if full { mxcfb::WAVEFORM_MODE_GC16 } else { mxcfb::WAVEFORM_MODE_AUTO },
-        mode: if full { mxcfb::UPDATE_MODE_FULL } else { mxcfb::UPDATE_MODE_PARTIAL },
-        region: Region::WholePanel,
-    };
-    fb.paint(refresh, |paint| paint.frame(pixels, width))
-        .ok_or_else(|| std::io::Error::other("Display update failed"))
-        .and_then(|marker| fb.wait_for_update(marker))
+    let mut zones = libra2_launcher::twotone::for_page(ui,
+        libra2_ui::twotone::shipped(), (width as f32 / scale).round() as usize,
+        (pixels.len() as f32 / width as f32 / scale).round() as usize).scaled(scale);
+    zones.add(page.fit().area());
+    paint_typing_delta(fb, pixels, &old, width, full, &zones)
 }
 
 /// The InkHub splash, drawn as this session's very first frame.
@@ -1265,8 +1303,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if stop::requested() || libra2_ui::fb::panel_fault_seen() { continue; }
         if screen==terminal::SCREEN {
             draw_terminal(&window,&fb,&mut pixels,width,changed,&mut term_page.borrow_mut(),
-                ui.global::<libra2_launcher::Appearance>().get_dark())?;
-        } else if draw(&window,&fb,&mut pixels,width,changed)? && !first_frame_said {
+                ui.global::<libra2_launcher::Appearance>().get_dark(), &ui, scale)?;
+        } else if (if ui.get_keyboard_showing() {
+            draw_keyboard(&window,&fb,&mut pixels,width,changed,&ui,scale)?
+        } else { draw(&window,&fb,&mut pixels,width,changed)? }) && !first_frame_said {
             // AFTER THE WAIT, which is the whole point of stamping it here:
             // `draw` fences on `wait_for_update`, so this millisecond is the
             // one the panel finished the frame at rather than the one the

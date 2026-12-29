@@ -8,26 +8,9 @@
 // second copy for a rect and its character to disagree across. What is here is
 // only how a key LOOKS.
 //
-// The look is stock Nickel's, from IMG_2533, IMG_2525 and IMG_2497:
-//
-//   - no key has a border and no key has a background. A key is a mark on the
-//     page, and the space between keys is the same paper as the page above.
-//   - one hairline across the full width at the top of the band, and nothing
-//     else dividing the keyboard from what it belongs to.
-//   - exactly one key is emphasised, the commit key at the end of the bottom
-//     row, and the emphasis is a filled rectangle with reversed text. That is
-//     the whole of Nickel's vocabulary for a primary control, and it is why
-//     this file needs no second one for a modifier that is on.
-//
-// Nothing here is greyed. A key that is off and a key that is on differ by
-// which way round the ink is, which is two levels either way and so stays on
-// the panel's fast waveform.
-//
-// THE TERMINAL KEY STRIP NEEDS NOTHING HERE. It is one more row in the same
-// `keys` model with a `top` one row higher, so this file draws it without
-// knowing it exists: nine more rectangles, three more words, two more marks.
-// That is the whole reason it was built as a flag on src/keyboard.rs's table
-// rather than as a second component with geometry of its own.
+// Touch keyboards use outlined, staggered keys. Native game pads can opt out
+// of outlines. Press and modifier feedback uses only black and white.
+// Terminal's extra strip uses this same model and rendering.
 
 import { Theme } from "theme.slint";
 import { PageHead, TickRow } from "chrome.slint";
@@ -103,6 +86,7 @@ export struct KeyCap {
 // src/keyboard.rs, src/calculator/pad.rs, src/chess/layout.rs,
 // src/sudoku/layout.rs or src/tiles/layout.rs.
 export component KeyCaps inherits Rectangle {
+    in property <bool> outlined: false;
     in property <[KeyCap]> keys;
 
     // The surface, so the component's own box contains every target in the
@@ -119,6 +103,11 @@ export component KeyCaps inherits Rectangle {
     height: root.surface-h;
     background: transparent;
 
+    // The labels come from Rust at runtime. Every app must embed the accent
+    // glyphs too, even if its own static copy contains only English text.
+    Text { visible: false; width: 1px; height: 1px; text: " ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿŸ€"; font-family: Theme.face-sans; font-size: 32px; }
+    Text { visible: false; width: 1px; height: 1px; text: " ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿŸ€"; font-family: Theme.face-sans; font-size: 48px; }
+
     for k[i] in root.keys: Rectangle {
         // A zero-size anchor, so both of the key's rectangles can be placed in
         // the page's own coordinates. Same shape as the file rows in
@@ -130,10 +119,13 @@ export component KeyCaps inherits Rectangle {
         background: transparent;
 
         cell := Rectangle {
-            x: k.x;
-            y: k.y;
-            width: k.w;
-            height: k.h;
+            x: k.x + (root.outlined ? 6px : 0px);
+            y: k.y + (root.outlined ? 7px : 0px);
+            width: k.w - (root.outlined ? 12px : 0px);
+            height: k.h - (root.outlined ? 14px : 0px);
+            border-width: root.outlined ? 2px : 0px;
+            border-color: Theme.ink;
+            border-radius: root.outlined ? 12px : 0px;
 
             // Reversed when the key is pressed, and reversed BACK when a key
             // that is already filled is pressed. Without the second half,
@@ -162,7 +154,7 @@ export component KeyCaps inherits Rectangle {
                 height: cell.height;
                 text: k.label;
                 font-family: Theme.face-sans;
-                font-size: 48px;
+                font-size: root.outlined && (k.w > 150px || k.label == "ABC" || k.label == "123" || k.label == "#+=" || k.label == "Esc" || k.label == "Tab" || k.label == "Ctrl") ? 32px : 48px;
                 color: cell.mark;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -262,6 +254,7 @@ export component KeyCaps inherits Rectangle {
 }
 
 export component Keyboard inherits Rectangle {
+    in property <bool> outlined: true;
     in property <[KeyCap]> keys;
     // Where the band starts, from src/keyboard.rs::TOP. Passed in for the same
     // reason the key rects are: one definition.
@@ -324,6 +317,7 @@ export component Keyboard inherits Rectangle {
     // the Calculator's pad and round 41b's three games get. Declared after the
     // band's own swallowing area so the targets win over it.
     KeyCaps {
+        outlined: root.outlined;
         keys: root.keys;
         surface-w: root.surface-w;
         surface-h: root.surface-h;

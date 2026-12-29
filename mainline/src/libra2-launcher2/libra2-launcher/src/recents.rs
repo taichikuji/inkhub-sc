@@ -43,6 +43,7 @@ pub struct Plates {
     /// 37. Empty for [`Plates::none`].
     dir: PathBuf,
     artwork: Option<PathBuf>,
+    cover_dither: bool,
     cache: std::rc::Rc<std::cell::RefCell<crate::imgcache::Cache<slint::Image>>>,
 }
 
@@ -53,10 +54,29 @@ impl Plates {
         dir: impl Into<PathBuf>,
         cache: std::rc::Rc<std::cell::RefCell<crate::imgcache::Cache<slint::Image>>>,
     ) -> Plates {
-        Plates { dir: dir.into(), artwork: None, cache }
+        Plates { dir: dir.into(), artwork: None, cover_dither: false, cache }
     }
 
     pub fn with_artwork(mut self, dir: PathBuf) -> Self { self.artwork=Some(dir); self }
+
+    pub fn with_cover_dither(mut self) -> Self { self.cover_dither = true; self }
+
+    pub fn sized_image(&self, book: &Recent, width: f32, height: f32, contain: bool) -> Option<slint::Image> {
+        if !self.cover_dither { return self.image(book); }
+        let path = self.artwork.as_ref().and_then(|d| crate::artwork::path(d,&book.path))
+            .filter(|p|p.is_file()).unwrap_or_else(|| if book.new {
+                crate::index::plate_path(&crate::index::dir(std::path::Path::new(crate::sysfs::BOOKS_MOUNT)), &book.path)
+            } else { thumb_path(&self.dir,&book.stem) });
+        crate::cover_render::image(&path, width, height, contain, &mut self.cache.borrow_mut())
+    }
+
+    /// The small Home statistics card has no inset around its image.
+    pub fn stats_image(&self, book: &Recent) -> Option<slint::Image> {
+        let original = self.image(book);
+        let size = original.as_ref().map(|i| { let s=i.size(); (s.width,s.height) });
+        let w = crate::home::plate_w(crate::home::CARD_GLYPH, size);
+        self.sized_image(book, w+2.0, crate::home::CARD_GLYPH+2.0, false).or(original)
+    }
 
     /// A harness's: no directory at all, so a row draws whatever picture its
     /// own record was handed and nothing is read off a disk.
@@ -68,7 +88,7 @@ impl Plates {
     pub fn none() -> Plates {
         Plates {
             dir: PathBuf::new(),
-            artwork: None,
+            artwork: None, cover_dither: false,
             cache: std::rc::Rc::new(std::cell::RefCell::new(crate::imgcache::Cache::new())),
         }
     }
@@ -130,7 +150,7 @@ pub fn publish_books(
     // the row and the stack really did widen the same pictures twice.
     let covers: Vec<Option<slint::Image>> =
         books.iter().take(SHOWN).map(|b| plates.image(b)).collect();
-    let model = |take: usize| -> Vec<crate::HomeBook> {
+    let model = |take: usize, stack: bool| -> Vec<crate::HomeBook> {
         let rows: Vec<crate::HomeBook> = books
             .iter()
             .take(take)
@@ -147,12 +167,16 @@ pub fn publish_books(
                     let s = i.size();
                     (s.width, s.height)
                 });
+                let cover_w = crate::home::plate_w(crate::home::COVER_H, size);
+                let (w, h) = if stack { [(264.0,350.0),(239.0,317.0),(210.0,279.0)][i] }
+                    else { (cover_w, crate::home::COVER_H) };
+                let cover = plates.sized_image(b, w, h, stack).or(cover);
                 crate::HomeBook {
                     title: b.title.clone().into(),
                     percent: b.read_line().into(),
                     has_cover: cover.is_some(),
                     cover: cover.unwrap_or_default(),
-                    cover_w: crate::home::plate_w(crate::home::COVER_H, size),
+                    cover_w,
                 }
             })
             .collect();
@@ -160,10 +184,10 @@ pub fn publish_books(
     };
     // A NEW MODEL ONLY WHEN THE ROW HAS A DIFFERENT NUMBER OF BOOKS IN IT
     // (round 9c-5 item 4, borrowing round 26b's rule). See `hand_over`.
-    if let Some(fresh) = hand_over(ui.get_recents(), model(SHOWN)) {
+    if let Some(fresh) = hand_over(ui.get_recents(), model(SHOWN, false)) {
         ui.set_recents(fresh);
     }
-    if let Some(fresh) = hand_over(ui.get_home_stack(), model(STACK)) {
+    if let Some(fresh) = hand_over(ui.get_home_stack(), model(STACK, true)) {
         ui.set_home_stack(fresh);
     }
     // AND THE TWO STRINGS ONLY WHEN THEY MOVED, for `hand_over`'s reason:
@@ -298,6 +322,7 @@ pub fn publish_carousel(
                     (s.width, s.height)
                 });
                 let w = crate::home::plate_w(height, size);
+                let cover = plates.sized_image(b,w,height,false).or(cover);
                 CarouselSlot {
                     book: crate::HomeBook {
                         title: b.title.clone().into(),
@@ -377,6 +402,11 @@ pub fn publish_carousel(
         wide_after.w,
         wide_outer_after.w,
     ));
+    // Wide covers have different pixel dimensions. Reusing the trio's
+    // images here would rescale and destroy their final-size dither pattern.
+    ui.set_carousel_wide_before(wide_before.book);
+    ui.set_carousel_wide_after(wide_after.book);
+    ui.set_carousel_wide_hero(wide_hero.book);
     ui.set_carousel_wide_before_w(wide_before.w);
     ui.set_carousel_wide_before_x(before_x);
     ui.set_carousel_wide_after_w(wide_after.w);

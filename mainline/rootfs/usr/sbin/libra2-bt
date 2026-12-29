@@ -172,6 +172,20 @@ CTL_STATUS=0
 # part way through. Without the trap, every tap on a device row would leave a
 # file behind in /tmp, which on this device is RAM.
 CTL_TMP=""
+PAIR_PROGRESS=""
+PAIR_ADDRESS=""
+PAIR_WATCH=""
+
+cleanup_ctl() {
+    if [ -n "${PAIR_WATCH}" ]; then
+        kill "${PAIR_WATCH}" 2>/dev/null || true
+        wait "${PAIR_WATCH}" 2>/dev/null || true
+        PAIR_WATCH=""
+    fi
+    rm -f "${CTL_TMP}"
+    if [ -n "${PAIR_PROGRESS}" ]; then rm -f "${PAIR_PROGRESS}" "${PAIR_PROGRESS}.new"; fi
+}
+
 
 # on_signal STATUS - clean up and die the way the signal asked.
 #
@@ -181,10 +195,10 @@ CTL_TMP=""
 # exit 0 - a killed run reporting success. 128 plus the signal number is what a
 # shell reports for a death by that signal, and it is what this reports too.
 on_signal() {
-	rm -f "${CTL_TMP}"
+	cleanup_ctl
 	exit "$1"
 }
-trap 'rm -f "${CTL_TMP}"' EXIT
+trap 'cleanup_ctl' EXIT
 trap 'on_signal 143' TERM
 trap 'on_signal 130' INT
 trap 'on_signal 129' HUP
@@ -206,6 +220,20 @@ run_ctl() {
 	# leaves the sleeper to run out against a pid that is gone.
 	"${CTL}" "$@" >"${CTL_TMP}" 2>&1 &
 	ctl_pid=$!
+    if [ -n "${PAIR_PROGRESS}" ]; then
+        (
+            umask 077
+            while kill -0 "${ctl_pid}" 2>/dev/null; do
+                code=$(plain <"${CTL_TMP}" | sed -n 's/.*Passkey: \([0-9]\{6\}\)$/\1/p' | tail -n 1)
+                if [ -n "${code}" ]; then
+                    printf '%s\n%s\n' "${PAIR_ADDRESS}" "${code}" >"${PAIR_PROGRESS}.new"
+                    mv -f "${PAIR_PROGRESS}.new" "${PAIR_PROGRESS}"
+                fi
+                sleep 1
+            done
+        ) &
+        PAIR_WATCH=$!
+    fi
 	(
         trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM INT
         sleep "${CTL_BOUND_SECONDS}" &
@@ -216,6 +244,11 @@ run_ctl() {
 	ctl_watchdog=$!
 	wait "${ctl_pid}"
 	CTL_STATUS=$?
+    if [ -n "${PAIR_WATCH}" ]; then
+        kill "${PAIR_WATCH}" 2>/dev/null || true
+        wait "${PAIR_WATCH}" 2>/dev/null || true
+        PAIR_WATCH=""
+    fi
 	kill "${ctl_watchdog}" 2>/dev/null
 	CTL_OUT="$(plain <"${CTL_TMP}")"
 	rm -f "${CTL_TMP}"
@@ -566,15 +599,10 @@ report_result() {
 	die "${verb} failed: bluetoothctl exited ${status} and said nothing about why"
 }
 
-# The pairing agent capability.
-#
-# NoInputNoOutput is the honest description of a page-turner remote and of this
-# device during pairing: there is no keypad on the remote and no dialog wired
-# to the launcher yet, so a passkey nobody can enter or confirm would fail the
-# pairing rather than complete it. A keyboard that insists on a displayed
-# passkey therefore will not pair through this helper; that is the launcher
-# page's job, and it is a known limit rather than a hidden one.
-AGENT_CAPABILITY=NoInputNoOutput
+# DisplayOnly presents a code for entry on the physical keyboard. It never
+# auto-accepts a numeric-comparison prompt. The launcher reads a transient
+# private progress file while the pairing helper is running.
+AGENT_CAPABILITY=DisplayOnly
 
 # How long a pairing is given. Named because the refusal quotes it.
 PAIR_TIMEOUT=30
@@ -607,9 +635,13 @@ cmd_pair() {
 	# times, until btmon showed the reply going out as 0x00. A page that only
 	# pairs on a tap loses nothing by being pairable whenever it pairs.
 	run_ctl pairable on >/dev/null 2>&1 || true
+    PAIR_ADDRESS="$1"
+    PAIR_PROGRESS="${LIBRA2_BT_PROGRESS_DIR:-/run}/libra2-bt-pair-$$"
 	run_ctl --agent "${AGENT_CAPABILITY}" --timeout "${PAIR_TIMEOUT}" pair "$1"
-	pair_out="${CTL_OUT}"
+	pair_out="$(printf '%s\n' "${CTL_OUT}" | sed '/[Pp]asskey/d; /PIN code:/d')"
 	pair_status="${CTL_STATUS}"
+    rm -f "${PAIR_PROGRESS}" "${PAIR_PROGRESS}.new"
+    PAIR_PROGRESS=""
 
 	# The bond, and not the transcript, is the answer. This also gets the
 	# already-paired case right without a special leg: bluetoothctl refuses a

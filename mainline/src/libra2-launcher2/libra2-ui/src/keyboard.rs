@@ -1,126 +1,8 @@
-//! The on-screen keyboard: its layout, its geometry and its state machine.
-//!
-//! This device has no keys to type on, and nothing in this stack drew a
-//! keyboard. That is why My Library ships browse, open and delete but not
-//! rename, and it is why a terminal would be an ornament. So the keyboard is
-//! not a feature of anything; it is launcher infrastructure that several
-//! things are waiting on, and it is written where the launcher can test it.
-//!
-//! # Why this is Rust and not .slint
-//!
-//! Everything else in this UI puts its geometry in ui/theme.slint, because one
-//! definition is what stops two screens drifting apart. The keyboard inverts
-//! that, deliberately.
-//!
-//! A keyboard is a GRID DERIVED FROM A TABLE. Forty six key rectangles written
-//! out as .slint literals would be forty six chances for a rect and its
-//! character to disagree, and no test could catch it, because a hit test
-//! written against the same literals is a copy checking a copy. Here the table
-//! is the only definition: the .slint draws whatever rectangles it is handed,
-//! `cargo test` walks this table, and `hittest` taps the centre of every box
-//! this file produces. Change a width and all three follow.
-//!
-//! The one number that still lives in Theme is where the RENAME SHEET sits,
-//! because that is ordinary page furniture. main.rs holds an assertion that
-//! the sheet finishes above [`TOP`], so the two cannot drift into each other.
-//!
-//! # Where the layout came from
-//!
-//! Stock Nickel's keyboard, measured off the reference photographs in
-//! ~/Downloads/kobostockui/jpg: IMG_2533 (the Create-new-collection modal,
-//! which is the same shape as our rename), IMG_2525 (store search) and
-//! IMG_2497 (in-book search). All three show the identical board.
-//!
-//! What the photographs settle, and every one of these is copied rather than
-//! invented:
-//!
-//!   - FIVE ROWS, TEN COLUMNS. Rows one to four are ten keys of one column.
-//!     The bottom row is 1.5, 1.5, 3, 1, 1, 2, which sums to ten exactly.
-//!     Measured from IMG_2533: predicted key centres land within 9 photo
-//!     pixels of the ink on a hand-held shot, which is what makes the ratios
-//!     trustworthy where absolute pixels are not.
-//!   - The digit row is DIGITS, above q-w-e-r-t-y. Not a shifted layer.
-//!   - Row three is shift, z-x-c-v-b-n-m, a full stop, backspace. Stock gives
-//!     shift and backspace ONE column each, not the column and a half
-//!     KOReader uses.
-//!   - Row four is #&+, ÉÀÇ, the space rule, a left arrow, a right arrow, and
-//!     a commit key.
-//!   - NO KEY HAS A BORDER OR A BACKGROUND. Every key is a glyph on the page.
-//!     The single exception is the commit key, which is a filled rectangle
-//!     with reversed text, and that is the whole of Nickel's emphasis idiom.
-//!   - One hairline across the full width at the top of the band, and nothing
-//!     else separating the keyboard from the page above it.
-//!   - The keyboard COVERS the bottom navigation, it does not sit above it.
-//!     IMG_2533 has no nav bar under the board.
-//!
-//! What the photographs do NOT settle, said plainly rather than dressed up as
-//! parity: what each of stock's shifted and symbol layers actually contains,
-//! and what its modifier keys do on a second tap. Those are designed here, on
-//! KOReader's model, and marked as such below.
-//!
-//! # This module types, it does not hold text
-//!
-//! A key press comes out of here as TEXT TO DISPATCH, never as an edit to a
-//! buffer of ours, and that is the decision docs/osk-survey.md settles.
-//!
-//! The alternative - a private callback into whichever screen raised the board
-//! - works exactly once, for exactly the screen it was written for. Dispatching
-//! `WindowEvent::KeyPressed`/`KeyReleased` at the window instead means whatever
-//! `TextInput` currently has focus receives the keystroke, and every field this
-//! OS ever grows gets the keyboard for free: the rename sheet today, a terminal
-//! next round, a search box and a Wi-Fi password after that. It is also the
-//! pattern Slint's own `examples/virtual_keyboard` uses.
-//!
-//! Two things fall out of it that are worth naming, because they are work this
-//! module now does not have to do and cannot get wrong:
-//!
-//!   - THE CARET IS NOT OURS. `TextInput` owns the cursor, the selection and
-//!     the scrolling, so there is no caret arithmetic here to walk off the end
-//!     of a string, and a backspace cannot cut a multi-byte character in half -
-//!     which matters, because two of the six layers are nothing but accented
-//!     letters.
-//!   - NEITHER IS THE TEXT. Backspace, the two caret arrows and the commit key
-//!     emit the corresponding `slint::platform::Key`, and the focused input
-//!     does what it already knows how to do with them.
-//!
-//! # The terminal key strip, which is a row of this table and not a widget
-//!
-//! Stock's board types into text fields, so it has no Ctrl, no Tab, no Escape
-//! and no vertical arrows anywhere in its six layers. DEVIATIONS 260 reported
-//! that as the reason a running program on the Terminal page could not be
-//! interrupted and the shell had no history or completion: `term::key_bytes`
-//! mapped all four already and nothing on the glass could reach them.
-//!
-//! The answer is ONE EXTRA ROW, drawn directly above the five stock rows and
-//! shown only while the Terminal page has focus. KOReader's terminal plugin
-//! does the same thing, and it is the parity reference here because stock has
-//! no terminal at all.
-//!
-//! It is a FLAG ON THIS TABLE rather than a second widget, and that is the
-//! whole design decision. [`layout`] takes a bool; with it set the band grows
-//! by one [`ROW_H`], the five stock rows move up by exactly that much, and the
-//! strip's nine keys come out of the same function in the same reading order
-//! as everything else. So `cargo test` walks the strip, `hittest` taps the
-//! centre and the four corners of every key on it, and the .slint draws it
-//! without knowing it exists. A second widget would have needed its own
-//! geometry, its own hit test and its own tests, which is three more places
-//! for a rect and its character to disagree.
-//!
-//! The strip does NOT change with the layer. Shift, #&+ and ÉÀÇ relabel the
-//! board underneath it and leave these nine keys alone: a row whose Ctrl
-//! became something else under a modifier would be worse than no row.
-//!
-//! Ctrl latches exactly the way shift does - one shot, then locked, then off -
-//! and is delivered as Slint's own modifier state rather than as a byte. See
-//! [`dispatch`].
-//!
-//! # What the strip costs the grid, said out loud
-//!
-//! The band is 120 px taller while the strip is up, so the terminal's grid has
-//! 120 px less to live in. `term::ROWS` is derived from [`STRIP_TOP`] for that
-//! reason, and it comes out four rows shorter than it was. There is no way
-//! round it: the page is 1680 px tall, the board is stock's, and the grid is
-//! the only thing on the page that can give.
+//! Shared four-row touch keyboard, using familiar phone/tablet key placement.
+//! Letter rows are staggered; Shift and Backspace flank the last letter row.
+//! Numbers and symbols are a persistent page, accents retain their one-shot
+//! latch, and Terminal alone adds its command strip. Geometry, hit targets and
+//! output all come from this table. Slint owns the focused text and selection.
 
 /// How many output layers a key carries.
 ///
@@ -129,8 +11,7 @@
 /// is the same idea - `min_layer`/`max_layer` with shift and symbol flags
 /// crossed against each other (frontend/ui/data/keyboardlayouts/en_keyboard.lua
 /// declares four, and its German layout adds an umlaut flag for eight). Ours
-/// is three modes rather than two flags because stock draws #&+ and ÉÀÇ as two
-/// separate keys, so they cannot both be on at once.
+/// has separate symbol and accent pages, each with its own shifted layer.
 pub const LAYERS: usize = 6;
 
 /// Columns. Every row is exactly this wide; the assertion is in the tests.
@@ -180,7 +61,7 @@ pub const fn spare_on(w: i32) -> i32 {
     w - 2 * SIDE - 2 * COLS * half_w_on(w)
 }
 
-pub const ROWS: usize = 5;
+pub const ROWS: usize = 4;
 
 /// A row's height, and therefore the shorter side of the smallest key.
 ///
@@ -274,9 +155,9 @@ pub enum Kind {
     /// Types its output on the current layer.
     Char,
     Shift,
-    /// #&+
+    /// The 123/ABC page switch.
     Sym,
-    /// ÉÀÇ
+    /// The accent page switch.
     Accent,
     Space,
     Backspace,
@@ -325,52 +206,30 @@ pub enum Latch {
     Locked,
 }
 
-// --- the layout, as data ---------------------------------------------------
-//
-// One row per array, one array per layer, in this order:
-//
-//   0 letters        1 letters shifted
-//   2 symbols        3 symbols shifted
-//   4 accents        5 accents shifted
-//
-// THE DIGIT ROW NEVER CHANGES. That is a design decision rather than a
-// measurement, and it is the one place this file deliberately does something
-// stock may not: on a panel where a wrong guess costs a 400 ms repaint, a
-// digit that is always in the same place is worth more than ten more symbols.
-// Stock shows digits there in the letters layer (IMG_2525); what it shows in
-// its own symbol layer is not in any photograph we hold.
-
-const ROW_DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
-
-const R0: [[&str; 10]; LAYERS] =
-    [ROW_DIGITS, ROW_DIGITS, ROW_DIGITS, ROW_DIGITS, ROW_DIGITS, ROW_DIGITS];
-
+// Letters, uppercase, numbers, more symbols, accents, uppercase accents.
 const R1: [[&str; 10]; LAYERS] = [
     ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
     ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-    ["!", "\"", "£", "$", "%", "^", "&", "*", "(", ")"],
-    ["€", "¥", "¢", "§", "©", "®", "°", "±", "×", "÷"],
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+    ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="],
     ["à", "á", "â", "ä", "ã", "å", "è", "é", "ê", "ë"],
     ["À", "Á", "Â", "Ä", "Ã", "Å", "È", "É", "Ê", "Ë"],
 ];
-
-const R2: [[&str; 10]; LAYERS] = [
-    ["a", "s", "d", "f", "g", "h", "j", "k", "l", "@"],
-    ["A", "S", "D", "F", "G", "H", "J", "K", "L", "@"],
-    ["+", "-", "=", "_", "/", "\\", ":", ";", "'", "\""],
-    ["<", ">", "[", "]", "{", "}", "«", "»", "¬", "¦"],
-    ["ì", "í", "î", "ï", "ò", "ó", "ô", "ö", "ù", "ú"],
-    ["Ì", "Í", "Î", "Ï", "Ò", "Ó", "Ô", "Ö", "Ù", "Ú"],
+const R2: [[&str; 9]; LAYERS] = [
+    ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+    ["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+    ["-", "/", ":", ";", "(", ")", "£", "&", "@"],
+    ["_", "\\", "|", "~", "<", ">", "$", "€", "¥"],
+    ["ì", "í", "î", "ï", "ò", "ó", "ô", "ö", "ù"],
+    ["Ì", "Í", "Î", "Ï", "Ò", "Ó", "Ô", "Ö", "Ù"],
 ];
-
-/// Row three's eight character keys, between shift and backspace.
-const R3: [[&str; 8]; LAYERS] = [
-    ["z", "x", "c", "v", "b", "n", "m", "."],
-    ["Z", "X", "C", "V", "B", "N", "M", "."],
-    ["@", "#", "~", "`", "|", "?", "!", ","],
-    ["½", "¼", "¾", "µ", "¶", "·", "¿", "¡"],
-    ["û", "ü", "ç", "ñ", "ý", "ÿ", "ø", "æ"],
-    ["Û", "Ü", "Ç", "Ñ", "Ý", "Ÿ", "Ø", "Æ"],
+const R3: [[&str; 7]; LAYERS] = [
+    ["z", "x", "c", "v", "b", "n", "m"],
+    ["Z", "X", "C", "V", "B", "N", "M"],
+    [".", ",", "?", "!", "'", "\"", "%"],
+    [".", ",", "?", "!", "`", "°", "§"],
+    ["û", "ü", "ç", "ñ", "ý", "ø", "æ"],
+    ["Û", "Ü", "Ç", "Ñ", "Ý", "Ø", "Æ"],
 ];
 
 /// The four characters on the terminal key strip, left to right.
@@ -395,11 +254,11 @@ pub const TAB_LABEL: &str = "Tab";
 pub const CTRL_LABEL: &str = "Ctrl";
 
 /// The label on the symbol key. Stock's own (IMG_2533).
-pub const SYM_LABEL: &str = "#&+";
+pub const SYM_LABEL: &str = "123";
 /// The label on the accent key. Stock's own, and the three characters in it
 /// have to be declared in ui/app.slint like any other non-ASCII the launcher
 /// composes: see the test in main.rs.
-pub const ACCENT_LABEL: &str = "ÉÀÇ";
+pub const ACCENT_LABEL: &str = "é";
 
 /// One key, laid out.
 ///
@@ -539,7 +398,7 @@ pub struct Keyboard {
     shift: Latch,
     ctrl: Latch,
     /// The terminal key strip is up, which makes the band one row taller and
-    /// puts nine more keys at the front of the layout.
+    /// puts eleven more keys at the front of the layout.
     strip: bool,
     /// The surface this board is laid out on (round 41c). The panel's own
     /// portrait unless a caller says otherwise, so every screen that existed
@@ -547,6 +406,7 @@ pub struct Keyboard {
     w: i32,
     h: i32,
     commit: String,
+    row_h: i32,
 }
 
 impl Keyboard {
@@ -563,6 +423,7 @@ impl Keyboard {
             w: PANEL_W,
             h: PANEL_H,
             commit: commit.to_string(),
+            row_h: ROW_H,
         }
     }
 
@@ -570,7 +431,7 @@ impl Keyboard {
     ///
     /// One caller: the Notes app, which follows all four ways up the way the
     /// Calculator does. Nothing about the board changes but the arithmetic
-    /// underneath it - the same five rows, the same six layers, the same
+    /// underneath it - the same four rows, the same six layers, the same
     /// latches - because [`layout_on`] derives every rectangle from the
     /// surface it is handed.
     #[allow(dead_code)]
@@ -586,6 +447,12 @@ impl Keyboard {
     pub fn resize(&mut self, w: i32, h: i32) {
         self.w = w;
         self.h = h;
+    }
+
+    /// Keep room for writing in landscape, using the same keys and targets.
+    pub fn fit_editor(&mut self, w: i32, h: i32) {
+        self.resize(w, h);
+        self.row_h = if w > h { 84 } else { ROW_H };
     }
 
     /// The same board with the terminal key strip above it.
@@ -626,7 +493,7 @@ impl Keyboard {
     /// that the paper, the hairline and the swallowing area move with the
     /// keys. Published by the same call that publishes the caps.
     pub fn top(&self) -> i32 {
-        top_on(self.strip, self.h)
+        self.h - (ROWS as i32 + i32::from(self.strip)) * self.row_h - 2 * PAD
     }
 
     /// Which of the six output arrays is live.
@@ -708,7 +575,7 @@ impl Keyboard {
     pub fn press(&mut self, index: usize) -> Emit {
         use slint::platform::Key;
 
-        let defs = layout_on(self.strip, self.w, self.h);
+        let defs = layout_with_rows(self.strip, self.w, self.h, self.row_h);
         let Some(def) = defs.get(index) else {
             say!(
                 "libra2-launcher2: keyboard: key {index} is not on the board, which has {}",
@@ -724,7 +591,9 @@ impl Keyboard {
             // The modifiers. None of them types anything; each one advances
             // its own latch and relabels the board.
             Kind::Shift => {
-                self.shift = Self::advance(self.shift);
+                self.shift = if self.mode == Mode::Sym {
+                    if self.shift == Latch::Off { Latch::Locked } else { Latch::Off }
+                } else { Self::advance(self.shift) };
                 Emit::layer()
             }
             Kind::Ctrl => {
@@ -732,7 +601,9 @@ impl Keyboard {
                 Emit::layer()
             }
             Kind::Sym => {
-                self.toggle_mode(Mode::Sym);
+                self.mode = if self.mode == Mode::Sym { Mode::Letters } else { Mode::Sym };
+                self.mode_latch = if self.mode == Mode::Sym { Latch::Locked } else { Latch::Off };
+                self.shift = Latch::Off;
                 Emit::layer()
             }
             Kind::Accent => {
@@ -790,7 +661,7 @@ impl Keyboard {
     /// whole band and cost a full-height repaint for one character.
     pub fn caps(&self) -> Vec<Cap> {
         let layer = self.layer();
-        layout_on(self.strip, self.w, self.h)
+        layout_with_rows(self.strip, self.w, self.h, self.row_h)
             .into_iter()
             .map(|d| {
                 let latch = self.latch_of(d.kind);
@@ -806,7 +677,9 @@ impl Keyboard {
                     hh: d.hh,
                     label: match d.kind {
                         Kind::Char => d.out[layer].to_string(),
-                        Kind::Sym => SYM_LABEL.to_string(),
+                        Kind::Sym => if self.mode == Mode::Sym { "ABC" } else { SYM_LABEL }.to_string(),
+                        Kind::Shift if self.mode == Mode::Sym => if self.shift == Latch::Off { "#+=" } else { "123" }.to_string(),
+                        Kind::Space => "space".to_string(),
                         Kind::Accent => ACCENT_LABEL.to_string(),
                         Kind::Escape => ESC_LABEL.to_string(),
                         Kind::Tab => TAB_LABEL.to_string(),
@@ -814,7 +687,7 @@ impl Keyboard {
                         Kind::Commit => self.commit.clone(),
                         _ => String::new(),
                     },
-                    glyph: d.glyph,
+                    glyph: if d.kind == Kind::Space || (d.kind == Kind::Shift && self.mode == Mode::Sym) { GLYPH_NONE } else { d.glyph },
                     filled: d.kind == Kind::Commit || latch != Latch::Off,
                     locked: latch == Latch::Locked,
                 }
@@ -867,93 +740,61 @@ pub fn layout(strip: bool) -> Vec<KeyDef> {
 /// the last column's touch target ([`spare_on`]), so the targets tile the band
 /// with no gap and no overlap on either surface. The tests below walk both.
 pub fn layout_on(strip: bool, w: i32, h: i32) -> Vec<KeyDef> {
+    layout_with_rows(strip, w, h, ROW_H)
+}
+
+fn layout_with_rows(strip: bool, w: i32, h: i32, row_h: i32) -> Vec<KeyDef> {
     let band = Band {
-        top: top_on(strip, h),
-        rows: if strip { ROWS + 1 } else { ROWS },
-        half: half_w_on(w),
-        spare: spare_on(w),
+        top: h - (ROWS as i32 + i32::from(strip)) * row_h - 2 * PAD,
+        row_h, rows: ROWS + usize::from(strip),
+        half: half_w_on(w), spare: spare_on(w), cols: COLS,
     };
-    let mut out = Vec::with_capacity(if strip { 55 } else { 46 });
-
-    // The terminal key strip: nine keys across the same ten columns.
-    //
-    // Esc, Tab, Ctrl, the two vertical arrows, then the four characters in
-    // STRIP_CHARS. That is the brief's order and it is a reading order rather
-    // than a frequency one: the three word keys together on the left, the two
-    // arrows in the middle where a thumb finds them without looking, and the
-    // punctuation as a group on the right.
-    //
-    // Eight single columns and one double, and the double is CTRL. It is the
-    // key the row exists for, it is the only one here that latches, and it
-    // carries a four-letter word plus a fill plus the lock bar. Nine keys into
-    // ten columns has to put the spare column somewhere, and this is the key
-    // that has a use for it.
+    let mut out = Vec::new();
     if strip {
-        let mut halves = 0;
-        for (kind, glyph, text, w) in [
-            (Kind::Escape, GLYPH_NONE, "", 2),
-            (Kind::Tab, GLYPH_NONE, "", 2),
-            (Kind::Ctrl, GLYPH_NONE, "", 4),
-            (Kind::Up, GLYPH_UP, "", 2),
-            (Kind::Down, GLYPH_DOWN, "", 2),
-            (Kind::Char, GLYPH_NONE, STRIP_CHARS[0], 2),
-            (Kind::Char, GLYPH_NONE, STRIP_CHARS[1], 2),
-            (Kind::Char, GLYPH_NONE, STRIP_CHARS[2], 2),
-            (Kind::Char, GLYPH_NONE, STRIP_CHARS[3], 2),
-        ] {
-            // The same output on all six layers, so the strip stands still
-            // while shift and the two mode keys relabel the board under it.
-            out.push(band.place(kind, [text; LAYERS], glyph, 0, halves, w));
-            halves += w;
+        let count = 11;
+        let strip_band = Band { half: (w - 2 * SIDE) / (2 * count),
+            spare: (w - 2 * SIDE) % (2 * count), cols: count, ..band };
+        for (i, (kind, glyph, text)) in [
+            (Kind::Escape, GLYPH_NONE, ""), (Kind::Tab, GLYPH_NONE, ""),
+            (Kind::Ctrl, GLYPH_NONE, ""), (Kind::Left, GLYPH_LEFT, ""),
+            (Kind::Right, GLYPH_RIGHT, ""), (Kind::Up, GLYPH_UP, ""),
+            (Kind::Down, GLYPH_DOWN, ""),
+            (Kind::Char, GLYPH_NONE, STRIP_CHARS[0]),
+            (Kind::Char, GLYPH_NONE, STRIP_CHARS[1]),
+            (Kind::Char, GLYPH_NONE, STRIP_CHARS[2]),
+            (Kind::Char, GLYPH_NONE, STRIP_CHARS[3]),
+        ].into_iter().enumerate() {
+            out.push(strip_band.place(kind, [text; LAYERS], glyph, 0, i as i32 * 2, 2));
         }
     }
-
-    // Where the stock board starts: on the band's own first row, or on the one
-    // under the strip.
     let base = usize::from(strip);
-
-    // Rows nought to two: ten character keys each.
-    for (row, table) in [&R0, &R1, &R2].into_iter().enumerate() {
-        let mut halves = 0;
-        for col in 0..10usize {
-            let mut o = [""; LAYERS];
-            for (l, layer) in table.iter().enumerate() {
-                o[l] = layer[col];
-            }
-            out.push(band.place(Kind::Char, o, GLYPH_NONE, base + row, halves, 2));
-            halves += 2;
-        }
+    for col in 0..10 {
+        out.push(band.place(Kind::Char, std::array::from_fn(|l| R1[l][col]), GLYPH_NONE, base, col as i32 * 2, 2));
     }
-
-    // Row three: shift, eight characters, backspace. One column each, which is
-    // stock's arrangement and not KOReader's column and a half.
-    let mut halves = 0;
-    out.push(band.place(Kind::Shift, [""; LAYERS], GLYPH_SHIFT, base + 3, halves, 2));
-    halves += 2;
-    for col in 0..8usize {
-        let mut o = [""; LAYERS];
-        for (l, layer) in R3.iter().enumerate() {
-            o[l] = layer[col];
-        }
-        out.push(band.place(Kind::Char, o, GLYPH_NONE, base + 3, halves, 2));
-        halves += 2;
+    // Half-key stagger. The outer targets own the margins without moving ink.
+    for col in 0..9 {
+        let mut key = band.place(Kind::Char, std::array::from_fn(|l| R2[l][col]), GLYPH_NONE, base + 1, 1 + col as i32 * 2, 2);
+        if col == 0 { key.hw += key.hx; key.hx = 0; }
+        if col == 8 { key.hw = w - key.hx; }
+        out.push(key);
     }
-    out.push(band.place(Kind::Backspace, [""; LAYERS], GLYPH_BACKSPACE, base + 3, halves, 2));
-
-    // Row four: 1.5, 1.5, 3, 1, 1, 2. Twenty halves, which is ten columns.
+    out.push(band.place(Kind::Shift, [""; LAYERS], GLYPH_SHIFT, base + 2, 0, 3));
+    for col in 0..7 {
+        out.push(band.place(Kind::Char, std::array::from_fn(|l| R3[l][col]), GLYPH_NONE, base + 2, 3 + col as i32 * 2, 2));
+    }
+    out.push(band.place(Kind::Backspace, [""; LAYERS], GLYPH_BACKSPACE, base + 2, 17, 3));
     let mut halves = 0;
-    for (kind, glyph, w) in [
-        (Kind::Sym, GLYPH_NONE, 3),
-        (Kind::Accent, GLYPH_NONE, 3),
-        (Kind::Space, GLYPH_SPACE, 6),
-        (Kind::Left, GLYPH_LEFT, 2),
-        (Kind::Right, GLYPH_RIGHT, 2),
-        (Kind::Commit, GLYPH_NONE, 4),
+    for (kind, text, widths) in [
+        (Kind::Sym, [""; LAYERS], 3),
+        (Kind::Accent, [""; LAYERS], 2),
+        (Kind::Char, [",", ",", ",", ",", "ú", "Ú"], 2),
+        (Kind::Space, [""; LAYERS], 7),
+        (Kind::Char, [".", ".", ".", ".", "ÿ", "Ÿ"], 2),
+        (Kind::Commit, [""; LAYERS], 4),
     ] {
-        out.push(band.place(kind, [""; LAYERS], glyph, base + 4, halves, w));
-        halves += w;
+        out.push(band.place(kind, text, GLYPH_NONE, base + 3, halves, widths));
+        halves += widths;
     }
-
     out
 }
 
@@ -963,12 +804,14 @@ pub fn layout_on(strip: bool, w: i32, h: i32) -> Vec<KeyDef> {
 #[derive(Clone, Copy)]
 struct Band {
     top: i32,
+    row_h: i32,
     rows: usize,
     /// Half a column on the surface this band is being laid out on.
     half: i32,
     /// What that surface leaves over after ten whole columns. It goes to the
     /// last column's touch target and nowhere else.
     spare: i32,
+    cols: i32,
 }
 
 impl Band {
@@ -984,28 +827,44 @@ impl Band {
         w_half: i32,
     ) -> KeyDef {
         let x = SIDE + halves * self.half;
-        let y = self.top + PAD + row as i32 * ROW_H;
+        let y = self.top + PAD + row as i32 * self.row_h;
         let w = w_half * self.half;
 
         // Grow the target onto the bezel wherever the key is against one, and
         // nowhere else. The band's own top edge is the limit going up: the
         // page above the keyboard belongs to whatever raised it.
         let first = halves == 0;
-        let last = halves + w_half == 2 * COLS;
+        let last = halves + w_half == 2 * self.cols;
         let hx = if first { 0 } else { x };
         let hw = if first { w + SIDE } else { w } + if last { SIDE + self.spare } else { 0 };
         let hy = if row == 0 { self.top } else { y };
-        let hh = ROW_H
+        let hh = self.row_h
             + if row == 0 { PAD } else { 0 }
             + if row == self.rows - 1 { PAD } else { 0 };
 
-        KeyDef { kind, out, glyph, x, y, w, h: ROW_H, hx, hy, hw, hh }
+        KeyDef { kind, out, glyph, x, y, w, h: self.row_h, hx, hy, hw, hh }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_editor_keyboard_covers_its_band_and_keeps_the_same_keys() {
+        let mut board = Keyboard::with_strip("New line");
+        board.fit_editor(1680, 1264);
+        let caps = board.caps();
+        assert!(board.top() >= 700, "landscape must leave writing space");
+        assert_eq!(caps.len(), layout(true).len());
+        for y in board.top()..1264 {
+            for x in (0..1680).step_by(7) {
+                assert_eq!(caps.iter().filter(|c| x >= c.hx && x < c.hx+c.hw && y >= c.hy && y < c.hy+c.hh).count(), 1);
+            }
+        }
+        board.fit_editor(1264, 1680);
+        assert_eq!(board.top(), STRIP_TOP);
+    }
 
     fn index_of(strip: bool, kind: Kind) -> usize {
         layout(strip).iter().position(|d| d.kind == kind).expect("that key is on the board")
@@ -1020,13 +879,13 @@ mod tests {
     }
 
     #[test]
-    fn every_row_is_exactly_ten_columns_wide() {
+    fn rows_use_the_available_width_with_a_half_key_stagger() {
         // The property the whole layout rests on: a row that summed to 9.5 or
         // 10.5 would leave the board either short of the margin or over it,
         // and every key after the mistake would be in the wrong place.
         //
         // BOTH BOARDS, because the strip is a row of this table like any
-        // other and its nine keys have to sum to ten columns too.
+        // other and its eleven keys have to sum to ten columns too.
         for strip in [false, true] {
             let mut per_row = [0i32; ROWS + 1];
             for d in layout(strip) {
@@ -1037,7 +896,7 @@ mod tests {
             for (i, total) in per_row.iter().take(rows).enumerate() {
                 assert_eq!(
                     *total,
-                    COLS * COL_W,
+                    (if strip && i == 0 { 11 * ((PANEL_W - 2 * SIDE) / 22) * 2 } else if i == usize::from(strip) + 1 { 9 * COL_W } else { COLS * COL_W }),
                     "with strip {strip}, row {i} is {total} px wide, and ten columns is {}",
                     COLS * COL_W
                 );
@@ -1046,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn the_board_is_forty_six_keys_and_thirty_eight_of_them_type() {
+    fn the_board_has_twenty_six_letters_and_two_punctuation_keys() {
         // Ten, ten, ten in the first three rows; ten in row three, of which
         // eight type and two are shift and backspace; and six in row four, of
         // which one types a space. Forty six keys, thirty eight characters.
@@ -1055,8 +914,8 @@ mod tests {
         // this list, so a row that silently lost or gained a key would move
         // every key after it and change nothing else a test can see.
         let l = layout(false);
-        assert_eq!(l.len(), 46);
-        assert_eq!(l.iter().filter(|d| d.kind == Kind::Char).count(), 38);
+        assert_eq!(l.len(), 34);
+        assert_eq!(l.iter().filter(|d| d.kind == Kind::Char).count(), 28);
         assert_eq!(l.iter().filter(|d| d.kind == Kind::Space).count(), 1);
     }
 
@@ -1118,8 +977,8 @@ mod tests {
         // It covers the navigation bar rather than sitting above it, which is
         // what stock does (IMG_2533 has no nav bar under the board).
         assert_eq!(TOP + BAND_H, PANEL_H);
-        assert_eq!(BAND_H, 640);
-        assert_eq!(TOP, 1040);
+        assert_eq!(BAND_H, 520);
+        assert_eq!(TOP, 1160);
         // And the nav bar, at 1553, really is underneath it.
         assert!(TOP < 1553, "the keyboard must cover the navigation bar");
 
@@ -1127,7 +986,7 @@ mod tests {
         // bottom where it is, which is the whole of the geometry change.
         assert_eq!(STRIP_TOP + STRIP_BAND_H, PANEL_H);
         assert_eq!(STRIP_BAND_H - BAND_H, ROW_H);
-        assert_eq!(STRIP_TOP, 920);
+        assert_eq!(STRIP_TOP, 1040);
         assert_eq!(top(false), TOP);
         assert_eq!(top(true), STRIP_TOP);
         assert_eq!(band_h(false), BAND_H);
@@ -1265,21 +1124,18 @@ mod tests {
     }
 
     #[test]
-    fn the_symbol_key_latches_the_same_way_shift_does() {
-        let mut kb = Keyboard::new("Go");
+    fn numbers_stay_open_and_switch_back_explicitly() {
+        let mut kb = Keyboard::new("Return");
         let sym = index_of(false, Kind::Sym);
-        let slot = key_for(false, 2, "£");
-
         kb.press(sym);
+        for c in ["1", "2", "3"] { assert_eq!(kb.press(key_for(false, 2, c)).text, c); }
         assert_eq!(kb.mode(), Mode::Sym);
-        assert_eq!(kb.press(slot).text, "£");
-        assert_eq!(kb.mode(), Mode::Letters, "one shot, then back to letters");
-
+        kb.press(index_of(false, Kind::Shift));
+        assert_eq!(kb.press(key_for(false, 3, "[")).text, "[");
+        assert_eq!(kb.press(key_for(false, 3, "]")).text, "]");
         kb.press(sym);
-        kb.press(sym);
-        assert_eq!(kb.press(slot).text, "£");
-        assert_eq!(kb.press(slot).text, "£", "locked, so it stays on symbols");
-        assert_eq!(kb.mode(), Mode::Sym);
+        assert_eq!(kb.mode(), Mode::Letters);
+        assert_eq!(kb.press(key_for(false, 0, "a")).text, "a");
     }
 
     #[test]
@@ -1318,14 +1174,14 @@ mod tests {
         // reimplemented here. A private callback into one screen could not
         // have any of that.
         use slint::platform::Key;
-        let mut kb = Keyboard::new("Rename");
+        let mut kb = Keyboard::with_strip("Rename");
         for (kind, key) in [
             (Kind::Backspace, Key::Backspace),
             (Kind::Left, Key::LeftArrow),
             (Kind::Right, Key::RightArrow),
             (Kind::Commit, Key::Return),
         ] {
-            let e = kb.press(index_of(false, kind));
+            let e = kb.press(index_of(true, kind));
             assert_eq!(e.text, char::from(key).to_string(), "{kind:?}");
             assert!(!e.relabelled, "{kind:?} does not change the board");
         }
@@ -1394,25 +1250,25 @@ mod tests {
     // --- the terminal key strip ---------------------------------------------
 
     #[test]
-    fn the_strip_is_nine_more_keys_and_the_stock_board_is_untouched_below_it() {
+    fn the_strip_adds_eleven_keys_without_moving_the_letter_board() {
         // The claim the whole design rests on: the strip is a ROW of this
         // table, so every stock key keeps its kind, its size, its order AND
         // its place on the glass. The band's TOP moves up by one row height;
-        // the five stock rows do not move at all.
+        // the four letter-board rows do not move at all.
         //
         // That is the only arrangement the panel allows, and it is worth
         // saying why rather than just asserting it. The board is anchored to
         // the bottom bezel, which is where stock puts it and where a thumb
         // reaches; the outer keys' targets grow onto that bezel, which is
-        // Onyx's edge rule. Sliding the five rows up by a row would leave a
+        // Onyx's edge rule. Sliding the four rows up by a row would leave a
         // 120 px dead strip along the bottom, take the bottom row off the
         // bezel and cost it its grown target. So the new row goes on top and
         // the band's ceiling is what rises.
         let plain = layout(false);
         let with = layout(true);
-        assert_eq!(with.len(), plain.len() + 9);
+        assert_eq!(with.len(), plain.len() + 11);
 
-        for (a, b) in plain.iter().zip(with.iter().skip(9)) {
+        for (a, b) in plain.iter().zip(with.iter().skip(11)) {
             assert_eq!(a.kind, b.kind, "the stock board changed shape under the strip");
             assert_eq!((a.x, a.w, a.h), (b.x, b.w, b.h));
             assert_eq!(a.out, b.out, "a stock key changed what it types");
@@ -1423,14 +1279,16 @@ mod tests {
         let last = with.last().expect("the board has keys");
         assert_eq!(last.hy + last.hh, PANEL_H);
 
-        // And the nine, in the brief's order.
-        let kinds: Vec<Kind> = with.iter().take(9).map(|d| d.kind).collect();
+        // And the eleven strip keys, in their display order.
+        let kinds: Vec<Kind> = with.iter().take(11).map(|d| d.kind).collect();
         assert_eq!(
             kinds,
             vec![
                 Kind::Escape,
                 Kind::Tab,
                 Kind::Ctrl,
+                Kind::Left,
+                Kind::Right,
                 Kind::Up,
                 Kind::Down,
                 Kind::Char,
@@ -1439,12 +1297,12 @@ mod tests {
                 Kind::Char,
             ]
         );
-        let chars: Vec<&str> = with.iter().take(9).skip(5).map(|d| d.out[0]).collect();
+        let chars: Vec<&str> = with.iter().take(11).skip(7).map(|d| d.out[0]).collect();
         assert_eq!(chars, STRIP_CHARS.to_vec());
 
         // The strip is the TOP row of the band, so its targets reach the band
         // edge and nothing of the page above it is inside them.
-        for d in with.iter().take(9) {
+        for d in with.iter().take(11) {
             assert_eq!(d.hy, STRIP_TOP);
             assert_eq!(d.y, STRIP_TOP + PAD);
         }
@@ -1557,15 +1415,15 @@ mod tests {
     #[test]
     fn the_strip_does_not_move_when_shift_or_a_mode_key_relabels_the_board() {
         // A row whose Ctrl became something else under a modifier would be
-        // worse than no row at all. The board under it changes; these nine
+        // worse than no row at all. The board under it changes; these eleven
         // caps do not.
         let mut kb = Keyboard::with_strip("Enter");
-        let before: Vec<String> = kb.caps().into_iter().take(9).map(|c| c.label).collect();
+        let before: Vec<String> = kb.caps().into_iter().take(11).map(|c| c.label).collect();
 
         for kind in [Kind::Shift, Kind::Sym, Kind::Accent] {
             let mut kb2 = Keyboard::with_strip("Enter");
             kb2.press(index_of(true, kind));
-            let after: Vec<String> = kb2.caps().into_iter().take(9).map(|c| c.label).collect();
+            let after: Vec<String> = kb2.caps().into_iter().take(11).map(|c| c.label).collect();
             assert_eq!(after, before, "{kind:?} relabelled the strip");
         }
 
@@ -1706,15 +1564,13 @@ mod tests {
     }
 
     #[test]
-    fn the_stock_board_has_none_of_the_strip_s_keys_on_it() {
-        // The other side of "do not change the stock board", as an assertion
-        // rather than a promise. If one of these ever appears in the five
-        // rows, the parity argument in this file's header is no longer true.
+    fn the_plain_board_has_none_of_the_strip_s_keys_on_it() {
+        // Terminal commands belong to the optional strip, not the plain board.
         let plain = layout(false);
         for kind in [Kind::Ctrl, Kind::Escape, Kind::Tab, Kind::Up, Kind::Down] {
             assert!(
                 !plain.iter().any(|d| d.kind == kind),
-                "{kind:?} is on the stock board, which was measured off Nickel's own"
+                "{kind:?} is on the plain board"
             );
         }
     }

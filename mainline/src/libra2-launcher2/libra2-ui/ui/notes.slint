@@ -55,7 +55,7 @@ import { Keyboard, KeyCap, RenameSheet } from "keyboard.slint";
 // dismiss and the words are all argued in the file it lives in.
 import { ConfirmDelete } from "screens.slint";
 // The tick in a task's box, which is the same tick a menu row is ticked with.
-import { IcTick } from "icons.slint";
+import { IcTick, IcUndo, IcRedo, IcKeyboardDismiss } from "icons.slint";
 
 // THE WEIGHT OF THE READING FACE, imported HERE and not in ui/theme.slint, for
 // exactly the reason that file gives: an `import` of a .ttf embeds the face and
@@ -200,6 +200,7 @@ export component NotesWindow inherits Window {
     /// on this device has had since round 7. `src/bin/notes.rs` reads it back
     /// on the two second pause and on the way out.
     in-out property <string> body: "";
+    in-out property <string> document-prefix: "";
     /// What the editor's top bar says: the note's title as of the last save.
     /// See `notes::App::open_title` for why it is not the first line as of the
     /// last keystroke.
@@ -254,7 +255,13 @@ export component NotesWindow inherits Window {
     in property <[KeyCap]> keys;
     /// Where the band starts, from `keyboard::top_on`. Passed in for the same
     /// reason the key rectangles are: one definition of the layout, in Rust.
-    in property <length> keyboard-top: 1040px;
+    in property <length> board-top: 920px;
+    in-out property <bool> keyboard-visible: true;
+    in property <bool> physical-keyboard: false;
+    in property <string> keyboard-layout: "US";
+    in property <string> save-status: "Saved";
+    out property <length> keyboard-top: root.keyboard-visible || (root.sheet == "name" || root.sheet == "title")
+        ? root.board-top : root.surface-h;
 
     callback opened(int);
     callback row-menu(int);
@@ -267,6 +274,9 @@ export component NotesWindow inherits Window {
     callback sheet-committed();
     callback sheet-cancelled();
     callback key-pressed(int);
+    callback body-edited();
+    callback title-pressed();
+    callback edit-action(int);
     /// The toggle in the bar, both ways, and a tap on a task's box.
     callback to-read();
     callback to-edit();
@@ -283,9 +293,9 @@ export component NotesWindow inherits Window {
         heading: root.screen == "list" ? "Notes" : root.editor-title;
         heading-tail: root.screen == "list" ? 0px : root.toggle-w + Theme.lib-tab-gap;
         back-label: root.screen == "list" ? root.back-label : (root.screen == "edit" ? "Read note" : "Notes");
-        action-label: root.has-frontlight ? "Light" : "";
+        action-label: root.screen != "list" ? "Edit title" : (root.has-frontlight ? "Light" : "");
         back => { root.back(); }
-        action => { root.light-pressed(); }
+        action => { if root.screen != "list" { root.title-pressed(); } else { root.light-pressed(); } }
     }
 
     // --- the list ------------------------------------------------------------
@@ -631,9 +641,35 @@ export component NotesWindow inherits Window {
     // bitten by before.
     if root.screen == "edit": Rectangle {
         x: Theme.margin;
+        y: root.keyboard-top - 88px;
+        width: root.surface-w - 2 * Theme.margin;
+        height: 88px;
+        background: Theme.paper;
+        for label[i] in ["Undo", "Redo", "Copy", "Paste", "Select all", root.keyboard-visible ? "Hide keys" : "Show keys"]: Rectangle {
+            x: i * parent.width / 6;
+            width: parent.width / 6;
+            height: parent.height - 8px;
+            background: action.pressed ? Theme.ink : Theme.paper;
+            if i == 0: IcUndo { x: (parent.width - 44px)/2; y: 16px; size: 44px; tone: action.pressed ? Theme.paper : Theme.ink; }
+            if i == 1: IcRedo { x: (parent.width - 44px)/2; y: 16px; size: 44px; tone: action.pressed ? Theme.paper : Theme.ink; }
+            if i == 5 && root.keyboard-visible: IcKeyboardDismiss { x: (parent.width - 44px)/2; y: 16px; size: 44px; tone: action.pressed ? Theme.paper : Theme.ink; }
+            if (i > 1 && i < 5) || (i == 5 && !root.keyboard-visible): Text {
+                text: label;
+                overflow: elide;
+                color: action.pressed ? Theme.paper : Theme.ink;
+                font-family: Theme.face-sans;
+                font-size: 28px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            action := TouchArea { accessible-role: button; accessible-label: label; clicked => { root.edit-action(i); } }
+        }
+    }
+    if root.screen == "edit" && root.sheet == "": Rectangle {
+        x: Theme.margin;
         y: root.body-top;
         width: root.surface-w - 2 * Theme.margin;
-        height: root.keyboard-top - root.body-top;
+        height: max(100px, root.keyboard-top - self.y - 160px);
         background: Theme.paper;
         clip: true;
 
@@ -651,6 +687,7 @@ export component NotesWindow inherits Window {
             wrap: word-wrap;
 
             text <=> root.body;
+            edited => { root.body-edited(); }
             font-family: Theme.face-serif;
             font-size: Theme.size-body;
             color: Theme.ink;
@@ -675,6 +712,37 @@ export component NotesWindow inherits Window {
             }
 
             init => { self.focus(); }
+        }
+    }
+
+    if root.screen == "edit": Rectangle {
+        x: Theme.margin;
+        y: root.keyboard-top - 148px;
+        width: root.surface-w - 2 * Theme.margin;
+        height: 60px;
+        background: Theme.paper;
+        Text {
+            text: root.save-status;
+            color: Theme.ink;
+            font-family: Theme.face-sans;
+            font-size: 26px;
+            width: parent.width - (root.physical-keyboard ? 210px : 0px);
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        if root.physical-keyboard: Rectangle {
+            x: parent.width - 200px;
+            width: 200px;
+            height: parent.height;
+            Text {
+                text: "Keyboard: " + root.keyboard-layout;
+                overflow: elide;
+                color: Theme.ink;
+                font-family: Theme.face-sans;
+                font-size: 26px;
+                vertical-alignment: center;
+            }
+            TouchArea { clicked => { root.edit-action(6); } }
         }
     }
 
@@ -708,9 +776,9 @@ export component NotesWindow inherits Window {
         confirmed => { root.sheet-committed(); }
         cancelled => { root.sheet-cancelled(); }
     }
-    if root.sheet == "name": RenameSheet {
-        title: "Rename this note";
-        commit-label: "Rename";
+    if (root.sheet == "name" || root.sheet == "title"): RenameSheet {
+        title: root.sheet == "title" ? "Note title" : "Rename file";
+        commit-label: root.sheet == "title" ? "Save" : "Rename";
         notice: root.sheet-notice;
         surface-w: root.surface-w;
         surface-h: root.surface-h;
@@ -725,7 +793,7 @@ export component NotesWindow inherits Window {
     // whenever something has focus, which is Slint's own flag and not one of
     // ours: the editor's own input takes the focus as the screen appears, and
     // so does the rename sheet's field.
-    if TextInputInterface.text-input-focused: Keyboard {
+    if TextInputInterface.text-input-focused && (root.keyboard-visible || (root.sheet == "name" || root.sheet == "title")): Keyboard {
         keys: root.keys;
         top: root.keyboard-top;
         surface-w: root.surface-w;

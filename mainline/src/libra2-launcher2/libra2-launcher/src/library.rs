@@ -812,6 +812,14 @@ pub fn book_row(b: &Book, cover: Option<slint::Image>, dot: char) -> crate::Libr
     }
 }
 
+/// Final plate dimensions, matching BookTile and BookRow in library.slint.
+pub fn cover_box(cover_w: f32, grid: bool) -> (f32, f32) {
+    if grid {
+        let fit = (COVER_W / cover_w.max(1.0)).min(1.0);
+        ((cover_w * fit).round(), (COVER_H * fit).round())
+    } else { (PLATE_W, PLATE_H) }
+}
+
 /// One author, series or collection, with the count stock puts beside it.
 pub fn name_row(name: &str, count: usize) -> crate::LibraryRow {
     crate::LibraryRow {

@@ -3919,6 +3919,7 @@ fn run() -> i32 {
     // Put back to now by every pass that did anything at all: an event off the
     // nodes, a frame on the glass, a turn, a park.
     let mut still_since = Instant::now();
+    let mut typography_due: Option<Instant> = None;
 
     'reading: loop {
         if stopping() {
@@ -5118,6 +5119,14 @@ fn run() -> i32 {
         }
         while let Some(act) = acts.first().cloned() {
             acts.remove(0);
+            if typography_due.is_some() && !matches!(&act,Act::PanelDrag(..) | Act::PanelNudge(..) | Act::IconTouched(..)) {
+                typography_due = None;
+                if let Err(e) = retypeset(
+                    &mut doc, &mut surface, &panel, &window, &mut frame, &win,
+                    &mut pages_image, &after_pane, &mut v, &mut toc,
+                    engine_settings.font_px_override, lw, lh,
+                ) { say!("libra2-reader: {e}"); code=EXIT_FAILED; break 'reading; }
+            }
             match act {
                 Act::PageTap(down, up) => {
                     // A GESTURE THAT WAS A LONG PRESS IS NOT ALSO A TAP. The
@@ -5519,15 +5528,10 @@ fn run() -> i32 {
                     settings.typography.set_step(which, step);
                     v.device_type = settings.typography.clone();
                     store::save_typography(&book_path, &v.book_type);
-                    if let Err(e) = retypeset(
-                        &mut doc, &mut surface, &panel, &window, &mut frame, &win,
-                        &mut pages_image, &after_pane, &mut v, &mut toc,
-                        engine_settings.font_px_override, lw, lh,
-                    ) {
-                        say!("libra2-reader: {e}");
-                        code = EXIT_FAILED;
-                        break 'reading;
-                    }
+                    // A burst of slider/nudge inputs changes the labels now and
+                    // pays for one full-book layout after the controls settle.
+                    typography_due = Some(Instant::now() + Duration::from_millis(650));
+                    dirty = true;
                 }
                 Act::PanelNudge(name, delta) => {
                     let Some(which) = view::control_named(&name) else { continue };
@@ -5541,15 +5545,10 @@ fn run() -> i32 {
                     settings.typography.set_step(which, step);
                     v.device_type = settings.typography.clone();
                     store::save_typography(&book_path, &v.book_type);
-                    if let Err(e) = retypeset(
-                        &mut doc, &mut surface, &panel, &window, &mut frame, &win,
-                        &mut pages_image, &after_pane, &mut v, &mut toc,
-                        engine_settings.font_px_override, lw, lh,
-                    ) {
-                        say!("libra2-reader: {e}");
-                        code = EXIT_FAILED;
-                        break 'reading;
-                    }
+                    // A burst of slider/nudge inputs changes the labels now and
+                    // pays for one full-book layout after the controls settle.
+                    typography_due = Some(Instant::now() + Duration::from_millis(650));
+                    dirty = true;
                 }
                 Act::Justify(cell) => {
                     let choice = view::justify_of(cell);
@@ -6712,6 +6711,15 @@ fn run() -> i32 {
             }
         }
 
+        if typography_due.is_some_and(|at|Instant::now() >= at) {
+            typography_due = None;
+            if let Err(e) = retypeset(
+                &mut doc, &mut surface, &panel, &window, &mut frame, &win,
+                &mut pages_image, &after_pane, &mut v, &mut toc,
+                engine_settings.font_px_override, lw, lh,
+            ) { say!("libra2-reader: {e}"); code=EXIT_FAILED; break 'reading; }
+        }
+
         // THE SEARCH, A SLICE AT A TIME AND ON THIS THREAD.
         //
         // The brief asks for it off the UI thread. It cannot be: crengine's
@@ -6807,7 +6815,23 @@ fn run() -> i32 {
             // `flash`.
             let reason =
                 if flash { refresh::Reason::ScreenChange } else { refresh::Reason::InPage };
-            let _ = draw_and_blit(&window, &panel, &mut frame, lw, lh, reason, settings.dark);
+            if win.get_show_keyboard() {
+                let mut zones = twotone::Zones::new(twotone::shipped());
+                let top = (win.get_keyboard_top() as usize + 1).min(lh);
+                zones.add((0,top,lw,lh-top));
+                if win.get_note_open() {
+                    zones.add((win.get_note_column_x() as usize,win.get_note_box_y() as usize,
+                        win.get_note_column_w() as usize,win.get_note_box_h() as usize));
+                } else if win.get_sheet() == "search" {
+                    zones.add((61,137,lw.saturating_sub(122),86));
+                }
+                let update = refresh::for_reason(reason);
+                let update = if settings.dark { update.inverted() } else { update };
+                libra2_ui::typing::draw(&window,&panel,&mut frame,lw,update,&zones,
+                    if settings.dark { twotone::Ink::Inverted } else { twotone::Ink::Normal });
+            } else {
+                let _ = draw_and_blit(&window, &panel, &mut frame, lw, lh, reason, settings.dark);
+            }
         }
 
         // WHETHER THIS PASS DID ANYTHING AT ALL (round 58c). Anything the
@@ -6927,7 +6951,8 @@ fn run() -> i32 {
             Some(next) => wait.min(next.as_millis().min(i32::MAX as u128) as i32),
             None => wait,
         };
-        let quiet = park_now.is_none() && !dirty && !v.search.running
+        let wait = typography_due.map_or(wait, |at| wait.min(at.saturating_duration_since(Instant::now()).as_millis().max(1) as i32));
+        let quiet = typography_due.is_none() && park_now.is_none() && !dirty && !v.search.running
             && !wiki_fetch.busy() && scrub_held.is_none() && page_down.is_none()
             && !slint::platform::WindowAdapter::window(window.as_ref()).has_active_animations()
             && slint::platform::duration_until_next_timer_update().is_none();

@@ -408,11 +408,10 @@ heading "pairing asks for an agent it can actually honour"
 : >"${STUB_CALLS}"
 sh "${BT}" pair 11:22:33:44:55:66 >/dev/null 2>&1
 calls="$(cat "${STUB_CALLS}")"
-# NoInputNoOutput is the honest description of a page turner and of this device
-# before the launcher has a passkey dialog. Named here so that changing it is a
-# decision rather than a drift.
-assert_contains "the agent capability is NoInputNoOutput" "${calls}" \
-	"--agent NoInputNoOutput"
+# DisplayOnly lets a keyboard request a code displayed by the launcher.
+# It does not auto-confirm numeric comparison or affect Just Works remotes.
+assert_contains "the agent capability is DisplayOnly" "${calls}" \
+	"--agent DisplayOnly"
 
 heading "power writes the switch and drives the init script"
 

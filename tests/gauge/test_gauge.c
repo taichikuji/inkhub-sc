@@ -1109,10 +1109,25 @@ static void scenario_i(void)
 	sim_probe(&s, 0, 1);
 	s.rex_uv = 3900000;
 	sim_run(&s, 30.0, 5000.0);
-	check_int(log_count("strong anchor at 3900000"), 1, "(i) a fresh VBAT_REX_AVG anchors at once");
+	check_int(log_count("anchor at"), 0, "(i) a changed VBAT_REX_AVG alone does not prove fresh relaxation");
 	sim_run(&s, 60.0, 400000.0);
 	sim_run(&s, 600.0, 5000.0);
-	check_int(log_count("anchor at"), 1, "(i) and the same value repeated is stale: no second anchor");
+	check_int(log_count("anchor at"), 0, "(i) a retained relaxation sample cannot move counted charge");
+
+	/* Bench regression, 24 Sep: retained REX read 4.087 V at a full pack. */
+	log_clear();
+	sim_new(&s, 1.0, 30000, 30000, 130000.0, units);
+	sim_seed_counter(&s, (u32)units << 16);
+	sim_probe(&s, 0, 1);
+	s.rex_uv = 4087000;
+	sim_sleep_wake(&s, 3784.0, 118.0, 144670.0);
+	check_int(log_count("anchor at 4087000"), 0,
+	          "(i) retained 4.087 V cannot remove nine points on waking a full pack");
+	check(s.g.disp >= 99, "(i) negligible measured sleep drain keeps the full pack at 99 or 100");
+	sim_probe(&s, 0, 1);
+	sim_run(&s, 30.0, 144670.0);
+	check_int(log_count("anchor at 4087000"), 0,
+	          "(i) reboot does not turn the same retained voltage into fresh evidence");
 
 	/* A 26 point disagreement arriving through a sleep is more than the cap. */
 	log_clear();

@@ -47,12 +47,15 @@ pub fn initialise(win: &ui::PomodoroWindow) {
     win.set_segments(Rc::new(slint::VecModel::from(segments)).into());
 }
 pub fn publish(win: &ui::PomodoroWindow, t: &Timer, now: &Now) {
-    win.set_focus_mode(t.phase == Phase::Focus);
+    let focus = t.phase == Phase::Focus;
+    if win.get_focus_mode() != focus { win.set_focus_mode(focus); }
     win.set_phase(t.phase.label().into());
     win.set_countdown(t.clock(now).into());
     win.set_completed(t.today.to_string().into());
-    win.set_adjustable(t.status == Status::Ready);
-    win.set_filled_segments(((u64::from(t.remaining(now))*60).div_ceil(u64::from(t.total))) as i32);
+    let adjustable = t.status == Status::Ready;
+    if win.get_adjustable() != adjustable { win.set_adjustable(adjustable); }
+    let filled = ((u64::from(t.remaining(now))*60).div_ceil(u64::from(t.total))) as i32;
+    if win.get_filled_segments() != filled { win.set_filled_segments(filled); }
     win.set_status(match t.status {
         Status::Ready => "Ready when you are", Status::Running => if t.phase == Phase::Focus {"Time for one thing"}else{"Time to rest"},
         Status::Paused => "Paused", Status::Done => if t.phase == Phase::Focus {"Focus complete"}else{"Break complete"},
@@ -69,25 +72,23 @@ pub fn publish(win: &ui::PomodoroWindow, t: &Timer, now: &Now) {
     win.set_durations(Rc::new(slint::VecModel::from(t.minutes.iter().map(|m| format!("{m} min").into()).collect::<Vec<_>>())).into());
 }
 fn paint(window: &MinimalSoftwareWindow, panel: &fb::Framebuffer, frame: &mut [Rgb565Pixel], w: usize,
-    reason: refresh::Reason, dark: bool) {
+    reason: refresh::Reason, dark: bool, settings_open: bool) {
     let policy = refresh::for_reason(reason);
     let policy = if dark { policy.inverted() } else { policy };
-    panel.paint(policy, |p| {
-        window.request_redraw();
-        window.draw_if_needed(|r| {
-            let damage = r.render(frame,w);
-            if !policy.flashes() {
-                for (o,s) in damage.iter() {
-                    let x=o.x.max(0) as usize;let y=o.y.max(0) as usize;
-                    if x < w && y < frame.len()/w {
-                        p.rect_quantised(frame,w,x,y,(s.width as usize).min(w-x),
-                            (s.height as usize).min(frame.len()/w-y),libra2_ui::twotone::Quantise::Off);
-                    }
-                }
-            }
-        });
-        if policy.flashes() { p.frame(frame,w); }
-    });
+    let h = frame.len()/w;
+    let mut zones = libra2_ui::twotone::Zones::new(libra2_ui::twotone::shipped());
+    if settings_open {
+        zones.add((64,280,w.saturating_sub(128),h.saturating_sub(330)));
+    } else {
+        zones.add((64,267,w.saturating_sub(128),100));
+        let (x,y,size) = if w > h { (84,439,630) } else { ((w-720)/2,407,720) };
+        zones.add((x+(size-400)/2,y+size*22/100,400,70));
+        zones.add((x+(size-500)/2,y+size*34/100,500,190));
+        zones.add((x+(size-400)/2,y+size*75/100,400,62));
+        if w > h { zones.add((794,524,w.saturating_sub(878),400)); }
+        else { zones.add((64,1159,w.saturating_sub(128),400)); }
+    }
+    libra2_ui::typing::draw(window,panel,frame,w,policy,&zones,libra2_ui::twotone::Ink::Normal);
 }
 
 pub fn run() -> Result<(), String> {
@@ -115,7 +116,9 @@ pub fn run() -> Result<(), String> {
     let auto=orient::app_auto_rotate();
     if auto { if let Ok(Some(o))=orient::read(Path::new(&orient::file_path())) { panel.rotation=rotation(o); } }
     let (mut w,mut h)=panel.logical_size();
-    let window=MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    // Partial software repainting accumulates antialiasing changes on the ring
+    // paths. Compose afresh, then send only actual pixel changes to the panel.
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Host {window:window.clone(),start:Instant::now()})).map_err(|e|e.to_string())?;
     window.set_size(slint::PhysicalSize::new(w as u32,h as u32));
     let win=ui::PomodoroWindow::new().map_err(|e|e.to_string())?;
@@ -198,9 +201,12 @@ pub fn run() -> Result<(), String> {
         if timer.status==Status::Running && !win.get_settings_open() && last_clear.elapsed().as_secs()>=60 {full=true;dirty=true;}
         let reason=panel.take_refresh(if dirty {Some(if full {refresh::Reason::ScreenChange}else{refresh::Reason::InPage})}else{None});
         if let Some(reason)=reason {
-            win.set_surface_w(w as f32);win.set_surface_h(h as f32);win.set_notice(notice.clone().into());publish(&win,&timer,&stamp);
+            if win.get_surface_w() != w as f32 { win.set_surface_w(w as f32); }
+            if win.get_surface_h() != h as f32 { win.set_surface_h(h as f32); }
+            if win.get_notice().as_str() != notice { win.set_notice(notice.clone().into()); }
+            publish(&win,&timer,&stamp);
             slint::platform::update_timers_and_animations();
-            paint(&window,&panel,&mut frame,w,reason,prefs.dark_mode);
+            paint(&window,&panel,&mut frame,w,reason,prefs.dark_mode,win.get_settings_open());
             if refresh::for_reason(reason).flashes(){last_clear=Instant::now();}
             dirty=false;full=false;
         }
@@ -243,5 +249,37 @@ mod round97_tests {
         assert_eq!(next_wait(true, true, 5_000), Wait::busy(500), "following does not make it quiet");
         assert_eq!(next_wait(true, false, 5_000), Wait::quiet(500));
         assert_eq!(next_wait(false, false, 5_000), Wait::quiet(5_000));
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn adjusting_ready_duration_keeps_the_ring_identical() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Host {window:window.clone(),start:Instant::now()})).unwrap();
+        window.set_size(slint::PhysicalSize::new(1404,1872));
+        let win = ui::PomodoroWindow::new().unwrap();
+        win.set_surface_w(1404.0); win.set_surface_h(1872.0);
+        initialise(&win); win.show().unwrap();
+        let now = Now {wall:0,boot:0,boot_id:"test".into(),offset:0};
+        let mut timer = Timer::new(&now);
+        let mut frame = vec![Rgb565Pixel(0xffff);1404*1872];
+        publish(&win,&timer,&now);
+        window.request_redraw();
+        window.draw_if_needed(|renderer| { renderer.render(&mut frame,1404); });
+        let before = frame.clone();
+        timer.adjust_current(5);
+        publish(&win,&timer,&now);
+        window.request_redraw();
+        window.draw_if_needed(|renderer| { renderer.render(&mut frame,1404); });
+        let outside_countdown = frame.iter().zip(&before).enumerate().filter(|(i,(a,b))| {
+            let (x,y) = (i%1404,i/1404);
+            a.0 != b.0 && !(x>=372 && x<1032 && y>=651 && y<842)
+        }).count();
+        assert_eq!(outside_countdown,0,"only the countdown should change when a ready timer is adjusted");
+        assert_ne!(frame,before);
     }
 }

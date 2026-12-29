@@ -43,18 +43,15 @@ include!("../libra2-ui/build/chars.rs");
 
 /// The faces the Read view sets a note in, and the size each is set at.
 ///
-/// Five entries and only three files. The body serif, its slope and its weight
-/// carry the running text at `Theme.size-body`; the display serif carries the
-/// two heading sizes, and it is the display serif rather than the bold serif
-/// for a size reason - `ui/theme.slint` says at length that importing a face
-/// into a compilation root bakes its glyphs at every size that root uses, and
-/// the display serif is already in this one.
+/// Running text uses the serif family; headings use Theme.face-head's
+/// Noto Sans Bold. These metrics must match the rendered family, not an older
+/// theme font, or the Read view clips the end of each heading.
 const READ_FACES: [(&str, &str, f32); 5] = [
     ("BODY", "fonts/NotoSerif-Regular.ttf", 40.0),
     ("ITALIC", "fonts/NotoSerifItalic-Regular.ttf", 40.0),
     ("BOLD", "fonts/NotoSerifBold-Regular.ttf", 40.0),
-    ("SUB", "fonts/NotoSerifDisplay-Regular.ttf", 48.0),
-    ("HEAD", "fonts/NotoSerifDisplay-Regular.ttf", 60.0),
+    ("SUB", "fonts/NotoSansBold-Regular.ttf", 48.0),
+    ("HEAD", "fonts/NotoSansBold-Regular.ttf", 60.0),
 ];
 
 

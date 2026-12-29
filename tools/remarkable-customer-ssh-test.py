@@ -29,7 +29,7 @@ class CustomerTransport(unittest.TestCase):
 
     def test_customer_helper_links_to_public_device_page(self):
         source = Path(__file__).with_name('remarkable-customer-helper.py').read_text()
-        self.assertIn("ORIGIN = 'https://einkhub.com'", source)
+        self.assertIn("ORIGIN = 'https://inkhub.dev'", source)
         self.assertIn("print('Open ' + ORIGIN + '/install/' + backend.args.device", source)
         self.assertNotIn('/account/installer-test', source)
 

@@ -53,9 +53,9 @@ class BridgeContract(unittest.TestCase):
         self.assertLess(update.index('surface->copies != before + 1'),
                         update.index('reply("OK "'))
         self.assertIn('QByteArray("DONE ")', source)
-        self.assertIn('reply("READY 3\\n")', source)
+        self.assertIn('reply("READY 4\\n")', source)
         adapter = (ROOT / 'mainline/src/libra2-launcher2/inkhub-platform-linux/src/paper_pure.rs').read_text()
-        self.assertIn('reply == "READY 3"', adapter)
+        self.assertIn('reply == "READY 4"', adapter)
         self.assertIn('libc::MSG_PEEK | libc::MSG_DONTWAIT', adapter)
 
     def test_full_refresh_is_scheduled_before_publishing_the_new_frame(self):

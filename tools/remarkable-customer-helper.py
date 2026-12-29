@@ -23,7 +23,7 @@ def load(name, filename):
 
 fresh = load('customer_fresh', 'remarkable-fresh-web-helper.py')
 transport = load('customer_transport', 'remarkable-customer-ssh.py')
-ORIGIN = 'https://einkhub.com'
+ORIGIN = 'https://inkhub.dev'
 
 
 class Backend(fresh.Backend):

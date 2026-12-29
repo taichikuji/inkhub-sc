@@ -8,9 +8,13 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
 
 TOOLS = Path(__file__).resolve().parent
+WINDOWS = sys.platform == 'win32'
 
 
 def module(name, file):
@@ -24,13 +28,39 @@ web = module('web_helper', 'remarkable-web-helper.py')
 kit = module('release_kit', 'remarkable-release-kit.py')
 
 
-def verified_manifest(path, key, device='remarkable-1', expected_version=None):
+def verified_manifest_bytes(path, key, verifier):
+    if not WINDOWS:
+        # Preserve the macOS/Linux verifier invocation and behaviour.
+        subprocess.run([verifier, '-Vm', str(path), '-p', str(key)],
+                       stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10)
+        return path.read_bytes()
+    # The official Windows Minisign uses narrow file arguments. Python opens
+    # Unicode source paths and supplies a Unicode cwd via CreateProcessW; the
+    # verifier only sees fixed ASCII filenames. Resolve the executable before
+    # changing its cwd, never searching inside the temporary directory.
+    executable = str(Path(verifier).resolve()) if Path(verifier).is_absolute() else shutil.which(verifier)
+    if not executable:
+        raise FileNotFoundError('Signature verifier not found')
+    executable = str(Path(executable).resolve())
+    raw = path.read_bytes()
+    signature = path.with_name(path.name + '.minisig').read_bytes()
+    public_key = key.read_bytes()
+    with tempfile.TemporaryDirectory(prefix='inkhub-signature-') as temporary:
+        staging = Path(temporary)
+        (staging / 'manifest.json').write_bytes(raw)
+        (staging / 'manifest.json.minisig').write_bytes(signature)
+        (staging / 'release.pub').write_bytes(public_key)
+        subprocess.run([executable, '-Vm', 'manifest.json', '-p', 'release.pub'],
+                       cwd=staging, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10)
+    # Parse the verified snapshot, not a second read of a mutable input path.
+    return raw
+
+
+def verified_manifest(path, key, device='remarkable-1', expected_version=None, *, verifier='minisign'):
     # Pin the requested release independently of the signed document. A valid
     # signature on an older candidate must not silently select that candidate.
     expected_version = web.release_version(expected_version)
-    subprocess.run(['minisign', '-Vm', str(path), '-p', str(key)],
-                   stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10)
-    value = json.loads(path.read_bytes())
+    value = json.loads(verified_manifest_bytes(path, key, verifier))
     kit_device = 'remarkable-paper-pure' if device == 'paper-pure' else device
     if (value.get('schema'), value.get('kind'), value.get('device'), value.get('model'), value.get('version')) != (
             1, 'fresh-install-kit', kit_device, web.MODELS[device][0], expected_version):
@@ -67,7 +97,8 @@ class Backend(web.Backend):
     def __init__(self, args):
         self.args = args
         self.manifest, args.candidate = verified_manifest(
-            args.manifest, args.public_key, args.device, getattr(args, 'version', None))
+            args.manifest, args.public_key, args.device, getattr(args, 'version', None),
+            verifier=getattr(args, 'verifier', 'minisign'))
         args.sha256 = self.manifest['sha256']
         if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]*', args.host):
             raise ValueError('Use a configured SSH host alias')

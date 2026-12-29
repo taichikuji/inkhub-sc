@@ -615,7 +615,7 @@ assert_contains "and the reader is told why, in one line" "${err3}" \
 assert_contains "and where an app comes from instead" "${err3}" \
 	"Add apps is where one is chosen"
 assert_contains "and stage 2 says the card was not touched" "${err3}" \
-	"There was no app on the card to put back"
+	"No app needed replacing; 0 unchanged."
 # The system still went on, which is the point of the rule: an app is optional
 # and the system is not.
 want_p1_again="$(sha256sum "${work}/p1.plain" | cut -d' ' -f1)"
@@ -638,6 +638,9 @@ assert_eq "byte for byte" \
 # cannot be created: its parent is an ordinary file. The image has to be there
 # for the install to plan a write at all, so the blocked drop point gets its
 # own copy.
+# Make the installed image differ from the release. Otherwise the updater
+# correctly skips it, and the blocked .new path never exercises a failed write.
+printf 'older installed image\n' >"${apps_dir}/koreader.img"
 kept_sha="$(sha256sum "${apps_dir}/koreader.img" | cut -d' ' -f1)"
 # The fault is a directory sitting where the temp file goes, which is a
 # leftover a reader could really have: nothing can be written over it, and

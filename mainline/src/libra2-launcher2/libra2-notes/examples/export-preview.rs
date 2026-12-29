@@ -62,14 +62,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pressed = Rc::new(std::cell::Cell::new(0));
     { let p=pressed.clone(); win.on_back(move || p.set(1)); }
     { let p=pressed.clone(); win.on_light_pressed(move || p.set(2)); }
+    { let p=pressed.clone(); win.on_title_pressed(move || p.set(5)); }
     { let p=pressed.clone(); win.on_to_edit(move || p.set(3)); }
     { let p=pressed.clone(); win.on_to_read(move || p.set(4)); }
     for (name,w,h) in [("portrait",1264usize,1680usize),("landscape",1680,1264)] {
         let mut app=notesapp::App::new(out.join("fixtures"),true);
         app.rescan(true,h as f32);
         window.set_size(slint::PhysicalSize::new(w as u32,h as u32));
-        let kb=keyboard::Keyboard::on_surface("New line",w as i32,h as i32);
-        win.set_keyboard_top(kb.top() as f32);
+        let mut kb=keyboard::Keyboard::new("Return");
+        kb.fit_editor(w as i32,h as i32);
+        win.set_board_top(kb.top() as f32);
         notesview::press_keys(&win,&kb.caps(),-1);
         let mut px=vec![Rgb565Pixel(0xffff);w*h];
         let tap=|x:f32,y:f32,expected:i32| {
@@ -85,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let text=app.open_note(0).expect("fixture");
                 app.set_read_text(&text);
                 app.screen=screen;
-                win.set_body(text.into());
+                notesview::open_editor(&win, &text);
             }
             notesview::publish(&win,&mut app,w as f32,h as f32);
             for _ in 0..2 {
@@ -94,13 +96,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.draw_if_needed(|r| {r.render(&mut px,w);});
             }
             write_bmp(&out.join(format!("notes-{name}-{}.bmp",screen.word())),&px,w,h)?;
-            tap(84.0,70.0,1); tap(250.0,70.0,1); tap((w-114) as f32,70.0,2);
+            tap(84.0,70.0,1); tap(250.0,70.0,1); tap((w-114) as f32,70.0,if screen == notesapp::Screen::List { 2 } else { 5 });
             if screen != notesapp::Screen::List {
                 let edit_x=w as f32-64.0-win.get_toggle_w()+win.get_toggle_edit_w()/2.0;
                 let read_x=w as f32-64.0-win.get_toggle_read_w()/2.0;
                 tap(edit_x,171.0,3); tap(read_x,171.0,4);
                 // The title-row targets must not steal the Light command.
-                tap(read_x,110.0,2);
+                tap(read_x,110.0,5);
             }
             println!("{name} {}: header and mode controls passed",screen.word());
         }

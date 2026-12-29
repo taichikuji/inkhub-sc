@@ -310,27 +310,8 @@ fn draw(
     reason: refresh::Reason,
 ) {
     slint::platform::update_timers_and_animations();
-    let refresh = refresh::for_reason(reason);
-    panel.paint(refresh, |paint| {
-        window.request_redraw();
-        window.draw_if_needed(|renderer| {
-            let region = renderer.render(frame, w);
-            for (origin, size) in region.iter() {
-                paint.rect_quantised(
-                    frame,
-                    w,
-                    origin.x.max(0) as usize,
-                    origin.y.max(0) as usize,
-                    size.width as usize,
-                    size.height as usize,
-                    twotone::Quantise::Off,
-                );
-            }
-        });
-        if refresh.flashes() {
-            paint.frame(frame, w);
-        }
-    });
+    libra2_ui::typing::draw(window, panel, frame, w, refresh::for_reason(reason),
+        &twotone::Zones::new(twotone::Quantise::Off), twotone::Ink::Normal);
 }
 pub fn run() {
     if let Err(e) = device() {

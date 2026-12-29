@@ -1599,7 +1599,17 @@ fn device() -> Result<(), Box<dyn std::error::Error>> {
         }
         if dirty && (!app.asleep || !was_asleep) {
             app.publish(&win);
-            draw(&window, &panel, &mut frame, w, reason);
+            if win.get_page() == 4 && win.get_message().is_empty() {
+                let mut zones = twotone::Zones::new(twotone::shipped());
+                let h = frame.len()/w;
+                let top = (win.get_keyboard_top() as usize + 1).min(h);
+                zones.add((0,top,w,h-top));
+                zones.add((64,330,w.saturating_sub(128),100));
+                libra2_ui::typing::draw(&window,&panel,&mut frame,w,
+                    refresh::for_reason(reason),&zones,twotone::Ink::Normal);
+            } else {
+                draw(&window, &panel, &mut frame, w, reason);
+            }
         }
         let mut wake_fds = cover.fds();
         wake_fds.extend(volume_monitor.fd());

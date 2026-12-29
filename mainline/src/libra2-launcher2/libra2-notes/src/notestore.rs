@@ -11,20 +11,12 @@
 //! are a note like any other, they appear in this list, and they can be
 //! edited.
 //!
-//! # Nothing here renders Markdown
+//! # Separate title and body
 //!
-//! The extension says what the file IS, so that a reader who takes the card to
-//! a computer opens something every editor on earth understands. It does not
-//! say what this app draws: what is typed is what the file holds, and the
-//! editor shows the characters. A `#` at the front of a line is a `#` on the
-//! glass.
-//!
-//! The one place Markdown is READ rather than drawn is a note's TITLE, and it
-//! is read one character deep: a first line of `# The Riddle of the Sands` is
-//! a note called `The Riddle of the Sands`, because the marks are the file's
-//! way of saying that line is a heading and a heading is what a title is. The
-//! export writes its title that way and so does every other program that
-//! writes Markdown.
+//! New notes keep their title in a quoted YAML front-matter scalar. The
+//! editor exposes only the body; the header and list use the title. A leading
+//! Markdown H1 is still recognized in imported notes and annotation exports.
+//! Read mode parses the body as Markdown in `notesread`, outside this module.
 //!
 //! # The section markers, and why this module knows about them
 //!
@@ -85,7 +77,7 @@ pub const EXPORT_BEGIN: &str = "<!-- libra2:annotations:begin -->";
 pub const EXPORT_END: &str = "<!-- libra2:annotations:end -->";
 
 /// What the list and the editor's top bar call a note with nothing in it yet.
-pub const UNTITLED: &str = "New note";
+pub const UNTITLED: &str = "Untitled note";
 
 /// One note, as a row of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,21 +181,90 @@ pub fn title_line(text: &str) -> Option<&str> {
     text.lines().find(|l| !is_furniture(l))
 }
 
-/// A note's title: the first line, or the file name when there is no first
-/// line.
-///
-/// The brief's own rule, plus the one character of Markdown the header argues
-/// for. A first line of nothing but heading marks is not a title either, and
-/// falls through to the file name.
+/// Use explicit metadata first, then an imported heading/first line, then
+/// the file name. Editing body text does not rename a new InkHub note.
 pub fn title_of(text: &str, file_name: &str) -> String {
+    if let Some((_,_,_,title)) = metadata(text) { return title; }
     match title_line(text).map(without_heading_marks) {
         Some(t) if !t.is_empty() => t.to_string(),
         _ => stem_of(file_name).to_string(),
     }
 }
 
+/// Only our single-line YAML title scalar is interpreted. Other properties in
+/// the front matter are retained byte-for-byte when that title is changed.
+fn metadata(text: &str) -> Option<(usize, usize, usize, String)> {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end() != "---" { return None; }
+    let mut offset = first.len();
+    let mut title = None;
+    for line in lines {
+        if line.trim_end() == "---" {
+            let end = offset + line.len();
+            return title.map(|(a,b,t)| (a,b,end,t));
+        }
+        if let Some(value) = line.trim_end().strip_prefix("title: '").and_then(|s| s.strip_suffix('\'')) {
+            title = Some((offset,offset+line.len(),value.replace("''", "'")));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// A legacy leading H1 remains a title, but is no longer shown twice.
+fn heading(text: &str) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if is_furniture(line) { offset += line.len(); continue; }
+        return line.trim_start().starts_with("# ").then_some((offset,offset+line.len()));
+    }
+    None
+}
+
+pub fn body_offset(text: &str) -> usize {
+    let mut offset = metadata(text).map(|(_,_,end,_)| end)
+        .or_else(|| heading(text).map(|(_,end)| end)).unwrap_or(0);
+    if offset != 0 {
+        while let Some(rest) = text[offset..].strip_prefix("\r\n").or_else(|| text[offset..].strip_prefix('\n')) {
+            offset = text.len() - rest.len();
+        }
+    }
+    offset
+}
+
+pub fn body(text: &str) -> &str { &text[body_offset(text)..] }
+
+/// Blank title metadata rather than shifting task source-line numbers.
+pub fn reading_text(text: &str) -> String {
+    let offset = body_offset(text);
+    format!("{}{}", "\n".repeat(text[..offset].bytes().filter(|b| *b == b'\n').count()), &text[offset..])
+}
+
+pub fn with_title(text: &str, title: &str) -> Result<String, &'static str> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().any(char::is_control) {
+        return Err("Enter a title on one line.");
+    }
+    let scalar = title.replace('\'', "''");
+    if let Some((start,end,_,_)) = metadata(text) {
+        let newline = if text[start..end].ends_with("\r\n") { "\r\n" } else { "\n" };
+        return Ok(format!("{}title: '{scalar}'{newline}{}", &text[..start], &text[end..]));
+    }
+    let content = if let Some((start,_)) = heading(text) {
+        // Keep export-marker comments preceding a legacy heading.
+        format!("{}{}", &text[..start], body(text))
+    } else { text.to_string() };
+    Ok(format!("---\ntitle: '{scalar}'\n---\n\n{content}"))
+}
+
+pub fn empty_note() -> String { with_title("", UNTITLED).expect("the default title is valid") }
+
 /// The first line of body text under the title. Empty when there is none.
 pub fn body_line(text: &str) -> String {
+    if metadata(text).is_some() {
+        return body(text).lines().find(|l| !is_furniture(l)).unwrap_or("").to_string();
+    }
     let mut lines = text.lines().filter(|l| !is_furniture(l));
     lines.next();
     lines.next().map(|l| without_heading_marks(l).to_string()).unwrap_or_default()
@@ -288,10 +349,7 @@ pub fn unique_name(stem: &str, taken: &[String]) -> String {
 /// clash. `now` is seconds since the epoch and `taken` is what is in the
 /// folder already.
 pub fn file_name_for(text: &str, now: i64, taken: &[String]) -> String {
-    let stem = match title_line(text) {
-        Some(line) => slug(line),
-        None => String::new(),
-    };
+    let stem = slug(&title_of(text, ""));
     let stem = if stem.is_empty() { stamp_stem(now) } else { stem };
     unique_name(&stem, taken)
 }
@@ -687,5 +745,49 @@ mod tests {
         ensure_folder(&sub).expect("the folder");
         assert!(sub.is_dir());
         ensure_folder(&sub).expect("and again, which is a no-op");
+    }
+}
+
+#[cfg(test)]
+mod title_edit_tests {
+    use super::*;
+    #[test]
+    fn changing_a_title_preserves_prose_and_export_markers() {
+        let body = "A first paragraph\n\n<!-- libra2:annotations:begin -->\n- a highlight\n<!-- libra2:annotations:end -->\n";
+        let titled = with_title(body, "A separate title").unwrap();
+        assert_eq!(titled, format!("---\ntitle: 'A separate title'\n---\n\n{body}"));
+        let renamed = with_title(&titled, "Café 123").unwrap();
+        assert_eq!(renamed, format!("---\ntitle: 'Café 123'\n---\n\n{body}"));
+        assert_eq!(title_of(&renamed, "old-filename.md"), "Café 123");
+        assert!(with_title(body, " ").is_err());
+        assert!(with_title(body, "one\ntwo").is_err());
+        assert_eq!(with_title("# Old\r\nBody\r\n", "New").unwrap(), "---\ntitle: 'New'\n---\n\nBody\r\n");
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    #[test]
+    fn title_metadata_is_separate_from_body_and_quotes_round_trip() {
+        let text=with_title("Body 123\n- [ ] Keep task\n", "Ada's: notes").unwrap();
+        assert_eq!(title_of(&text,""),"Ada's: notes");
+        assert_eq!(body(&text),"Body 123\n- [ ] Keep task\n");
+        assert_eq!(body_line(&text),"Body 123");
+        assert_eq!(text.lines().count(),reading_text(&text).lines().count());
+        assert!(!reading_text(&text).contains("Ada"));
+        let extra=text.replacen("---\n", "---\ntags: [work]\n",1);
+        assert!(with_title(&extra,"Changed").unwrap().contains("tags: [work]"));
+        assert_eq!(body(&with_title(&extra,"Changed").unwrap()),body(&extra));
+    }
+    #[test]
+    fn legacy_heading_can_be_hidden_without_modifying_the_file() {
+        let text="<!-- export -->\r\n# Old title\r\n\r\nParagraph\r\n";
+        let offset=body_offset(text);
+        assert_eq!(body(text),"Paragraph\r\n");
+        assert_eq!(format!("{}{}",&text[..offset],body(text)),text);
+        let changed=with_title(text,"Separate").unwrap();
+        assert!(changed.contains("<!-- export -->"));
+        assert!(!changed.contains("# Old title"));
     }
 }

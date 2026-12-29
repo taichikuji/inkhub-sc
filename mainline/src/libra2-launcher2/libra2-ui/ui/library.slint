@@ -74,7 +74,9 @@ component CoverPlate inherits Rectangle {
         height: parent.height - 2 * Theme.hairline;
         source: root.cover;
         image-fit: root.hugs ? ImageFit.fill : ImageFit.contain;
-        image-rendering: smooth;
+        // Covers arrive resized and dithered to physical panel pixels.
+        // Preserve those tones at fractional UI-scale boundaries.
+        image-rendering: pixelated;
     }
     // A book with no artwork gets the book glyph, which is what My Library has
     // always drawn for a file it can open and what Home's row draws for a book

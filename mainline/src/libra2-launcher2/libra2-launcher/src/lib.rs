@@ -120,6 +120,7 @@ pub mod recents;
 // store keyed by the file they were read from. Round 38.
 pub mod imgcache;
 pub mod artwork;
+pub mod cover_render;
 // Home's geometry and the five rows of its long-press menu. Pure, so the two
 // harnesses tap and shoot the boxes the launcher believes in rather than a
 // copy each. Round 21.
@@ -1108,6 +1109,12 @@ impl Shelf {
         })
     }
 
+    fn sized_plate(&mut self, book: &Path, w: f32, h: f32, contain: bool) -> Option<slint::Image> {
+        let path = artwork::path(&cache_dir().join("home-art"), book).filter(|p| p.is_file())
+            .unwrap_or(index::plate_path(self.dir.as_ref()?, book));
+        cover_render::image(&path, w, h, contain, &mut self.plates.borrow_mut())
+    }
+
     /// The rows of whichever menu is open, and where the box goes.
     ///
     /// `chips` is where the two chips in the filter row actually are, read off
@@ -1253,7 +1260,11 @@ fn publish_shelf(ui: &MainWindow, shelf: &mut Shelf) {
         .map(|s| match s {
             Shown::Book(b) => {
                 let cover = if b.thumb { shelf.plate(&b.path) } else { None };
-                library::book_row(b, cover, MID_DOT)
+                let mut row = library::book_row(b, cover, MID_DOT);
+                let grid = shelf.view == library::View::Cover && shelf.open.is_none();
+                let (w, h) = library::cover_box(row.cover_w, grid);
+                if let Some(image) = shelf.sized_plate(&b.path, w, h, !grid) { row.cover = image; row.has_cover = true; }
+                row
             }
             Shown::Name(name) => library::name_row(name, shelf.count_for(name)),
         })
@@ -1362,7 +1373,7 @@ fn publish_shelf(ui: &MainWindow, shelf: &mut Shelf) {
 
     match shelf.details.as_ref().map(|d| (d.book.clone(), d.pane.clone(), d.synopsis.clone())) {
         Some((book, pane, synopsis)) => {
-            let cover = if book.thumb { shelf.plate(&book.path) } else { None };
+            let cover = if book.thumb { shelf.sized_plate(&book.path, 285.0, 377.0, true) } else { None };
             let names = shelf.collections.holding(&book.path);
             let rows = library::details_rows(&book, &names);
             ui.set_library_details(book.title.clone().into());
@@ -1852,6 +1863,17 @@ impl Bluetooth {
             _ => false,
         };
         if !done {
+            if let (Some(child), Some(bt::Job::Pair(address))) = (&self.child, &self.page.running) {
+                let path = format!("/run/libra2-bt-pair-{}", child.id());
+                if let Ok(contents) = std::fs::read_to_string(path) {
+                    if let Some(message) = bt::pairing_message(&contents, address) {
+                        if self.page.notice != message {
+                            self.page.notice = message;
+                            return true;
+                        }
+                    }
+                }
+            }
             return false;
         }
         let child = self.child.take().expect("try_wait said it had exited");
@@ -8047,6 +8069,13 @@ pub fn main() -> Result<(), String> {
             reader,
         )))
     };
+    let mut home_art = reader_app(&apps.borrow())
+        .and_then(|i| artwork::Covers::new(cache_dir().join("home-art"),
+            apps.borrow()[i].dir.join("libra2-reader")).ok());
+    let mut home_art_sources = Vec::new();
+    let mut scan_activity = Instant::now();
+    let mut scan_power_check = Instant::now() - std::time::Duration::from_secs(5);
+    let mut scan_on_power = false;
     // THE READING STATS CARD, held between publishes (round 47). It is
     // composed inside `refresh_books` below, which is the one pass that
     // already knows the reader's records may have moved, and every publisher
@@ -8118,7 +8147,7 @@ pub fn main() -> Result<(), String> {
             // brought back with other books on it. `now` is round 28's own
             // stamp, already taken a few lines above for the count.
             plates.borrow_mut().stamped(now);
-            let store = recents::Plates::in_dir(cache_dir(), plates.clone());
+            let store = recents::Plates::in_dir(cache_dir(), plates.clone()).with_artwork(cache_dir().join("home-art")).with_cover_dither();
             recents::publish_books(&ui, &found, count, &store);
             // AND THE OTHER TWO LAYOUTS' PLATES, published on every refresh
             // whichever layout is up: the three are one screen with one set of
@@ -8149,7 +8178,7 @@ pub fn main() -> Result<(), String> {
                 // all, so this is the fallback's picture and the focused
                 // book's rather than the newest one's.
                 let plate = if card.glyph == stats::GLYPH_BOOK {
-                    found.get(carousel.get()).and_then(|b| store.image(b))
+                    found.get(carousel.get()).and_then(|b| store.stats_image(b))
                 } else {
                     None
                 };
@@ -8934,7 +8963,7 @@ pub fn main() -> Result<(), String> {
                 return;
             }
             carousel.set(want);
-            let store = recents::Plates::in_dir(cache_dir(), plates.clone());
+            let store = recents::Plates::in_dir(cache_dir(), plates.clone()).with_artwork(cache_dir().join("home-art")).with_cover_dither();
             recents::publish_carousel(&ui, &books, want, &store);
             {
                 let at = now_seconds();
@@ -8943,7 +8972,7 @@ pub fn main() -> Result<(), String> {
                 now.facts.focus_on(&face::dir(card_is_mounted()), want);
                 now.card = stats::card(home.borrow().stats_card, &now.facts, at, offset);
                 now.plate = if now.card.glyph == stats::GLYPH_BOOK {
-                    books.get(want).and_then(|b| store.image(b))
+                    books.get(want).and_then(|b| store.stats_image(b))
                 } else {
                     None
                 };
@@ -12790,6 +12819,7 @@ pub fn main() -> Result<(), String> {
         };
 
         for ev in inputs.poll() {
+            scan_activity = Instant::now();
             sleep_art.input();
             // THE TAB AND NOT THE WHOLE LIST (round 40d). The ring walks the
             // rows a reader is looking at: the apps on the current tab, in the
@@ -13230,6 +13260,13 @@ pub fn main() -> Result<(), String> {
         // nobody asked for.
         {
             let mut s = shelf.borrow_mut();
+            if scan_power_check.elapsed() >= std::time::Duration::from_secs(5) {
+                scan_on_power = sysfs::find_battery(Path::new("/sys/class/power_supply"))
+                    .is_some_and(|(_,b)| matches!(b.status.as_deref(),Some("Charging" | "Full")));
+                scan_power_check = Instant::now();
+            }
+            s.scanner.allow_words(scan_on_power && scan_activity.elapsed() >= std::time::Duration::from_secs(10)
+                && pressed_at.is_none() && matches!(ui.get_screen().as_str(),"home" | "library"));
             let was_done = s.scanner.done();
             if !was_done {
                 let visible = if ui.get_screen() == "library" && !covers_full_screen.get() {
@@ -13302,6 +13339,18 @@ pub fn main() -> Result<(), String> {
             if landed {
                 refresh_books();
             }
+        }
+
+        if let Some(art) = &mut home_art {
+            if ui.get_screen() == "home" && pressed_at.is_none() {
+                let sources: Vec<_> = home_books.borrow().iter().map(|b|b.path.clone()).collect();
+                let keys: Vec<_> = sources.iter().map(|p|artwork::path(&cache_dir().join("home-art"),p)).collect();
+                if keys != home_art_sources {
+                    art.want(&sources);
+                    home_art_sources = keys;
+                }
+                if art.step() { refresh_books(); }
+            } else { art.pause(); }
         }
 
         // The Wi-Fi helper, reaped the same way and for the same reason. See
@@ -13445,6 +13494,8 @@ pub fn main() -> Result<(), String> {
             // once the card is back - and not before: `pre_open` stats the
             // book first, and with the card away there is no such file.
             if sharer.borrow_mut().owes_a_standdown() {
+                shelf.borrow_mut().scanner.cancel_words();
+                if let Some(art)=&mut home_art { art.pause(); }
                 // Close the boot walker before the USB helper checks open card handles.
                 boot_walk = None;
                 if let Some(r) = resident.borrow_mut().take() {
@@ -14235,6 +14286,8 @@ pub fn main() -> Result<(), String> {
             wake: waking,
         }) = taken
         {
+            shelf.borrow_mut().scanner.allow_words(false);
+            if let Some(art) = &mut home_art { art.pause(); }
             let app = apps.borrow().get(i).cloned();
             if let Some(app) = app.clone().filter(|a| a.builtin) {
                 // A built-in app is a PAGE, so none of the launch machinery
@@ -15789,7 +15842,8 @@ pub fn main() -> Result<(), String> {
             || wx.borrow().search.is_some()
             || wx.borrow().fetch.is_some()
             || !shelf.borrow().scanner.done()
-            || !thumbs.borrow().done();
+            || !thumbs.borrow().done()
+            || (ui.get_screen() == "home" && home_art.as_ref().is_some_and(|a|a.working()));
         let idle_wait = idle::wait_ms(
             work,
             slint::platform::WindowAdapter::window(window.as_ref()).has_active_animations(),

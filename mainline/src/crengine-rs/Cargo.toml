@@ -20,7 +20,7 @@ members = ["crengine-sys", "crengine"]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/ratedcounsel/libra2-linux"
+repository = "https://github.com/juicecultus/libra2-linuxos"
 
 # The engine is 9 MB of static archives and the link is the slow part of every
 # build here, so the test profile is left at its default (no optimisation of

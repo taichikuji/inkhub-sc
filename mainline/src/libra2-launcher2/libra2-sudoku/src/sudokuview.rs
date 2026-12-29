@@ -131,9 +131,8 @@ pub fn press_caps(win: &sudokuui::SudokuWindow, l: &layout::Layout, down: i32) {
     sync!(win, get_caps, set_caps, key_caps(&l.caps, down));
 }
 
-/// Render the scene and put what changed on the glass, in ONE update.
-///
-/// `libra2-calculator/src/calcview.rs::draw`, word for word and deliberately.
+/// Render changed pixels through the shared input refresh path. Full screen
+/// transitions restore the whole retained frame, including after sleep.
 pub fn draw(
     window: &Rc<MinimalSoftwareWindow>,
     panel: &fb::Framebuffer,
@@ -141,28 +140,7 @@ pub fn draw(
     lw: usize,
     reason: refresh::Reason,
 ) {
-    let refresh = refresh::for_reason(reason);
-    panel.paint(refresh, |paint| {
-        window.request_redraw();
-        window.draw_if_needed(|renderer| {
-            let region = renderer.render(frame, lw);
-            for (origin, size) in region.iter() {
-                let x0 = origin.x.max(0) as usize;
-                let y0 = origin.y.max(0) as usize;
-                paint.rect_quantised(
-                    frame,
-                    lw,
-                    x0,
-                    y0,
-                    size.width as usize,
-                    size.height as usize,
-                    twotone::Quantise::Off,
-                );
-            }
-        });
-        // Restore unchanged pixels covered by sleep artwork too.
-        if refresh.flashes() {
-            paint.frame(frame, lw);
-        }
-    });
+    let zones = twotone::Zones::new(twotone::Quantise::Off);
+    libra2_ui::typing::draw(window, panel, frame, lw, refresh::for_reason(reason),
+        &zones, twotone::Ink::Normal);
 }

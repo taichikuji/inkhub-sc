@@ -36,20 +36,20 @@ def package(kit, device, output):
         for source in (kit / 'manifest.json', kit / 'manifest.json.minisig', archive):
             shutil.copy2(source, tree / 'release' / source.name)
         (tree / 'README.txt').write_text(
-            'InkHub installer for Linux. Testing release.\n\n'
+            'InkHub installer for Linux.\n\n'
             'Requires Python 3.11+, OpenSSH client and minisign.\n'
             'Ubuntu/Debian: sudo apt install python3 openssh-client minisign\n'
             'Extract this archive, open a terminal in InkHub-Installer, and run:\n'
             './install.sh\n\n'
             'Connect only the selected reMarkable by USB. Do not run as root.\n'
             'Enter its SSH password locally, then use the pairing code at:\n'
-            'https://einkhub.com/install/' + device + '\n\n'
+            'https://inkhub.dev/install/' + device + '\n\n'
             'Keep the terminal open during Try and Install.\n'
-            'Linux device-flow testing is pending; this is not yet a validated Linux release.\n')
+            'Linux installation is supported. Paper Pure on Arch Linux with Chromium\nwas physically tested; individual Linux distributions may need USB setup.\n')
         with output.open('xb') as stream:
             with tarfile.open(fileobj=stream, mode='w:gz') as tar:
                 tar.add(tree, arcname=tree.name)
-    print('Packaged Linux testing installer:', output)
+    print('Packaged Linux installer:', output)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

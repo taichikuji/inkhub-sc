@@ -459,7 +459,11 @@ export component FilesWindow inherits Window {
     in property <[KeyCap]> keys;
     /// Where the board's band starts, from src/keyboard.rs::TOP. Passed in for
     /// the reason the key rectangles are: one definition.
-    in property <length> keyboard-top: 1040px;
+    in property <length> keyboard-top: 1160px;
+    out property <length> typing-field-x: Theme.field-x;
+    out property <length> typing-field-y: Theme.field-y;
+    out property <length> typing-field-w: Theme.field-w;
+    out property <length> typing-field-h: Theme.field-h;
     out property <bool> keyboard-showing: TextInputInterface.text-input-focused;
 
     callback opened(int);

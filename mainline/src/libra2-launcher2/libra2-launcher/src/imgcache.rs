@@ -28,10 +28,8 @@
 //!   plate in `library/thumb/`. Size and modification time together are
 //!   `libra2-launcher/src/index.rs`'s own rule for whether a record still describes the file
 //!   it names, and this is the same question about the same card.
-//! - **The bound is a count and not a byte total**, because every picture this
-//!   holds is one plate at one size: 256 by 339, widened, 260,352 bytes each.
-//!   A count is therefore a byte total anybody can multiply, and a byte total
-//!   would be the same rule with arithmetic in front of it.
+//! - **The bound is a count**, including source images and separately sized
+//!   cover variants. Images no longer have a uniform byte size.
 //! - **The rescan stamp empties it.** The key already catches a plate that has
 //!   been rewritten; the stamp catches the case the key cannot see cheaply,
 //!   which is a card that has been taken away and brought back with different
@@ -49,30 +47,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// How many decoded pictures the launcher keeps.
-///
-/// It derives itself from the screens that draw them rather than being a
-/// number somebody liked:
-///
-/// - **one page of My Library's cover view**, which is
-///   `library::GRID_TILES` and is eight;
-/// - **and the page a reader turns back to**, which is eight more. A page turn
-///   in the cover view is the motion this item exists for, and a bound of one
-///   page would decode eight plates going forward and eight more coming back,
-///   which is the behaviour it is replacing;
-/// - **and Home's row**, which is `recents::SHOWN` and is four. The stack fans
-///   the first three of the same four, so it costs nothing extra.
-///
-/// Twenty plates at 260,352 bytes each is 5,207,040 bytes, which is one and a
-/// quarter panel surfaces (`panel::PANEL_SURFACE` is 4,247,040) on a device
-/// with 509 MB. That is the cost, and it is a cost that could not be stated at
-/// all before this round, because what it replaced had no bound.
-///
-/// My Apps is in the brief's own list and is NOT in this sum, and the reason
-/// is that it draws no pictures: an app's tile is a glyph chosen by
-/// `apps::icon_index` and drawn by Slint from a path, so there is nothing on
-/// disk to decode and nothing here to hold.
-pub const BOUND: usize = 2 * crate::library::GRID_TILES + crate::recents::SHOWN;
+/// Bounded working set for two Library pages (source + fitted image) and
+/// Home's source, row, stack, both carousels and details variants. Leaving
+/// this at twenty, or twelve on reMarkable, evicts images within a single
+/// publish and repeatedly resizes/dithers unchanged covers.
+pub const BOUND: usize = 4 * crate::library::GRID_TILES + 6 * crate::recents::SHOWN;
 
 /// Which file a cached picture came from, and whether that file is still the
 /// one it came from.
@@ -116,8 +95,7 @@ impl Key {
 
 /// The pictures this launcher has already decoded, newest first.
 ///
-/// A `Vec` and not a `HashMap`, and that is not laziness: the bound is twenty,
-/// a lookup is twenty comparisons of a path and two integers, and the order
+/// A small bounded `Vec`: a lookup compares a path and two integers, and the order
 /// IS the policy - the least recently used entry is the last one, which a map
 /// would need a second structure to know.
 #[derive(Debug)]
@@ -252,17 +230,13 @@ impl<V: Clone> Default for Cache<V> {
 mod tests {
     use super::*;
 
-    /// The bound is twenty and the arithmetic behind it is stated, so that a
-    /// change to either screen's page size is a change somebody has to make on
-    /// purpose.
     #[test]
-    fn the_bound_is_two_pages_of_covers_and_homes_row() {
-        assert_eq!(crate::library::GRID_TILES, 8);
-        assert_eq!(crate::recents::SHOWN, 4);
-        assert_eq!(BOUND, 20);
-        // And what it costs, in the units the head note gives it in: a plate
-        // is 256 by 339 widened three ways.
-        assert_eq!(BOUND * 256 * 339 * 3, 5_207_040);
+    fn unchanged_working_set_is_not_decoded_again() {
+        let mut cache = Cache::new();
+        let keys: Vec<_> = (0..BOUND).map(|i| Key::new(format!("cover-{i}"), 16, 1)).collect();
+        for key in &keys { cache.get_or_insert(key.clone(), || Some(1u8)); }
+        for key in &keys { assert_eq!(cache.get_or_insert(key.clone(), || panic!("warm cover was evicted")), Some(1)); }
+        assert_eq!(cache.len(), BOUND);
     }
 
     #[test]

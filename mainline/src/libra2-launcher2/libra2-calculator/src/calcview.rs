@@ -111,42 +111,18 @@ pub fn publish(win: &calcui::CalcWindow, c: &engine::Calc) {
     win.set_memory(c.memory_line().unwrap_or_default().into());
 }
 
-/// Render the scene and put what changed on the glass, in ONE update.
-///
-/// `libra2-files/src/view.rs::draw`, word for word and deliberately: this is what a
-/// Slint app on this panel does, `libra2-hittest/src/main.rs` counts the updates the
-/// driver is handed after a synthetic tap, and a second copy that differed
-/// would be a second answer to how this device paints.
+/// Render changed pixels through the shared input refresh path. Full screen
+/// transitions restore the whole retained frame, including after sleep.
 pub fn draw(
     window: &Rc<MinimalSoftwareWindow>,
     panel: &fb::Framebuffer,
     frame: &mut [Rgb565Pixel],
     lw: usize,
     reason: refresh::Reason,
+    light_open: bool,
 ) {
-    let refresh = refresh::for_reason(reason);
-    panel.paint(refresh, |paint| {
-        window.request_redraw();
-        window.draw_if_needed(|renderer| {
-            let region = renderer.render(frame, lw);
-            for (origin, size) in region.iter() {
-                let x0 = origin.x.max(0) as usize;
-                let y0 = origin.y.max(0) as usize;
-                paint.rect_quantised(
-                    frame,
-                    lw,
-                    x0,
-                    y0,
-                    size.width as usize,
-                    size.height as usize,
-                    twotone::Quantise::Off,
-                );
-            }
-        });
-        // Sleep artwork may occupy every pixel, even when Slint only changed
-        // one key. A full refresh must copy the entire retained buffer.
-        if refresh.flashes() {
-            paint.frame(frame, lw);
-        }
-    });
+    let mut zones = twotone::Zones::new(twotone::shipped());
+    if !light_open { zones.add((0, 149, lw, (frame.len()/lw).saturating_sub(149))); }
+    libra2_ui::typing::draw(window, panel, frame, lw, refresh::for_reason(reason),
+        &zones, twotone::Ink::Normal);
 }

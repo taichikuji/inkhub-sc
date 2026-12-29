@@ -475,6 +475,7 @@ pub struct Scanner {
     /// The run in flight and the job it is for. A words run is in the same
     /// slot, because one unit of work at a time is one unit of work at a time.
     running: Option<(Job, Child)>,
+    words_allowed: bool,
     /// Existing indexed covers whose reader plate changed. These are copies,
     /// never engine jobs, and do not erase a usable Plate on failure.
     refresh_plates: Vec<(BookFile, PathBuf)>,
@@ -513,6 +514,7 @@ impl Scanner {
             on_card: Vec::new(),
             index: Index::default(),
             running: None,
+            words_allowed: true,
             refresh_plates: Vec::new(),
             reader_plates: None,
             plates_changed: false,
@@ -589,6 +591,7 @@ impl Scanner {
             on_card: Vec::new(),
             index,
             running: None,
+            words_allowed: true,
             refresh_plates: Vec::new(),
             reader_plates: None,
             plates_changed: false,
@@ -676,6 +679,33 @@ impl Scanner {
         &self.on_card
     }
 
+    /// Pause the expensive word worker without throwing away its progress.
+    /// A paused worker must not hold the device awake or count as failed.
+    pub fn allow_words(&mut self, allowed: bool) {
+        if allowed == self.words_allowed { return; }
+        if let Some((job, child)) = &self.running {
+            if job.want == Want::Words {
+                unsafe { libc::kill(child.id() as i32, if allowed { libc::SIGCONT } else { libc::SIGSTOP }); }
+            }
+        }
+        if !allowed { self.flush(); }
+        self.words_allowed = allowed;
+        self.changed = true;
+        self.settled.set(false);
+    }
+
+    pub fn cancel_words(&mut self) {
+        if self.running.as_ref().is_some_and(|(j,_)|j.want == Want::Words) {
+            let (job,mut child)=self.running.take().unwrap();
+            let _=child.kill(); let _=child.wait();
+            self.words.tried.retain(|p|p != &job.path);
+            if let Some(dir)=&self.words_dir {
+                let _=std::fs::remove_file(words::Failed::part_in(dir,&store::digest_of(&job.path)));
+            }
+            self.settled.set(false);
+        }
+    }
+
     /// Is there a thumbnail run in flight?
     pub fn busy(&self) -> bool {
         self.running.is_some()
@@ -694,11 +724,13 @@ impl Scanner {
     ///
     /// [`flush`]: Scanner::flush
     pub fn done(&self) -> bool {
-        if self.running.is_some() || !self.refresh_plates.is_empty() || self.dirty {
+        if self.running.as_ref().is_some_and(|(j,_)|j.want != Want::Words || self.words_allowed)
+            || !self.refresh_plates.is_empty() || self.dirty {
             return false;
         }
         if !self.settled.get() {
-            self.settled.set(next_job(&self.on_card, &self.index, &self.words).is_none());
+            self.settled.set(next_job(&self.on_card, &self.index, &self.words)
+                .is_none_or(|j| j.want == Want::Words && !self.words_allowed));
         }
         self.settled.get()
     }
@@ -710,6 +742,7 @@ impl Scanner {
     /// finished card and the card whose index has filled the budget: My
     /// Library's notice line says what is happening and stops when nothing is.
     pub fn indexing(&self) -> Option<(usize, usize)> {
+        if !self.words_allowed { return None; }
         let waiting = matches!(self.running.as_ref().map(|(j, _)| j.want), Some(Want::Words))
             || self.on_card.iter().any(|b| self.words.wanted(b));
         if !waiting {
@@ -779,7 +812,8 @@ impl Scanner {
                 self.changed = true;
             }
             Want::Thumb => self.begin_thumb(job),
-            Want::Words => self.begin_words(job),
+            Want::Words if self.words_allowed => self.begin_words(job),
+            Want::Words => self.flush(),
         }
     }
 
@@ -1875,6 +1909,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&card);
     }
 
+    #[test]
+    fn deferred_words_release_the_work_lease_and_cancel_without_failure() {
+        let mut s=Scanner::idle();
+        let path=PathBuf::from("/tmp/a-book.epub");
+        s.words.tried.push(path.clone());
+        let child=Command::new("sleep").arg("30").spawn().unwrap();
+        let pid=child.id();
+        s.running=Some((Job {path:path.clone(),size:1,mtime:0,want:Want::Words},child));
+        assert!(!s.done());
+        s.allow_words(false);
+        assert!(s.done(),"a paused index must not veto transparent sleep");
+        assert!(s.indexing().is_none());
+        s.allow_words(true);
+        assert!(!s.done());
+        s.allow_words(false);
+        s.cancel_words();
+        assert!(!s.words.tried.contains(&path));
+        assert!(s.words.failed.is_empty());
+        assert_eq!(unsafe {libc::kill(pid as i32,0)},-1);
+    }
+
     /// ROUND 66 ITEM 2: what goes in the `why` field.
     #[test]
     fn the_reason_is_the_readers_own_last_line_without_the_log_stamp() {
@@ -1901,5 +1956,13 @@ mod tests {
         // one field the file exists for empty.
         assert_eq!(last_word(""), "the run failed and wrote nothing to say why");
         assert_eq!(last_word("  \n\n"), "the run failed and wrote nothing to say why");
+    }
+}
+
+impl Drop for Scanner {
+    fn drop(&mut self) {
+        if let Some((_,mut child))=self.running.take() {
+            let _=child.kill(); let _=child.wait();
+        }
     }
 }

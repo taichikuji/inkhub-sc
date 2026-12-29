@@ -9094,12 +9094,9 @@ fn shoot_notes(window: &Rc<MinimalSoftwareWindow>, dir: &str) {
             // `Rename` over the sheet and `New line` over a page of prose. A
             // harness that built it once would show a key promising the wrong
             // thing in half the shots.
-            let kb = keyboard::Keyboard::on_surface(
-                notesview::commit_word(&a.sheet),
-                w as i32,
-                h as i32,
-            );
-            win.set_keyboard_top(kb.top() as f32);
+            let mut kb = keyboard::Keyboard::with_strip(notesview::commit_word(&a.sheet));
+            kb.fit_editor(w as i32, h as i32);
+            win.set_board_top(kb.top() as f32);
             notesview::press_keys(&win, &kb.caps(), board::CLEAR);
             notesview::publish(&win, a, wf, hf);
             for _ in 0..2 {
@@ -9254,18 +9251,15 @@ fn shoot_notes(window: &Rc<MinimalSoftwareWindow>, dir: &str) {
                 unsafe { fb::Framebuffer::over_slice(w, h, 16, fb::Rotation::None, &mut mem) };
             let mut shown = vec![Rgb565Pixel(0xffff); w * h];
             let mut held = vec![Rgb565Pixel(0xffff); w * h];
-            let mut kb = keyboard::Keyboard::on_surface(
-                notesview::COMMIT_NEWLINE,
-                w as i32,
-                h as i32,
-            );
+            let mut kb = keyboard::Keyboard::with_strip(notesview::COMMIT_NEWLINE);
+            kb.fit_editor(w as i32, h as i32);
             a.screen = notesapp::Screen::Editor;
             a.open_title = "The second half of the argument".to_string();
             notesview::open_editor(
                 &win,
                 "The second half of the argument\nStart with what the panel costs.",
             );
-            win.set_keyboard_top(kb.top() as f32);
+            win.set_board_top(kb.top() as f32);
             notesview::press_keys(&win, &kb.caps(), board::CLEAR);
             notesview::publish(&win, &mut a, wf, hf);
             let clean = notesview::zones(&a, kb.top() as f32, twotone::Quantise::Threshold, w, h);

@@ -45,6 +45,9 @@ pub fn start(root: &Path, offer: Option<Offer>, cancel: Arc<AtomicBool>) -> Job 
             let _cleanup = Cleanup(dir.clone());
             let file = dir.join("download");
             let mut curl = Command::new(root.join("bin/curl"));
+            // The static ARMv7 curl was built for another root filesystem.
+            // Use the stock trust store, as the shared OPDS/weather helpers do.
+            curl.args(["--cacert", "/etc/ssl/certs/ca-certificates.crt"]);
             // No redirects: an allowed private test endpoint cannot redirect onto another protocol or host.
             curl.args(["--fail", "--silent", "--show-error", "--connect-timeout", "10", "--max-time", "600", "--proto", if local { "=https,http" } else { "=https" }, "--max-filesize"])
                 .arg(offer.as_ref().map_or(65536, |o|o.size).to_string()).arg("--output").arg(&file).arg("--url").arg(&url);

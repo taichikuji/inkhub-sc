@@ -150,12 +150,8 @@ pub fn press_controls(win: &chessui::ChessWindow, l: &layout::Layout, down: i32)
     sync!(win, get_controls, set_controls, key_caps(&l.controls, down));
 }
 
-/// Render the scene and put what changed on the glass, in ONE update.
-///
-/// `libra2-calculator/src/calcview.rs::draw`, word for word and deliberately: this is
-/// what a Slint app on this panel does, `libra2-hittest/src/main.rs` counts the
-/// updates the driver is handed after a synthetic tap, and a second copy that
-/// differed would be a second answer to how this device paints.
+/// Render changed pixels through the shared input refresh path. Full screen
+/// transitions restore the whole retained frame, including after sleep.
 pub fn draw(
     window: &Rc<MinimalSoftwareWindow>,
     panel: &fb::Framebuffer,
@@ -163,31 +159,7 @@ pub fn draw(
     lw: usize,
     reason: refresh::Reason,
 ) {
-    let refresh = refresh::for_reason(reason);
-    panel.paint(refresh, |paint| {
-        window.request_redraw();
-        window.draw_if_needed(|renderer| {
-            let region = renderer.render(frame, lw);
-            for (origin, size) in region.iter() {
-                let x0 = origin.x.max(0) as usize;
-                let y0 = origin.y.max(0) as usize;
-                paint.rect_quantised(
-                    frame,
-                    lw,
-                    x0,
-                    y0,
-                    size.width as usize,
-                    size.height as usize,
-                    twotone::Quantise::Off,
-                );
-            }
-        });
-        // A SCREEN CHANGE MUST REACH THE GLASS, which is `libra2-launcher/src/lib.rs`'s own
-        // guard: a paint scope that blitted nothing sends nothing, and the
-        // whole point of asking for a flash is that what is under it has to go.
-        // Restore unchanged pixels covered by sleep artwork too.
-        if refresh.flashes() {
-            paint.frame(frame, lw);
-        }
-    });
+    let zones = twotone::Zones::new(twotone::Quantise::Off);
+    libra2_ui::typing::draw(window, panel, frame, lw, refresh::for_reason(reason),
+        &zones, twotone::Ink::Normal);
 }

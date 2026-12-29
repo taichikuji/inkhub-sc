@@ -198,6 +198,7 @@ class Session:
                 raise ValueError('Pair with the helper first')
             if path == '/status':
                 return {'state': self.state, 'message': self.message, 'busy': self.busy,
+                        'sequence': self.sequence,
                         'device': self.backend.args.device, 'version': self.backend.manifest['version'],
                         'fresh': getattr(self.backend, 'fresh', False)}
             if path != '/action' or body.get('sequence') != self.sequence+1 or self.busy:

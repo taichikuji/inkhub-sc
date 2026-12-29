@@ -205,6 +205,20 @@ impl Zones {
         Zones { rects: Vec::new(), mode }
     }
 
+    /// Map logical text-input zones to physical display pixels. Round the
+    /// inside edges inward so adjacent artwork cannot enter a text zone.
+    pub fn scaled(&self, scale: f32) -> Self {
+        let mut result = Self::new(self.mode);
+        for &(x,y,w,h) in &self.rects {
+            let x0 = (x as f32 * scale).ceil() as usize;
+            let y0 = (y as f32 * scale).ceil() as usize;
+            let x1 = ((x+w) as f32 * scale).floor() as usize;
+            let y1 = ((y+h) as f32 * scale).floor() as usize;
+            result.add((x0,y0,x1.saturating_sub(x0),y1.saturating_sub(y0)));
+        }
+        result
+    }
+
     /// Add a zone. A zero-sided rectangle is refused rather than stored,
     /// because it can contain nothing and would only be something to step
     /// over later.
@@ -564,5 +578,22 @@ mod tests {
         assert_eq!(from_token(Some("")), Quantise::Threshold);
         assert_eq!(from_token(Some("ordered")), Quantise::Ordered);
         assert_eq!(from_token(Some("off")), Quantise::Off);
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+    #[test]
+    fn scaled_zones_stay_inside_the_original_text_region() {
+        let mut z = Zones::new(Quantise::Threshold);
+        z.add((3, 5, 13, 17));
+        let scaled = z.scaled(1.25);
+        assert!(scaled.holds(4,7));
+        assert!(scaled.holds(19,26));
+        assert!(!scaled.holds(3,7));
+        assert!(!scaled.holds(20,7));
+        assert!(!scaled.holds(4,27));
+        assert_eq!(z.split((0,0,30,30)), z.scaled(1.0).split((0,0,30,30)));
     }
 }

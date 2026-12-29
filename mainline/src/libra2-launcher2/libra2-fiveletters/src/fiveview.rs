@@ -216,14 +216,8 @@ pub fn publish(
     }
 }
 
-/// Render the scene and put what changed on the glass, in ONE update.
-///
-/// `libra2-calculator/src/calcview.rs::draw`, word for word and deliberately, down to the
-/// `Quantise::Off`: this app is typed on rather than animated, a keystroke is
-/// one slot and one cap, and the greys the sentence and the board's rules are
-/// drawn with are worth having. The Blocks app beside it is the one screen in
-/// this round that needs the fast waveform, and it is the one with something
-/// moving on it five times a second.
+/// Render changed pixels through the shared input refresh path. Full screen
+/// transitions restore the whole retained frame, including after sleep.
 pub fn draw(
     window: &Rc<MinimalSoftwareWindow>,
     panel: &fb::Framebuffer,
@@ -231,28 +225,9 @@ pub fn draw(
     lw: usize,
     reason: refresh::Reason,
 ) {
-    let refresh = refresh::for_reason(reason);
-    panel.paint(refresh, |paint| {
-        window.request_redraw();
-        window.draw_if_needed(|renderer| {
-            let region = renderer.render(frame, lw);
-            for (origin, size) in region.iter() {
-                let x0 = origin.x.max(0) as usize;
-                let y0 = origin.y.max(0) as usize;
-                paint.rect_quantised(
-                    frame,
-                    lw,
-                    x0,
-                    y0,
-                    size.width as usize,
-                    size.height as usize,
-                    twotone::Quantise::Off,
-                );
-            }
-        });
-        // Restore unchanged pixels covered by sleep artwork too.
-        if refresh.flashes() {
-            paint.frame(frame, lw);
-        }
-    });
+    let mut zones = twotone::Zones::new(twotone::shipped());
+    let top = keyboard::top_on(false, (frame.len()/lw) as i32).max(0) as usize;
+    zones.add((0, top, lw, frame.len()/lw-top));
+    libra2_ui::typing::draw(window, panel, frame, lw, refresh::for_reason(reason),
+        &zones, twotone::Ink::Normal);
 }

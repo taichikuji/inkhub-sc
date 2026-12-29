@@ -130,7 +130,12 @@ impl Shelf {
         self.visible_groups=if names {groups.iter().skip(self.page*self.per_page()).take(self.per_page()).map(|g|g.name.clone()).collect()} else {Vec::new()};
         let rows: Vec<_> = if names {groups.iter().skip(self.page*self.per_page()).take(self.per_page()).map(|g|library::name_row(&g.name,g.count)).collect()} else {page.iter().map(|b| {
             let cover=self.books.iter().find(|r|r.path==b.path).and_then(|r|self.plates.image(r));
-            library::book_row(b,cover,'·')
+            let mut row = library::book_row(b,cover,'·');
+            let grid = self.tab == 0 && self.view == library::View::Cover;
+            let (w,h) = library::cover_box(row.cover_w,grid);
+            if let Some(image) = self.books.iter().find(|r|r.path==b.path)
+                .and_then(|r|self.plates.sized_image(r,w,h,!grid)) { row.cover=image;row.has_cover=true; }
+            row
         }).collect()};
         ui.set_library_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
         ui.set_library_pages(pages as i32); ui.set_library_page(self.page as i32);
@@ -173,7 +178,7 @@ impl Shelf {
         let mut facts=libra2_launcher::stats::Facts::read(&self.root.join("data"),&self.books,now,offset);
         facts.focus_on(&self.root.join("data"),self.hero);
         let card=libra2_launcher::stats::card(prefs.stats_card,&facts,now,offset);
-        recents::publish_stats_card(ui,prefs.cards,&card,self.books.get(self.hero).and_then(|b|self.plates.image(b)));
+        recents::publish_stats_card(ui,prefs.cards,&card,self.books.get(self.hero).and_then(|b|self.plates.stats_image(b)));
     }
     fn per_page(&self) -> usize { if self.tab!=0 {return if self.group.is_empty() {library::NAME_ROWS} else {library::LIST_ROWS};} if self.view==library::View::Cover { library::GRID_TILES } else { library::LIST_ROWS } }
     pub fn view(&mut self, ui: &MainWindow, value: &str) {
@@ -198,7 +203,7 @@ impl Shelf {
     }
     fn details(&mut self, ui: &MainWindow, path: &Path) {
         let Some(book)=self.catalog.iter().find(|b|b.path==path) else {return};
-        let cover=self.books.iter().find(|b|b.path==path).and_then(|b|self.plates.image(b));
+        let cover=self.books.iter().find(|b|b.path==path).and_then(|b|self.plates.sized_image(b,285.0,377.0,true));
         ui.set_library_details(book.title.clone().into());
         ui.set_library_details_author(book.author.clone().into());
         ui.set_library_details_has_cover(cover.is_some());
@@ -248,7 +253,7 @@ pub fn attach(ui: &MainWindow, root: &Path, requested: Rc<Cell<i32>>) -> Rc<RefC
     let shelf = Rc::new(RefCell::new(Shelf { root: root.into(), books: Vec::new(), page: 0, hero: 0, revision: 0,
         catalog:Vec::new(),metadata:Default::default(),visible:Vec::new(),collections:collection::State::load(root),tab:0,group:String::new(),visible_groups:Vec::new(),filter:library::Filter::All,sort:library::Sort::Title,
         view:library::View::List,menu:String::new(),target:None,remove_after:None,
-        plates: recents::Plates::in_dir(root.join("cache"), Rc::new(RefCell::new(imgcache::Cache::with_bound(12)))).with_artwork(root.join("cache/home-art")) }));
+        plates: recents::Plates::in_dir(root.join("cache"), Rc::new(RefCell::new(imgcache::Cache::new()))).with_artwork(root.join("cache/home-art")).with_cover_dither() }));
     ui.set_library_mounted(true); ui.set_library_heading("".into()); ui.set_library_sort("Title".into());
     ui.set_library_tabs(slint::ModelRc::new(slint::VecModel::from(vec!["Books".into(),"Authors".into(),"Series".into(),"Collections".into()])));
     ui.set_library_collection_tools(true);

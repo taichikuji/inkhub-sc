@@ -15138,13 +15138,13 @@ fn calculator_frames(window: &Rc<MinimalSoftwareWindow>, fail: &mut i32) {
         if let Some(reason) = owed.reason() {
             calcview::publish(&win, calc);
             calcview::press_keys(&win, &pad, down);
-            calcview::draw(window, &panel, &mut frame[..], W, reason);
+            calcview::draw(window, &panel, &mut frame[..], W, reason, false);
         }
         panel.take_sent()
     };
 
     // The first frame is the app opening and it is the whole panel, cleaned.
-    calcview::draw(window, &panel, &mut frame[..], W, refresh::Reason::ScreenChange);
+    calcview::draw(window, &panel, &mut frame[..], W, refresh::Reason::ScreenChange, false);
     let sent = panel.take_sent();
     check(
         "the first frame cleans the whole panel",
@@ -17160,12 +17160,9 @@ fn notes_hits(window: &Rc<MinimalSoftwareWindow>, fail: &mut i32) {
         a.notes = (0..12).map(note).collect();
         window.set_size(slint::PhysicalSize::new(sw as u32, sh as u32));
         *buf.borrow_mut() = vec![Rgb565Pixel(0xffff); sw * sh];
-        let kb = keyboard::Keyboard::on_surface(
-            notesview::COMMIT_RENAME,
-            sw as i32,
-            sh as i32,
-        );
-        win.set_keyboard_top(kb.top() as f32);
+        let mut kb = keyboard::Keyboard::with_strip(notesview::COMMIT_RENAME);
+        kb.fit_editor(sw as i32, sh as i32);
+        win.set_board_top(kb.top() as f32);
         notesview::press_keys(&win, &kb.caps(), board::CLEAR);
         notesview::publish(&win, &mut a, swf, shf);
 
@@ -17453,7 +17450,7 @@ fn notes_hits(window: &Rc<MinimalSoftwareWindow>, fail: &mut i32) {
         win.set_body("The quick brown fox jumps over the lazy dog, and then some.".into());
         hit(
             &format!("{way}: a tap in the note presses no control"),
-            (swf / 2.0, notesapp::BODY_TOP + 60.0),
+            (swf / 2.0, notesapp::BODY_TOP + 156.0),
             sw,
             "nothing",
             fail,
@@ -17725,8 +17722,9 @@ fn notes_frames(window: &Rc<MinimalSoftwareWindow>, fail: &mut i32) {
             size: 40,
         })
         .collect();
-    let mut kb = keyboard::Keyboard::on_surface(notesview::COMMIT_RENAME, W as i32, H as i32);
-    win.set_keyboard_top(kb.top() as f32);
+    let mut kb = keyboard::Keyboard::with_strip(notesview::COMMIT_RENAME);
+    kb.fit_editor(W as i32, H as i32);
+    win.set_board_top(kb.top() as f32);
     notesview::press_keys(&win, &kb.caps(), board::CLEAR);
     notesview::publish(&win, &mut a, W as f32, H as f32);
 

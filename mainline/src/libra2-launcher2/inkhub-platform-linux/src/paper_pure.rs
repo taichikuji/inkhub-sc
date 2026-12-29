@@ -85,7 +85,7 @@ impl Display {
             .stdout(Stdio::inherit()).stderr(Stdio::inherit());
         let mut child = command.spawn()?;
         match line(&mut parent) {
-            Ok(reply) if reply == "READY 3" => {
+            Ok(reply) if reply == "READY 4" => {
                 *self.process.borrow_mut() = Some(Process { child, control: parent, completed: 0 });
                 Ok(())
             }
@@ -116,13 +116,13 @@ impl Display {
         })();
         result.map_err(|e| io::Error::new(io::ErrorKind::TimedOut, format!("Paper Pure bridge: {e}")))
     }
-    pub fn update(&self, rect: MxcfbRect, _waveform: u32, mode: u32) -> io::Result<u32> {
+    pub fn update(&self, rect: MxcfbRect, waveform: u32, mode: u32) -> io::Result<u32> {
         if rect.width == 0 || rect.height == 0 || rect.left >= WIDTH as u32 || rect.top >= HEIGHT as u32
             || rect.width > WIDTH as u32 - rect.left || rect.height > HEIGHT as u32 - rect.top {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Paper Pure update outside surface"));
         }
         let marker = self.marker.get().wrapping_add(1).max(1);
-        self.request(update_kind(mode), marker)?;
+        self.request(update_kind(waveform, mode), marker)?;
         self.marker.set(marker);
         Ok(marker)
     }
@@ -206,8 +206,10 @@ fn completion(reply: &str) -> io::Result<Option<u32>> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid completion marker"))
 }
 
-fn update_kind(mode: u32) -> &'static str {
-    if mode == crate::mxcfb::UPDATE_MODE_FULL { "FULL" } else { "UPDATE" }
+fn update_kind(waveform: u32, mode: u32) -> &'static str {
+    if mode == crate::mxcfb::UPDATE_MODE_FULL { "FULL" }
+    else if waveform == crate::mxcfb::WAVEFORM_MODE_DU { "FAST" }
+    else { "UPDATE" }
 }
 
 #[cfg(test)]
@@ -215,8 +217,13 @@ mod tests {
     use super::*;
     #[test]
     fn full_refresh_intent_survives_the_bridge_boundary() {
-        assert_eq!(update_kind(crate::mxcfb::UPDATE_MODE_FULL), "FULL");
-        assert_eq!(update_kind(crate::mxcfb::UPDATE_MODE_PARTIAL), "UPDATE");
+        assert_eq!(update_kind(crate::mxcfb::WAVEFORM_MODE_DU, crate::mxcfb::UPDATE_MODE_FULL), "FULL");
+        assert_eq!(update_kind(crate::mxcfb::WAVEFORM_MODE_AUTO, crate::mxcfb::UPDATE_MODE_PARTIAL), "UPDATE");
+    }
+    #[test]
+    fn only_explicit_two_level_partials_request_fast_mode() {
+        assert_eq!(update_kind(crate::mxcfb::WAVEFORM_MODE_DU, crate::mxcfb::UPDATE_MODE_PARTIAL), "FAST");
+        assert_eq!(update_kind(crate::mxcfb::WAVEFORM_MODE_GC16, crate::mxcfb::UPDATE_MODE_PARTIAL), "UPDATE");
     }
     #[test]
     fn copy_acknowledgements_are_not_completion_markers() {

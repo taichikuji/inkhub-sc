@@ -609,6 +609,10 @@ fn run() -> i32 {
                         browse::Menu::Row(row) => {
                             b.menu = browse::Menu::None;
                             view::row_action(&win, &mut b, row, i);
+                            if i == 0 {
+                                kb = keyboard::Keyboard::new(view::COMMIT_RENAME);
+                                view::press_keys(&win, &kb.caps(), press::CLEAR);
+                            }
                         }
                         browse::Menu::Overflow => {
                             b.menu = browse::Menu::None;
@@ -617,6 +621,8 @@ fn run() -> i32 {
                                     b.sheet_notice.clear();
                                     win.set_sheet_text("".into());
                                     b.sheet = browse::Sheet::NewFolder;
+                                    kb = keyboard::Keyboard::new(view::COMMIT_MAKE);
+                                    view::press_keys(&win, &kb.caps(), press::CLEAR);
                                     inhibit.arm(Instant::now());
                                 }
                                 Some(browse::OverflowAction::ToggleHidden) => {
@@ -734,7 +740,20 @@ fn run() -> i32 {
             }
             view::publish(&win, &b, &installed);
             shown = after;
-            view::draw(&window, &panel, &mut frame, lw, reason);
+            if win.get_keyboard_showing() {
+                let mut zones = twotone::Zones::new(twotone::shipped());
+                let logical_w = (lw as f32 / scale).round() as usize;
+                let logical_h = (lh as f32 / scale).round() as usize;
+                let top = (win.get_keyboard_top() as usize + 1).min(logical_h);
+                zones.add((0,top,logical_w,logical_h-top));
+                zones.add((win.get_typing_field_x() as usize,win.get_typing_field_y() as usize,
+                    win.get_typing_field_w() as usize,win.get_typing_field_h() as usize));
+                let zones = zones.scaled(scale);
+                libra2_ui::typing::draw(&window,&panel,&mut frame,lw,
+                    refresh::for_reason(reason),&zones,twotone::Ink::Normal);
+            } else {
+                view::draw(&window, &panel, &mut frame, lw, reason);
+            }
             let took = began.elapsed().as_millis();
             if took > SLOW_PASS_MS {
                 say!(

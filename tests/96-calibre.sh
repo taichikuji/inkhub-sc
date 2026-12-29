@@ -587,7 +587,7 @@ usb="$(cat "${USB}" 2>/dev/null || true)"
 assert_contains "libra2-usb knows the daemon by the name /proc gives it" \
 	"${usb}" 'libra2-calibred'
 assert_contains "and it is in the list of daemons that hold the card" \
-	"${usb}" 'SYSTEM_DAEMONS="dufs libra2-calibred libra2-orientd libra2-powerd"'
+	" $(sed -n 's/^SYSTEM_DAEMONS="\([^"]*\)"$/\1/p' "${USB}") " ' libra2-calibred '
 assert_contains "with the wrapper behind it" "${usb}" \
 	'libra2-calibred) printf '"'"'%s'"'"' "${CALIBRE_HELPER}" ;;'
 assert_contains "and words a reader can read" "${usb}" 'the calibre connection'
