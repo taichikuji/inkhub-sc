@@ -1,0 +1,47 @@
+# libra2-linux mainline kernel source lock.
+#
+# Round 2c pins the kernel tree by git commit id rather than by the SHA-256 of
+# a tarball, which is what sources.lock does for Kobo's GPL drop. Reasons, both
+# recorded in DEVIATIONS.md:
+#
+#   1. GitHub's codeload tarballs are generated on demand and their byte level
+#      reproducibility is not guaranteed, so a SHA-256 over one is a weaker pin
+#      than it looks. A git commit id is a hash over the tree and its history.
+#   2. This is not a released tarball. It is one commit on a working branch of
+#      Andreas Kemnade's i.MX e-reader fork, which is exactly the commit
+#      postmarketOS ships, and naming the commit is how pmaports pins it too.
+#
+# fetch.sh checks out this commit and then fails loud unless "git rev-parse
+# HEAD" comes back equal to it.
+#
+# Why this tree and this commit:
+#
+#   postmarketOS's device-kobo-librah2o, device-kobo-clara, device-kobo-clara2e
+#   and device-kobo-nia all depend on one kernel package,
+#   device/testing/linux-postmarketos-imx-ereader. That package carries NO
+#   kernel patches at all: its directory holds an APKBUILD, a config and one
+#   patch that is applied to an out-of-tree WiFi driver. Every piece of Kobo
+#   support lives in the fork it fetches. See docs/mainline.md.
+#
+#   pkgver=7.1.10
+#   _commit="8c68d420f2a30cfdd6673d971e8ae325e9835fe6"
+#   source="$pkgname-$_commit.tar.gz::https://github.com/akemnade/linux/archive/$_commit.tar.gz"
+#
+#   That commit is the head of the fork's kobo/drm-merged-7.1 branch. It is a
+#   7.1 kernel, so it carries the mainline FitiPower FP9931/JD9930 regulator
+#   driver (CONFIG_REGULATOR_FP9931, merged for v6.19) and the mainline
+#   imx6sll-kobo-clara2e-b.dts, which describes the same JD9930 EPD PMIC and
+#   ROHM BD71828 main PMIC pairing this Libra 2 actually has. It adds the only
+#   living i.MX EPDC driver, drivers/gpu/drm/mxc-epdc, which is not in mainline
+#   and never has been.
+#
+#   NOT the 6.11 branch. postmarketOS's public GitHub mirror still pins
+#   6.11.2 / df1ce7a11941cd64297bc861b0aa30e1009c2b80 and is roughly two years
+#   behind; the canonical tree is gitlab.postmarketos.org. The 6.11 branch's
+#   JD9930 support is Kemnade's out-of-tree drivers/mfd/jd9930-core.c with
+#   compatible "fiti,jd9930", which upstream superseded.
+#
+# Format, one record per line, whitespace separated:
+#   <name>  <commit>  <url>
+
+kernel  8c68d420f2a30cfdd6673d971e8ae325e9835fe6  https://github.com/akemnade/linux.git

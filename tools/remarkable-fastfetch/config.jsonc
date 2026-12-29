@@ -1,0 +1,154 @@
+// What a reMarkable says about itself, in the Terminal.
+//
+// Round 6. The Kobo's config is
+// br2-external/board/kobo/libra2/rootfs-overlay/etc/fastfetch/config.jsonc and
+// this is that file adapted, not a second design: the same rule about what may
+// print, the same logo at the same thirty columns, the same two-space gap, no
+// Colors module and no Title.
+//
+// THE GRID IS THIS BOARD'S. `termdraw::fit` does the Kobo's arithmetic against
+// a 1404 px panel at the 1264 scale, which gives 75 columns by 19 rows here
+// rather than 68 by 17 there. The logo takes 30 of those columns and two more
+// are the gap, so a module line has 43 columns for its key, its separator and
+// its value. Every line below was measured against that with
+// tools/remarkable-fastfetch-capture.sh, which runs this binary under qemu-arm
+// against the tablet's own /proc and /sys and fails if anything is wider or
+// the whole is taller.
+//
+// NOTHING HERE MAY REPORT "unknown". A field that cannot be read is worse than
+// a field that is not there: it teaches the reader to distrust the ones that
+// can. So five of these modules are commands, and each has a measured reason:
+//
+//   OS        THE TABLET'S /etc/os-release IS reMARKABLE'S OWN. It says
+//             "Codex Linux 5.8.203 (scarthgap)", which is the stock firmware
+//             this payload sits beside and never the thing the reader is
+//             running. The line comes from share/fastfetch/build.txt, which
+//             tools/remarkable2-deploy.sh writes at stage time out of the
+//             repository's own os-name and VERSION.
+//   Host      the two names are the PROFILE's - "reMarkable 2" and
+//             "reMarkable 1" - and the device tree's model is what chooses
+//             between them. An unrecognised board exits 1 rather than
+//             printing the raw model, which is what the profile does.
+//   CPU       the built-in module takes an arm32 name off /proc/cpuinfo's
+//             Hardware line, which this kernel writes as "Freescale i.MX7
+//             Dual (Device Tree)", and /proc/cpuinfo is the one file a
+//             capture under qemu-user cannot trust: qemu answers it itself
+//             with a synthetic machine. /sys/devices/soc0/soc_id is "i.MX7D",
+//             which is the profile's own `soc`, and the cpufreq ceiling is
+//             1200000 kHz. Both read on the unit, 17 September 2026.
+//   Battery   the gauge publishes capacity here (max77818_battery, capacity
+//             100, status Full, read on the unit), which is the one thing the
+//             Kobo's bd71828 does not, so this prints the percentage and the
+//             status. It walks the supplies by TYPE rather than by name, so
+//             the same line serves both tablets.
+//   Build     the build number and commit, from the same build.txt.
+//
+// AND THE DISPLAY IS STATED. There is no /sys/class/drm on this board at all -
+// the panel has no kernel controller and the session's own software TCON
+// drives it - so there is nothing for fastfetch's Display module to find. The
+// panel is 1404 by 1872 at 226 ppi, which is the profile's own three numbers.
+//
+// THE LOGO'S PATH IS ABSOLUTE AND STAGED. A JSON string cannot expand a
+// variable, so tools/remarkable2-deploy.sh writes the install root into this
+// one field when it stages the payload; the five commands below read
+// $INKHUB_REMARKABLE_ROOT instead and follow an override. A session started
+// with the tree somewhere else therefore gets a loud missing-logo line from
+// fastfetch and every other line unchanged.
+{
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+
+    "logo": {
+        // Generated from the shipped splash mark by tools/gen-fastfetch-logo.py,
+        // in the container, by tools/remarkable-fastfetch-assets.sh, so it
+        // follows the mark. "file-raw" because it is text and carries no
+        // colour codes.
+        "type": "file-raw",
+        "source": "@INKHUB_ROOT@/share/fastfetch/logo.txt",
+        "padding": {
+            "top": 0,
+            "left": 0,
+            // Two, not the default four: every column here is a column the
+            // longest line does not get.
+            "right": 2
+        }
+    },
+
+    "display": {
+        // No colour, and not because it would look wrong: the panel is one
+        // bit, the terminal parses colour sequences and drops them (term.rs),
+        // and a capture of this output should be the same characters the
+        // reader gets.
+        "pipe": true,
+        "separator": ": ",
+        // A module that cannot answer says so, on the line where its answer
+        // would have been. The default hides it, and a line that silently
+        // disappears is the same fault as a line that says "unknown" - worse,
+        // because nobody notices it went.
+        "showErrors": true
+    },
+
+    "modules": [
+        {
+            "type": "command",
+            "key": "OS",
+            "text": ". \"${INKHUB_REMARKABLE_ROOT:?}/share/fastfetch/build.txt\" || exit 1; printf '%s' \"${INKHUB_OS:?}\""
+        },
+        {
+            "type": "command",
+            "key": "Host",
+            "text": "m=$(tr -d '\\000' < /sys/firmware/devicetree/base/model) || exit 1; case \"$m\" in 'reMarkable 2.0') printf 'reMarkable 2' ;; 'reMarkable 1.0') printf 'reMarkable 1' ;; 'reMarkable Tatsu') printf 'reMarkable Paper Pure' ;; *) exit 1 ;; esac"
+        },
+        {
+            // Keep short firmware releases intact; long vendor build suffixes
+            // must not wrap into the logo column of the 75-column Terminal.
+            "type": "command",
+            "key": "Kernel",
+            "text": "r=$(uname -r) || exit 1; a=$(uname -m) || exit 1; v=\"$r $a\"; if [ ${#v} -gt 35 ]; then r=${r%%[-+]*}; fi; printf '%s %s' \"$r\" \"$a\""
+        },
+        {
+            "type": "uptime",
+            "key": "Uptime"
+        },
+        {
+            "type": "shell",
+            "key": "Shell"
+        },
+        {
+            "type": "custom",
+            "key": "Display",
+            "format": "1404x1872, 226 ppi"
+        },
+        {
+            "type": "command",
+            "key": "CPU",
+            "text": "s=$(cat /sys/devices/soc0/soc_id) || exit 1; f=$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq) || exit 1; printf '%s @ %d MHz' \"$s\" $((f / 1000))"
+        },
+        {
+            // "used of total" rather than the default "used / total (nn%)":
+            // the percentage is arithmetic the reader can do and the columns
+            // it costs are columns the widest line does not have.
+            "type": "memory",
+            "key": "Memory",
+            "format": "{used} of {total}"
+        },
+        {
+            // /home, which is the partition InkHub's whole tree lives on. The
+            // 256 MB rootfs is stock's and this payload never writes to it, so
+            // there is nothing on it a reader of ours needs told about.
+            "type": "disk",
+            "key": "Home",
+            "folders": "/home",
+            "format": "{size-used} of {size-total}"
+        },
+        {
+            "type": "command",
+            "key": "Battery",
+            "text": "for d in /sys/class/power_supply/*; do [ \"$(cat \"$d/type\" 2>/dev/null)\" = Battery ] || continue; c=$(cat \"$d/capacity\" 2>/dev/null) || exit 1; s=$(cat \"$d/status\" 2>/dev/null) || exit 1; printf '%s%%, %s' \"$c\" \"$s\"; exit 0; done; exit 1"
+        },
+        {
+            "type": "command",
+            "key": "Build",
+            "text": ". \"${INKHUB_REMARKABLE_ROOT:?}/share/fastfetch/build.txt\" || exit 1; printf '%s' \"${INKHUB_BUILD:?}\""
+        }
+    ]
+}

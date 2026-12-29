@@ -1,0 +1,168 @@
+backlight: aw99703: write the brightness before the enable, not after
+
+Round 8c. DEVIATIONS 277 recorded the owner's report on build 170 and
+left it open: the warm string bursts to full for about a second the
+first time it goes from 0 to any value, then settles, and every later
+change is smooth. This is that fault, and it is entirely in this
+driver.
+
+THE MECHANISM, in the order the driver does it.
+
+A channel that is off has drvdata->enable false, so a nonzero write
+takes the cold-start branch at aw99703_set_brightness():333, which
+calls aw99703_backlight_init() and then aw99703_backlight_enable().
+The last thing init does is aw99703_max_brightness_setting() (:312),
+and that function is not what its name says. LEDLSB (0x06) and LEDMSB
+(0x07) are the brightness code, the same two registers set_brightness
+writes at :342-347; there is no separate limit register. So :268-280
+writes MAX_BRIGHTNESS, which is 2047 (leds_aw99703.h:61), into the
+brightness registers. aw99703_backlight_enable() (:317-327) then takes
+the part out of standby. The requested level is mapped and written one
+to two i2c transactions later, at :338-347.
+
+The part therefore leaves standby holding full scale, every time a
+channel comes on, by construction rather than by accident.
+
+The second the owner sees is the analogue half, and our own device
+tree sets both ends of it: aw99703,turn-on-ramp = <0>, so the rise to
+full is the fastest the part does, and aw99703,i2c-trans-dim = <0x07>,
+so the fall to the requested code is the slow one. TRANCFG (0x0a)
+reads 0x07 on both chips on the dev unit.
+
+FIELD EVIDENCE, on 0.7.0 build 170, kernel 7.1.10, the unit the
+report came from.
+
+The driver's own prints put the order beyond argument. The warm
+channel going from 0 to 156:
+
+    [53.956977] aw99703_set_brightness brt_val is 156
+    [53.957705] aw99703_switching_freq_setting ...
+    ... the whole of backlight_init ...
+    [54.203733] aw99703_max_brightness_setting led lsb is 0x7
+    [54.204555] aw99703_max_brightness_setting led msb is 0xff
+
+156 was asked for at 53.9570 and 2047 was written at 54.2046, and 156
+had still not been written to anything.
+
+The registers were caught as well. Sampling LEDMSB with i2cget across
+twelve 0 to 40 transitions on the warm chip returned 0xff on 13 of
+2549 samples. The control, twelve 40 to 300 changes on the same
+channel, returned 0x25 and 0x05 and nothing else across 2468 samples,
+with no init in the log: a channel that is already on never runs this
+path, which is why every later change is smooth.
+
+THE FIX IS TWO EDITS, and either one alone would stop the burst.
+
+The enable moves. aw99703_backlight_enable() comes out of the
+cold-start branch and goes into the brt_val > 0 branch, where it
+replaces the open-coded WORKMODE write it was already duplicating. So
+the brightness registers are always written first and the part is
+enabled at the level that was asked for.
+
+The full-scale write goes. backlight_init() no longer sets the
+brightness registers to 2047, and aw99703_max_brightness_setting()
+loses its only caller and goes with it.
+
+Both, because each covers the other's gap. With only the reorder the
+part is still handed 2047, harmlessly, in standby, waiting for the
+next reader to move the enable back. With only the deletion the part
+is enabled at whatever the two registers happen to hold, which is 0
+today only because set_brightness writes 0 before it goes to standby.
+
+DEFAULT-PATH BIT-IDENTITY holds for every channel that is already lit:
+the same two register writes in the same order with the same values,
+then the same regmap_update_bits on MODE. backlight_enable() also sets
+drvdata->enable, which on that path was true already. The only
+behaviour that changes is a channel coming on from 0, which is the
+fault.
+
+IT IS NOT A USERSPACE ORDERING PROBLEM, and that was checked rather
+than assumed. This driver never reads props.power:
+aw99703_bl_update_status() (:374-388) looks at props.brightness and
+BL_CORE_SUSPENDED and nothing else. bl_power reads 31 on both channels
+on the dev unit, which is not a value the backlight core would set,
+and it changes nothing. So there is no "stage the level while the lamp
+is held off, then power on" order available to a caller: any level
+written reaches set_brightness and turns the part on. The launcher's
+rule (write the channel that is going down first,
+mainline/src/libra2-launcher2/src/sysfs.rs) and KOReader's patch 0008
+(cool, then warm) are both about the shared reg_bl rail, and neither
+touches this: the burst belongs to whichever channel is turning on,
+not to the order of the pair. No userspace change is needed and none
+is made.
+
+WHAT THIS DOES NOT FIX. aw99703_resume() still calls backlight_init()
+and still leaves the part in standby, because our device tree carries
+no aw99703,work-mode and drvdata->work_mode is therefore 0, and it
+still restores no level of its own. Before this patch it left 2047 in
+the brightness registers while doing so; now it leaves them alone.
+Neither lights the panel. That gap is real, it is older than this
+patch, and it is not this patch's.
+
+LINE ENDINGS. aw99703.c is CRLF throughout in this tree, unlike the
+rest of the kernel, so the hunks below carry the CR bytes. An editor
+that normalises this file to LF will stop the patch applying;
+tests/56-mainline-kernel.sh asserts the CRs are still in it.
+
+Built out of tree against the round 7d-2 object tree with the same
+cross compiler the series uses, and it compiles clean with no new
+warnings.
+
+--- a/drivers/video/backlight/aw99703.c	2026-09-02 01:10:32
++++ b/drivers/video/backlight/aw99703.c	2026-09-02 01:11:20
+@@ -263,20 +263,6 @@
+ 				drvdata->flash_current);
+ 	pr_info("%s drvdata->flash_current is 0x%x\n", __func__,
+ 		drvdata->flash_current);
+-}
+-
+-static void aw99703_max_brightness_setting(struct aw99703_data *drvdata)
+-{
+-	regmap_write(drvdata->regmap,
+-				AW99703_REG_LEDLSB,
+-				MAX_BRIGHTNESS & 0x07);
+-	pr_info("%s led lsb is 0x%x\n", __func__,
+-		MAX_BRIGHTNESS & 0x07);
+-	regmap_write(drvdata->regmap,
+-				AW99703_REG_LEDMSB,
+-				(MAX_BRIGHTNESS >> 3) & 0xff);
+-	pr_info("%s led msb is 0x%x\n", __func__,
+-		(MAX_BRIGHTNESS >> 3) & 0xff);
+ }
+ 
+ static int aw99703_backlight_init(struct aw99703_data *drvdata)
+@@ -309,8 +295,6 @@
+ 	aw99703_flash_timeout_setting(drvdata);
+ 	aw99703_flash_current_setting(drvdata);
+ 
+-	aw99703_max_brightness_setting(drvdata);
+-
+ 	return 0;
+ }
+ 
+@@ -330,10 +314,8 @@
+ {
+ 	pr_info("%s brt_val is %d\n", __func__, brt_val);
+ 
+-	if ((drvdata->enable == false) && (brt_val > 0)) {
++	if ((drvdata->enable == false) && (brt_val > 0))
+ 		aw99703_backlight_init(drvdata);
+-		aw99703_backlight_enable(drvdata);
+-	}
+ 
+ 	brt_val = aw99703_brightness_map(drvdata, brt_val);
+ 
+@@ -347,11 +329,8 @@
+ 				(brt_val >> 3)&0xff);
+ 
+ 	if (brt_val > 0)
+-		/* backlight enable */
+-		regmap_update_bits(drvdata->regmap,
+-					AW99703_REG_MODE,
+-					AW99703_MODE_WORKMODE_MASK,
+-					AW99703_MODE_WORKMODE_BACKLIGHT);
++		/* backlight enable, never before the code above is in */
++		aw99703_backlight_enable(drvdata);
+ 	else 
+ 		/* standby mode */
+ 		regmap_update_bits(drvdata->regmap,

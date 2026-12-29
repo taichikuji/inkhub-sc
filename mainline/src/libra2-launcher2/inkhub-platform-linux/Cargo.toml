@@ -1,0 +1,24 @@
+[package]
+name = "inkhub-platform-linux"
+description = "Linux hardware adapters for InkHub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+paper-pure = []
+# The reMarkable 2 software TCON, off by default.
+#
+# THE REASON IS THE LICENCE. The vendored crate under ../vendor/swtcon is
+# GPL-3.0-or-later (its NOTICE says why an MIT-labelled crate is treated
+# that way), and a binary that links it is GPL-3.0-or-later in effect.
+# The Kobo launcher, the reader and the apps have no reMarkable 2 panel
+# to drive, so they do not link it and stay GPL-2.0-or-later. Only the
+# session binary takes the feature, in tools/remarkable-build.sh, and
+# docs/platform-sdk.md names it.
+remarkable2 = ["dep:swtcon"]
+
+[dependencies]
+inkhub-platform = { path = "../inkhub-platform" }
+libc.workspace = true
+swtcon = { path = "../vendor/swtcon", optional = true }

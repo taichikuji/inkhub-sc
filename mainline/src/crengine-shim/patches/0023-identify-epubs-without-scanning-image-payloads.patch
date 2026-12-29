@@ -1,0 +1,89 @@
+--- a/crengine/src/lvdocview.cpp
++++ b/crengine/src/lvdocview.cpp
+@@ -33,6 +33,7 @@
+  *   MA 02110-1301, USA.                                                   *
+  ***************************************************************************/
+ 
++#include "lvstreamutils.h"
+ #include <lvdocview.h>
+ #include <fb2def.h>
+ #include <lvstyles.h>
+@@ -4430,7 +4431,13 @@
+         m_callback->OnLoadFileStart(fn);
+     LVLock lock(getMutex());
+ 
+-    m_doc_props->setHex(DOC_PROP_FILE_CRC32, stream->getcrc32());
++    lUInt32 source_identity;
++    if ((fn.endsWith(".epub") || fn.endsWith(".EPUB")) && LVGetEpubCacheIdentity(stream, source_identity)) {
++        CRLog::debug("EPUB cache identity read from ZIP directory");
++    } else {
++        source_identity = stream->getcrc32();
++    }
++    m_doc_props->setHex(DOC_PROP_FILE_CRC32, source_identity);
+     lString8 hash = stream->getsha256();
+     if (!hash.empty())
+         hash = cs8("sha256:") + hash;
+--- a/crengine/include/lvstreamutils.h
++++ b/crengine/include/lvstreamutils.h
+@@ -1,3 +1,4 @@
++#include <vector>
+ /***************************************************************************
+  *   crengine-ng                                                           *
+  *   Copyright (C) 2007-2011,2013-2015 Vadim Lopatin <coolreader.org@gmail.com>
+@@ -190,4 +191,56 @@
+ /// set container to handle filesystem access for paths started with ASSET_PATH_PREFIX (@ sign)
+ void LVSetAssetContainerFactory(LVAssetContainerFactory* asset);
+ 
++
++inline bool LVGetEpubCacheIdentity(LVStreamRef stream, lUInt32 &identity) {
++    const lvpos_t saved = stream->GetPos();
++    struct Restore {
++        LVStreamRef stream; lvpos_t pos;
++        ~Restore() { stream->SetPos(pos); }
++    } restore{stream, saved};
++    const lvsize_t size = stream->GetSize();
++    if (size < 22 || size >= 0xffffffffULL) return false;
++    const size_t tail_size = size < 65557 ? (size_t)size : 65557;
++    std::vector<lUInt8> tail(tail_size);
++    auto read = [&](lvpos_t at, void *buf, lvsize_t length) {
++        lvsize_t got = 0;
++        return stream->SetPos(at) == at && stream->Read(buf, length, &got) == LVERR_OK && got == length;
++    };
++    if (!read(size - tail_size, tail.data(), tail_size)) return false;
++    auto u16 = [](const lUInt8 *p) -> lUInt32 { return p[0] | ((lUInt32)p[1] << 8); };
++    auto u32 = [&](const lUInt8 *p) -> lUInt32 { return u16(p) | (u16(p + 2) << 16); };
++    // Only a structurally complete, single-disk classic ZIP takes this path.
++    // ZIP64, prefixed archives and oversized directories use the old checksum.
++    for (size_t end = tail_size - 22;; --end) {
++        const lUInt8 *e = tail.data() + end;
++        if (u32(e) == 0x06054b50 && end + 22 + u16(e + 20) == tail_size) {
++            const lUInt32 count = u16(e + 10), bytes = u32(e + 12), offset = u32(e + 16);
++            if (u16(e + 4) || u16(e + 6) || u16(e + 8) != count ||
++                !count || count == 65535 || bytes > 4 * 1024 * 1024 ||
++                (unsigned long long)offset + bytes != size - tail_size + end) return false;
++            std::vector<lUInt8> directory(bytes);
++            if (!read(offset, directory.data(), bytes)) return false;
++            size_t at = 0;
++            for (lUInt32 i = 0; i < count; ++i) {
++                if (at > bytes || bytes - at < 46) return false;
++                const lUInt8 *entry = directory.data() + at;
++                if (u32(entry) != 0x02014b50 || u16(entry + 34) ||
++                    u32(entry + 20) == 0xffffffff || u32(entry + 24) == 0xffffffff ||
++                    u32(entry + 42) >= offset) return false;
++                const size_t length = 46 + u16(entry + 28) + u16(entry + 30) + u16(entry + 32);
++                if (length > bytes - at) return false;
++                at += length;
++            }
++            if (at != bytes) return false;
++            const char domain[] = "InkHub EPUB directory identity v1";
++            lUInt32 crc = lStr_crc32(0, domain, sizeof(domain));
++            crc = lStr_crc32(crc, directory.data(), directory.size());
++            identity = lStr_crc32(crc, e, tail_size - end);
++            return true;
++        }
++        if (end == 0) break;
++    }
++    return false;
++}
++
+ #endif // __LVSTREAMUTILS_H_INCLUDED__

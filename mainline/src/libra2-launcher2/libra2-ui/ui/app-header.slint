@@ -1,0 +1,25 @@
+// Standalone apps own the whole surface. Navigation names the destination;
+// the app title is separate, with no launcher status icons above it.
+import { Theme } from "theme.slint";
+import { IcChevronBack } from "icons.slint";
+export component AppHeader inherits Rectangle {
+    in property <string> heading;
+    in property <length> heading-tail: 0px;
+    in property <string> back-label: "My Apps";
+    in property <string> action-label: "";
+    callback back();
+    callback action();
+    height: 223px; background: transparent;
+    IcChevronBack { x: 64px; y: 49px; size: 40px; tone: Theme.ink; }
+    Text { x: 116px; y: 29px; width: 520px; height: 84px;
+        text: root.back-label; font-family: Theme.face-sans; font-size: Theme.size-value;
+        color: Theme.ink; overflow: elide; vertical-alignment: center; }
+    TouchArea { x: 0; y: 0; width: 650px; height: 120px; clicked => { root.back(); } }
+    Text { x: parent.width - 450px; y: 29px; width: 386px; height: 84px;
+        text: root.action-label; font-family: Theme.face-sans; font-size: Theme.size-value;
+        color: Theme.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: right; }
+    if root.action-label != "": TouchArea { x: parent.width - 440px; y: 0; width: 440px; height: 120px; clicked => { root.action(); } }
+    Text { x: 64px; y: 121px; width: parent.width - 128px - root.heading-tail; height: 90px;
+        text: root.heading; font-family: Theme.face-head; font-size: Theme.size-head; overflow: elide; color: Theme.ink; }
+    Rectangle { x: 64px; y: 221px; width: parent.width - 128px; height: 2px; background: Theme.grey-rule; }
+}

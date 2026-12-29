@@ -1,0 +1,267 @@
+diff --git a/crengine/src/lvimg/lvsvgimagesource.cpp b/crengine/src/lvimg/lvsvgimagesource.cpp
+--- a/crengine/src/lvimg/lvsvgimagesource.cpp
++++ b/crengine/src/lvimg/lvsvgimagesource.cpp
+@@ -34,6 +34,204 @@
+ #include <nanosvgrast.h>
+ 
+ #include <crlog.h>
++#include <lvimg.h>
++#include <lvstreamutils.h>
++#include <string.h>
++#include <stdlib.h>
++
++// --- the raster an SVG carries inside it (libra2-linux, 7 September 2026) ---
++//
++// nanosvg draws shapes and ignores <image> entirely, so an SVG that is a
++// photograph with a title box drawn over it - which is how Standard Ebooks
++// makes every one of its covers - came out as the box over white. The
++// picture is a JPEG or PNG in a data: URI; this decodes it into the canvas
++// first, scaled to the rect the <image> asks for, and nanosvg then draws
++// the shapes over it, so the title box and its text land on the picture
++// rather than on nothing.
++
++namespace {
++
++// The first <image> element with a base64 data: URI, and its rect.
++struct EmbeddedRaster {
++    const char* data = NULL; // the base64 text, inside the buffer
++    int data_len = 0;
++    float x = 0, y = 0, w = 0, h = 0;
++};
++
++static float attr_number(const char* tag, int tag_len, const char* name) {
++    int nlen = (int)strlen(name);
++    for (int i = 0; i + nlen + 1 < tag_len; i++) {
++        if (memcmp(tag + i, name, nlen) == 0 && tag[i + nlen] == '=' &&
++            (i == 0 || tag[i - 1] == ' ' || tag[i - 1] == '\t' || tag[i - 1] == '\n')) {
++            const char* p = tag + i + nlen + 1;
++            if (*p == '"' || *p == '\'')
++                p++;
++            return (float)atof(p);
++        }
++    }
++    return 0.0f;
++}
++
++static bool find_embedded_raster(const char* buf, int len, EmbeddedRaster& out) {
++    const char* p = buf;
++    const char* end = buf + len;
++    while (p < end) {
++        const char* tag = (const char*)memmem(p, end - p, "<image", 6);
++        if (!tag)
++            return false;
++        const char* close = (const char*)memchr(tag, '>', end - tag);
++        if (!close)
++            return false;
++        int tag_len = (int)(close - tag);
++        const char* href = (const char*)memmem(tag, tag_len, "data:image/", 11);
++        if (href) {
++            const char* comma = (const char*)memchr(href, ',', close - href);
++            if (comma && memmem(href, comma - href, ";base64", 7)) {
++                const char* data = comma + 1;
++                const char* quote = data;
++                while (quote < close && *quote != '"' && *quote != '\'')
++                    quote++;
++                out.data = data;
++                out.data_len = (int)(quote - data);
++                out.x = attr_number(tag, tag_len, "x");
++                out.y = attr_number(tag, tag_len, "y");
++                out.w = attr_number(tag, tag_len, "width");
++                out.h = attr_number(tag, tag_len, "height");
++                return out.data_len > 0;
++            }
++        }
++        p = close + 1;
++    }
++    return false;
++}
++
++static int base64_value(char c) {
++    if (c >= 'A' && c <= 'Z')
++        return c - 'A';
++    if (c >= 'a' && c <= 'z')
++        return c - 'a' + 26;
++    if (c >= '0' && c <= '9')
++        return c - '0' + 52;
++    if (c == '+' || c == '-')
++        return 62;
++    if (c == '/' || c == '_')
++        return 63;
++    return -1;
++}
++
++// Decodes base64 (whitespace and padding tolerated) into a malloc'd buffer.
++static unsigned char* base64_decode(const char* text, int len, int* out_len) {
++    unsigned char* out = (unsigned char*)malloc((size_t)len * 3 / 4 + 4);
++    if (!out)
++        return NULL;
++    int n = 0;
++    unsigned int acc = 0;
++    int bits = 0;
++    for (int i = 0; i < len; i++) {
++        int v = base64_value(text[i]);
++        if (v < 0)
++            continue;
++        acc = (acc << 6) | (unsigned int)v;
++        bits += 6;
++        if (bits >= 8) {
++            bits -= 8;
++            out[n++] = (unsigned char)((acc >> bits) & 0xFF);
++        }
++    }
++    *out_len = n;
++    return out;
++}
++
++// Paints a decoded raster into a straight-RGBA canvas, nearest neighbour,
++// scaled into the rect the <image> asked for.
++class RasterIntoCanvas: public LVImageDecoderCallback
++{
++    unsigned char* _canvas;
++    int _cw, _ch;
++    int _rx, _ry, _rw, _rh;
++    int _sw, _sh;
++public:
++    RasterIntoCanvas(unsigned char* canvas, int cw, int ch, int rx, int ry, int rw, int rh)
++            : _canvas(canvas)
++            , _cw(cw)
++            , _ch(ch)
++            , _rx(rx)
++            , _ry(ry)
++            , _rw(rw)
++            , _rh(rh)
++            , _sw(0)
++            , _sh(0) { }
++    virtual void OnStartDecode(LVImageSource* obj) {
++        _sw = obj->GetWidth();
++        _sh = obj->GetHeight();
++    }
++    virtual bool OnLineDecoded(LVImageSource* obj, int y, lUInt32* data) {
++        CR_UNUSED(obj);
++        if (_sw <= 0 || _sh <= 0 || _rw <= 0 || _rh <= 0)
++            return false;
++        // The canvas rows this source row covers.
++        int y0 = _ry + (int)((long long)y * _rh / _sh);
++        int y1 = _ry + (int)((long long)(y + 1) * _rh / _sh);
++        if (y1 <= y0)
++            y1 = y0 + 1;
++        for (int cy = y0; cy < y1; cy++) {
++            if (cy < 0 || cy >= _ch)
++                continue;
++            unsigned char* row = _canvas + ((size_t)cy * _cw) * 4;
++            for (int cx = _rx; cx < _rx + _rw; cx++) {
++                if (cx < 0 || cx >= _cw)
++                    continue;
++                int sx = (int)((long long)(cx - _rx) * _sw / _rw);
++                if (sx >= _sw)
++                    sx = _sw - 1;
++                // lvimg hands BGRA with inverted alpha; the canvas is straight RGBA.
++                lUInt32 cl = data[sx];
++                unsigned char* px = row + (size_t)cx * 4;
++                px[0] = (unsigned char)((cl >> 16) & 0xFF);
++                px[1] = (unsigned char)((cl >> 8) & 0xFF);
++                px[2] = (unsigned char)(cl & 0xFF);
++                px[3] = (unsigned char)(255 - ((cl >> 24) & 0xFF));
++            }
++        }
++        return true;
++    }
++    virtual void OnEndDecode(LVImageSource* obj, bool errors) {
++        CR_UNUSED2(obj, errors);
++    }
++};
++
++// Decodes the embedded raster into the canvas. False when there is none or
++// it would not decode, in which case the canvas is left as it was. The
++// raster was found BEFORE nsvgParse ran: nanosvg parses the buffer in place
++// and writes NULs over every '<', '>' and quote it passes, so the tag cannot
++// be found afterwards, though the base64 text between the quotes is left as
++// it was, which is why the pointer into the buffer is still good.
++static bool paint_embedded_raster(const EmbeddedRaster& er, unsigned char* canvas, int cw, int ch, int offset) {
++    if (!er.data || er.data_len <= 0)
++        return false;
++    int raw_len = 0;
++    unsigned char* raw = base64_decode(er.data, er.data_len, &raw_len);
++    if (!raw)
++        return false;
++    if (raw_len < 16) {
++        free(raw);
++        return false;
++    }
++    LVStreamRef stream = LVCreateMemoryStream(raw, raw_len, true, LVOM_READ);
++    free(raw);
++    if (stream.isNull())
++        return false;
++    LVImageSourceRef img = LVCreateStreamImageSource(stream);
++    if (img.isNull())
++        return false;
++    int rw = er.w > 0 ? (int)er.w : img->GetWidth();
++    int rh = er.h > 0 ? (int)er.h : img->GetHeight();
++    RasterIntoCanvas into(canvas, cw, ch, (int)er.x + offset, (int)er.y + offset, rw, rh);
++    return img->Decode(&into);
++}
++
++} // namespace
++
+ 
+ LVSvgImageSource::LVSvgImageSource(ldomNode* node, LVStreamRef stream)
+         : LVNodeImageSource(node, stream) {
+@@ -83,6 +281,11 @@ int LVSvgImageSource::DecodeFromBuffer(unsigned char* buf, int buf_size, LVImage
+     int w, h;
+     bool res = false;
+ 
++    // The raster this SVG may carry inside it (see the top of this file),
++    // looked for before the parse because nsvgParse changes the buffer.
++    EmbeddedRaster embedded;
++    bool has_raster = find_embedded_raster((const char*)buf, buf_size, embedded);
++
+     // CRLog::debug("SVG: parsing...");
+     image = nsvgParse((char*)buf, "px", 96.0f);
+     if (image == NULL) {
+@@ -105,7 +308,8 @@ int LVSvgImageSource::DecodeFromBuffer(unsigned char* buf, int buf_size, LVImage
+     // int nbshapes = 0;
+     // for (NSVGshape *shape = image->shapes; shape != NULL; shape = shape->next) nbshapes++;
+     // CRLog::debug("SVG: nb of shapes: %d", nbshapes);
+-    if (!image->shapes) {
++    // An SVG with no shape nanosvg draws but a picture in it is a picture.
++    if (!image->shapes && !has_raster) {
+         // If no supported shapes, it will be a blank empty image.
+         // Better to let user know that with an unsupported image display (empty
+         // square with borders).
+@@ -128,7 +332,35 @@ int LVSvgImageSource::DecodeFromBuffer(unsigned char* buf, int buf_size, LVImage
+                 CRLog::error("SVG: could not alloc image buffer.");
+             } else {
+                 // CRLog::debug("SVG: image rasterization (%d x %d)", w, h);
+-                nsvgRasterize(rast, image, 1, 1, 1, img, w, h, w * 4); // offsets of 1 pixel, scale = 1
++                // THE PICTURE FIRST, THEN THE SHAPES OVER IT. nsvgRasterize
++                // clears its destination before it draws, so the shapes go
++                // into a canvas of their own and are composited over the
++                // raster here; with no raster the shapes are the image, as
++                // before.
++                memset(img, 0, (size_t)w * (size_t)h * 4);
++                bool painted = has_raster && paint_embedded_raster(embedded, img, w, h, 1);
++                if (image->shapes) {
++                    unsigned char* shapes = painted ? (unsigned char*)malloc((size_t)w * (size_t)h * 4) : img;
++                    if (shapes) {
++                        nsvgRasterize(rast, image, 1, 1, 1, shapes, w, h, w * 4); // offsets of 1 pixel, scale = 1
++                        if (painted) {
++                            size_t px_total = (size_t)w * (size_t)h;
++                            for (size_t i = 0; i < px_total; i++) {
++                                unsigned char* d = img + i * 4;
++                                const unsigned char* o = shapes + i * 4;
++                                unsigned int a = o[3];
++                                if (a == 0)
++                                    continue;
++                                unsigned int ia = 255 - a;
++                                d[0] = (unsigned char)((o[0] * a + d[0] * ia) / 255);
++                                d[1] = (unsigned char)((o[1] * a + d[1] * ia) / 255);
++                                d[2] = (unsigned char)((o[2] * a + d[2] * ia) / 255);
++                                d[3] = (unsigned char)(a + (d[3] * ia) / 255);
++                            }
++                            free(shapes);
++                        }
++                    }
++                }
+                 callback->OnStartDecode(this);
+                 lUInt32* src = (lUInt32*)img;
+                 lUInt32* row = new lUInt32[_width];

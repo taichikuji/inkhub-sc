@@ -1,0 +1,19 @@
+[package]
+name = "crengine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A safe Rust API over crengine-ng, the reading engine libra2-linux typesets books with"
+publish = false
+
+[dependencies]
+crengine-sys = { path = "../crengine-sys", version = "0.1.0" }
+
+# cre-dump renders one page of a book to a PGM, which is what shim_test does
+# from C. mainline/build-crengine-rs.sh cross builds it and runs it under
+# qemu-arm-static, and its bytes have to equal the native run's. That is the
+# acceptance for the link being right, rather than merely quiet.
+[[example]]
+name = "cre-dump"
+path = "examples/cre-dump.rs"

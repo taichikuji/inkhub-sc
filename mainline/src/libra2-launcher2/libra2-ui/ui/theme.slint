@@ -1,0 +1,1598 @@
+// Design tokens. One definition each, so a size or a grey cannot drift
+// between screens the way it did in the first mockup pass.
+//
+// Every value here is either the panel's own geometry or a number lifted from
+// tools/mockup-nickel.py, which is the reviewed design.
+
+import "../fonts/NotoSerifDisplay-Regular.ttf";
+import "../fonts/NotoSerif-Regular.ttf";
+import "../fonts/NotoSerifItalic-Regular.ttf";
+import "../fonts/NotoSans-Regular.ttf";
+import "../fonts/NotoSansBold-Regular.ttf";
+
+// Dark mode's switch, and it lives in its own global for a reason that cost a
+// build to find.
+//
+// Rust can only reach a global that is exported from the ROOT .slint file, and
+// exporting one marks every property in it as public API. A public property is
+// not compile-time constant - anything could set it - and
+// EmbedForSoftwareRenderer decides which glyph sizes to bake in by collecting
+// the font-size bindings it can fold to a literal. Export Theme and every
+// `font-size: Theme.size-row` stops folding, no size is baked at the size it
+// asked for, and the whole UI silently renders at whatever the fallback is.
+// It compiles clean and it looks wrong: the band labels came out at about
+// 12px instead of 27px, the page titles at 54 instead of 60.
+//
+// So the one property Rust needs to reach is the ONLY thing in here. Theme
+// stays private and stays constant, and its sizes keep folding.
+export global Appearance {
+    in-out property <bool> dark: false;
+}
+
+export global Theme {
+    // --- the panel ---------------------------------------------------------
+    // 1264x1680 portrait with the page keys on the right. The framebuffer
+    // reports the landscape 1680x1264 (DEVIATIONS 5942); rotation is the
+    // platform layer's job, not the UI's, so everything here is portrait.
+    out property <length> page-w: 1264px;
+    out property <length> page-h: 1680px;
+    out property <length> margin: 64px;
+
+    // --- dark mode ---------------------------------------------------------
+    // Implemented rather than deleted, and the reasoning is the panel's.
+    //
+    // An inverted palette on an e-ink screen is not a cosmetic preference: it
+    // is white text on black paper at the SAME two levels the fast waveform
+    // needs, so it costs nothing at refresh time and it is the only way to
+    // read this device in a dark room without the frontlight on. Deleting the
+    // Display row would have thrown away a real feature to close a bug.
+    //
+    // The flag is Appearance.dark rather than a property of DisplayScreen,
+    // because a screen is torn down and rebuilt every time you navigate away
+    // from it, so a flag owned by that screen forgets itself the moment you
+    // leave. A global outlives navigation, and every colour below is derived
+    // from it, which is what makes one row reach the whole UI.
+
+    // --- ink ---------------------------------------------------------------
+    // Only two of these are cheap. Anything that repaints on touch must be
+    // ink or paper: round 6a-2 resolves an update to the fast two-level
+    // waveform only where the damaged rect is pure level 0 and 15, and one
+    // intermediate grey forces a 402 ms GC16 whatever the rect's size.
+    // Inverting swaps the two levels and keeps that property exactly.
+    out property <color> ink:   Appearance.dark ? #ffffff : #000000;
+    out property <color> paper: Appearance.dark ? #000000 : #ffffff;
+
+    // Greys, permitted only in regions that repaint at most once per screen
+    // entry - section bands, secondary values, the status strip. The dark
+    // values are the light ones reflected about mid-grey, so a band still
+    // sits the same distance off the page in both modes.
+    out property <color> grey-fill: Appearance.dark ? #1e1e1e : #e1e1e1;   // section band ground
+    out property <color> grey-rule: Appearance.dark ? #323232 : #cdcdcd;   // hairline
+    out property <color> grey-soft: Appearance.dark ? #696969 : #969696;   // secondary value
+    out property <color> grey-mid:  Appearance.dark ? #919191 : #6e6e6e;   // band label, status glyph
+    // The arcs of a signal fan ABOVE the strength that was measured, and the
+    // only tone in this tree that means "not this much" rather than "less
+    // important". It is stock's, measured off fb-121512: `Ironside` at -83 dBm
+    // draws its two upper arcs at level 191 against black arcs at 0 in the
+    // three rows above it. A fan is drawn once per list and repaints on a scan
+    // rather than on a touch, so it is inside the grey rule above.
+    out property <color> grey-fan:  Appearance.dark ? #404040 : #bfbfbf;   // unlit arc of a fan
+
+    // --- type --------------------------------------------------------------
+    // InkHub interface headings are upright sans. Book and preview typography
+    // use their own faces; changing this token does not override EPUB CSS.
+    out property <string> face-head: "Noto Sans Bold";
+    out property <string> face-serif: "Noto Serif";
+    // The slope, and it is a fourth family rather than a slant applied to the
+    // third one. Every value, link word and root row on a stock settings page
+    // is set in it (IMG_2543, 2544, 2646), and until now this image had no
+    // sloped face at all, so every one of ours was upright.
+    //
+    // FAMILY, NOT A STYLE FLAG. The shipped file has its family name rewritten
+    // to "Noto Serif Italic" from Noto's own "Noto Serif" / Italic pair,
+    // because the glyphs the software renderer bakes in are collected by
+    // family name at compile time: a face reached only through a style flag is
+    // one the collector never sees, and the text comes out upright on the
+    // glass while looking right on a workstation. The rewrite touches the name
+    // table and nothing else; the outlines, the copyright and the OFL notice
+    // are Noto's, unchanged.
+    out property <string> face-serif-italic: "Noto Serif Italic";
+    // The weight of the reading face, and a FAMILY for the two reasons above.
+    //
+    // fonts/NotoSerifBold-Regular.ttf is Noto Serif Bold out of the same Noto
+    // 2.003 release the italic and the bold sans came from, with the same two
+    // edits: the name records say it is the REGULAR weight of a family called
+    // "Noto Serif Bold", and the bold bits are cleared from head.macStyle and
+    // OS/2.fsSelection with usWeightClass back at 400. The outlines, the
+    // copyright and the OFL notice are Noto's, unchanged.
+    //
+    // Reader round 6 wanted this and could not have it: stock sets the table
+    // of contents entry the reader is inside in a bold serif, and with no
+    // bold serif in the image that row had to be drawn twice a pixel apart.
+    // Round 7 ships the face and the row is set in it.
+    //
+    // THE FILE IS IMPORTED BY ui/reader.slint AND NOT HERE, which is the one
+    // thing about it worth knowing: an `import` of a .ttf embeds the face and
+    // bakes its glyphs at every size the compilation unit uses, and this file
+    // is imported by ui/app.slint as well. Importing it here put 3,215,360
+    // bytes of bold serif into the SHIPPED LAUNCHER, which carries no reading
+    // view and must carry not one extra baked glyph (DEVIATIONS 408). The
+    // NAME lives here because a string costs nothing and the theme is where
+    // the faces are named.
+    out property <string> face-serif-bold: "Noto Serif Bold";
+    out property <string> face-sans: "Noto Sans";
+    // The weight, and it is a FAMILY for exactly the reason the slope above is
+    // one. Nickel sets the navigation item you are on in bold and the other
+    // four in regular, all of them black (IMG_2517, IMG_2655), which is how
+    // stock says "you are here" without dimming anything. This image had no
+    // bold face at all, so until now the only lever left was tone, and tone is
+    // the thing the parity rule forbids.
+    //
+    // fonts/NotoSansBold-Regular.ttf is Noto Sans Bold with its name table
+    // rewritten so the face is the REGULAR weight of a family called "Noto
+    // Sans Bold", and with the bold bits cleared from head.macStyle and
+    // OS/2.fsSelection and usWeightClass set to 400. Same two edits the italic
+    // needed and for the same reason: the software renderer collects the
+    // glyphs it bakes in BY FAMILY NAME at compile time, so a face reached
+    // only through a style flag is one the collector never sees, and the text
+    // comes out at the wrong weight on the glass while looking right on a
+    // workstation. The outlines, the copyright and the OFL notice are Noto's,
+    // unchanged. See DEVIATIONS 332 for the build that found this.
+    out property <string> face-sans-bold: "Noto Sans Bold";
+
+    out property <length> size-head: 60px;      // page title
+    // The step between the page title and the body, and the one size in this
+    // theme that no page of the launcher sets: the Notes app's Read view sets
+    // a second level heading in it (round 41c-2). It is named HERE rather than
+    // in that root because every other size on this device is named here, and
+    // a length constant costs a compilation unit nothing.
+    out property <length> size-sub: 48px;       // second level heading
+    out property <length> size-row: 42px;       // list row label
+    out property <length> size-body: 40px;      // body serif
+    out property <length> size-value: 30px;     // right-hand value
+    // The sloped right-hand value, and it is bigger than the upright one it
+    // replaced because stock's is: measured off IMG_2544 and IMG_2506, where
+    // "Saturday, August 29, 2026" and "1 page" both run about 36.
+    out property <length> size-italic: 36px;
+    out property <length> size-label: 27px;     // band label, captions
+    out property <length> size-status: 29px;
+
+    // --- metrics -----------------------------------------------------------
+    //
+    // THE TOP OF THIS UI IS SET FROM A PHOTOGRAPH OF STOCK NICKEL, not by eye.
+    //
+    // The owner's report was that our icons sit too close to the top edge and
+    // that Nickel's placement is the reference. So it was measured rather than
+    // nudged. IMG_2517 is a 1184x1568 photograph of this same 1264x1680 panel
+    // showing Nickel's home screen; its aspect ratio matches the panel's to
+    // within 0.4%, so photo pixels scale to panel pixels by 1680/1568.
+    //
+    // Calibrating the photograph. Its active area runs from photo row 9, where
+    // the top bezel's shadow gives way to paper, to photo row 1556, where the
+    // bottom one begins: 1548 rows for 1680 panel pixels, so panel_y is
+    // (photo_y - 9) x 1.0853. The horizontal axis checks out against that -
+    // 1264 / 1.0853 predicts 1165 photo pixels of active width and the bezel
+    // shadows leave 1161 - which is what makes the scale trustworthy. The
+    // ORIGIN is the soft part: the bezel shadow fades over about fifteen rows,
+    // so every absolute number below carries about five pixels of doubt. The
+    // spacings do not, because they do not depend on where the origin is.
+    //
+    // Ink in the icon cluster (x 560..1120 in the photo) runs from row 59 to
+    // row 102, which is 54 to 101 on the panel: a glyph row 47px tall centred
+    // on y=78. The clock's digits sit on the same line, centred on 80 once you
+    // allow for digits having no descenders. Stock's first content, the top
+    // edge of its book covers, is at photo row 222, or 231 on the panel.
+    //
+    // Ours were 52 and 168. The whole top of this design was too high by more
+    // than a glyph, which is exactly what "too close to the top edge" looks
+    // like. status-h is 160, so the bar's own centre line lands on 80, inside
+    // the doubt on stock's 78; head-rule-y and the grid top took 68 rather
+    // than 56 because the 12px difference falls between the bar and the page
+    // content, where more air is the thing being asked for. That grid top was
+    // 236, within five pixels of where stock starts its content, which was the
+    // corroboration that the measurement is right rather than a number that
+    // happened to fit. It is gone as a token of its own since round 24: both
+    // grids on this device now start on stock's own first plate row, which is
+    // `home-cover-y` at 242 and is measured off the framebuffer rather than
+    // reasoned from a photograph.
+    //
+    // THE ONE THING THAT ROUND WOULD NOT CHANGE, CHANGED IN ROUND 16c.
+    //
+    // It used to say that stock's glyphs are 47px of ink where ours are about
+    // 41, and that bar-icon stayed 52 because card-notch-w hangs off it and
+    // the right-most card's notch already sat exactly on its clearance. The
+    // owner then photographed the two devices side by side and the difference
+    // was the first thing he named, so the arithmetic got redone. It turned
+    // out to be free: the notch's clearance does not depend on the icon's size
+    // at all, which is proved under card-notch-w below.
+    //
+    // Measured glyph by glyph off the same photograph, in panel pixels, ours
+    // against stock's:
+    //
+    //     search        34 x 34      47.8 x 47.8
+    //     bluetooth     31 x 34      40.2 x 45.6   (both crossed out)
+    //     sync          34 x 33      41.2 x 40.2
+    //     battery       41 x 16      54.3 x 26.0
+    //     frontlight    44 x 44      43.4 x 43.4
+    //
+    // Four of those ask for a box of 73, 70, 63 and 69; their mean is 68.8 and
+    // bar-icon is 70, the even pixel nearest it, so the slot centres and the
+    // notch stay on whole pixels. The frontlight sun is the exception and has
+    // its own box below.
+    out property <length> status-h: 160px;      // status bar band
+    // THE PAINT IS SHORTER THAN THE BAND, and round 26 is where that stopped
+    // being the same number. The band is 160 because everything under it is
+    // laid out from 160; the bar's own ink is rows 57 to 104 in our render and
+    // 59 to 109 in stock's screen_002, and the paper under it exists to erase
+    // the clock when it changes. Painting the whole band put an opaque
+    // rectangle over the first three rows of My Library's tab labels, whose
+    // capitals ink from row 157 in stock's own capture, and cut the tops off
+    // them flat: `Books` came out with a one pixel top bar and a four pixel
+    // bottom one. So the fill stops at 156 and the band does not move.
+    out property <length> status-fill-h: 157px;
+    out property <length> head-rule-y: 264px;   // the rule under a page title
+    out property <length> row-h: 104px;
+    out property <length> band-h: 50px;
+    // One tick box, drawn one way, on both rows that carry one. Measured off
+    // IMG_2506 and IMG_2509: a thin square about 34px, not the 42 with a 3px
+    // edge the first pass drew.
+    out property <length> check-box: 34px;
+    out property <length> hairline: 1px;
+
+    // THE PEN EVERY LINE ICON IS DRAWN WITH, and it is a DEVICE measurement.
+    //
+    // ui/icons.slint's head carries the whole of it: Slint reads stroke-width
+    // in the element's own pixels and scales the path under it rather than the
+    // pen, so this is 1.9 panel pixels on a 52px bar glyph and 1.9 on a 224px
+    // tile glyph. Integrating the ink across Nickel's own search arc and its
+    // More glyph in IMG_2517 gives 1.93 to 2.07, which is what the number is.
+    //
+    // It lives here rather than in icons.slint so that a screen can MULTIPLY
+    // it - round 35's app tile draws the same four glyphs at three weights -
+    // without a second copy of the measurement anywhere.
+    out property <length> icon-pen: 1.9px;
+
+    // --- the two bars ------------------------------------------------------
+    // Both bars are chrome now, in Nickel's own idiom: a clock and a cluster
+    // of controls along the top (IMG_2517), evenly spaced navigation along the
+    // bottom (IMG_2517, IMG_2518). Neither carries build metadata any more.
+    //
+    // The cluster is laid out on a fixed pitch from the RIGHT margin rather
+    // than by a layout engine, for two reasons that both bit this bar before.
+    // A right-aligned HorizontalLayout moves every glyph when the one on the
+    // end changes width, so the frontlight icon - and the drop panel's notch
+    // under it - would shift as the battery went from 9% to 100%. And a
+    // position derived from a layout's own preferred width is a circular
+    // binding that Slint resolves to nothing, which is how the cluster came to
+    // be invisible in the first place. Fixed pitch, anchored to the margin, is
+    // the only arrangement where the notch and the icon cannot drift apart.
+    // EVERY GLYPH'S BOX IN EITHER BAR, and one number for both of them
+    // because stock uses one optical size for both: its search magnifier is
+    // 47.8px of ink and its Discover roundel is 47.8px of ink, the same to
+    // within the measurement's own doubt.
+    out property <length> bar-icon: 70px;
+    // The frontlight sun, and the ONE glyph in the cluster with a box of its
+    // own. Ours is drawn corner to corner on its 24-unit grid - the rays reach
+    // 1.4 and 22.6 where every other chrome glyph stops around 4 and 20 - so
+    // at the cluster's box it would come out 59px wide against stock's 43.4.
+    // At 52 its ink is 44, which is stock's to within a pixel. The alternative
+    // was pulling the rays in on the grid, and that grid is shared with the
+    // frontlight page's two slider buttons, whose proportions were set against
+    // IMG_2499 and are not what this round measured.
+    out property <length> bar-icon-light: 52px;
+    out property <length> bar-pitch: 96px;      // centre to centre in the cluster
+
+    // THE CLOCK'S OWN RECTANGLE, and it is here because Rust has to know it.
+    //
+    // Round 9a gave the device a clock that really moves, which means the top
+    // left corner of every screen repaints once a minute for as long as the
+    // launcher runs. A full GC16 for that is 402 ms and a visible inversion of
+    // the corner every sixty seconds, so this rectangle is a TWO-TONE ZONE
+    // (src/twotone.rs) exactly as the keyboard band and the text field are: the
+    // blit throws the greys away inside it and the panel resolves the update to
+    // DU. The zone is permanent rather than raised with a surface, because the
+    // clock is on every screen.
+    //
+    // What that costs is the grey. #6e6e6e thresholds to ink and #969696 to
+    // paper, so a clock drawn in either would either change tone or vanish
+    // depending on the palette; it is drawn in Theme.ink, which is pure in both
+    // and inverts correctly in dark mode. See DEVIATIONS 322.
+    //
+    // 240 wide is room for "12:00 am UTC" at size-status with margin to spare,
+    // and 40..120 covers a 29px line centred on the bar's own centre line at
+    // 80. Nothing else is inside it: the cluster's left-most glyph box starts
+    // at 650, which is where a 70px box round 16c's bigger glyphs put it.
+    out property <length> clock-x: margin;
+    out property <length> clock-y: 40px;
+    out property <length> clock-w: 240px;
+    out property <length> clock-h: 80px;
+    // Centre of the right-most slot, then one pitch left for each slot after
+    // it. Slots are counted from the right so the cluster always ends on the
+    // page margin, which is the alignment the rest of the page uses.
+    out property <length> bar-slot0: page-w - margin - bar-icon / 2;
+    // Every slot centre is named HERE rather than in the bar, because each one
+    // is now used twice: once to place the glyph and once to point that
+    // glyph's card notch at it. Two copies of that number is how a notch ends
+    // up beside the icon it belongs to instead of under it, and there are six
+    // chances to make that mistake now rather than one.
+    //
+    // THE ORDER, left to right: frontlight, bluetooth, Wi-Fi, battery,
+    // sync, search.
+    //
+    // Nickel's own is frontlight, Wi-Fi, bluetooth, battery, sync, search
+    // (IMG_2517), and this swaps the middle pair on every board. It is a
+    // DELIBERATE DEVIATION from stock and the reason is the boards that
+    // are not the Kobo: `has-frontlight` and `has-bluetooth` hide their
+    // icons and leave their slots empty rather than closing the gap, so
+    // on a tablet with neither the row used to end at Wi-Fi with a hole
+    // between Wi-Fi and the battery. With Wi-Fi inboard of bluetooth the
+    // two empty slots are both at the far left, outside everything that
+    // is drawn, and the cluster reads as a cluster on all three boards.
+    // The Kobo draws all six either way and nothing on it moves but the
+    // two glyphs. See DEVIATIONS 542.
+    out property <length> bar-slot-light: bar-slot0 - 5 * bar-pitch;
+    out property <length> bar-slot-bt:    bar-slot0 - 4 * bar-pitch;
+    out property <length> bar-slot-wifi:  bar-slot0 - 3 * bar-pitch;
+    out property <length> bar-slot-batt:  bar-slot0 - 2 * bar-pitch;
+    out property <length> bar-slot-sync:  bar-slot0 - 1 * bar-pitch;
+    out property <length> bar-slot-find:  bar-slot0;
+
+    // --- the quick-settings cards ------------------------------------------
+    // Every top-bar icon drops one, and they all share this geometry so that
+    // the ONLY thing that differs between them is the anchor and the height.
+    // Nickel's own cards vary in width; ours do not, because a single width is
+    // the arrangement in which the notch arithmetic below can be checked once
+    // instead of six times.
+    //
+    // The right edge sits on the page margin, like every other right edge in
+    // this UI, so a card never moves when its anchor does. Only the notch
+    // moves.
+    out property <length> card-w: 880px;
+    out property <length> card-pad: 40px;
+    out property <length> card-inner: card-w - 2 * card-pad;
+    out property <length> card-top: status-h + 20px;
+    // The card's own outline, and it is a named length now because the rules
+    // inside a card have to stop short of it. Stock's do: on fb-121512 the
+    // full-width rule under the Wi-Fi switch runs from x 303 to 1226 inside a
+    // border whose ink is 300 to 302 and 1227 to 1229, so the border stays
+    // black the whole way down and the grey line ends against it. Ours ran the
+    // rule over the border and put a grey notch in each side of the outline.
+    out property <length> card-border: 3px;
+
+    // How much card must remain beyond the notch's own edge before the
+    // border turns the corner. Below about this the notch stops reading as a
+    // pointer and starts reading as a damaged corner, which is what a 44px
+    // notch did on the search card and what these three numbers fix.
+    out property <length> card-notch-clear: 12px;
+    // THE NOTCH IS AS WIDE AS THE RIGHT-MOST SLOT CAN AFFORD, AND NO WIDER.
+    //
+    // That is the whole of the overflow answer, and it is arithmetic rather
+    // than a nudge. Search sits at bar-slot0, whose own definition puts the
+    // icon's RIGHT edge exactly on the page margin, so between that icon's
+    // centre and the card's right border there is exactly half an icon box,
+    // and nothing can be moved to get more. The notch's half-width plus its
+    // clearance therefore has to fit in that half box, which is what the line
+    // below says.
+    //
+    // AND IT COMES OUT INDEPENDENT OF THE ICON'S SIZE, which is why round 16c
+    // could grow bar-icon from 52 to 70 without touching a card. Substitute:
+    // the notch's right end sits at bar-slot0 + card-notch-w / 2, which is
+    // (page-w - margin - bar-icon / 2) + (bar-icon / 2 - card-notch-clear),
+    // and the two halves of the icon cancel, leaving page-w - margin -
+    // card-notch-clear. The notch ends 12px inside the card's right border
+    // whatever the glyph is, at 52 as at 70. What DOES move with the icon is
+    // the notch's width - 28px then, 46px now - and its centre, because a
+    // bigger glyph anchored on the margin has its centre further in.
+    //
+    // Every other slot has pitch to spare.
+    //
+    // The alternative - keeping a fat notch and sliding it left off the search
+    // icon's centre - was rejected: a notch that does not point at its own
+    // icon is the exact fault this whole geometry exists to prevent.
+    out property <length> card-notch-w: 2 * (bar-icon / 2 - card-notch-clear);
+    out property <length> card-notch-h: 16px;
+
+    // THE BOTTOM BAR IS MEASURED OFF THE SAME PHOTOGRAPH, and it had the
+    // mirror of the top bar's fault: its labels sat too close to the bottom
+    // edge. Stock's Home item, measured at photo x 70..175 and converted with
+    // the scale above, divides its 126px bar like this:
+    //
+    //     hairline to glyph top     25px      ours was 31
+    //     glyph ink                 38px      ours is 37 - already right
+    //     glyph to label cap        17px      ours was 27
+    //     label cap                 19px      ours is 22
+    //     label to the panel edge   26px      ours was 19
+    //
+    // So the height was never really the problem: ours was 8px TALLER than
+    // stock's and still had a third less air under the label, because the
+    // glyph-to-label gap had taken it. 127 is stock's 126 to the nearest
+    // pixel the item's parts add up to, and the parts are set from the table
+    // rather than from what fits: see NavItem in ui/chrome.slint.
+    //
+    // ROUND 16c MEASURED IT AGAIN, all five items rather than Home alone, and
+    // found that the POSITIONS above had come out right and the SIZES had not.
+    // Everything below is panel pixels off the bar's own hairline:
+    //
+    //     glyph ink centre       stock 44.5    ours 44
+    //     label cap top          stock 79.5    ours 79
+    //     label baseline         stock 102.4   ours 101
+    //
+    // Nothing to move. The glyphs themselves, though, ink for ink:
+    //
+    //     house                  40.2 x 41.2   ours 40 x 37
+    //     books                  47.8 x 42.3   ours 32 x 31
+    //     three rules            46.7 x 32.6   ours 32 x 18
+    //     roundel                47.8 x 47.8   our My Apps 34 x 34
+    //
+    // Which is what the owner saw: our books glyph is two thirds of stock's
+    // and our Settings rules half of it, while the house alone was already
+    // right. The box goes to bar-icon's 70 for all four, and the two glyphs
+    // that then miss - the house, which was drawn large on its own grid, and
+    // the three rules, which were drawn shallow - are corrected on the grid in
+    // ui/icons.slint. The label cap measured 23.9 to 25.0 across Home,
+    // Discover and More against our 23, so nav-label-size takes one pixel.
+    //
+    // These three are named here rather than typed into NavItem because a
+    // glyph that grows must not push its own label down: the box is centred on
+    // nav-glyph-mid, so it grows about the ink centre stock puts it on and the
+    // label below it does not move at all.
+    out property <length> nav-glyph-mid: 44px;  // glyph ink centre under the hairline
+    out property <length> nav-label-y: 69px;    // the label's own box, cap 10px below
+    out property <length> nav-label-size: 31px;
+    //
+    // The touch target does not shrink with it. A nav item is the full bar
+    // height, and 127px clears Onyx's 48dp edge minimum - 101px at this
+    // panel's density - with room to spare. If it ever did not, the rule is to
+    // grow the bar rather than trim the target.
+    out property <length> nav-h: 127px;         // bottom navigation bar
+    // FOUR, as Nickel has four, and every one of them is now a destination
+    // this OS can honour: Home, My Library, My Apps, Settings. The set is
+    // argued where the bar is drawn in ui/chrome.slint.
+    //
+    // It was three for one round. My Library was a LAUNCH then - it started
+    // KOReader at the books directory and never lit - because the question
+    // asked was "should we rebuild the book library KOReader already has".
+    // The question that matters is different: should this operating system be
+    // able to manage the files on its own card. It should, so My Library is a
+    // file manager and a real destination, and the bar is four again.
+    //
+    // The pitch derives itself from this one number rather than being typed
+    // out, so the bar re-centres on its own: 316px, with centres at 158, 474,
+    // 790 and 1106.
+    out property <int> nav-items: 4;
+    out property <length> nav-pitch: page-w / nav-items;
+
+    // The pager band, shared by every paged screen. Named here because the
+    // grid and the file list both draw it and the hit test taps it, and three
+    // copies of a y coordinate is how a chevron ends up outside its own touch
+    // area.
+    out property <length> pager-y: 1345px;
+    out property <length> pager-label-y: 1352px;
+    out property <length> pager-touch-y: 1305px;
+    out property <length> pager-touch-w: 180px;
+    out property <length> pager-touch-h: 128px;
+    out property <length> pager-glyph: 56px;
+
+    // Where a refused tap says so on Home, which is the one screen left that
+    // can press a tile.
+    //
+    // ROUND 40d TOOK MY APPS' OWN OUT. My Apps is a list in My Library's
+    // register now, and its notice is My Library's notice on My Library's own
+    // row - `page-h - nav-h - 60`, in ui/library.slint - rather than a
+    // coordinate of its own that could drift from the screen it is drawn
+    // beside.
+    // Home: the two cards' own band, and it takes the whole of it when there
+    // is a line to say. Round 21 moved this from 1330: the band under the grid
+    // is where the two cards are now, and the notice and the cards want the
+    // same paper. The notice wins it, for the reason round 9's own row used to
+    // lose it - the notice answers something the reader has just done and the
+    // cards do not - and the cards are not drawn while it is up.
+    out property <length> home-notice-y: 1364px;
+
+    // --- HOME, MEASURED OFF STOCK ------------------------------------------
+    //
+    // Round 21. Every number in this block was measured to the pixel off
+    // ~/Downloads/kobostockui/reader2/png/screen_012.png, which is a real
+    // framebuffer capture of stock's Home at this panel's own size, 1264 by
+    // 1680, on a unit with one book in progress. `docs/round-21-home.md`
+    // section 2 is the table, `src/bin/preview.rs` compares our render against
+    // the same capture band by band, and `fixtures/home-bands.tab` is what it
+    // compares against.
+    //
+    // TWO MARGINS AND STOCK HAS BOTH. The cover plate begins at x 80 and the
+    // two hairlines under the stack begin at x 78 and end at 1185. They are a
+    // pixel or two apart in the capture and they are kept apart here rather
+    // than averaged, because a band comparison against that file is the proof
+    // this screen is judged by.
+    out property <length> home-margin: 80px;
+    out property <length> home-rule-margin: 78px;
+
+    // The row of recent books. The plate is 256 by 339 with a hairline round
+    // it (x 80 to 335, y 242 to 580), and the thumbnail the reader writes is
+    // exactly that size, so the image is drawn whole and the frame is drawn
+    // over its outermost ring.
+    //
+    // THE PITCH IS OURS AND THE CAPTURE CANNOT SETTLE IT: screen_012 has one
+    // book on the row. 283 is what puts four plates between the same two
+    // margins the hairlines below them use - 80 + 3 x 283 + 256 = 1185 - with
+    // 27 px of paper between each pair. IMG_2517, a photograph of a unit with
+    // four, measures its pitch at somewhere between 260 and 278, which brackets
+    // this and cannot decide it (round-9e 3.2 lists the same numbers).
+    out property <length> home-cover-y: 242px;
+    out property <length> home-cover-w: 256px;
+    out property <length> home-cover-h: 339px;
+    out property <length> home-cover-pitch: 283px;
+
+    // `14% Read` under the plate. Stock sets it in the body serif with its
+    // baseline on row 641, ascenders reaching 610 and the old-style four
+    // dropping to 648. Noto Serif at size-body has stock's own cap height (29)
+    // and x-height (21) to the pixel, so the SIZE is not a choice; the box top
+    // is, and 601 is what lands our ink on stock's rows in the preview's band
+    // comparison.
+    out property <length> home-percent-y: 598px;
+    out property <length> home-percent-h: 56px;
+
+    // The My Books stack: three plates, bottom-aligned on row 1152, each one
+    // in front of the next with 4 px of paper showing round it. Measured:
+    // the front plate is x 79 to 342 and y 803 to 1152 (264 by 350); the
+    // second is 317 tall with its right edge on 482; the third is 279 tall
+    // with its right edge on 618. Those heights are 0.906 and 0.797 of the
+    // front one, and the three left edges fall on a 165 px pitch, which is
+    // what the two hidden widths are worked back from.
+    out property <length> home-stack-x: 79px;
+    out property <length> home-stack-y: 803px;
+    out property <length> home-stack-w: 264px;
+    out property <length> home-stack-h: 350px;
+    out property <length> home-stack-bottom: 1153px;
+    out property <length> home-stack-step: 165px;
+    out property <length> home-stack-halo: 4px;
+    // The two behind it, as measured, so nothing here multiplies by a ratio a
+    // reader cannot check against the capture.
+    out property <length> home-stack-w2: 239px;
+    out property <length> home-stack-h2: 317px;
+    out property <length> home-stack-w3: 210px;
+    out property <length> home-stack-h3: 279px;
+
+    // `My Books` in the serif with its baseline on 1212, which is 60 under the
+    // stack exactly as the percent line is 61 under the plate above it; then
+    // `29 BOOKS` in caps sans with its baseline on 1260, 48 under that. The
+    // caps line measures 20 px of cap height, which is Noto Sans at 28.
+    out property <length> home-books-y: 1169px;
+    out property <length> home-books-h: 56px;
+    out property <length> home-count-y: 1233px;
+    out property <length> home-count-h: 34px;
+    out property <length> home-caps: 26px;
+
+    // The hairline, and the two cards under it. The rule is one pixel of a mid
+    // grey on row 1334: two equal 538 px cards, a 32 px centre gutter,
+    // and equal 78 px outer margins on the 1264 px surface.
+    out property <length> home-rule-y: 1334px;
+    out property <length> home-card-w: 538px;
+    out property <length> home-card-gap: 32px;
+    // The headline, up to two lines, baselines on 1398 and 1447: 64 under the
+    // rule and a 49 px line pitch. The sub-line's baseline is 1495, 48 under
+    // the second of them - the same 48 that separates `My Books` from its
+    // count.
+    //
+    // THE SUB-LINE DOES NOT MOVE WHEN A HEADLINE IS ONE LINE. Stock's two
+    // cards both carry two lines, so the capture cannot say what a one-line
+    // card does; ours reserves the two lines and keeps the sub-line on 1495,
+    // because the alternative is two cards side by side whose caps lines sit
+    // at different heights.
+    out property <length> home-card-head-y: 1356px;
+    out property <length> home-card-head-h: 112px;
+    out property <length> home-card-line: 49px;
+    out property <length> home-card-sub-y: 1468px;
+    out property <length> home-card-sub-h: 34px;
+
+    // THE WEATHER CARD'S OWN TWO NUMBERS (round 42), and it takes the same
+    // three rows as the card above: the sky glyph and the temperature on the
+    // headline's first line, the condition on its second, the day's range and
+    // the place on the caps line.
+    //
+    // Ruled on 6 September 2026: "weather widget on home needs to be more
+    // focused", with a phone's widget as the reference. The glyph is the caps
+    // line's own cap height times three, which is 20 x 3: the sub-line under
+    // it measures 20 px of cap height off screen_012, and a mark three caps
+    // tall is the largest thing that can sit on a 49 px line without reaching
+    // the hairline above it.
+    out property <length> home-card-glyph: 60px;
+    // And the paper between the glyph's box and the number. The box is 60 wide
+    // and no sky mark in ui/icons.slint fills the last unit of its own grid,
+    // so 12 puts about 16 px of paper between the ink of the two. It is the
+    // gap on the other side of the number as well, where the day's range
+    // begins, so the two sides of the temperature are the same width of paper.
+    out property <length> home-card-glyph-gap: 12px;
+    // THE SEPARATOR ON LINE ONE (round 42d) IS NOT DECLARED HERE ANY MORE, and
+    // round 47 is why.
+    //
+    // It was `home-card-dot`, a Text of its own between the temperature and
+    // the range, on the argument that a mark between two Texts of different
+    // sizes cannot be composed in Rust. That stopped being true in round 42c,
+    // when the range moved into the temperature's own face at `size-body`: the
+    // dot and the range are now one register, one face, one baseline. The
+    // bench shot of 6 September 2026 read `19° ·H 26° L 11°` - the mark glued
+    // to the H with the air all on one side - because a Text's own width does
+    // not include the space it ENDS with, so the range began where the dot's
+    // ink stopped.
+    //
+    // So the dot is part of the range now, composed in Rust with the rest of
+    // the row's words: `weather::CARD_DOT` followed by `H 26° L 11°`, one
+    // string, one Text, and a space that is inside a run rather than at the
+    // end of one. It is the same glyph and the same spacing the caps sub-line
+    // under it is joined with, which is what the ruling of round 42d asks for.
+    // HOW FAR THE DAY'S RANGE AND THE DOT BEFORE IT DROP to sit on the
+    // temperature's baseline (round 42b, "as last item on that row"; round 42c
+    // changed the face and the size it drops; round 42d put the dot on the
+    // same drop, which is what makes the dot the range's own x-height rather
+    // than a mark placed by hand).
+    //
+    // ROUND 42C PUT THE RANGE IN THE ROW'S OWN REGISTER: the body serif, in
+    // ink, at `size-body`, which is the size the condition line under it is
+    // drawn at. It was the sans at `home-caps` in grey, and from the bench:
+    // "weather widget first line has H/L in smaller font and misaligned" - a
+    // 26 px grey face on a 60 px baseline reads as a footnote in the corner
+    // however exact its baseline is. So the term below is arithmetic on
+    // `size-body` now and not on `home-caps`.
+    //
+    // Slint has no baseline alignment: it places a Text by its BOX, and these
+    // two boxes are the same 49 px line, centred. Noto's ascent is 1.069 em
+    // and its descent 0.293, so a centred baseline sits 1.069 - 1.362/2 =
+    // 0.388 em under the box's own middle - and the difference between two
+    // centred baselines is 0.388 of the difference between the two sizes.
+    // 0.388 x (60 - 40) is 7.76 px. It is written as the arithmetic rather
+    // than as a number so that a change to either size carries the range with
+    // it; both faces are Noto, and Noto Serif shares Noto Sans's vertical
+    // metrics, which is what let one ratio do for a serif line and a sans one
+    // before this round and is why the same ratio still holds now that both
+    // lines are the serif.
+    //
+    // AND ONE PIXEL, WHICH IS A MEASUREMENT AND NOT A TASTE. The arithmetic
+    // puts both baselines on the same fractional row, and the renderer rounds
+    // a 60 px ascent and a smaller one to whole rows in opposite directions,
+    // so the two land a row apart on the glass. It was a row apart at 26 px
+    // and it is a row apart at 40, so the term is the same +1px - which is a
+    // thing this round MEASURED rather than carried over: the arithmetic was
+    // shipped at +0px first and src/bin/preview.rs's `card_line_one` read the
+    // range on row 1403 against the temperature's 1404 and failed the shot.
+    // That harness reads the two baselines off the frame and holds them equal,
+    // so the term below is what it measured rather than what this file hoped
+    // for - and if a font or a renderer ever moves it, the shot fails again.
+    out property <length> home-card-range-drop: (size-head - size-body) * 0.388 + 1px;
+
+    // --- THE WEATHER CARD'S DAY, DRAWN AS A LINE (round 62, mockup W3) ------
+    //
+    // The caps row round 48 gave the range becomes a track with the day on it:
+    // the low at the left end, the high at the right, a marker where now sits
+    // and `NOW` under it. The three labels stay on the caps row exactly where
+    // the range was, so the two cards' caps lines are still on one row, and
+    // the track goes in the paper between the condition line and them.
+    //
+    // THAT PAPER IS 23 PX AND EVERY NUMBER BELOW COMES OUT OF IT. The
+    // condition is the serif at `size-body` centred in the 49 px line that
+    // ends on 1454: Noto's ascent is 1.069 em and its descent 0.293, so the
+    // line box is 54.48 px and overhangs its own box, putting the baseline on
+    // 1445 and the deepest descender - the `y` of `Partly cloudy` - on 1453.5.
+    // The caps row's ink starts on 1476.5, which is its 1495 baseline less a
+    // 0.714 em cap at 26. So the band is 1453.5 to 1476.5 and its middle is
+    // 1465: the track is the sliders' own 8 px centred there, and the marker
+    // is 16, which leaves 3.5 px of paper above it and below it.
+    out property <length> home-card-day-y: 1461px;
+    out property <length> home-card-day-h: 8px;
+    out property <length> home-card-day-mark: 16px;
+    // The paper each end label keeps beside the moving one, so `NOW` under a
+    // marker at either end of the track is set beside `L 11°` rather than on
+    // top of it. The card's own gap, which is the glyph's.
+    out property <length> home-card-day-gap: home-card-glyph-gap;
+
+    // --- THE STATS CARD'S RING (round 62, mockup S2) ------------------------
+    //
+    // The book form's glyph becomes a ring: the track at the sliders' grey,
+    // the ink from the top clockwise for the book's progress, the percentage
+    // in the serif at its centre with `READ` under it. It takes the headline
+    // block whole - 1356 to 1468, which is `home-card-head-h` - so it is one
+    // mark on two lines rather than a third thing on the card.
+    //
+    // THE PEN IS 6 AND THE ROOM INSIDE IT IS WHY. `99%` measures 80.6 px in
+    // the serif at `size-body`, and the deepest row of that figure sits 25 px
+    // above the ring's middle, so the ring's clear inner radius has to be at
+    // least the hypotenuse of 40.3 and 25, which is 47.4. A 112 px ring with a
+    // 6 px pen leaves 50. An 8 px pen leaves 48, and 48 is not a margin.
+    out property <length> home-card-ring: home-card-head-h;
+    out property <length> home-card-ring-pen: 6px;
+    // The paper between the ring and the two lines beside it. Twice the
+    // glyph's gap, because a ring fills its box to the pen and the glyphs in
+    // ui/icons.slint leave 1.4 units of their grid inside theirs.
+    out property <length> home-card-ring-gap: 2 * home-card-glyph-gap;
+    // The two boxes inside it, in the ring's own coordinates. The figure's
+    // box is centred 12 px above the middle and the label's 17 below, which is
+    // the 29 px cap of the figure over the 19 px cap of the label with 4 px
+    // between them, centred as one block.
+    out property <length> home-card-ring-figure-y: 22px;
+    out property <length> home-card-ring-figure-h: 44px;
+    out property <length> home-card-ring-label-y: 60px;
+    out property <length> home-card-ring-label-h: 26px;
+
+    // --- THE STATS APP'S TWO PAGES (round 63) -------------------------------
+    //
+    // `libra2-stats` is a card app in the launcher's own design language: the
+    // status strip of round 48, a PageHead whose rule is on `head-rule-y`, the
+    // shared `Band`, and My Library's list row for the books. Every number
+    // below is placed under that rule and above `stats-floor`, and the five
+    // the flow rule divides are declared in `libra2-stats/src/statsmodel.rs`
+    // as well - in tenths of a pixel, so integer division IS the floor - with
+    // a test in that file reading THIS file to hold the two spellings equal.
+    //
+    // Page one runs: three figure blocks, ALL ITEMS, the finished donut and
+    // its two figures, THIS WEEK, the week's bars with three figures beside
+    // them, then BOOKS and every rich row that fits. Page two and after are
+    // BOOKS and the rest of the list.
+    out property <length> stats-figs-y: 300px;
+    out property <length> stats-figs-h: 210px;
+    // The content column is the page less its margins, in three. 1136 over
+    // three is 378 and two thirds; the cell is the whole number under it, so
+    // the third cell's own right edge lands inside the margin rather than on
+    // it.
+    out property <length> stats-fig-w: 378px;
+    out property <length> stats-fig-figure-h: 84px;
+    out property <length> stats-fig-label-y: 96px;
+    out property <length> stats-fig-label-h: 80px;
+    out property <length> stats-all-y: 550px;
+    // The donut, at the reader's own sheet's size: a 240 px ring with the
+    // percentage in the serif at its middle.
+    out property <length> stats-donut-y: 630px;
+    out property <length> stats-donut: 240px;
+    out property <length> stats-donut-pen: 18px;
+    out property <length> stats-donut-x: 96px;
+    out property <length> stats-donut-label-x: 384px;
+    out property <length> stats-donut-label-y: 710px;
+    out property <length> stats-donut-label-w: 240px;
+    // The two figure cells beside it, on the same 265 px pitch the sheet uses.
+    out property <length> stats-cell-x: 660px;
+    out property <length> stats-cell-w: 265px;
+    out property <length> stats-week-y: 900px;
+    // The week, drawn large: seven bars growing up to a baseline, with the
+    // weekday initials under them. The bar is 56 on an 84 pitch, so six gaps
+    // and seven bars measure 560 - a third of the page's column, which leaves
+    // the three figures beside them the room they need.
+    out property <length> stats-bars-y: 980px;
+    out property <length> stats-bars-h: 160px;
+    out property <length> stats-bar-w: 56px;
+    out property <length> stats-bar-pitch: 84px;
+    out property <length> stats-bars-label-y: 1148px;
+    out property <length> stats-bars-label-h: 34px;
+    // And the three figure blocks beside the bars, on their own pitch.
+    //
+    // THE WEEK'S BLOCK IS THE COMPACT ONE (round 63b). At the page's headline
+    // figure on the top row's pitch the third label ran to 1328, under the
+    // BOOKS band and into the first row - the fault DEVIATIONS 523 saw on the
+    // glass. So these three take the body serif rather than the headline one,
+    // which is the mockup's own tighter register, and the block's ink is
+    // exactly its pitch: the figure's box, then the label under it, and
+    // nothing spilling into the block below.
+    out property <length> stats-week-cell-x: 700px;
+    out property <length> stats-week-cell-y: 962px;
+    out property <length> stats-week-cell-h: 78px;   // the pitch AND the block
+    out property <length> stats-week-fig-h: 46px;
+    out property <length> stats-week-label-y: 46px;
+    out property <length> stats-week-label-h: 32px;
+    // The BOOKS band, on each of the two kinds of page. On page one it is the
+    // week column's own foot - 962 and three blocks of 84 - because the flow
+    // rule leaves no band of bare paper taller than a row.
+    out property <length> stats-books-y: 1226px;
+    out property <length> stats-books-two-y: 269.5px;
+    // THE FIVE THE FLOW RULE DIVIDES. `stats-list-top` and
+    // `stats-page-two-top` are each their band's own foot, so a row starts
+    // where the band that names it ends.
+    out property <length> stats-list-top: 1276px;
+    out property <length> stats-page-two-top: 319.5px;
+    out property <length> stats-row: 242.5px;
+    out property <length> stats-floor: 1616px;
+    out property <length> stats-pager-clear: 83px;
+    // The dots themselves, centred on the page's own middle.
+    out property <length> stats-pager-y: 1628px;
+    out property <length> stats-pager-dot: 20px;
+    out property <length> stats-pager-pitch: 44px;
+    out property <length> stats-pager-touch-h: 96px;
+    // One rich book row, in the row's own coordinates. The plate, the title
+    // and the author are My Library's - `lib-plate-x`, `lib-row-text-x` - and
+    // what round 63 added is the rule under them and the caps line under that.
+    out property <length> stats-row-title-y: 46px;
+    out property <length> stats-row-title-h: 56px;
+    out property <length> stats-row-author-y: 108px;
+    out property <length> stats-row-author-h: 40px;
+    out property <length> stats-row-rule-y: 166px;
+    out property <length> stats-row-rule-w: 560px;
+    out property <length> stats-row-rule-h: 6px;
+    out property <length> stats-row-caps-y: 184px;
+    out property <length> stats-row-caps-h: 36px;
+    // The right-hand column, which ends on `lib-content-right`.
+    out property <length> stats-row-right-x: 883px;
+    out property <length> stats-row-right-w: 260px;
+    out property <length> stats-row-left-y: 110px;
+    out property <length> stats-row-left-h: 36px;
+
+    // --- HOME'S SECOND LAYOUT, THE READ CAROUSEL (round 39) -----------------
+    //
+    // Ruled on 6 September 2026: stock's Home stays and becomes one of two
+    // layouts a reader chooses in Settings, and the other is a Read carousel
+    // "like CrossInk's" that "must retain our design language". The second of
+    // the three mocks in docs/design/home-carousel-options.png was chosen: a
+    // hero plate with the two neighbours half behind it.
+    //
+    // TWO NUMBERS ARE THE BRIEF'S - the hero is 680 px tall and each neighbour
+    // 560 - and every other one below is arithmetic on those and on the block
+    // above, which was measured off stock's own capture. `src/home.rs` carries
+    // the same values for the three programs that have to place a menu and tap
+    // a plate, and its tests are the arithmetic written out.
+    //
+    // THE HEIGHTS ARE HERE AND THE WIDTHS ARE NOT. The frame hugs the cover, so
+    // a plate is as wide as the picture in it would be at these heights, and
+    // only src/recents.rs knows what the picture is: it publishes each plate's
+    // width and left edge with the book, and the four widths below are the
+    // plate a book with NO ARTWORK gets, which is 680 and 560 at the 256 by 339
+    // the reader writes. They are the defaults the three carousel properties
+    // carry and what the empty state draws.
+    out property <length> home-hero-w: 514px;
+    out property <length> home-hero-h: 680px;
+    out property <length> home-hero-x: (page-w - home-hero-w) / 2;
+    // 379 is the floor of the 379.5 that would centre the hero and its two
+    // lines in the paper between the first plate row and the hairline: a plate
+    // frame on a half pixel is a hairline drawn across two rows, so the odd
+    // pixel goes to the paper under the block instead.
+    out property <length> home-hero-y: 379px;
+    // The two lines under it, on Home's own spacing: 17 under the plate, which
+    // is where `14% Read` sits under a cover in the row, and then the 64 that
+    // separates `My Books` from `29 BOOKS`.
+    out property <length> home-hero-title-y: home-hero-y + home-hero-h
+        + (home-percent-y - home-cover-y - home-cover-h);
+    out property <length> home-hero-read-y: home-hero-title-y
+        + (home-count-y - home-books-y);
+    out property <length> home-hero-line-h: home-percent-h;
+
+    // The neighbours: 560 tall, centred on the hero's own middle row, with
+    // exactly half of each one showing beyond the hero's edge - measured off
+    // its OWN width, so two books of different aspects still show half of
+    // themselves. 422 rather than the 422.8 a 256 by 339 plate gives, because
+    // half of an even number is a whole number of pixels.
+    out property <length> home-near-w: 422px;
+    out property <length> home-near-h: 560px;
+    out property <length> home-near-y: home-hero-y + (home-hero-h - home-near-h) / 2;
+    out property <length> home-near-x-before: home-hero-x - home-near-w / 2;
+    out property <length> home-near-x-after: home-hero-x + home-hero-w - home-near-w / 2;
+
+    // --- HOME'S THIRD LAYOUT, THE WIDE CAROUSEL (round 39d) -----------------
+    //
+    // Ruled on 6 September 2026: "add a variant in settings for the Home
+    // carousel with 5 covers as well". The block above with two neighbours on
+    // each side of the hero: the inner pair half behind the hero, the outer
+    // pair half behind the inner pair.
+    //
+    // THE BRIEF'S THREE HEIGHTS ARE 680, 560 AND 460 AND THEY DO NOT FIT. The
+    // row spans exactly the sum of its three widths, and at the widest aspect
+    // a cover is allowed (0.85) those three heights give 578 + 476 + 392 =
+    // 1446 px against the 1104 the page's 80 px margins leave. So all three
+    // are scaled by 0.763, the largest thousandth whose even heights keep that
+    // worst case inside the margins - 518, 428 and 350, worst case 1102 with
+    // the outer plate starting at x 81. src/home.rs carries the arithmetic and
+    // its tests are the derivation; the next thousandth up is a pixel out.
+    //
+    // THE WIDTHS HERE ARE AGAIN THE PLATE A BOOK WITH NO ARTWORK GETS, for the
+    // reason the three above are: the frame hugs the cover and only
+    // src/recents.rs knows what the cover is, so it publishes five widths and
+    // five left edges with the five books.
+    out property <length> home-wide-hero-w: 392px;
+    out property <length> home-wide-hero-h: 518px;
+    out property <length> home-wide-hero-x: (page-w - home-wide-hero-w) / 2;
+    // 460 is the floor of the 460.5 that would centre the hero and its two
+    // lines in the same section the three-cover carousel is centred in: the
+    // odd pixel goes to the paper under the block rather than on to a frame.
+    out property <length> home-wide-hero-y: 460px;
+    out property <length> home-wide-title-y: home-wide-hero-y + home-wide-hero-h
+        + (home-percent-y - home-cover-y - home-cover-h);
+    out property <length> home-wide-read-y: home-wide-title-y
+        + (home-count-y - home-books-y);
+
+    // The inner pair, on the hero's own middle row, half behind it.
+    out property <length> home-wide-inner-w: 324px;
+    out property <length> home-wide-inner-h: 428px;
+    out property <length> home-wide-inner-y: home-wide-hero-y
+        + (home-wide-hero-h - home-wide-inner-h) / 2;
+    out property <length> home-wide-inner-x-before: home-wide-hero-x
+        - home-wide-inner-w / 2;
+    out property <length> home-wide-inner-x-after: home-wide-hero-x
+        + home-wide-hero-w - home-wide-inner-w / 2;
+
+    // And the outer pair, on the same middle row, half behind the inner pair.
+    out property <length> home-wide-outer-w: 264px;
+    out property <length> home-wide-outer-h: 350px;
+    out property <length> home-wide-outer-y: home-wide-hero-y
+        + (home-wide-hero-h - home-wide-outer-h) / 2;
+    out property <length> home-wide-outer-x-before: home-wide-inner-x-before
+        - home-wide-outer-w / 2;
+    out property <length> home-wide-outer-x-after: home-wide-inner-x-after
+        + home-wide-inner-w - home-wide-outer-w / 2;
+
+    // --- MY APPS, IN MY LIBRARY'S REGISTER (round 40d) ----------------------
+    //
+    // Ruled on 6 September 2026: "best to reuse the design language layout and
+    // tabs from My Library instead for My Apps". So round 24's grid of tiles,
+    // and round 40's rows of them, are a LIST: the tab strip, the chip row and
+    // the five rows of `lib-list-top` and `lib-list-row`, drawn by the same
+    // components out of ui/list.slint.
+    //
+    // THERE IS NO `apps-` GEOMETRY LEFT, and that is the point. Every
+    // coordinate on My Apps is a `lib-` value now, measured off stock's own My
+    // Books captures, so the two screens cannot drift apart: a row that moved
+    // on one moved on the other. What is left below is the one thing a book
+    // row has no equivalent of, which is how an app's glyph is inked.
+    //
+    // The plate in a row is `lib-plate-w` by `lib-plate-h` - the book plate's
+    // own measured box - and the glyph inside it is 85 per cent of that width,
+    // which is round 24's proportion said as arithmetic in ui/list.slint's
+    // `AppPlate` and in `apps::glyph_box`. No token, because a proportion that
+    // holds at every plate size is not a measurement.
+
+    // THE THREE WEIGHTS THE GLYPH CAN BE DRAWN AT (round 35).
+    //
+    // Four treatments of the tile were mocked and the ruling of 5 September
+    // 2026 is that all four are options a reader picks between, with the ink
+    // plate at the line weight as the default. Only the plate's fill and the
+    // pen change; the plate, the name beside it and the glyph's proportion do
+    // not move, which is why nothing else here has an alternative.
+    //
+    // THEY ARE DEVICE PIXELS AND THEY DO NOT SCALE WITH THE PLATE. Slint reads
+    // `stroke-width` in device pixels and scales the path under it, so the
+    // same three pens on a list row's 124 px plate and on the details sheet's
+    // 285 px one are the same three widths of ink on the glass that every
+    // other icon in this UI is drawn at. Three pens that shrank with the plate
+    // would be a fourth, fifth and sixth weight in a set that has one.
+    //
+    // They are MULTIPLES of `icon-pen` rather than three measurements: the
+    // brief asks for "about three times today's" and "about five times", and
+    // three numbers that could drift from the set the rest of the UI draws
+    // would be three numbers to keep in step by hand.
+    out property <length> apps-glyph-pen: icon-pen;              // 1.9
+    out property <length> apps-glyph-pen-bold: 3 * icon-pen;     // 5.7
+    out property <length> apps-glyph-pen-heavy: 5 * icon-pen;    // 9.5
+
+    // --- the long-press menu on a recent book -------------------------------
+    //
+    // Measured off ~/Downloads/kobostockui/reader2/png/fb-121407.png, which is
+    // stock's own menu over its own Home: a box 380 wide with a 3 px ink
+    // border (x 363 to 742, y 142 to 797), 6 px of padding, rows on a 91 px
+    // pitch, a one pixel grey separator between them inset 15 from the left
+    // border, italic serif labels at x 408 - 45 in from the box - and a small
+    // chevron on the outside of the left edge at the box's own vertical
+    // centre, pointing back at the cover.
+    //
+    // Stock's has seven rows and ours has five: `Add to collection` and `Mark
+    // as unread` are out, because there are no collections here and nothing to
+    // mark unread against. Five rows make the box 6 + 5 x 91 + 6 + 6 = 473.
+    out property <length> menu-w: 380px;
+    out property <length> menu-border: 3px;
+    out property <length> menu-pad: 6px;
+    out property <length> menu-row-h: 91px;
+    out property <length> menu-label-x: 45px;
+    out property <length> menu-sep-inset: 15px;
+    out property <length> menu-notch-w: 9px;
+    out property <length> menu-notch-h: 25px;
+    // The gap between the cover's edge and the box, which is what the notch
+    // lives in: stock's cover ends at 335 and its box begins at 363.
+    out property <length> menu-gap: 28px;
+
+    // --- ONE PAGE GEOMETRY FOR EVERY LIST (round 60) ------------------------
+    //
+    // From the bench, 6 September 2026: "we need consistency for the pages
+    // that serve the same purpose: some have scroll sliders and some don't",
+    // and on Manage books, "is the last row not rendered, or does the scroll
+    // bar hang too low?"
+    //
+    // EVERY LIST PAGES AND NONE OF THEM SCROLLS, and that is settled evidence
+    // rather than a preference: KOReader implemented inertial scrolling in
+    // full and then disabled it on every e-ink device it supports, and Plato
+    // never had any. A list that repaints under a moving finger asks a 130 ms
+    // fast waveform - or a 402 ms full one - for a frame it will throw away.
+    //
+    // SO A ROW COUNT IS ARITHMETIC AND NOT A NUMBER. A row type has one pitch,
+    // measured against stock and kept, and the rows on a page are what the
+    // list's AREA holds at that pitch:
+    //
+    //     rows = floor((floor - top) / pitch)
+    //
+    // Every count below is that expression and nothing else, so a top or a
+    // pitch that is measured again carries its own count with it. `src/geom.rs`
+    // does the same arithmetic for the Rust that has to divide a list into
+    // pages before there is a window to read it off, and its
+    // `the_theme_and_this_file_agree` reads this file and holds every answer
+    // below against its own.
+    //
+    // The `// = n` after each line is what the arithmetic comes to, and it is
+    // read by that test rather than trusted: a note that went stale would be a
+    // comment lying about the line above it.
+
+    // WHERE THE PAPER RUNS OUT under a list on a full launcher page: the top
+    // of the navigation bar.
+    //
+    // The bar's own edge, and not the edge less a margin, because the bar
+    // draws a hairline across its top and a row that ends on that hairline
+    // ends on a rule the page already has. Stock's own My Books is the proof
+    // the number is right: five rows of 242.5 from 319.5 end at 1532, twenty
+    // one pixels short of this, and a sixth would need 1774.
+    out property <length> list-floor: page-h - nav-h;               // = 1553px
+
+    // Manage books, the Files app's own listing and its Move sheet: the
+    // 136 px row from 336, under a page head whose hairline is on 324.
+    //
+    // EIGHT, WHERE IT WAS SEVEN, and the seven is what the bench was looking
+    // at: seven rows ended at 1288 while the rail ran to 1418, which is the
+    // height of an eighth row the page never used. 336 to 1553 is 1217 px of
+    // paper and the row is 136, so the page holds eight.
+    out property <int> lib-rows: Math.floor((list-floor - lib-top) / lib-row-h);  // = 8
+
+    // --- how many rows the other paged lists fit (round 36) -----------------
+    //
+    // One paging behaviour everywhere means one bar everywhere, and a bar
+    // wants a page count. These are here rather than inside each screen for
+    // `lib-rows`' own reason: `ui/app.slint` divides the list by them, the
+    // screen draws the slice, and `src/library.rs` reads the answer back for
+    // the swipe. Two spellings of a page count is two page counts.
+    //
+    // The pitch a radio's row keeps on the Join page and on the Bluetooth
+    // page: taller than a settings row because the connected one carries a
+    // word under its name.
+    out property <length> bt-row-h: 140px;
+    // The Join page's list, and the clock's zone list, both begin directly
+    // under the head rule: neither has a breadcrumb strip, so the 72 px My
+    // Library leaves for one would be a gap with nothing in it.
+    out property <length> net-top: head-rule-y + 16px;
+    // And the Join page's own floor, which is its footer rule rather than the
+    // navigation bar: Re-scan and Add network live under it.
+    out property <length> net-floor: 1449px;
+    out property <int> net-rows: Math.floor((net-floor - net-top) / bt-row-h);   // = 8
+    // The Edit page's list starts 80 px under the head rule on the ordinary
+    // row and stops above the Delete button.
+    out property <length> known-top: head-rule-y + 80px;
+    out property <length> known-floor: page-h - nav-h - 136px;      // = 1417px
+    out property <int> known-rows: Math.floor((known-floor - known-top) / row-h); // = 10
+    // The clock's zone list: the same 136 px row this file's `lib-row-h` is,
+    // from the same top the Join page's list has. Nine, where it was seven,
+    // and the seven was `lib-rows` borrowed from a list that starts 56 px
+    // lower down.
+    out property <int> zone-rows: Math.floor((list-floor - net-top) / lib-row-h); // = 9
+    // Add apps draws 190 px rows from 512 and its notice is on 1300.
+    out property <length> offer-top: 512px;
+    out property <length> offer-floor: 1300px;
+    out property <int> offer-rows: Math.floor((offer-floor - offer-top) / 190px); // = 4
+    // GET BOOKS' OWN LIST, which is My Library's name row on My Library's own
+    // top with a floor of its own: the band at the foot carries a running
+    // download's percentage for as long as the download runs, and a percentage
+    // drawn across the bottom of a book's title would be two things in one
+    // place for a minute at a time. So the band's top is where this list
+    // stops, where every other full page list stops at the navigation bar.
+    //
+    // AND IT SITS UNDER A PAGE HEAD SINCE ROUND 59, which is 114 px lower than
+    // the tab rule this page's rows used to hang off: the head's own hairline
+    // is Manage books' `lib-top - 12`, the Search chip row hangs under it
+    // where My Library's chips hang under the tab rule, and the rows begin the
+    // same distance below that rule they always did. So the two offsets are
+    // written as the offsets rather than as new numbers, and the row count
+    // follows the top down the page.
+    out property <length> opds-rule-y: lib-top - 12px;              // = 324px
+    out property <length> opds-chip-y: opds-rule-y - (lib-tab-rule-y - lib-chip-y);
+    out property <length> opds-top: opds-rule-y + (lib-name-top - lib-tab-rule-y);
+    out property <length> opds-floor: page-h - nav-h - 108px;       // = 1445px
+    out property <int> opds-rows:                                    // = 8
+        Math.floor((opds-floor - opds-top) / lib-name-row);
+    // A line of Para, which is the pitch that component keeps. `ui/app.slint`
+    // reserves two of them under the Bluetooth list, because a refusal that
+    // names a device wraps and one that does not is a line.
+    out property <length> para-line-h: 42px;
+    out property <length> lib-row-h: 136px;
+    out property <length> lib-top: 336px;
+    // The breadcrumb strip between the status bar and the list.
+    out property <length> lib-head-y: 190px;
+    out property <length> lib-notice-y: 258px;
+    // A LIST PAGE'S HEAD (round 59), which is Manage books' head made a
+    // component in ui/chrome.slint so Get books can draw the same one: the
+    // title's ink is on rows 205 to 248 and the hairline is on `lib-top - 12`.
+    //
+    // The caps sub-line under the title, where a crumb that does not fit on
+    // the title's line goes and where a catalogue's own count goes: 72 under
+    // the title's box, which is the paper between the title and the hairline
+    // cut where My Library cuts it.
+    out property <length> head-sub-y: lib-head-y + 72px;
+    // The separator that joins the two halves of a caps line: U+00B7 with a
+    // space either side, which is the dot every other caps line on this device
+    // is joined with and is `opds::DOT` and `weather::CARD_DOT` to the
+    // character.
+    out property <string> head-dot: " · ";
+
+    // The row's right-hand control, and it is wider than it looks because of
+    // where it sits. Onyx publish the only vendor hit-target guidance there
+    // is for e-ink: 36dp in the middle of the screen and 48dp at the edges,
+    // which at this panel's ~300 ppi is 76px and 101px. The inversion is the
+    // point - a control against the bezel needs to be BIGGER, not smaller,
+    // because the hand approaches it at an angle and cannot correct against a
+    // screen that has not repainted yet. 132 is comfortably past 101.
+    out property <length> lib-action-w: 132px;
+
+    // --- MY LIBRARY, MEASURED OFF STOCK ------------------------------------
+    //
+    // Round 23. Every number in this block was measured to the pixel off the
+    // framebuffer captures in ~/Downloads/kobostockui/reader2/png, which are
+    // stock's own My Books at this panel's own size, 1264 by 1680:
+    //
+    //   screen_002   the Books tab, list view, five rows, the paging bar
+    //   screen_003   the same in cover view, four across and two down
+    //   screen_004   the Authors tab, ten rows of a name and a count
+    //   fb-113542    the Filter menu open, with the chip inverted
+    //   fb-113721    the Sort menu open
+    //   fb-113749    a book's own six-row menu with its notch
+    //
+    // docs/round-23-library.md is the table, src/bin/preview.rs compares our
+    // render against the first three band by band, and fixtures/library-*.tab
+    // is what it compares against.
+    //
+    // THE EDGE IS 67 AND NOT THE PAGE MARGIN. The hairline under the tabs runs
+    // x 67 to 1196, and the row separators start on the same column. It is the
+    // one margin this screen has and it is nothing like `margin`, which is 64
+    // and is every other page's.
+    out property <length> lib-edge: 67px;
+    out property <length> lib-edge-right: 1196px;
+
+    // The tab row. Labels in the sans at 32 px, which is stock's cap height of
+    // 23 to the pixel, the first one's ink on x 80 and about 50 px of paper
+    // between one label and the next. The current tab carries a 6 px ink rule
+    // under it reaching 13 px past the label either side (x 67 to 184 under
+    // `Books`), and a one pixel grey hairline runs the whole width under the
+    // row.
+    // FOUR FIXED COLUMNS, stock's own, measured off screen_002: the ink of
+    // `Books`, `Authors`, `Series` and `Collections` begins on 80, 221, 391
+    // and 532. Fixed rather than flowed, so that both harnesses know where a
+    // tab is, and stock's own columns hold our four words - which are wider,
+    // because our sans is - without one reaching the next.
+    out property <[length]> lib-tab-x: [80px, 221px, 391px, 532px];
+    out property <length> lib-tab-y: 132px;
+    // TALLER THAN THE WORDS, and it has to be: a Text with `overflow: elide`
+    // clips to its own box, and a line box taller than the box loses the tops
+    // of its capitals. Nothing on this row is 70 px tall; the box is, so that
+    // nothing in it is cut.
+    out property <length> lib-tab-h: 70px;
+    out property <length> lib-tab-size: 32px;
+    out property <length> lib-tab-gap: 42px;
+    out property <length> lib-tab-pad: 13px;
+    out property <length> lib-tab-mark-y: 204px;
+    out property <length> lib-tab-mark-h: 6px;
+    out property <length> lib-tab-rule-y: 210px;
+
+    // Filter and Sort, in the italic serif with a chevron each, and the
+    // overflow ellipsis at the right. The chip is a box that INVERTS while its
+    // menu is open (fb-113542: black fill, white ink, x 67 to 311 and y 206 to
+    // 329), so it is a box with a background rather than a run of text.
+    out property <length> lib-chip-y: 206px;
+    out property <length> lib-chip-h: 124px;
+    // EACH CHIP HUGS ITS WORDS, which is stock's own arrangement and is what
+    // round 26 put back. Round 23 gave both chips fixed columns because our
+    // italic serif is wider than stock's Georgia and `Filter: Finished` ran
+    // the Filter column into the Sort one; stock's answer is that there are no
+    // columns at all - the Sort chip starts a fixed gap after wherever the
+    // Filter chip's box ended - so nothing on this row has a column to collide
+    // with.
+    //
+    // The four numbers, measured off screen_002 and fb-113542 and confirmed on
+    // fb-113721, all four inclusive of the box's own edges:
+    //
+    //   Filter box  x 67..311      `Filter: All`, ink x 92..239, chevron
+    //                              x 267..285
+    //   Sort box    x 321..607     `Sort: Recent`, ink x 346..535, chevron
+    //                              x 563..581
+    //
+    //   pad   25    the box's left edge to the first letter    (92 - 67)
+    //   gap   27    the last letter to the chevron's ink       (267 - 240)
+    //   chev  19    the chevron's ink                          (285 - 267 + 1)
+    //   tail  26    the chevron's ink to the box's right edge  (312 - 286)
+    //   step   9    one box's right edge to the next box's left edge
+    //
+    // 25 + 148 + 27 + 19 + 26 is 245, which is the Filter box exactly, and
+    // 67 + 245 + 9 is 321, which is where the Sort box begins. The same
+    // arithmetic on `Sort: Recent` gives 287, which is that box exactly.
+    out property <length> lib-chip-pad: 25px;
+    out property <length> lib-chip-gap: 27px;
+    out property <length> lib-chip-tail: 26px;
+    out property <length> lib-chip-step: 9px;
+    out property <length> lib-chip-text-y: 245px;
+    out property <length> lib-chip-text-h: 52px;
+    out property <length> lib-chev-w: 19px;
+    out property <length> lib-chev-h: 11px;
+    // The chevron's own glyph BOX, and the paper the mark leaves inside it.
+    // IcChevronDown at 40 px inks 22 columns centred in its box, so there are
+    // 9 px of paper on each side of the mark and a box placed 9 px early puts
+    // the ink where the arithmetic above says it goes. Ours inks 22 where
+    // stock's inks 19, so the mark reaches 3 px into the 26 px tail; that is
+    // our icon and not our geometry, and the box's two edges are stock's.
+    out property <length> lib-chev-box: 40px;
+    out property <length> lib-chev-inset: 9px;
+    // And its row inside the chip. Stock's chevron inks rows 264 to 274 in
+    // screen_002, which is 58 rows under the chip's own top of 206; the glyph
+    // box leaves 15 rows of paper above its mark, so the box goes 43 rows
+    // down. IcChevronUp, which is what an open chip draws, leaves three rows
+    // fewer and therefore sits three rows high in that one state; there is no
+    // capture of stock's open chevron to measure it against, so it is left on
+    // the same row rather than nudged to a number nobody has.
+    out property <length> lib-chev-y: 43px;
+    // The ellipsis: three 6 px dots on a 10 px pitch, ink x 1144 to 1169 and
+    // rows 266 to 271.
+    out property <length> lib-dot: 6px;
+    out property <length> lib-dot-pitch: 10px;
+    out property <length> lib-over-x: 1144px;
+    out property <length> lib-over-y: 266px;
+
+    // THE LIST, AND ITS PITCH IS NOT A WHOLE NUMBER. Stock draws its four
+    // separators on rows 562, 805, 1047 and 1290, which alternates 243, 242,
+    // 243: a pitch of 242 and a HALF from a top of 319 and a half, rounded per
+    // row. Every number under this one is a half as well, and they were not
+    // chosen to be - they fell out of the same five rows. The plates are on
+    // 363, 606, 848, 1091 and 1333, which is base + 43.5 rounded five times,
+    // and rounding a whole-number offset from a rounded row top instead puts
+    // two of the five one pixel low.
+    //
+    // ui/library.slint's `at` does that rounding and its comment says why.
+    out property <length> lib-list-top: 319.5px;
+    out property <length> lib-list-row: 242.5px;
+    // FIVE, and round 60 derives it rather than declaring it: 319.5 to
+    // `list-floor` is 1233.5 px of paper and the row is 242.5, so the page
+    // holds five and a sixth would need 1774. That is stock's own count coming
+    // back out of the rule, which is the check on the rule.
+    out property <int> lib-list-rows:                                // = 5
+        Math.floor((list-floor - lib-list-top) / lib-list-row);
+
+    // A row. The plate is 124 by 164 with a one pixel frame (x 88 to 211),
+    // which is the same 0.756 aspect as Home's 256 by 339 plate, so one
+    // thumbnail serves both screens. The title and the author sit on x 232;
+    // the state, the format line and the ellipsis are right-hand columns.
+    out property <length> lib-plate-x: 88px;
+    out property <length> lib-plate-w: 124px;
+    out property <length> lib-plate-h: 164px;
+    out property <length> lib-plate-dy: 43.5px;
+    out property <length> lib-row-text-x: 232px;
+    // Box tops within a row, each set so that our ink lands on stock's rows.
+    // Measured off screen_002 against the same base the plate uses: the
+    // state's cap band begins 47.5 under it, the title's 88.5, the format
+    // line's 93.5, the author's 141.5, and the ellipsis dots sit on 152.5.
+    // What is written here is the BOX top rather than the ink's, which is
+    // wherever that face puts its ascender inside its own line.
+    out property <length> lib-row-state-y: 38.5px;
+    out property <length> lib-row-title-y: 77.5px;
+    out property <length> lib-row-format-y: 83.5px;
+    out property <length> lib-row-author-y: 134.5px;
+    out property <length> lib-row-dots-y: 152.5px;
+    // The type. The title is the serif at 43, which is stock's cap height of
+    // 31; the author is the serif at 32 (cap 23); the state is the serif at 36
+    // (cap 26); the format line is the sans at 29 (cap 21).
+    out property <length> lib-title-size: 41px;
+    out property <length> lib-author-size: 28px;
+    out property <length> lib-state-size: 32px;
+    out property <length> lib-format-size: 29px;
+
+    // Where a right-hand column ends, and where a separator does.
+    //
+    // TWO NUMBERS, because the paging bar takes a strip off the right of the
+    // page when there is more than one page: with it, stock's separators stop
+    // at 1143 and its right-hand text at about 1123; without it (fb-114203,
+    // one collection and one page) they run to 1196 and 1170. The inset from
+    // one to the other is the same 51 px in both.
+    out property <length> lib-content-right: 1143px;
+    out property <length> lib-value-inset: 20px;
+
+    // The cover view: four plates across on a 269 px pitch from x 75, two down
+    // on a 575 px pitch from y 445, each 254 by 336 in the same one pixel
+    // frame. The state sits under the plate and the ellipsis under that,
+    // indented 14 px from the plate's own left edge.
+    out property <int> lib-grid-cols: 4;
+    out property <int> lib-grid-rows: 2;
+    out property <length> lib-grid-x: 75px;
+    out property <length> lib-grid-y: 445px;
+    out property <length> lib-grid-pitch-x: 269px;
+    out property <length> lib-grid-pitch-y: 575px;
+    out property <length> lib-cover-w: 254px;
+    out property <length> lib-cover-h: 336px;
+    out property <length> lib-cover-state-y: 23px;
+    out property <length> lib-cover-dots-x: 14px;
+    out property <length> lib-cover-dots-y: 91px;
+
+    // The Authors, Series and Collections tabs. Ten rows of 120 from y 327,
+    // which fills the same area exactly: 327 + 10 x 120 = 1527. The name is
+    // the italic serif at 43 on x 97, the count is the serif at 36 at the
+    // right-hand column.
+    out property <length> lib-name-top: 327px;
+    out property <length> lib-name-row: 120px;
+    // TEN, and stock's own ten: 327 to `list-floor` is 1226 px on a 120 px
+    // row. Round 23 measured the ten off screen_004 and round 60 derives it.
+    out property <int> lib-name-rows:                                // = 10
+        Math.floor((list-floor - lib-name-top) / lib-name-row);
+    out property <length> lib-name-x: 97px;
+    out property <length> lib-name-y: 32px;
+    out property <length> lib-name-count-y: 38px;
+    // THE SECOND LINE A CATALOGUE ROW CARRIES (round 59), where My Library's
+    // own book rows carry the author.
+    //
+    // 76, which is 44 under the title's box: the title's box is 56 tall from
+    // 32 and the author is set at `lib-author-size`, so the two lines sit
+    // where the book row's own title and author sit in relation to each other
+    // - 57 apart there at 41 over 28, and 44 apart here because a 120 px row
+    // has to hold both and a 242.5 px one does not.
+    //
+    // A NAME ROW WITH NO SECOND LINE DOES NOT MOVE. My Library's Authors,
+    // Series and Collections tabs hand this row an empty `sub` and draw
+    // exactly what they drew: the title keeps its own box, and the round adds
+    // a line under it rather than re-setting the pair.
+    out property <length> lib-name-sub-y: 76px;
+
+    // The plate's frame. Stock's is grey 170 on both views, which is darker
+    // than Home's 204 and darker than Theme.grey-rule; a library thumbnail is
+    // a small picture that needs its edge said, and stock says it more loudly
+    // here than it does on Home.
+    out property <color> lib-plate-frame: Appearance.dark ? #5a5a5a : #aaaaaa;
+
+    // The paging bar down the right-hand edge (screen_002, screen_003).
+    //
+    // A chevron at each end, a two pixel track between them, and a hollow
+    // rounded thumb 13 px wide whose height is the track's over the number of
+    // pages. STOCK'S OWN THUMB IS 162 PX TALL IN BOTH CAPTURES, on a six page
+    // list and on a four page grid, so its rule cannot be read off these two
+    // frames; ours is the honest one, the track divided by the pages.
+    out property <length> lib-rail-x: 1187px;
+    out property <length> lib-rail-w: 13px;
+    out property <length> lib-rail-track-x: 1193px;
+    out property <length> lib-rail-track-w: 2px;
+
+    // THE TRACK RUNS BETWEEN THE CHEVRONS (round 60b), and these four numbers
+    // are the paper stock leaves round its own.
+    //
+    // Round 60 made the track the rows exactly, and the bench read that back
+    // on 6 September 2026: "chevrons render over scroll in all pages that have
+    // scroll bar". A track that spans the rows runs straight through both
+    // glyphs wherever the rows fill the page, which is most of this device.
+    // So `PagingBar` places the two chevrons off the LIST and then the track
+    // off the CHEVRONS, and nothing below is a coordinate: it is the paper,
+    // measured off screen_002 in the bar's own column at the band fixture's
+    // own threshold. The up chevron inks 371 to 384 and the track begins on
+    // 439, which is 68 from the glyph's row and 54 rows of clear paper; the
+    // track's last inked row is 1417 so its foot is 1418, and the down chevron
+    // inks from 1472, which is the same 54.
+    //
+    // Hand `PagingBar` My Library's own list and stock's own track comes back:
+    // 371 + 68 is 439 and 1472 - 54 is 1418.
+    out property <length> lib-rail-chev-up: 68px;
+    out property <length> lib-rail-chev-down: 54px;
+    out property <length> lib-rail-chev-ink: 15px;
+    // AND WHERE A CHEVRON GOES WHEN THERE IS NO PAPER FOR IT OUTSIDE THE ROWS,
+    // which is not a compromise invented here: it is where stock puts them.
+    // My Books' five rows at 242.5 from 319.5 fill the page from under the
+    // chip line to the navigation bar, so there is nothing outside them at
+    // either end - and stock's chevrons are on 371 and 1472, which is 51.5
+    // into the first row and 60 above the foot of the last. Hand My Library's
+    // own list to the arithmetic in `PagingBar` and those two rows come back.
+    out property <length> lib-rail-chev-in-up: 51.5px;
+    out property <length> lib-rail-chev-in-down: 60px;
+    // The chip line's own floor, which is what the up chevron of My Library's
+    // list, My Apps' and the Authors tab's may not be drawn above.
+    out property <length> lib-chip-floor: lib-chip-y + lib-chip-h;   // = 330px
+    out property <length> lib-rail-glyph-w: 26px;
+    out property <length> lib-rail-glyph-h: 15px;
+    // The glyph's own box, and the two offsets that land its ink on stock's
+    // rows: a chevron drawn on the 24 grid inks about the middle third of its
+    // box, so the box is bigger than the mark and sits above it.
+    //
+    // BOTH WERE MEASURED PROPERLY IN ROUND 26, and only one of them had been
+    // before. The upper chevron was drawn on the second page and later, so
+    // page one - which is the page every comparison against screen_002 is of -
+    // never had one to compare and its offset was 10 rows out. Round 26 draws
+    // both chevrons on every page, which put the mark under the measurement
+    // for the first time. IcChevronUp leaves 16 rows of paper above its ink in
+    // a 52 px box and IcChevronDown leaves 20, so the offsets differ by four
+    // and both land on stock's own rows: 371 at the top (screen_002's is
+    // 371..384) and 1472 at the foot (stock's is 1472..1486).
+    out property <length> lib-rail-glyph-size: 52px;
+    out property <length> lib-rail-glyph-up: 16px;
+    out property <length> lib-rail-glyph-down: 20px;
+    // The two targets, which are much bigger than the two chevrons: this is
+    // the bezel edge, and Onyx's 48 dp minimum is 101 px at this panel's
+    // ~300 ppi.
+    out property <length> lib-rail-touch-w: 130px;
+    out property <length> lib-rail-touch-h: 130px;
+
+    // --- the menus, measured off stock's own three -------------------------
+    //
+    // fb-113542 (Filter), fb-113721 (Sort), fb-113607 (the overflow) and
+    // fb-113749 (a book's own) are ONE box with four widths: a 3 px ink
+    // border, 6 px of padding, rows on a 91 px pitch, a one pixel grey
+    // separator between them inset 15 px from both borders, and a notch on
+    // whichever side the thing that opened it is.
+    //
+    // The row pitch is the same 91 the long-press menu on Home already uses,
+    // measured off fb-121407 in round 21, so there is one menu geometry in
+    // this UI and not two.
+    //
+    // A menu with a tick column indents its labels to 101 rather than 45, and
+    // the tick itself sits on 45. A count at the right ends 38 px in from the
+    // box's own right border.
+    out property <length> lib-menu-tick-x: 45px;
+    out property <length> lib-menu-ticked-label-x: 101px;
+    out property <length> lib-menu-count-inset: 38px;
+    out property <length> lib-menu-tick: 24px;
+    out property <length> lib-menu-label-dy: 5px;
+    // The three widths stock draws: the plain box (Sort, and a book's own),
+    // the overflow, and the Filter box that has to hold a count as well.
+    out property <length> lib-menu-w-wide: 415px;
+    out property <length> lib-menu-w-count: 425px;
+
+    // --- sliders -----------------------------------------------------------
+    //
+    // The end icons on a frontlight track are BUTTONS on stock (IMG_2499):
+    // the small sun steps brightness down and the large one steps it up, and
+    // the sun and moon do the same to warmth. Ours drew them and did nothing.
+    //
+    // Both tracks sit against the page margin, so the target is Onyx's EDGE
+    // minimum and not the middle-of-screen one: 48dp, 101px at this panel's
+    // ~300 ppi, the same number lib-action-w clears above. The icon is
+    // centred in that box, which moves each glyph about 20px in from where
+    // the 6b mockup put it - the target is the requirement and the icon
+    // follows it rather than the other way round.
+    out property <length> tap-edge-min: 101px;
+    // The whole control's height: the end button's target with a little air,
+    // so the track and its two buttons are one row and the row is one thing
+    // to hit.
+    out property <length> slider-h: 108px;
+    // What each end of a slider keeps for its button: the target plus a 12px
+    // gap, so a tap at the very end of the track cannot be ambiguous between
+    // "jump here" and "step".
+    out property <length> slider-gutter: 113px;
+
+    // --- the rename sheet --------------------------------------------------
+    //
+    // The keyboard's first consumer, and the one piece of it that is ordinary
+    // page furniture rather than keyboard geometry - so it lives here, while
+    // the board itself is laid out in src/keyboard.rs. main.rs holds a test
+    // that reads these two numbers back out of this file and checks the sheet
+    // finishes above the band, so the two definitions cannot drift into each
+    // other.
+    //
+    // MEASURED, like the rest of the top of this UI. Stock's Create-new-
+    // collection modal in IMG_2533 is the same thing doing the same job: a
+    // heading, one field and two buttons with the keyboard under it. Converted
+    // off that photograph it is 888 px wide and its top edge is at panel row
+    // 301, which is within eight pixels of the 880 the delete confirmation
+    // already uses and within one of the 300 below. Two independent shots of
+    // stock agreeing on a width is what makes it worth keeping.
+    //
+    // The height is NOT stock's. Stock's buttons measure about 68 px tall and
+    // Onyx's edge minimum is 101, so ours take confirm-button-h's 120 and the
+    // box grows to hold them. Grow the box, never trim the target.
+    out property <length> rename-w: 880px;
+    out property <length> rename-y: 300px;
+    out property <length> rename-h: 470px;
+
+    // The field inside the sheet, in PAGE coordinates rather than the box's.
+    //
+    // Here rather than inside the two sheets for two reasons, and the second
+    // one is round 7k's. The first is that the rename sheet and the place
+    // sheet were carrying the same four numbers each, which is a second copy
+    // for them to disagree across. The second is that this rectangle is a
+    // TWO-TONE ZONE: it repaints on every keystroke, so the launcher's blit
+    // throws the greys away inside it and the panel resolves the update to
+    // DU instead of GC16 (src/twotone.rs). Rust has to know where it is, and
+    // the number it is told has to be the number the sheet draws at, so the
+    // sheet reads it from here and MainWindow republishes it.
+    out property <length> field-x: (page-w - rename-w) / 2 + card-pad;
+    out property <length> field-y: rename-y + 140px;
+    out property <length> field-w: rename-w - 2 * card-pad;
+    out property <length> field-h: 96px;
+
+    // --- the Wi Fi login page ----------------------------------------------
+    //
+    // The one surface that takes typing and is a PAGE rather than a sheet, and
+    // stock's own is the same: IMG_2649 has a back chevron, a title, a
+    // sentence, a field the full width of the page and the keyboard under it,
+    // with no box drawn round any of it. So the field sits on the page margin
+    // like every other left edge in this UI rather than inside a card.
+    //
+    // MEASURED off that photograph the way the rest of this file's numbers
+    // are. Its paper runs from photo row 118 to row 1958, which is 1840 rows
+    // for 1680 panel pixels, so panel_y is (photo_y - 118) x 0.913. The
+    // sentence sits at photo row 450, or 303 on the panel; the field's box
+    // runs 510..597, which is 358..437. Ours starts at 380 because the field
+    // is 96 px tall rather than stock's 79 - Onyx's edge minimum again, and
+    // the rule when stock is under it is to grow ours - and the sentence takes
+    // the room that buys, at 300.
+    //
+    // TWO fields when the network is a hidden one being added by hand, and one
+    // otherwise. The second sits a field and a gap below the first.
+    out property <length> wifi-field-x: margin;
+    out property <length> wifi-field-w: page-w - 2 * margin;
+    out property <length> wifi-field-h: field-h;
+    out property <length> wifi-field-y: 380px;
+    out property <length> wifi-field-gap: 136px;
+    // Where the "Show password" row goes, under whichever field is last.
+    out property <length> wifi-show-gap: 120px;
+
+    // --- the search page ---------------------------------------------------
+    //
+    // The same field, on the same margins, higher up the page: stock's search
+    // has no sentence over it (IMG_2525), so the field sits directly under the
+    // title with the results starting under it. src/search.rs lays those
+    // results out and its TOP is 440, which is this plus the field's own
+    // height and a gap.
+    out property <length> search-field-y: 300px;
+
+    // --- text that cannot leave its box ------------------------------------
+    //
+    // Round 16b, off a photograph of build 283: the Wi Fi card's "No networks
+    // found. Move closer to your router and try again." ran straight out of
+    // the card's right edge and was cut by the panel. The line was a CardLine
+    // with no width and no wrap, and it was one of many.
+    //
+    // EVERY Text in this UI is now one of three kinds, and which one it is is
+    // written beside it:
+    //
+    //   A LABEL, bounded by design: a nav caption, a chip, the title of a row
+    //   whose word is known and short. It gets a width and `overflow: elide`,
+    //   so a longer translation or a longer file name is cut with an ellipsis
+    //   inside its box instead of running out of it.
+    //
+    //   A RUNNING LINE: card copy, a notice, the helper sentences src/*.rs put
+    //   on the glass unedited. It gets a width bounded by its container and
+    //   `wrap: word-wrap`, and the container's height follows the text, so a
+    //   wrapped second line pushes what is under it down rather than printing
+    //   over it.
+    //
+    //   A VALUE that must stay on one line: a clock, a percentage, a serial.
+    //   A width and `overflow: elide`.
+    //
+    // THE IDIOM FOR ANYTHING ANCHORED BY ITS OWN WIDTH - the right-hand values
+    // written `x: parent.width - self.width` - is
+    //
+    //     width: min(self.preferred-width, <cap>);
+    //     overflow: elide;
+    //
+    // which leaves the element exactly where it was for as long as it fits and
+    // clamps it at the cap when it does not. Nothing on the glass moves until
+    // something would otherwise have left the page, which is why this round
+    // re-shot so few previews.
+    //
+    // tests/41-slint-text-bounds.sh walks every Text in ui/ and fails on one
+    // that has neither a wrap nor an overflow, with a short allow-list for the
+    // handful that are provably bounded some other way.
+    //
+    // The three numbers a settings row shares.
+    //
+    // A row's value is NOT given a share of the row and told to fit in it: it
+    // takes what it needs, and the LABEL is what yields, down to a floor. That
+    // is the way round that keeps the register, because the values in this
+    // image are the long strings - "Wednesday, 2 September 2026" is 505 px of
+    // the row's 1136 - while the labels beside them are two or three words.
+    // A fixed share of 460 was tried first and put an ellipsis in the middle
+    // of that date on the Date and time page, which is exactly the kind of
+    // quiet loss this round exists to end.
+    //
+    // So `row-label-min` is the floor, and every cap is derived from it: the
+    // label never falls under 240 px, about eleven characters of the row face,
+    // and the value may have everything else.
+    //
+    // `row-value-w` is for a right-anchored value with NO label beside it - a
+    // pager, a place name, a percentage - where there is nothing to yield and
+    // the cap is only there so nothing can reach the far margin.
+    out property <length> row-gap: 24px;
+    out property <length> row-label-min: 240px;
+    out property <length> row-value-w: 460px;
+
+    // --- the confirm dialog ------------------------------------------------
+    // Sized so its buttons clear the edge minimum with room to spare, and
+    // placed in the middle of the page: it must not appear under the finger
+    // that summoned it. See the dialog itself in ui/screens.slint.
+    out property <length> confirm-w: 880px;
+    out property <length> confirm-h: 520px;
+    out property <length> confirm-y: 560px;
+    out property <length> confirm-button-h: 120px;
+}

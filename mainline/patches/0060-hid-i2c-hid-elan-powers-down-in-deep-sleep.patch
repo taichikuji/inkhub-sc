@@ -1,0 +1,91 @@
+HID: i2c-hid: power the Libra 2's Elan down in a deep sleep, as stock
+
+Stock's elants_i2c_suspend (Libra 2 GPL drop, elants_i2c.c:3091) holds
+the touch controller in reset and frees its IRQ when gSleep_Mode_Suspend
+is set, and on resume releases reset and initialises it again. Ours kept
+it powered through every sleep (patch 0038, keep_power_in_suspend) and
+only sent the HID sleep command.
+
+Measured on the bench on 23 September 2026, four 12-minute deep sleeps
+on battery, gauge sleep-only figures: 1.75 and 1.66 mA with the chip kept
+powered, 1.40 mA with it powered down (i2c_hid_of unbound); the first
+run gave 1.78 and 1.37. About 0.3 to 0.4 mA, which takes the settled
+deep sleep below stock's 1.96 mA.
+
+So in the deep tier, and only for 04f3:0732 and only when it is not a
+wakeup source, suspend takes the existing power-down path and resume the
+matching power-up, the same pair a device without keep_power_in_suspend
+uses on every sleep. The shallow tier keeps the active-touch-wake path,
+since a tap must wake the device there. The cost is the controller's
+re-initialisation on the way back from an explicit sleep, which stock
+pays too.
+
+gSleep_Mode_Suspend is the tier flag patch 0052 added under stock's name.
+
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -44,6 +44,8 @@
+ #include "../hid-ids.h"
+ #include "i2c-hid.h"
+ 
++extern int gSleep_Mode_Suspend;
++
+ /* quirks to control the device */
+ #define I2C_HID_QUIRK_NO_IRQ_AFTER_RESET	BIT(0)
+ #define I2C_HID_QUIRK_BOGUS_IRQ			BIT(1)
+@@ -117,6 +119,7 @@
+ 	bool			is_panel_follower;
+ 	bool			panel_follower_work_finished;
+ 	bool			active_touch_wake;
++	bool			deep_power_down;
+ };
+ 
+ static const struct i2c_hid_quirks {
+@@ -993,6 +996,22 @@
+ 		return 0;
+ 	}
+ 
++	/*
++	 * In an explicit, deep sleep the Libra 2's Elan 04f3:0732 is powered
++	 * down, reset held, as stock's elants_i2c_suspend does in its
++	 * gSleep_Mode_Suspend branch (Libra 2 GPL drop, elants_i2c.c:3091:
++	 * reset low and the IRQ freed; on resume reset high and a full
++	 * re-initialise). Measured on the bench on 23 September 2026 in
++	 * 12-minute deep sleeps: 1.40 mA powered down against 1.66 and
++	 * 1.75 mA with the chip only told to sleep and kept powered. The
++	 * shallow tier, where a tap must wake the device, keeps the
++	 * active-touch-wake path above; keep_power_in_suspend still decides
++	 * every other sleep.
++	 */
++	ihid->deep_power_down = !force_poweroff && gSleep_Mode_Suspend &&
++		hid->vendor == USB_VENDOR_ID_ELAN && hid->product == 0x0732 &&
++		!device_may_wakeup(&client->dev);
++
+ 	ret = hid_driver_suspend(hid, PMSG_SUSPEND);
+ 	if (ret < 0)
+ 		return ret;
+@@ -1011,8 +1030,9 @@
+ 	 * force_poweroff is a remove, a shutdown or an unpreparing panel and
+ 	 * still powers the device down.
+ 	 */
+-	if (force_poweroff || !(device_may_wakeup(&client->dev) ||
+-				ihid->ops->keep_power_in_suspend))
++	if (force_poweroff || ihid->deep_power_down ||
++	    !(device_may_wakeup(&client->dev) ||
++	      ihid->ops->keep_power_in_suspend))
+ 		i2c_hid_core_power_down(ihid);
+ 
+ 	return 0;
+@@ -1031,9 +1051,11 @@
+ 		return 0;
+ 	}
+ 
+-	if (!(device_may_wakeup(&client->dev) ||
++	if (ihid->deep_power_down ||
++	    !(device_may_wakeup(&client->dev) ||
+ 	      ihid->ops->keep_power_in_suspend))
+ 		i2c_hid_core_power_up(ihid);
++	ihid->deep_power_down = false;
+ 
+ 	enable_irq(client->irq);
+ 

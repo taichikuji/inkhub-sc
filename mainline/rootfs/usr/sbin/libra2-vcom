@@ -1,0 +1,177 @@
+#!/bin/sh
+#
+# libra2-vcom - read this panel's own VCOM calibration out of the NTX hwconfig
+# record and print it in microvolts. Runs on the device at boot, before the
+# display stack is loaded, and on the bench against captured sector files.
+#
+# WHY THIS EXISTS. VCOM is the panel's common-plane bias, and it is calibrated
+# per INDIVIDUAL PANEL at the factory, not per board. Get it wrong and the
+# drive is DC-imbalanced: ghost retention, and over time a tired panel. Our
+# device tree pinned one number, 1235241 uV, and that number came from the
+# dev unit's stock dmesg BEFORE the vendor kernel had read its own hwconfig
+# (docs/display-parity/epdc-parity.md, the VCOM row; DEVIATIONS 277). Our two
+# units want -1420000 and -1310000 uV. A device tree property cannot express
+# that: it is per unit and the tree is per board.
+#
+# WHAT IT PRINTS. One line on stdout, the microvolts, negative, exactly as the
+# panel states them:
+#
+#   -1420000
+#
+# Everything else goes to stderr, so the caller can capture the value with a
+# plain command substitution and still see the reasoning in the boot log.
+#
+# EXIT STATUS. 0 a value was decoded and is inside the range the vendor itself
+# range-checks against; 1 the record was read but says something that must not
+# reach the panel; 2 the record could not be read at all. There is no fourth
+# answer and NO DEFAULT: a guessed VCOM is worse than no display, so the
+# caller's job on any non-zero status is to leave the display stack unloaded.
+#
+# Usage:
+#   libra2-vcom                 read the device named in hwconfig.conf
+#   libra2-vcom --file PATH     read a captured sector file instead, from its
+#                               first byte (the bench dry run)
+#   libra2-vcom --conf PATH     take the constants from somewhere else
+#
+# POSIX sh, busybox ash and macOS /bin/sh clean. No bashisms, no arrays, no
+# process substitution. Same shape as mainline/phase2/wifi-test/hwcfg-gate,
+# which reads the same record for a different field.
+
+set -u
+
+PROG=libra2-vcom
+CONF="${LIBRA2_HWCFG_CONF:-/etc/libra2-linux/hwconfig.conf}"
+SOURCE_FILE=""
+
+say() { printf '%s: %s\n' "${PROG}" "$*" >&2; }
+die() {
+	printf '%s: error: %s\n' "${PROG}" "$*" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--file)
+		shift
+		[ $# -gt 0 ] || die "--file needs a path"
+		SOURCE_FILE="$1"
+		;;
+	--conf)
+		shift
+		[ $# -gt 0 ] || die "--conf needs a path"
+		CONF="$1"
+		;;
+	-h | --help)
+		sed -n '2,40p' "$0"
+		exit 0
+		;;
+	*) die "unknown argument: $1" ;;
+	esac
+	shift
+done
+
+[ -f "${CONF}" ] || die "no ${CONF}. The record layout lives there and is not
+compiled into this script; without it there is nothing to decode against and
+this refuses to invent one."
+
+# shellcheck source=/dev/null
+. "${CONF}"
+
+for var in HWCFG_DEV HWCFG_SECTOR HWCFG_SECTORS HWCFG_MAGIC \
+	HWCFG_VCOM_HI_OFFSET HWCFG_VCOM_LO_OFFSET \
+	HWCFG_VCOM_MIN_UV HWCFG_VCOM_MAX_UV; do
+	eval "value=\${${var}:-}"
+	[ -n "${value}" ] || die "${CONF} does not set ${var}"
+done
+
+# --- read the record --------------------------------------------------------
+
+tmp="${TMPDIR:-/tmp}/libra2-vcom.$$"
+trap 'rm -f "${tmp}"' EXIT INT TERM
+
+if [ -n "${SOURCE_FILE}" ]; then
+	[ -f "${SOURCE_FILE}" ] || die "no such file: ${SOURCE_FILE}"
+	origin="${SOURCE_FILE}, from its first byte"
+	dd if="${SOURCE_FILE}" of="${tmp}" bs=512 \
+		count="${HWCFG_SECTORS}" 2>/dev/null ||
+		die "could not read ${SOURCE_FILE}"
+else
+	[ -e "${HWCFG_DEV}" ] ||
+		die "${HWCFG_DEV} does not exist. The eMMC did not enumerate, so this
+panel's VCOM cannot be read and the display must not be brought up."
+	origin="${HWCFG_DEV}, sector ${HWCFG_SECTOR}, ${HWCFG_SECTORS} sectors, read only"
+	dd if="${HWCFG_DEV}" of="${tmp}" bs=512 \
+		skip="${HWCFG_SECTOR}" \
+		count="${HWCFG_SECTORS}" 2>/dev/null ||
+		die "could not read ${HWCFG_DEV} at sector ${HWCFG_SECTOR}"
+fi
+
+size="$(wc -c <"${tmp}" | tr -d ' ')"
+[ "${size}" -ge 64 ] ||
+	die "read only ${size} bytes of the hwconfig record, and the fields this
+decodes live in the first 64"
+
+say "source: ${origin}"
+
+# --- decode -----------------------------------------------------------------
+
+magic="$(dd if="${tmp}" bs=1 count=9 2>/dev/null)"
+if [ "${magic}" != "${HWCFG_MAGIC}" ]; then
+	say "magic is '${magic}', not '${HWCFG_MAGIC}'"
+	say "REFUSING. That is not an NTX hwconfig record, so no field in it can be"
+	say "  trusted, the VCOM bytes included."
+	exit 1
+fi
+
+bytes="$(od -An -tu1 -v -N 64 "${tmp}")"
+
+# byte_at OFFSET - the unsigned byte at that zero-based offset of the record.
+# The positional parameters are set inside the function, so they are the
+# function's own and the caller's arguments are untouched.
+byte_at() {
+	index=$(($1 + 1))
+	# shellcheck disable=SC2086
+	set -- ${bytes}
+	eval "printf '%s' \"\${${index}}\""
+}
+
+hi="$(byte_at "${HWCFG_VCOM_HI_OFFSET}")"
+lo="$(byte_at "${HWCFG_VCOM_LO_OFFSET}")"
+
+case "${hi}${lo}" in
+'' | *[!0-9]*) die "the VCOM bytes did not decode as numbers: hi='${hi}' lo='${lo}'" ;;
+esac
+
+# The vendor's own three lines, in shell. u16 big endian, reinterpreted as a
+# signed 16 bit value, in units of 10 mV.
+raw=$((hi * 256 + lo))
+if [ "${raw}" -ge 32768 ]; then
+	tenmv=$((raw - 65536))
+else
+	tenmv="${raw}"
+fi
+uv=$((tenmv * 10000))
+
+say "bytes ${HWCFG_VCOM_HI_OFFSET},${HWCFG_VCOM_LO_OFFSET} = ${hi},${lo} -> 0x$(printf '%04x' "${raw}") -> ${tenmv} x 10mV"
+
+# --- refuse anything that must not reach the panel --------------------------
+
+if [ "${tenmv}" -eq 0 ]; then
+	say "REFUSING. The record says VCOM is 0, which is not a calibration: the"
+	say "  vendor treats 0 as 'no value stored' and leaves the PMIC alone."
+	say "  This project has no value to leave it at, so nothing is programmed"
+	say "  and the display does not come up."
+	exit 1
+fi
+
+if [ "${uv}" -lt "${HWCFG_VCOM_MIN_UV}" ] || [ "${uv}" -gt "${HWCFG_VCOM_MAX_UV}" ]; then
+	say "REFUSING. ${uv} uV is outside ${HWCFG_VCOM_MIN_UV} to ${HWCFG_VCOM_MAX_UV},"
+	say "  the window the vendor's own driver range-checks VCOM against"
+	say "  (mxc_epdc_v2_fb.c:2796). A record that reads outside it is a"
+	say "  corrupt record, and a corrupt record does not get to bias a panel."
+	exit 1
+fi
+
+say "VCOM for this panel: ${uv} uV"
+printf '%s\n' "${uv}"
+exit 0

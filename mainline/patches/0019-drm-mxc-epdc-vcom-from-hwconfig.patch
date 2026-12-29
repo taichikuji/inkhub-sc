@@ -1,0 +1,270 @@
+Programme this panel's own VCOM, and refuse to drive it without one.
+
+Round 8a, part 2. The gap this closes is on the record twice already:
+docs/display-parity/epdc-parity.md's VCOM row says the vendor applies
+the waveform's vcd offset to a nominal VCOM at every power-up while we
+"never touch VCOM; the regulator sits at the DTS value", and DEVIATIONS
+229 noticed in passing that our two Libra 2 units differ in exactly one
+byte of their hwconfig records. Those are the same fact seen from two
+sides, and the second one names the price: the number in our device
+tree is not this panel's number, and on a second device it will not be
+that panel's number either.
+
+What the numbers actually are, decoded rather than inferred. The NTX
+hwconfig record carries VCOM as a signed big-endian 16-bit value in
+units of 10 mV, at offsets 55 and 56 of the record (struct indices 39
+and 40, bVCOM_10mV_HiByte and bVCOM_10mV_LoByte in the vendor's
+board/freescale/common/ntx_hwconfig.h). The vendor kernel reads it in
+three lines at fake_s1d13522.c:621-635 and prints the result, and our
+dev unit's own stock dmesg has the line:
+
+    fake_s1d13522_initEx3:VCOM from HWCONFIG 0xff72=>-142 10mV,-1420000 uV
+
+followed immediately by jd9930_get_vcom(253) VCOMmV=-1411, which is
+selector 72 of the PMIC's 19607 uV steps. So on stock, this unit runs
+at -1411 mV. Under our stack it runs at -1235 mV, because
+imx6sll-kobo-libra2.dts pinned 1235241 uV, and that number came out of
+the SAME dmesg capture 256 lines earlier: backups/recon/dmesg.txt:181
+reads jd9930_regulator_probe():initial vcom=-1250000uV and :186 reads
+it back quantised as -1235000, while the hwconfig line is at :437. We
+copied the driver's own starting placeholder and left the calibration
+behind. The error is 176 mV of DC bias on the glass.
+
+The working unit reads 0xff7d, -131, -1310000 uV, selector 66, and the
+stock display snapshot in docs/display-perf/ shows exactly that:
+vcom = -1294mV, which is 66 x 19607 uV. Two units, two panels, two
+numbers, one board.
+
+THE MECHANISM, and why it is not a device tree property. The mainline
+fp9931/jd9930 driver exposes VCOM as a regulator with a linear range
+whose selector is the chip's VCOM_SETTING register: a positive
+magnitude in steps of 5000000/255 uV (drivers/regulator/fp9931.c). A
+regulator's voltage is settable only by a consumer, and this driver is
+the consumer. A DTS property would be wrong on its face because it is
+per unit and the tree is per board; what belongs in the tree is the
+RANGE, which is what the companion DTS change puts there, and the range
+is the vendor's own: an adjusted VCOM outside -3050000 to -500000 uV is
+refused at mxc_epdc_v2_fb.c:2796. The same window is checked here, so
+neither half can admit what the other would reject.
+
+WHERE THE VALUE COMES FROM. Userspace, before the module is loaded:
+mainline/rootfs/usr/sbin/libra2-vcom reads two sectors at sector 1024
+of /dev/mmcblk0 with dd and skip=, decodes the same three lines the
+vendor does, and prints the microvolts; S20libra2-display passes them
+as vcom_uv=. The read has to happen in userspace because the record
+lives on a block device, and a regulator has to be set from the kernel
+because that is the only place regulator_set_voltage() exists. This
+patch is the kernel half of that split.
+
+WHY THE PROBE FAILS WITHOUT IT. There is no default and no fallback,
+and this is the part to review hardest. Unset, out of range, or
+unreadable back, and mxc_epdc_init_hw() returns an error: the module
+does not bind, /dev/fb0 never appears, and S20libra2-display says so
+and boots the rest of the system anyway. That is deliberate and it is
+the brief's instruction. A wrong VCOM is not a visible fault; it is DC
+imbalance, which shows up as ghost retention weeks later, on glass
+nobody can replace. Refusing is recoverable in a way that a slowly
+poisoned panel is not.
+
+DEFAULT-PATH BIT-IDENTITY, the usual review gate, does NOT hold here
+and cannot: an unset vcom_uv used to mean "run at the DTS value" and
+now means "do not run". That is the change. Everything else is
+untouched: no register write in this driver moves, the power-up and
+power-down orders are identical, and the value is programmed once at
+probe, before anything enables the rail, so no update ever sees a
+transition.
+
+Rounding is the vendor's. The regulator core's mapping rounds UP, the
+vendor's driver truncates, and truncation is what produced the -1411
+and -1294 mV the two units actually ran at on stock; so the target is
+quantised down to a whole number of steps here and then asked for with
+a one-step window, which admits that selector and no other. The step is
+asked of the regulator rather than copied, so 5000000/255 stays written
+down in exactly one place, which is the driver that owns the chip.
+
+THE STEP IS READ WITH regulator_get_linear_step(), AND THE FIRST CUT OF
+THIS PATCH GOT THAT WRONG. It derived the step by subtracting
+regulator_list_voltage(vcom, 0) from regulator_list_voltage(vcom, 1),
+and on the dev unit in build 183 that failed the probe outright:
+
+    mxc_epdc 20f4000.epdc: error -EINVAL: the VCOM regulator does not
+    describe a linear range (selector 0 = 0, selector 1 = 0), so this
+    driver cannot quantise a target for it
+
+There was no fb0, the launcher could not start and the panel stayed
+dark. Both zeroes were true and neither meant what the code read into
+them. regulator_list_voltage() is the CONSUMER call, and
+_regulator_list_voltage() in drivers/regulator/core.c ends by zeroing
+any voltage outside the rail's own DTS constraints. The fp9931 "vcom"
+descriptor starts at min_uV = 0 with uV_step = 5000000/255, so selector
+0 lists as 0 uV and selector 1 as 19607 uV, while the constraints this
+board gives the rail are 500000 to 3050000 uV. Both selectors are below
+the floor, both are reported as 0, and the difference between them is
+no step at all. Selectors 0 to 25 all fall under 500000 uV, so the two
+the old code chose to look at were the two the constraints were always
+going to hide.
+
+regulator_get_linear_step() reads the descriptor's uV_step straight out
+and clamps nothing, which is the number that was wanted all along. The
+one-step window given to regulator_set_voltage() then does the rest: it
+is what makes the round-DOWN here survive a driver whose range does not
+start at zero, because the core's round-UP inside that window lands on
+the same selector either way.
+
+Bench-checked: mainline/rootfs/usr/sbin/libra2-vcom decodes both
+captured records to -1420000 and -1310000 uV, and tests/75 asserts
+those two numbers, the refusals, and that this patch keeps its
+no-default contract. -1420000 uV quantises to 72 steps, 1411704 uV, and
+-1310000 uV to 66 steps, 1294062 uV: the two selectors the vendor's own
+driver picked on these two units.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c	2026-09-02 00:48:27
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c	2026-09-02 01:56:28
+@@ -66,7 +66,123 @@
+ module_param_string(wb_mode, wb_mode, sizeof(wb_mode), 0444);
+ MODULE_PARM_DESC(wb_mode,
+ 		 "Working buffer mode: internal (default, today's driver) or external (the vendor architecture, CPU-built entries)");
++
++/*
++ * VCOM, in microvolts and NEGATIVE, exactly as the panel states it
++ * (round 8a, DEVIATIONS 277).
++ *
++ * VCOM is the panel's common-plane bias and it is calibrated per
++ * INDIVIDUAL PANEL at the factory. It is not a board property, so it
++ * cannot live in the device tree: our two Libra 2 units read -1420000
++ * and -1310000 uV out of their own NTX hwconfig records, on identical
++ * boards. The device tree carries the RANGE the vendor itself
++ * range-checks against; this parameter carries the unit's own value,
++ * read off its eMMC by mainline/rootfs/usr/sbin/libra2-vcom before the
++ * module is loaded and passed in by S20libra2-display.
++ *
++ * There is NO DEFAULT and no fallback. Unset, or outside the vendor's
++ * window, and mxc_epdc_init_hw() fails the probe: no display at all,
++ * rather than a panel biased at a number that belongs to some other
++ * device. A wrong VCOM is DC stress on the glass, and it does not
++ * announce itself until the ghosting is permanent.
++ */
++static int vcom_uv;
++module_param(vcom_uv, int, 0444);
++MODULE_PARM_DESC(vcom_uv,
++		 "This panel's own VCOM in microvolts, negative, from the NTX hwconfig record; no default, the probe fails without it");
++
++/*
++ * The window the vendor's own driver range-checks every VCOM against
++ * before it programmes one (mxc_epdc_v2_fb.c:2796). We apply it to the
++ * hwconfig value itself, so a corrupt record cannot reach the panel.
++ * mainline/hwconfig.conf carries the same two numbers for the userspace
++ * half, and tests/75 asserts they agree.
++ */
++#define MXC_EPDC_VCOM_MIN_UV (-3050000)
++#define MXC_EPDC_VCOM_MAX_UV (-500000)
++
++/*
++ * Programme this panel's VCOM into the EPD PMIC.
++ *
++ * The mainline fp9931/jd9930 driver offers exactly one mechanism for
++ * this: the "vcom" regulator, a linear range whose selector is the
++ * chip's VCOM_SETTING register (drivers/regulator/fp9931.c). It is
++ * expressed as a POSITIVE magnitude, so the sign is dropped here, and
++ * the step is asked of the regulator rather than copied, which keeps
++ * the chip's own number written down in exactly one place.
++ *
++ * THE STEP COMES FROM regulator_get_linear_step(), NOT FROM
++ * regulator_list_voltage(). Build 183 failed this probe on the dev unit
++ * with "the VCOM regulator does not describe a linear range (selector
++ * 0 = 0, selector 1 = 0)", and both of those zeroes were correct
++ * answers to the wrong question. The consumer-facing
++ * regulator_list_voltage() zeroes any voltage that falls outside the
++ * rail's DTS constraints (_regulator_list_voltage() in
++ * drivers/regulator/core.c), and this rail's window is 500000 to
++ * 3050000 uV, while the descriptor starts at min_uV = 0: selector 0 is
++ * 0 uV and selector 1 is one step, 19607 uV. Both sit below the floor,
++ * so both come back as 0 and there is no difference to take. The
++ * descriptor's uV_step is clamped by nothing, and
++ * regulator_get_linear_step() hands it over directly.
++ *
++ * The target is rounded DOWN to a whole number of steps, which is what
++ * the vendor's own driver does: it read -1420000 uV out of this unit's
++ * hwconfig and ran the panel at -1411 mV, which is selector 72 of
++ * 19607 uV. That rounded target is then asked for with a window one
++ * step wide, so the regulator's own mapping, which rounds UP, has
++ * exactly one selector it can land on.
++ *
++ * Called from mxc_epdc_init_hw(), after the regulator is obtained and
++ * before anything enables it: the rail must never come up at a voltage
++ * that belongs to a different panel, not even for one update.
++ */
++static int mxc_epdc_set_panel_vcom(struct mxc_epdc *priv)
++{
++	int step, magnitude, target, applied, ret;
++
++	if (vcom_uv == 0)
++		return dev_err_probe(priv->drm.dev, -EINVAL,
++				     "vcom_uv is not set. This panel's VCOM is per unit and is read from the NTX hwconfig record at boot; there is no default to fall back to, so the display is not brought up. See mainline/rootfs/usr/sbin/libra2-vcom.\n");
++
++	if (vcom_uv < MXC_EPDC_VCOM_MIN_UV || vcom_uv > MXC_EPDC_VCOM_MAX_UV)
++		return dev_err_probe(priv->drm.dev, -ERANGE,
++				     "vcom_uv=%d is outside %d..%d uV, the window the vendor range-checks VCOM against. Refusing to bias the panel.\n",
++				     vcom_uv, MXC_EPDC_VCOM_MIN_UV,
++				     MXC_EPDC_VCOM_MAX_UV);
++
++	step = regulator_get_linear_step(priv->vcom_regulator);
++	if (step <= 0)
++		return dev_err_probe(priv->drm.dev, -EINVAL,
++				     "the VCOM regulator reports a linear step of %d uV, so this driver cannot quantise a target for it\n",
++				     step);
++
++	magnitude = -vcom_uv;
++	target = (magnitude / step) * step;
++
++	ret = regulator_set_voltage(priv->vcom_regulator, target,
++				    target + step);
++	if (ret)
++		return dev_err_probe(priv->drm.dev, ret,
++				     "could not programme VCOM to %d uV. The device tree's vcom constraints have to admit it.\n",
++				     -target);
++
++	applied = regulator_get_voltage(priv->vcom_regulator);
++	if (applied < 0)
++		return dev_err_probe(priv->drm.dev, applied,
++				     "VCOM was written but could not be read back, so nothing here knows what the panel is biased at\n");
++
++	if (applied < target || applied > target + step)
++		return dev_err_probe(priv->drm.dev, -EIO,
++				     "VCOM reads back %d uV, outside the %d to %d uV window it was asked for\n",
++				     -applied, -target, -(target + step));
++
++	dev_info(priv->drm.dev,
++		 "VCOM %d uV from this unit's hwconfig, requested %d uV, programmed as %d uV (%d uV steps)\n",
++		 vcom_uv, -target, -applied, step);
+ 
++	return 0;
++}
++
+ void mxc_epdc_powerup(struct mxc_epdc *priv)
+ {
+ 	int ret = 0;
+@@ -603,6 +719,7 @@
+ 	struct pinctrl *pinctrl;
+ 	const char *thermal = NULL;
+ 	u32 val;
++	int ret;
+ 
+ 	/* get pmic regulators */
+ 	priv->display_regulator = devm_regulator_get(priv->drm.dev, "DISPLAY");
+@@ -614,6 +731,15 @@
+ 	if (IS_ERR(priv->vcom_regulator))
+ 		return dev_err_probe(priv->drm.dev, PTR_ERR(priv->vcom_regulator),
+ 				     "Unable to get VCOM regulator\n");
++
++	/*
++	 * This unit's own VCOM, before anything can enable the rail. A
++	 * failure here fails the probe on purpose: no display beats a
++	 * panel biased at another device's calibration.
++	 */
++	ret = mxc_epdc_set_panel_vcom(priv);
++	if (ret)
++		return ret;
+ 
+ 	priv->v3p3_regulator = devm_regulator_get(priv->drm.dev, "V3P3");
+ 	if (IS_ERR(priv->v3p3_regulator))

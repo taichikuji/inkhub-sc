@@ -1,0 +1,96 @@
+regulator: fp9931: park the EPD power chip's control pads in a deep sleep
+
+This part had no system sleep ops at all. On a suspend it stayed in
+whatever runtime state it happened to be in, and nothing ever selected a
+"sleep" pin state for it.
+
+That matters more here than it usually would, because this chip's runtime
+suspend takes its own VIN away (regulator_disable on vin_reg). Its seven
+control lines then sit on an UNPOWERED part, and a line left floating, or
+pulled up into a rail that is gone, leaks through the input protection.
+
+Stock pulls them down instead. The group is in this board's own booted
+device tree as jd9930_gpio_sleep_grp, and it is in NEITHER published GPL
+drop: both describe a ti,tps6518x for EPD power, while this hardware
+revision has the Fiti JD9930. Read off the card and decoded against
+imx6sll-pinfunc.h, stock's sleep values clear SION on most of the seven
+and move the pad setting to 0x13059, which is keeper and pull enabled, a
+100K pull-down, against 0x10059 (no pull) or 0x17059 (47K pull-up) while
+running.
+
+pm_runtime_force_suspend() puts the chip down if a rendering path left it
+up. The pinctrl calls sit outside it, and in this order on purpose: the
+pads are parked only once VIN is actually gone, and restored before it
+comes back.
+
+pinctrl_pm_select_sleep_state() is gated on the suspend tier by the
+earlier patch in this series, so this costs nothing in the shallow tier a
+transparent idle uses. That gate is not optional: parking the pads of
+peripherals that are still powered is what took a 20 minute sleep on this
+board from 4.25 mA to 10.4 mA, measured 22 September 2026.
+
+UNMEASURED. The pads are stock's own for this hardware and the timing is
+stock's rule, but the saving has not been put on a meter yet.
+
+--- a/drivers/regulator/fp9931.c
++++ b/drivers/regulator/fp9931.c
+@@ -9,6 +9,7 @@
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/hwmon.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/property.h>
+@@ -518,8 +519,51 @@
+ 	return 0;
+ }
+ 
++/*
++ * SYSTEM SLEEP, AND THE PADS THAT GO WITH IT.
++ *
++ * This part had no system sleep ops at all: on a suspend it simply stayed in
++ * whatever runtime state it happened to be in, and nothing ever selected a
++ * "sleep" pin state for it. That matters here more than it usually would,
++ * because this chip's runtime suspend takes its own VIN away. Its seven
++ * control lines then sit on an UNPOWERED part, and a line left floating or
++ * pulled up into a rail that is gone leaks through the input protection.
++ *
++ * Stock pulls them down instead. The group is in this board's own booted
++ * device tree as jd9930_gpio_sleep_grp (it is in NEITHER published GPL drop,
++ * both of which describe a ti,tps6518x this revision does not have): in sleep
++ * it clears SION on most of the seven and moves the pad setting to 0x13059,
++ * keeper and pull enabled, a 100K pull-down, against 0x10059 or 0x17059 while
++ * running.
++ *
++ * pm_runtime_force_suspend() puts the chip down if a rendering path left it
++ * up, and the pinctrl calls are OUTSIDE it and in this order on purpose: the
++ * pads are parked only once VIN is actually gone, and restored before it
++ * comes back. pinctrl_pm_select_sleep_state() is itself gated on the suspend
++ * tier by the earlier patch in this series, so this costs nothing in the
++ * shallow tier a transparent idle uses, where the peripherals are not going
++ * away and parking their pads is how you lose six milliamps.
++ */
++static int fp9931_suspend(struct device *dev)
++{
++	int ret = pm_runtime_force_suspend(dev);
++
++	if (ret)
++		return ret;
++
++	pinctrl_pm_select_sleep_state(dev);
++	return 0;
++}
++
++static int fp9931_resume(struct device *dev)
++{
++	pinctrl_pm_select_default_state(dev);
++	return pm_runtime_force_resume(dev);
++}
++
+ static const struct dev_pm_ops fp9931_pm_ops = {
+ 	SET_RUNTIME_PM_OPS(fp9931_runtime_suspend, fp9931_runtime_resume, NULL)
++	SET_SYSTEM_SLEEP_PM_OPS(fp9931_suspend, fp9931_resume)
+ };
+ 
+ static const struct of_device_id fp9931_dt_ids[] = {

@@ -1,0 +1,12 @@
+config BR2_PACKAGE_LIBRA2_POWERD
+	bool "libra2-powerd"
+	help
+	  The libra2-linux power manager: watches the power key and the
+	  idle clock, asks "pm suspend" to sleep the device, warns on a
+	  low battery and powers the device off cleanly before the
+	  battery is flat enough to corrupt a filesystem.
+
+	  Built from br2-external/package/libra2-powerd/src, in this
+	  repository. Its decision logic is a separate translation unit
+	  with no I/O in it, unit tested on the build host by
+	  tests/46-powerd-core.sh.

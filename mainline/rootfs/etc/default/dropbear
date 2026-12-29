@@ -1,0 +1,54 @@
+# dropbear arguments, read by /etc/init.d/S50dropbear.
+#
+# This is the MAINLINE overlay's copy. It replaces the round-1 file from
+# br2-external/board/kobo/libra2/rootfs-overlay/etc/default/dropbear, which
+# carried the same posture notes but no arguments.
+#
+# ---------------------------------------------------------------------------
+# -E: log to stderr rather than syslog. This is the round 6c lockout fix.
+# ---------------------------------------------------------------------------
+#
+# The bench lost SSH to a password login that hung forever: key exchange
+# completed, a bad public key was refused in milliseconds, and every password
+# attempt, right password and deliberately wrong one alike, got no reply at
+# all. Read from the source, the two paths differ by exactly two calls, and
+# only one of them can block:
+#
+#   dropbear-2025.88/src/svr-authpubkey.c, the refusal at line 168, calls
+#   send_msg_userauth_failure() with no logging first. That is why a bad key
+#   comes back at once.
+#
+#   dropbear-2025.88/src/svr-authpasswd.c calls dropbear_log() on EVERY
+#   outcome, success and failure, BEFORE it answers the client. That reaches
+#   svr_dropbear_log() in svr-session.c, which calls syslog().
+#
+# musl 1.2.5's syslog() (src/misc/syslog.c) opens /dev/log with a plain
+# SOCK_DGRAM socket, no SOCK_NONBLOCK and no send timeout, then send()s to
+# it. If syslogd is running but has stopped draining that socket, the kernel
+# queue fills and send() blocks with no timeout and no way out. Every caller
+# of syslog() then stops dead. On this image syslogd writes to the FAT
+# partition (/etc/default/syslogd), which is the part of the write path most
+# able to stall.
+#
+# That is not only a password problem. svr-authpubkey.c logs the SUCCESS of a
+# key login too, at line 227, before send_msg_userauth_success(). With syslog
+# wedged, a correct key would hang in exactly the same place. Installing the
+# key without this flag would have bought nothing.
+#
+# What -E costs: dropbear's own lines (auth attempts, generated host key
+# fingerprints) no longer reach /mnt/onboard/libra2-linux/log/messages. They
+# go to stderr instead, which dropbear deliberately keeps open in this mode
+# (svr-main.c passes noclose=1 to daemon() when syslog is off), so they land
+# on the console rcS was started with. Everything else on the system keeps
+# logging to the card as before.
+#
+# To put SSH back on syslog, delete -E below. Do that only once you know why
+# syslogd stopped reading, because this flag is the only thing standing
+# between a stalled log write and a device you cannot reach.
+DROPBEAR_ARGS="-E -g"
+#
+# Release images disable password logins for root. Public keys still work:
+# S49libra2-authkeys merges the image key and the owner's authorized_keys
+# from the card before Dropbear starts. Keep -E for the logging reason above.
+# -w would disable root key login too and must not be used: root is the only
+# account. The legacy bench overlay has its own separate defaults.

@@ -1,0 +1,18 @@
+diff --git a/crengine/src/lvpagesplitter.cpp b/crengine/src/lvpagesplitter.cpp
+--- a/crengine/src/lvpagesplitter.cpp
++++ b/crengine/src/lvpagesplitter.cpp
+@@ -237,10 +237,12 @@
+     // in lvdocview.cpp LVDocView::Render()
+ 
+     unsigned CalcSplitFlag(int flg1, int flg2) {
+-        if (flg1 == RN_SPLIT_AVOID || flg2 == RN_SPLIT_AVOID)
+-            return RN_SPLIT_AVOID;
++        // A publisher-forced break must win over a neighbouring keep-together
++        // preference. Avoid is a soft constraint, not permission to erase it.
+         if (flg1 == RN_SPLIT_ALWAYS || flg2 == RN_SPLIT_ALWAYS)
+             return RN_SPLIT_ALWAYS;
++        if (flg1 == RN_SPLIT_AVOID || flg2 == RN_SPLIT_AVOID)
++            return RN_SPLIT_AVOID;
+         return RN_SPLIT_AUTO;
+     }
+ 

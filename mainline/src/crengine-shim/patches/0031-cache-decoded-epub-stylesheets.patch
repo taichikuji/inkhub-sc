@@ -1,0 +1,137 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0031] Reuse decoded EPUB stylesheet resources
+
+Keep at most one MiB of decoded CSS across eight resources in an open EPUB.
+Clear on document/container changes; leave mutable HTML, empty, missing and
+oversized resources uncached. Keep import paths and cycle handling intact.
+
+--- a/crengine/include/ldomdocument.h
++++ b/crengine/include/ldomdocument.h
+@@ -24,6 +24,8 @@
+ #ifndef __LDOMDOCUMENT_H_INCLUDED__
+ #define __LDOMDOCUMENT_H_INCLUDED__
+ 
++#include <map>
++#include <string>
+ #include <lxmldocbase.h>
+ #include <lvtocitem.h>
+ #include <lvpagemap.h>
+@@ -69,6 +71,15 @@
+     lString32 _docStylesheetFileName;
+ 
+     LVContainerRef _container;
++    struct StylesheetTextEntry { lString32 text; lUInt64 used; };
++    std::map<std::string, StylesheetTextEntry> _stylesheetTexts;
++    size_t _stylesheetTextChars = 0;
++    lUInt64 _stylesheetTextClock = 0;
++    unsigned _stylesheetTextHits = 0;
++    void clearStylesheetTexts() {
++        _stylesheetTexts.clear();
++        _stylesheetTextChars = 0;
++    }
+ 
+     LVHashTable<lUInt32, ListNumberingPropsRef> lists;
+ 
+@@ -178,9 +189,13 @@
+         return _container;
+     }
+     void setContainer(LVContainerRef cont) {
++        clearStylesheetTexts();
+         _container = cont;
+     }
+ 
++    bool readStylesheetText(lString32 path, lString32& text);
++    unsigned stylesheetTextHits() const { return _stylesheetTextHits; }
++    size_t stylesheetTextChars() const { return _stylesheetTextChars; }
+     void clearRendBlockCache() {
+         _renderedBlockCache.clear();
+     }
+--- a/crengine/src/lvtinydom/ldomdocument.cpp
++++ b/crengine/src/lvtinydom/ldomdocument.cpp
+@@ -56,6 +56,7 @@
+                    std::chrono::steady_clock::now().time_since_epoch())
+             .count();
+ }
++#include "../lvxml/lvxmlutils.h"
+ #include "../lvstream/lvbase64stream.h"
+ #include "../textlang.h"
+ 
+@@ -459,6 +460,46 @@
+     }
+ }
+ 
++bool ldomDocument::readStylesheetText(lString32 path, lString32& text) {
++    text.clear();
++    if (_container.isNull()) return false;
++    // EPUB resources belong to the open archive snapshot. Directory-backed
++    // HTML stylesheets may change externally and must keep being read.
++    bool cacheable = getProps()->getIntDef(DOC_PROP_FILE_FORMAT_ID, doc_format_none) == doc_format_epub;
++    lString8 utf8Path = UnicodeToUtf8(path);
++    std::string pathKey(utf8Path.c_str(), utf8Path.length());
++    if (!cacheable) clearStylesheetTexts();
++    if (cacheable) {
++        auto found = _stylesheetTexts.find(pathKey);
++        if (found != _stylesheetTexts.end()) {
++            found->second.used = ++_stylesheetTextClock;
++            text = found->second.text;
++            ++_stylesheetTextHits;
++            return true;
++        }
++    }
++    LVStreamRef stream = _container->OpenStream(path.c_str(), LVOM_READ);
++    if (stream.isNull()) return false;
++    text = LVReadTextFile(stream);
++    // At most 1 MiB of UTF-32 text across eight resources. Larger stylesheets
++    // remain supported, but are not retained. Failed/empty reads are retried.
++    const size_t limit = 262144;
++    size_t count = text.length();
++    if (cacheable && count > 0 && count <= limit) {
++        while (!_stylesheetTexts.empty() &&
++               (_stylesheetTexts.size() >= 8 || _stylesheetTextChars + count > limit)) {
++            auto oldest = _stylesheetTexts.begin();
++            for (auto it = _stylesheetTexts.begin(); it != _stylesheetTexts.end(); ++it)
++                if (it->second.used < oldest->second.used) oldest = it;
++            _stylesheetTextChars -= oldest->second.text.length();
++            _stylesheetTexts.erase(oldest);
++        }
++        _stylesheetTexts.emplace(pathKey, StylesheetTextEntry{text, ++_stylesheetTextClock});
++        _stylesheetTextChars += count;
++    }
++    return true;
++}
++
+ bool ldomDocument::parseStyleSheet(lString32 codeBase, lString32 css) {
+     LVImportStylesheetParser parser(this);
+     return parser.Parse(codeBase, css);
+@@ -1264,6 +1305,7 @@
+ }
+ 
+ void ldomDocument::clear() {
++    clearStylesheetTexts();
+     clearRendBlockCache();
+     _open_from_cache = false;
+     _rendered = false;
+--- a/crengine/src/lvtinydom/lvimportstylesheetparser.cpp
++++ b/crengine/src/lvtinydom/lvimportstylesheetparser.cpp
+@@ -35,16 +35,11 @@
+ 
+     lString32 codeBase = cssFile;
+     LVExtractLastPathElement(codeBase);
+-    LVContainerRef container = _document->getContainer();
+-    if (!container.isNull()) {
+-        LVStreamRef cssStream = container->OpenStream(cssFile.c_str(), LVOM_READ);
+-        if (!cssStream.isNull()) {
+-            lString32 css;
+-            css << LVReadTextFile(cssStream);
+-            int offset = _inProgress.add(cssFile);
+-            ret = Parse(codeBase, css) || ret;
+-            _inProgress.erase(offset, 1);
+-        }
++    lString32 css;
++    if (_document->readStylesheetText(cssFile, css)) {
++        int offset = _inProgress.add(cssFile);
++        ret = Parse(codeBase, css) || ret;
++        _inProgress.erase(offset, 1);
+     }
+     return ret;
+ }

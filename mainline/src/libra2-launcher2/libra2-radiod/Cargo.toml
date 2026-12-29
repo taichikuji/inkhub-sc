@@ -1,0 +1,9 @@
+[package]
+name = "libra2-radiod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zbus = "5.19"
+libc.workspace = true

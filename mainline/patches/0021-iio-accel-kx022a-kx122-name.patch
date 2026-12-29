@@ -1,0 +1,191 @@
+iio: accel: kionix-kx022a: name the KX122 and its 0x1b WHO_AM_I
+
+Round 8d. This device has a Kionix KX122 at i2c1 0x1e (device.dtb
+kx122@1e; stock dmesg "kx122_hw_detect WHO_AM_I_WIA_ID = 0x1b",
+backups/recon/dmesg.txt:270; i2cget -y 0 0x1e 0x0f reads 0x1b on the
+dev unit). Mainline has no KX122 entry anywhere: kionix-kx022a-i2c.c
+matches kx022a, kx132-1211, kx134-1211 and two ROHM parts, and
+kxcjk-1013.c matches five other Kionix parts, none of them this one.
+
+IT IS THE SAME CHIP AS THE KX022A, and that is measured rather than
+hoped. docs/orientation-survey.md section 2.1 puts the vendor's
+kx122_registers.h beside this driver's kionix-kx022a.h row by row:
+XOUT_L 0x06, COTR 0x0c, WHO_AM_I 0x0f, TSCP 0x10, INS2 0x13 with DRDY
+at bit 4, INT_REL 0x17, CNTL 0x18, CNTL2 0x19, ODCNTL 0x1b, INC1 0x1c,
+INC4 0x1f, INC5 0x20, INC6 0x21, BUF_CNTL1 0x3a, BUF_CNTL2 0x3b,
+BUF_STATUS_1 0x3c, BUF_CLEAR 0x3e, BUF_READ 0x3f, SELF_TEST 0x60.
+Every one identical. The single difference in the whole map is the
+identity byte: 0x1b against the KX022A's 0xc8.
+
+SO THIS PATCH IS NOT WHAT MAKES THE PART WORK. Without it the node's
+fallback compatible "kionix,kx022a" binds the driver, the sensor
+reads correctly, and the kernel logs
+
+    kx022a-i2c 0-001e: unknown device 0x1b
+
+once, because the id check is a dev_warn and the probe carries on
+(kionix-kx022a.c:1354-1359). What this patch buys is that the warning
+goes away and /sys/bus/iio/devices/iio:deviceN/name reads
+"kx122-accel" rather than "kx022-accel", which is the name the vendor
+kernel gave the same chip and the name anyone reading dmesg on this
+device will be looking for.
+
+libra2-orientd does NOT depend on it either way: it finds the IIO
+device by accepting either name, precisely so that the daemon is not
+coupled to whether this patch is in the series. See
+br2-external/package/libra2-orientd/src/orientd_sysfs.c.
+
+WHAT IT DOES, in four mechanical hunks.
+
+kionix-kx022a.h gains KX122_ID and the extern for the new chip_info.
+
+kionix-kx022a.c gains kx122_chip_info, a field-for-field copy of
+kx022a_chip_info with .name = "kx122-accel" and .id = KX122_ID,
+exported into the same IIO_KX022A namespace as its four siblings.
+
+FIFO LENGTH IS DELIBERATELY NOT CHANGED. The KX122's buffer is 2048
+bytes (vendor kx122.c:1079) against the KX022A's 43 samples of six,
+and it is tempting to raise it. The shared buffer code reports the
+fill through BUF_STATUS_1, an 8-bit byte count, so a watermark set
+from the larger buffer would be a number that register cannot express.
+KX022A_FIFO_LENGTH stays.
+
+kionix-kx022a-i2c.c gains the "kionix,kx122" of_match entry, which is
+what turns the node's first compatible into a match instead of its
+second, and the matching i2c_device_id name for a board that
+instantiates by name rather than by device tree.
+
+The binding document gains the compatible, because a compatible the
+driver matches and the schema rejects fails "make dtbs_check" and is
+half a change.
+
+DEFAULT-PATH BIT-IDENTITY holds absolutely: no existing structure,
+table entry or code path is modified. Every hunk is an addition, so a
+kernel with no KX122 on it behaves exactly as it did.
+
+UPSTREAMABLE AS IT STANDS, and it should go: it is a new-device patch
+of the shape the driver's own KX132ACR-LBZ support took, with a
+hardware register comparison behind it. Nothing in it is
+libra2-linux-specific. This tree is where it is proven first.
+
+Built out of tree against the pinned 7.1.10 source with the series'
+own cross compiler; it compiles clean with no new warnings.
+
+--- a/Documentation/devicetree/bindings/iio/accel/kionix,kx022a.yaml
++++ b/Documentation/devicetree/bindings/iio/accel/kionix,kx022a.yaml
+@@ -4,7 +4,7 @@
+ $id: http://devicetree.org/schemas/iio/accel/kionix,kx022a.yaml#
+ $schema: http://devicetree.org/meta-schemas/core.yaml#
+ 
+-title: ROHM/Kionix KX022A, KX132/134-1211 and KX132/134ACR-LBZ Accelerometers
++title: ROHM/Kionix KX022A, KX122, KX132/134-1211 and KX132/134ACR-LBZ Accelerometers
+ 
+ maintainers:
+   - Matti Vaittinen <mazziesaccount@gmail.com>
+@@ -15,11 +15,14 @@
+   +/- 8G, 16G, 32G and 64G. All the sensors also have variable output
+   data-rates and a hardware-fifo buffering. These accelerometers can be
+   accessed either via I2C or SPI.
++  The KX122 is a +/- 2G, 4G, 8G and 16G part with the KX022A's register map
++  and a WHO_AM_I of 0x1b.
+ 
+ properties:
+   compatible:
+     enum:
+       - kionix,kx022a
++      - kionix,kx122
+       - kionix,kx132-1211
+       - kionix,kx134-1211
+       - rohm,kx132acr-lbz
+--- a/drivers/iio/accel/kionix-kx022a.h
++++ b/drivers/iio/accel/kionix-kx022a.h
+@@ -13,6 +13,12 @@
+ 
+ #define KX022A_REG_WHO		0x0f
+ #define KX022A_ID		0xc8
++/*
++ * The Kionix KX122 is a KX022A with a different WHO_AM_I byte. Every other
++ * register in this header was compared against the vendor's kx122_registers.h
++ * and they are identical; only the id differs.
++ */
++#define KX122_ID		0x1b
+ #define KX132ACR_LBZ_ID		0xd8
+ #define KX134ACR_LBZ_ID		0xcc
+ 
+@@ -198,6 +204,7 @@
+ int kx022a_probe_internal(struct device *dev, const struct kx022a_chip_info *chip_info);
+ 
+ extern const struct kx022a_chip_info kx022a_chip_info;
++extern const struct kx022a_chip_info kx122_chip_info;
+ extern const struct kx022a_chip_info kx132_chip_info;
+ extern const struct kx022a_chip_info kx134_chip_info;
+ extern const struct kx022a_chip_info kx132acr_chip_info;
+--- a/drivers/iio/accel/kionix-kx022a.c
++++ b/drivers/iio/accel/kionix-kx022a.c
+@@ -1191,6 +1191,48 @@
+ 	.get_fifo_bytes_available	= kx022a_get_fifo_bytes_available,
+ };
+ EXPORT_SYMBOL_NS_GPL(kx022a_chip_info, "IIO_KX022A");
++
++/*
++ * The KX122, field for field the KX022A's above apart from the name and the id.
++ *
++ * The register maps are the same: XOUT_L 0x06, COTR 0x0c, TSCP 0x10, INS2 0x13
++ * with DRDY at bit 4, INT_REL 0x17, CNTL 0x18, CNTL2 0x19, ODCNTL 0x1b, INC1
++ * 0x1c, INC4 0x1f, INC5 0x20, INC6 0x21, BUF_CNTL1 0x3a, BUF_CNTL2 0x3b,
++ * BUF_STATUS_1 0x3c, BUF_CLEAR 0x3e, BUF_READ 0x3f, SELF_TEST 0x60. WHO_AM_I
++ * is at 0x0f on both and reads 0x1b rather than 0xc8, which is the whole
++ * difference and the whole reason for this entry.
++ *
++ * KX022A_FIFO_LENGTH is kept deliberately. The KX122's buffer is larger, but
++ * the shared buffer code reports its fill through an 8-bit BUF_STATUS_1 byte
++ * count, so the smaller watermark is the one that stays in range.
++ */
++const struct kx022a_chip_info kx122_chip_info = {
++	.name				= "kx122-accel",
++	.regmap_config			= &kx022a_regmap_config,
++	.channels			= kx022a_channels,
++	.num_channels			= ARRAY_SIZE(kx022a_channels),
++	.scale_table			= kx022a_scale_table,
++	.scale_table_size		= ARRAY_SIZE(kx022a_scale_table) *
++					  ARRAY_SIZE(kx022a_scale_table[0]),
++	.fifo_length			= KX022A_FIFO_LENGTH,
++	.who				= KX022A_REG_WHO,
++	.id				= KX122_ID,
++	.cntl				= KX022A_REG_CNTL,
++	.cntl2				= KX022A_REG_CNTL2,
++	.odcntl				= KX022A_REG_ODCNTL,
++	.buf_cntl1			= KX022A_REG_BUF_CNTL1,
++	.buf_cntl2			= KX022A_REG_BUF_CNTL2,
++	.buf_clear			= KX022A_REG_BUF_CLEAR,
++	.buf_status1			= KX022A_REG_BUF_STATUS_1,
++	.buf_read			= KX022A_REG_BUF_READ,
++	.inc1				= KX022A_REG_INC1,
++	.inc4				= KX022A_REG_INC4,
++	.inc5				= KX022A_REG_INC5,
++	.inc6				= KX022A_REG_INC6,
++	.xout_l				= KX022A_REG_XOUT_L,
++	.get_fifo_bytes_available	= kx022a_get_fifo_bytes_available,
++};
++EXPORT_SYMBOL_NS_GPL(kx122_chip_info, "IIO_KX022A");
+ 
+ const struct kx022a_chip_info kx132_chip_info = {
+ 	.name			  = "kx132-1211",
+--- a/drivers/iio/accel/kionix-kx022a-i2c.c
++++ b/drivers/iio/accel/kionix-kx022a-i2c.c
+@@ -37,6 +37,7 @@
+ 
+ static const struct i2c_device_id kx022a_i2c_id[] = {
+ 	{ .name = "kx022a", .driver_data = (kernel_ulong_t)&kx022a_chip_info },
++	{ .name = "kx122", .driver_data = (kernel_ulong_t)&kx122_chip_info },
+ 	{ .name = "kx132-1211", .driver_data = (kernel_ulong_t)&kx132_chip_info },
+ 	{ .name = "kx134-1211", .driver_data = (kernel_ulong_t)&kx134_chip_info },
+ 	{ .name = "kx132acr-lbz", .driver_data = (kernel_ulong_t)&kx132acr_chip_info },
+@@ -47,6 +48,7 @@
+ 
+ static const struct of_device_id kx022a_of_match[] = {
+ 	{ .compatible = "kionix,kx022a", .data = &kx022a_chip_info },
++	{ .compatible = "kionix,kx122", .data = &kx122_chip_info },
+ 	{ .compatible = "kionix,kx132-1211", .data = &kx132_chip_info },
+ 	{ .compatible = "kionix,kx134-1211", .data = &kx134_chip_info },
+ 	{ .compatible = "rohm,kx132acr-lbz", .data = &kx132acr_chip_info },

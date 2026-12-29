@@ -1,0 +1,77 @@
+# libra2-linux WiFi, example configuration.
+#
+# Copy this file to wpa_supplicant.conf in this same folder, put your network
+# in it, and reboot. Or, if you already have a shell over USB, run "wifi up".
+#
+#     cp wpa_supplicant.conf.example wpa_supplicant.conf
+#
+# With no wpa_supplicant.conf here, the device never touches the WiFi chip. It
+# is off, not merely idle.
+#
+#
+# THE PASSWORD IS IN PLAIN TEXT, ON A PARTITION ANY COMPUTER CAN READ
+#
+# This file sits on the FAT partition, which is the whole point: you can edit
+# it by plugging the device into a computer, with no shell and no network. The
+# cost is that anyone holding the device can read your WiFi password out of it.
+# Treat it as having exactly the same trust level as the device itself. If that
+# is not acceptable for the network, put the device on a guest network instead.
+#
+# On the device you can turn a passphrase into a hashed block:
+#
+#     wpa_passphrase 'My Network' 'my password'
+#
+# which prints a network block whose psk is a 64 character hash rather than
+# your words. That is not encryption: the hash works as the password for anyone
+# who copies it. It only keeps the plain words off the card.
+#
+#
+# SSH IS NOW REACHABLE OVER WIFI
+#
+# From the moment this works, dropbear answers on the WiFi address as well as
+# on the USB one, and the root password is still the built-in one. If the
+# network is not one you would hand a spare key to:
+#
+#   1. drop your public key in as libra2-linux/authorized_keys on this same
+#      partition, one directory up from this file, and reboot;
+#   2. check you can log in with the key;
+#   3. then turn the password login off, as /etc/default/dropbear on the
+#      device explains.
+#
+#
+# WHAT THIS BUILD SUPPORTS
+#
+# WPA2 personal (key_mgmt=WPA-PSK) and open networks. There is no WPA3/SAE and
+# no enterprise EAP in this wpa_supplicant. Most WPA3 routers still answer a
+# WPA2 client in transition mode; a WPA3-only network will not associate.
+#
+# ctrl_interface is set on the wpa_supplicant command line by
+# /etc/init.d/S40libra2-wifi, so wpa_cli and the "wifi" helper keep working
+# whatever this file says. It is repeated here so the file also works if you
+# ever run wpa_supplicant by hand.
+
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+
+network={
+	ssid="Your network name"
+	psk="your password"
+	key_mgmt=WPA-PSK
+}
+
+# An open network, for a hotel or a library. No psk at all:
+#
+#network={
+#	ssid="Some cafe"
+#	key_mgmt=NONE
+#}
+
+# More than one network can be listed. wpa_supplicant picks whichever it can
+# see, highest priority first:
+#
+#network={
+#	ssid="Phone hotspot"
+#	psk="another password"
+#	key_mgmt=WPA-PSK
+#	priority=10
+#}

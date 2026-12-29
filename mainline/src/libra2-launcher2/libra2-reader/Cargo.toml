@@ -1,0 +1,59 @@
+[package]
+name = "libra2-reader"
+description = "libra2-linux reader - crengine-ng behind a Slint reading view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libra2-ui = { path = "../libra2-ui" }
+slint.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+resvg = { version = "=0.47.0", default-features = false, features = ["text", "raster-images"], optional = true }
+roxmltree = { version = "=0.21.1", optional = true }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
+
+# The reading engine, behind the `reader` feature and reachable no other way
+# (reader round 3). It is a PATH dependency into this repository's own
+# workspace, mainline/src/crengine-rs, which is round 2's Rust over round 1's
+# C shim over crengine-ng. optional = true is what keeps `cargo test -p
+# libra2-reader` working on a machine with no engine prefix: with the feature
+# off, cargo does not build it, does not want CRENGINE_PREFIX, and the pure
+# half of the reader - which is what tests/reader-pure.rs is about - compiles
+# and runs exactly as it did.
+#
+# It brings no third-party code with it. The workspace it comes from has no
+# dependencies at all, so Cargo.lock gains two path packages and nothing that
+# a network could change. Its own build script (crengine-sys/build.rs) needs
+# CRENGINE_PREFIX pointed at the armv7 staging prefix, which
+# mainline/build-reader.sh is the only thing that sets.
+crengine = { path = "../../crengine-rs/crengine", optional = true }
+
+[build-dependencies]
+slint-build.workspace = true
+
+[[bin]]
+name = "libra2-reader"
+path = "src/main.rs"
+# required-features is what keeps the arrangement the launcher's own build had:
+# without `reader` cargo skips this target outright, so no crengine, no engine
+# archives and no CRENGINE_PREFIX. mainline/build-reader.sh is the one caller
+# that turns the feature on, and tests/89c-reader.sh proves the gate from the
+# other side.
+required-features = ["reader"]
+
+[features]
+# `dep:crengine` and not a bare name, so no implicit feature of the same name
+# is created and a build that names no feature resolves exactly what it
+# resolved yesterday. `src/book.rs`, `src/page.rs` and `src/app.rs` - the three
+# files that speak to the engine - are behind the same gate.
+reader = ["dep:crengine", "dep:resvg", "dep:roxmltree", "dep:image"]
+
+[[example]]
+name = "export-integration"
+required-features = ["reader"]
+
+[[example]]
+name = "toc-inspect"
+required-features = ["reader"]

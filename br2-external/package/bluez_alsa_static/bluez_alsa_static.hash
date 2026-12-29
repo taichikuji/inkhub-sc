@@ -1,0 +1,14 @@
+# The tarball digest is Buildroot's own, from package/bluez-alsa/bluez-alsa.hash
+# at 2025.02.6, so the same bytes are demanded here. Verified again on
+# 7 September 2026 by fetching the release tarball in the build container: both
+# digests below are what came back.
+#
+# THE FILE NAME IS OURS AND BUILDROOT'S IS NOT. $(call github,...) names the
+# downloaded file after the PACKAGE, not after the project, so the tarball
+# arrives here as bluez_alsa_static-4.3.1.tar.gz where Buildroot's own arrives
+# as bluez-alsa-4.3.1.tar.gz. Same bytes, same digest, different name, and a
+# hash file that kept Buildroot's name matches nothing: the first build of this
+# package downloaded the tarball and then failed with "No hash found for
+# bluez_alsa_static-4.3.1.tar.gz".
+sha256  933fe898dfac21fdfeb5f4ffa685c2aa2db9c064d639170ac2652f156e956a2a  bluez_alsa_static-4.3.1.tar.gz
+sha256  956564dcf06ba65cd7a5eb6cdfd695e2ab0f09ea9684e4eaf079f5d533bd206d  LICENSE

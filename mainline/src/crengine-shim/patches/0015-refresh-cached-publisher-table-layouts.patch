@@ -1,0 +1,23 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0015] Refresh cached publisher styles and table layouts
+
+Discard prior styles and pagination after correcting inherited numeric
+features, CSS resets, column groups and readable table fitting.
+
+--- a/crengine/src/lvtinydom/lvtinydom_private.h
++++ b/crengine/src/lvtinydom/lvtinydom_private.h
+@@ -26,10 +26,10 @@
+ /// change in case of incompatible changes in swap/cache file format to avoid using incompatible swap file
+-// libra2-linux engine patches 0006-0009: corrected CSS, table type and row order
+-// must not reuse old styles or pagination.
+-#define CACHE_FILE_FORMAT_VERSION "3.12.85"
++// Publisher alignment, numeral features and column layout changed in 0011-0014.
++// Discard earlier resolved styles as well as their pagination.
++#define CACHE_FILE_FORMAT_VERSION "3.12.86"
+ 
+ /// increment following value to force re-formatting of old book after load
+-#define FORMATTING_VERSION_ID 0x0033
++#define FORMATTING_VERSION_ID 0x0034
+ 
+ #define COMPRESS_NODE_DATA         true
+ #define COMPRESS_NODE_STORAGE_DATA true

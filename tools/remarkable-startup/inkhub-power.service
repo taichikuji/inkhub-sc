@@ -1,0 +1,14 @@
+[Unit]
+Description=InkHub power management
+BindsTo=inkhub.service
+After=inkhub.service
+ConditionPathExists=/run/inkhub-startup/inkhub
+PartOf=inkhub.service
+
+[Service]
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/power-policy.sh --active
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=inkhub.service

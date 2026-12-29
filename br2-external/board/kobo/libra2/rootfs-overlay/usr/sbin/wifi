@@ -1,0 +1,176 @@
+#!/bin/sh
+#
+# wifi up|down|status|scan - the WiFi you can drive from an SSH shell.
+#
+# up and down are /usr/sbin/libra2-wifi, so there is exactly one implementation
+# of bringing the radio up and exactly one of taking it down, and it is the one
+# the launcher's WiFi page and KOReader both use as well. status and scan are
+# here, because nothing at boot needs them.
+#
+# ROUND 9d CHANGED WHAT "up" HAS TO DO. S40libra2-wifi reads a switch file now,
+# so calling the init script directly would do nothing at all on a device whose
+# switch says off - the radio would stay down and the only sign would be a
+# status line saying the supplicant is not running. libra2-wifi writes the
+# switch and then runs the init script, which is the whole reason to go through
+# it rather than around it.
+#
+# POSIX sh, and no bashisms: this also runs under Kobo's busybox 1.31 during
+# pre-flash testing on the stock system.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+HELPER=/usr/sbin/libra2-wifi
+
+# The same choice S40 makes, made the same way: Kobo's 4.1.15 has the vendor
+# pair, our mainline kernel has rtw88. Duplicated rather than shared for the
+# reason S40's header gives.
+case "$(uname -r)" in
+"${WIFI_STOCK_KERNEL_PREFIX}"*) WIFI_MODULE_SET="${WIFI_MODULES}" ;;
+*) WIFI_MODULE_SET="${WIFI_MODULES_MAINLINE}" ;;
+esac
+
+WIFI_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${WIFI_CONF_SUBDIR}"
+WPA_CONF="${WIFI_DIR}/wpa_supplicant.conf"
+EXAMPLE="${WIFI_DIR}/wpa_supplicant.conf.example"
+
+usage() {
+	cat <<EOF
+usage: wifi {up|down|status|scan}
+
+  up      turn WiFi on: write the switch, load the modules, associate,
+          ask for an address
+  down    turn it off: stop wpa_supplicant and udhcpc, unload the modules,
+          power the chip down
+  status  what the radio, the association and the address are doing
+  scan    list the networks in range (needs wifi up first)
+
+To join a network from here, or to see what this device remembers, use the
+helper the WiFi page uses:
+
+  libra2-wifi scan
+  printf '%s' 'the password' | libra2-wifi join 'the network'
+  libra2-wifi known
+  libra2-wifi forget 'the network'
+
+The config lives on the FAT partition, so you can edit it from any computer:
+  ${WPA_CONF}
+EOF
+}
+
+wpa() {
+	wpa_cli -i "${WIFI_IFACE}" -p "${WIFI_CTRL_DIR}" "$@" 2>/dev/null
+}
+
+supplicant_running() {
+	wpa ping 2>/dev/null | grep -q PONG
+}
+
+iface_ipv4() {
+	ifconfig "${WIFI_IFACE}" 2>/dev/null |
+		sed -n 's/.*inet addr:\([0-9][0-9.]*\).*/\1/p' | head -n 1
+}
+
+no_config() {
+	echo "wifi: there is no ${WPA_CONF} yet, so this device remembers no network"
+	echo "wifi: turning the radio on anyway, so you can scan and join one:"
+	echo "        libra2-wifi scan"
+	if [ -f "${EXAMPLE}" ]; then
+		echo "wifi: copy the example next to it and fill it in:"
+		echo "        cp '${EXAMPLE}' '${WPA_CONF}'"
+	else
+		echo "wifi: expected an example at ${EXAMPLE}, and it is not there either"
+	fi
+	echo "wifi: or generate a network block on the device:"
+	echo "        wpa_passphrase 'My Network' 'my password' >>'${WPA_CONF}'"
+}
+
+do_status() {
+	echo "interface:  ${WIFI_IFACE}"
+
+	loaded=""
+	for m in ${WIFI_MODULE_SET}; do
+		if cut -d' ' -f1 /proc/modules 2>/dev/null | grep -qx "${m}"; then
+			loaded="${loaded}${m} "
+		fi
+	done
+	if [ -n "${loaded}" ]; then
+		echo "modules:    ${loaded}"
+	else
+		echo "modules:    none loaded"
+	fi
+
+	if [ -e "/sys/class/net/${WIFI_IFACE}" ]; then
+		echo "device:     present"
+	else
+		echo "device:     absent"
+	fi
+
+	if [ -f "${WPA_CONF}" ]; then
+		echo "config:     ${WPA_CONF}"
+	else
+		echo "config:     absent, WiFi stays off at boot"
+	fi
+
+	if supplicant_running; then
+		st="$(wpa status)"
+		state="$(printf '%s\n' "${st}" | sed -n 's/^wpa_state=//p')"
+		ssid="$(printf '%s\n' "${st}" | sed -n 's/^ssid=//p')"
+		echo "supplicant: running, driver ${WIFI_WPA_DRIVER}"
+		echo "state:      ${state:-unknown}"
+		[ -n "${ssid}" ] && echo "ssid:       ${ssid}"
+	else
+		echo "supplicant: not running"
+	fi
+
+	ip="$(iface_ipv4)"
+	if [ -n "${ip}" ]; then
+		echo "address:    ${ip}"
+		echo "            ssh root@${ip}"
+	else
+		echo "address:    none"
+	fi
+	return 0
+}
+
+do_scan() {
+	if ! supplicant_running; then
+		echo "wifi: wpa_supplicant is not running, so there is nothing to scan with"
+		echo "wifi: run 'wifi up' first"
+		return 1
+	fi
+	wpa scan >/dev/null
+	# The card needs a couple of seconds to sweep the band before the results
+	# are worth reading.
+	sleep 3
+	wpa scan_results
+}
+
+case "${1:-}" in
+up)
+	# No config is no longer a refusal: the radio can come up with nothing
+	# to join, which is exactly the state you scan from. The advice is still
+	# printed, because editing that file from a computer is still the way to
+	# set WiFi up on a device with no shell.
+	[ -f "${WPA_CONF}" ] || no_config
+	"${HELPER}" on || exit 1
+	echo
+	do_status
+	;;
+down)
+	"${HELPER}" off || exit 1
+	;;
+status)
+	do_status
+	;;
+scan)
+	do_scan
+	;;
+-h | --help | help)
+	usage
+	;;
+*)
+	usage
+	exit 1
+	;;
+esac

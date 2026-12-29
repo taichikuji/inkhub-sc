@@ -1,0 +1,30 @@
+  1 This fixture is a hand written excerpt in WordNet's own database file  
+  2 format. Every gloss in it was written for this test. None of them is  
+  3 WordNet's, and the words are the ones a book is made of so that a  
+  4 failure reads like something rather than like a hash.  
+  5   
+  6 A WordNet database file opens with its licence, one numbered line at a  
+  7 time, and the converter lifts that header out and writes it beside the  
+  8 dictionary as LICENSE. This text is what tests/89d asserts it copied.  
+00000520 06 n 01 book 0 000 | a written work bound between covers; the thing a reader holds; "she wrote a book about birds"; "the book fell open at the marked page"  
+00000687 06 n 01 page 0 001 @ 00000859 n 0000 | one side of a leaf of a book; "he turned the page"  
+00000788 18 n 01 page 1 000 | a boy who runs errands for a household  
+00000859 06 n 01 leaf 0 001 ~ 00000687 n 0000 | a single sheet of paper in a book, printed on both sides  
+00000966 06 n 01 margin 0 000 | the blank border around the printed area of a page; "she wrote a note in the margin"  
+00001085 10 n 01 chapter 0 001 @ 00000520 n 0000 | a main division of a book; "the chapter runs to twenty pages"  
+00001200 06 n 01 spine 0 000 | the bound edge of a book, where the title is printed  
+00001286 06 n 01 gutter 0 000 | the inner margin where two facing pages meet  
+00001365 10 n 01 colophon 0 000 | a note at the end of a book giving the facts of its making  
+00001460 10 n 01 errata 0 000 | a list of the mistakes found in a book after it was printed  
+00001554 06 n 01 bookmark 0 000 | anything left between the pages to keep a place; "a ribbon serves as a bookmark"  
+00001671 06 n 02 dog_ear 0 dog's_ear 0 000 | a corner of a page folded down to keep a place; "the book was full of dog ears"  
+00001798 06 n 01 reading_lamp 0 000 | a lamp placed to light a book and not the room  
+00001885 19 n 01 light 0 000 | the visible radiation by which a page is read; "there was just enough light to read by"  
+00002006 06 n 02 8vo 0 octavo 0 000 | a book made of sheets folded to give eight leaves  
+00002096 07 n 01 allure 0 000 | the power to attract by charm; "the allure of a first edition"  
+00002193 18 n 01 sister 0 000 | a woman who has the same parents as another person; "my sister reads faster than I do"  
+00002314 06 n 01 type 0 000 | the printed characters on a page, taken together; "the type is small but clear"  
+00002426 14 n 01 ink 0 000 | the coloured fluid that makes the marks on a page  
+00002507 14 n 01 glass 0 000 | the hard clear sheet a screen is read through  
+00002586 06 n 01 folio 0 000 | a large book made of sheets folded once; "the folio would not fit the shelf"  
+00002696 18 n 01 reader 0 000 | a person who reads; "the reader may skip this chapter"  

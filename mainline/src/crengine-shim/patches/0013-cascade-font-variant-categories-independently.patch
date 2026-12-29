@@ -1,0 +1,274 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0013] Cascade font-variant categories independently
+
+A table requesting tabular-nums must replace inherited oldstyle-nums, while
+retaining independently inherited caps/ligatures. Preserve each longhand's
+category through declaration parsing, resolve CSS inheritance once, and clear
+transient category/importance masks before style caching. The existing resolved
+font_features bitmap remains the sole serialized/hash input; the deployment's
+render cache epoch must change to invalidate styles from the earlier engine.
+
+Support normal, initial, inherit and unset, shorthand resets and per-category
+!important. Reject invalid numeric lists (unknown, duplicate, conflicting or
+mixed CSS-wide values). Other unsupported OpenType values remain unsupported;
+this does not implement font-feature-settings or general font shorthand parsing.
+Spec: https://www.w3.org/TR/css-fonts-4/#font-variant-numeric-prop
+      https://www.w3.org/TR/css-fonts-4/#font-variant-prop
+
+--- a/crengine/include/lvstyles.h
++++ b/crengine/include/lvstyles.h
+@@ -36,6 +36,16 @@
+ #include <lvstring8collection.h>
+ 
+ class SerialBuf;
++
++// Category masks for the OpenType features this engine supports. A CSS
++// longhand replaces its complete category; font-variant replaces all of them.
++static const lUInt32 CSS_FONT_VARIANT_LIGATURES = 0x0000003f;
++static const lUInt32 CSS_FONT_VARIANT_ALTERNATES = 0x00000040;
++static const lUInt32 CSS_FONT_VARIANT_CAPS = 0x00003f00;
++static const lUInt32 CSS_FONT_VARIANT_POSITION = 0x0000c000;
++static const lUInt32 CSS_FONT_VARIANT_NUMERIC = 0x00ff0000;
++static const lUInt32 CSS_FONT_VARIANT_EAST_ASIAN = 0x7f000080;
++static const lUInt32 CSS_FONT_VARIANT_ALL = 0x7fffffff;
+ 
+ /* bit position (in 'lUInt32[] important' and 'lUInt32[] importance' bitmaps)
+  * of each css_style_rec_tag properties to flag its '!important' status */
+@@ -200,6 +210,35 @@
+     css_length_t cr_hint;
+     // The following should only be used when applying stylesheets while in lvend.cpp setNodeStyle(),
+     // and cleaned up there, before the style is cached and shared. They are not serialized.
++    // Cascaded feature categories are transient too: only the resolved
++    // font_features bitmap is hashed/serialized and shared with descendants.
++    lUInt32 font_variant_specified;
++    lUInt32 font_variant_inherit;
++    lUInt32 font_variant_important;
++    lUInt32 font_variant_importance;
++    void ApplyFontVariant(css_length_t value, lUInt32 mask, lUInt8 priority) {
++        lUInt32 allowed = mask & ~font_variant_important;
++        if (priority == 3)
++            allowed = mask;
++        else if (priority == 1)
++            allowed = mask & ~font_variant_importance;
++        font_features.value = (font_features.value & ~allowed) | (value.value & allowed);
++        font_features.type = css_val_unspecified;
++        font_variant_specified |= allowed;
++        font_variant_inherit = (font_variant_inherit & ~allowed)
++            | (value.type == css_val_inherited ? allowed : 0);
++        if (priority & 1)
++            font_variant_important |= allowed;
++        if (priority == 3)
++            font_variant_importance |= allowed;
++    }
++    void resolveFontVariants(lUInt32 parent_features) {
++        lUInt32 inherit = (~font_variant_specified | font_variant_inherit) & CSS_FONT_VARIANT_ALL;
++        font_features.value = (font_features.value & ~inherit) | (parent_features & inherit);
++        font_features.type = css_val_unspecified;
++        font_variant_specified = font_variant_inherit = 0;
++        font_variant_important = font_variant_importance = 0;
++    }
+     // Narrow EPUB compatibility: independently cascade position and left,
+     // then suppress deliberate off-canvas accessibility duplicates. These
+     // fields and their importance bits are cleared before style caching;
+@@ -275,6 +314,10 @@
+             , line_break(css_lb_inherit)
+             , word_break(css_wb_inherit)
+             , cr_hint(css_val_inherited, 0)
++            , font_variant_specified(0)
++            , font_variant_inherit(0)
++            , font_variant_important(0)
++            , font_variant_importance(0)
+             , offscreen_position(0)
+             , offscreen_left(css_val_unspecified, css_generic_auto)
+             , flags(0)
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -374,6 +374,27 @@
+         }
+     }
+     return 0;
++}
++
++// Numeric grammar uses one value per category, in any order. Invalid
++// declarations must not erase a previously cascaded valid value.
++static bool parse_numeric_variant(const char*& str, int& features, int& groups, bool& invalid) {
++    static const char* names[] = { "lining-nums", "oldstyle-nums", "proportional-nums",
++        "tabular-nums", "slashed-zero", "ordinal", "diagonal-fractions", "stacked-fractions" };
++    static const int bits[] = { LFNT_OT_FEATURES_P_LNUM, LFNT_OT_FEATURES_P_ONUM,
++        LFNT_OT_FEATURES_P_PNUM, LFNT_OT_FEATURES_P_TNUM, LFNT_OT_FEATURES_P_ZERO,
++        LFNT_OT_FEATURES_P_ORDN, LFNT_OT_FEATURES_P_FRAC, LFNT_OT_FEATURES_P_AFRC };
++    static const int categories[] = { 1, 1, 2, 2, 4, 8, 16, 16 };
++    for (int i = 0; i < 8; ++i) {
++        if (substr_icompare(names[i], str)) {
++            if (groups & categories[i])
++                invalid = true;
++            groups |= categories[i];
++            features |= bits[i];
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ static bool skip_spaces(const char*& str) {
+@@ -2293,10 +2314,7 @@
+                     // We map font-variant(|-*) values into the style->font_features bitmap,
+                     // that is associated to cssd_font_features, as "font-feature-settings" looks
+                     // nearer (than font-variant) to how we handle internally OpenType feature tags.
+-                    // But font-variant and font-feature-settings, even if they enable the same
+-                    // OpenType feature tags, should have each a life (inheritance) of their own,
+-                    // which we won't really ensure by mapping all of them into style->font_features.
+-                    // Also, font-feature-settings is quite more complicated to parse (optional
++                    // font-feature-settings is quite more complicated to parse (optional
+                     // arguments, 0|1|2|3|on|off...), and we would only support up to the 31 tags
+                     // that can be stored in the bitmap, so ignoring all possible others.
+                     // As font-feature-settings is quite new, let's not support it (quite
+@@ -2319,16 +2337,35 @@
+                     bool parse_numeric = prop_code == cssd_font_variant || prop_code == cssd_font_variant_numeric;
+                     bool parse_eastasian = prop_code == cssd_font_variant || prop_code == cssd_font_variant_east_asian;
+                     bool parse_alternates = prop_code == cssd_font_variant || prop_code == cssd_font_variant_alternates;
+-                    // All values are mapped into a single style->font_features 31 bits bitmap
++                    // Retain which longhand was specified, even when its value
++                    // is normal (zero bits). The shorthand resets all categories.
++                    lUInt32 feature_mask = prop_code == cssd_font_variant ? CSS_FONT_VARIANT_ALL
++                        : parse_ligatures ? CSS_FONT_VARIANT_LIGATURES
++                        : parse_caps ? CSS_FONT_VARIANT_CAPS
++                        : parse_position ? CSS_FONT_VARIANT_POSITION
++                        : parse_numeric ? CSS_FONT_VARIANT_NUMERIC
++                        : parse_eastasian ? CSS_FONT_VARIANT_EAST_ASIAN
++                        : CSS_FONT_VARIANT_ALTERNATES;
++                    bool numeric_only = prop_code == cssd_font_variant_numeric;
+                     prop_code = cssd_font_features;
++                    css_length_t feature_value(css_val_unspecified, 0);
++                    bool exclusive_value = false;
++                    int numeric_groups = 0;
++                    bool invalid_numeric = false;
+                     int features = 0; // "normal" = no extra feature
+                     int nb_parsed = 0;
+                     int nb_invalid = 0;
+                     while (*decl && *decl != ';' && *decl != '}') {
+-                        if (substr_icompare("normal", decl)) {
++                        if (substr_icompare("inherit", decl) || substr_icompare("unset", decl)) {
++                            feature_value.type = css_val_inherited;
++                            exclusive_value = true;
++                        } else if (substr_icompare("normal", decl) || substr_icompare("initial", decl)) {
+                             features = 0;
+-                        } else if (substr_icompare("none", decl)) {
+-                            features = 0;
++                            exclusive_value = true;
++                        } else if ((parse_ligatures) && substr_icompare("none", decl)) {
++                            features = LFNT_OT_FEATURES_M_LIGA | LFNT_OT_FEATURES_M_CALT
++                                | LFNT_OT_FEATURES_M_DLIG | LFNT_OT_FEATURES_M_HLIG;
++                            exclusive_value = true;
+                         }
+                         // Details in crengine/include/lvfntman.h
+                         else if (parse_ligatures && substr_icompare("no-common-ligatures", decl))
+@@ -2363,22 +2400,9 @@
+                             features |= LFNT_OT_FEATURES_P_SUPS;
+                         else if (parse_position && substr_icompare("sub", decl))
+                             features |= LFNT_OT_FEATURES_P_SUBS;
+-                        else if (parse_numeric && substr_icompare("lining-nums", decl))
+-                            features |= LFNT_OT_FEATURES_P_LNUM;
+-                        else if (parse_numeric && substr_icompare("oldstyle-nums", decl))
+-                            features |= LFNT_OT_FEATURES_P_ONUM;
+-                        else if (parse_numeric && substr_icompare("proportional-nums", decl))
+-                            features |= LFNT_OT_FEATURES_P_PNUM;
+-                        else if (parse_numeric && substr_icompare("tabular-nums", decl))
+-                            features |= LFNT_OT_FEATURES_P_TNUM;
+-                        else if (parse_numeric && substr_icompare("slashed-zero", decl))
+-                            features |= LFNT_OT_FEATURES_P_ZERO;
+-                        else if (parse_numeric && substr_icompare("ordinal", decl))
+-                            features |= LFNT_OT_FEATURES_P_ORDN;
+-                        else if (parse_numeric && substr_icompare("diagonal-fractions", decl))
+-                            features |= LFNT_OT_FEATURES_P_FRAC;
+-                        else if (parse_numeric && substr_icompare("stacked-fractions", decl))
+-                            features |= LFNT_OT_FEATURES_P_AFRC;
++                        else if (parse_numeric && parse_numeric_variant(decl, features, numeric_groups, invalid_numeric)) {
++                            // The helper rejects duplicate or mutually exclusive numeric values.
++                        }
+                         else if (parse_eastasian && substr_icompare("simplified", decl))
+                             features |= LFNT_OT_FEATURES_P_SMPL;
+                         else if (parse_eastasian && substr_icompare("traditional", decl))
+@@ -2396,6 +2420,11 @@
+ 
+                         else if (parse_important(decl)) {
+                             parsed_important = IMPORTANT_DECL_SET;
++                            // parse_important() peeks without advancing. Consume
++                            // the validated token before checking the terminator.
++                            ++decl; // !
++                            skip_spaces(decl);
++                            substr_icompare("important", decl);
+                             break; // stop looking for more
+                         } else {   // unsupported or invalid named value
+                             nb_invalid++;
+@@ -2409,15 +2438,16 @@
+                         nb_parsed++;
+                         skip_spaces(decl);
+                     }
+-                    if (nb_parsed - nb_invalid > 0) { // at least one valid named value seen
++                    skip_spaces(decl);
++                    bool valid = nb_parsed - nb_invalid > 0 && !invalid_numeric
++                        && (!exclusive_value || nb_parsed == 1)
++                        && (!numeric_only || nb_invalid == 0)
++                        && (*decl == ';' || *decl == '}' || !*decl);
++                    if (valid) {
+                         buf << (lUInt32)(prop_code | importance | parsed_important);
+-                        buf << (lUInt32)css_val_unspecified; // len.type
+-                        buf << (lUInt32)features;            // len.value
+-                        // css_val_unspecified just says this value has no unit
+-                        // For cssd_font_features, it actually means there is a value specified.
+-                        // The default of (css_val_inherited, 0) is what means there was no
+-                        // value specified, and that it should be inherited, from possibly
+-                        // the root note that has (css_val_unspecified, 0).
++                        buf << feature_mask;
++                        buf << (lUInt32)feature_value.type;
++                        buf << (lUInt32)features;
+                     }
+                 } break;
+                 case cssd_text_indent: {
+@@ -3213,11 +3243,10 @@
+             case cssd_font_size:
+                 style->Apply(read_length(p), &style->font_size, imp_bit_font_size, is_important);
+                 break;
+-            case cssd_font_features:
+-                // We want to 'OR' the bitmap from any declaration that is to be applied to this node
+-                // (while still ensuring !important).
+-                style->ApplyAsBitmapOr(read_length(p), &style->font_features, imp_bit_font_features, is_important);
+-                break;
++            case cssd_font_features: {
++                lUInt32 mask = *p++;
++                style->ApplyFontVariant(read_length(p), mask, is_important);
++            } break;
+             case cssd_text_indent:
+                 style->Apply(read_length(p), &style->text_indent, imp_bit_text_indent, is_important);
+                 break;
+--- a/crengine/src/lvrend.cpp
++++ b/crengine/src/lvrend.cpp
+@@ -10322,23 +10322,10 @@
+     UPDATE_STYLE_FIELD(font_family, css_ff_inherit);
+     //UPDATE_LEN_FIELD( font_size ); // this is done below
+ 
+-    // font_features (font-variant/font-feature-settings)
+-    // The specs say a font-variant resets the ones that would be
+-    // inherited (as inheritance always does).
+-    // But, as we store in a single bitmap the values from multiple
+-    // properties (font-variant, font-variant-caps...), we drift from
+-    // the specs by OR'ing the ones sets by style on this node with
+-    // the ones inherited from parents (so we can use style-tweaks
+-    // like body { font-variant: oldstyle-nums; } without that being
+-    // reset by a lower H1 { font-variant: small-caps; }.
+-    // Note that we don't handle the !important bit whether it's set
+-    // for this node or the parent (if it's set on the parent, we
+-    // could decide to = instead of |=), as it's not clear whether
+-    // it's better or not: we'll see.
+-    // (Note that we can use * { font-variant: normal !important; } to
+-    // stop any font-variant without !important from being applied.)
+-    pstyle->font_features.value |= parent_style->font_features.value;
+-    pstyle->font_features.type = css_val_unspecified;
++    // Each font-variant longhand inherits independently. Explicit normal or
++    // initial clears its category, and inherit/unset takes the parent's
++    // resolved category. Clear the cascade masks before caching this style.
++    pstyle->resolveFontVariants(parent_style->font_features.value);
+ 
+     // cr_hint is also a bitmap, and only some bits are inherited.
+     // A node starts with (css_val_inherited, 0), but if some

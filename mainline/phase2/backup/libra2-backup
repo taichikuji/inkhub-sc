@@ -1,0 +1,1195 @@
+#!/bin/sh
+#
+# libra2-backup - copy the device onto its own card, before anything is
+# installed. Runs from RAM on the device itself, as the first step of a
+# browser install.
+#
+# WHY THIS EXISTS. A browser can drive fastboot over WebUSB and this
+# bootloader answers it, so the page can write the system, the kernel and the
+# device tree. What it cannot do is READ: fastboot has NO READ COMMAND AT ALL
+# (DEVIATIONS 308), so the one install route this project has that needs no
+# cable, no shell and no second computer was also the only one that could not
+# take a backup first. Every other route in this project takes one. This
+# payload is that backup, taken by the device, onto the device's own books
+# partition, before one byte of it has been written.
+#
+# WHAT IT COPIES, and why each one:
+#
+#   the head region   sector 0 up to the first partition, 24 MiB. The MBR, the
+#                     serial number block, u-boot.imx, the hwconfig record,
+#                     the NTX firmware slot, the device tree and the header
+#                     sector the loader reads on every boot, the environment
+#                     block, the kernel slot, this panel's own E Ink waveform
+#                     and the boot logo. Copied WHOLE rather than slot by
+#                     slot, because a region copied whole cannot have a slot
+#                     left out of it by an edit nobody propagated here, and
+#                     because the waveform inside it is per panel and exists
+#                     nowhere else in the world.
+#   the system        the whole of p1 as Kobo left it. This is the partition
+#                     the install overwrites.
+#   the recovery      the whole of p2. The install never writes it and the
+#                     factory restore rebuilds the device from it, so it is
+#                     the one region a reader does not need this copy of. It
+#                     is copied anyway: it is the net, and a net nobody has a
+#                     copy of is a net you find out about once.
+#
+# And, in the same pass, the two Realtek Bluetooth blobs off the stock system
+# while it is still there, which is the whole reason a browser install can
+# keep Bluetooth from this round on.
+#
+# WHAT IT WRITES, in full, and nothing else:
+#
+#   1. files inside one new folder on the FAT partition, mounted read-write,
+#      under the same libra2-linux directory every other file this project
+#      leaves on a reader's card lives in;
+#   2. temporary files under /tmp, which is a tmpfs, which is RAM.
+#
+# There is NO write to any device node anywhere in this script, and the build
+# and tests/8N both check that against these bytes rather than against this
+# sentence. The system partition is mounted READ ONLY and only for the
+# firmware harvest.
+#
+# It never reboots. The manual power cycle is the step, here as everywhere
+# else in this project, and here it is also the only way back into fastboot
+# for the install itself: check_fastboot() would reboot into fastboot on a
+# battery-backed flag, but it calls run_command("fastboot", 0) with argc == 1
+# and cmd/fastboot.c:86 answers with a usage message and boots on
+# (docs/fastboot-entry.md section 2.7). So this payload ends by telling the
+# reader to do the button sequence a second time.
+#
+# IT DOES POWER OFF, ONCE, AND ONLY AS THE ANSWER TO THE READER'S OWN HOLD.
+# Round 18c: when the copy is done the payload raises the frontlight, asks the
+# reader to hold the power button, and waits for the PMIC's mid push on
+# KEY_POWER2. On that key it draws "Powered off." and the way back into
+# fastboot, unmounts the card and runs poweroff -f. That is a clean end to a
+# session that has just written 700 MB, in place of a rail cut at about ten
+# seconds, and it is not a reboot: the device stays off until the reader
+# starts it, which is the button sequence the last page asks for.
+#
+# WHAT IT SAYS. Two kinds of line, and the difference is the contract:
+#   line   the reader's own sentence. It goes on the glass, into the log on
+#          the card, and to the console. Plain words, no jargon, and tests/8N
+#          holds every one of them to the round 7e word list;
+#   say    the detail. Console, kernel log, and the log on the card indented
+#          under the sentence it belongs to. It may say whatever an engineer
+#          reading a transcript needs.
+#
+# Usage:
+#   libra2-backup                    the device
+#   libra2-backup --return-after-backup
+#                                    return after verification and unmount,
+#                                    without waiting for power or powering off
+#   libra2-backup --bench            no panel, no mounts; the copy itself,
+#                                    against files given below
+#   libra2-backup --disk PATH        read this file instead of the whole-card
+#                                    device (needs --bench)
+#   libra2-backup --part1 PATH       read this file instead of the system
+#                                    partition (needs --bench)
+#   libra2-backup --part2 PATH       read this file instead of the recovery
+#                                    partition (needs --bench)
+#   libra2-backup --dest DIR         write into this directory instead of
+#                                    mounting the FAT partition (needs
+#                                    --bench)
+#   libra2-backup --system-root DIR  take the Bluetooth blobs from this
+#                                    directory instead of mounting the system
+#                                    partition (needs --bench)
+#   libra2-backup --conf PATH        take the constants from somewhere else
+#   libra2-backup --layout PATH      take the device nodes and the names from
+#                                    somewhere else, which is how tests/8N
+#                                    drives all of this against a card it
+#                                    built itself
+#
+# Exit status: 0 the backup is complete and checked; 1 it is not, and what was
+# written says so; 2 it could not run at all. There is no fourth answer.
+#
+# POSIX sh, busybox ash clean. No bashisms, no arrays, no process
+# substitution.
+
+set -u
+
+PROG=libra2-backup
+CONF="${LIBRA2_BACKUP_CONF:-/etc/libra2-linux/backup.conf}"
+LAYOUT_OVERRIDE=""
+DISK_OVERRIDE=""
+PART1_OVERRIDE=""
+PART2_OVERRIDE=""
+DEST_OVERRIDE=""
+SYSROOT_OVERRIDE=""
+BENCH=0
+RETURN_AFTER_BACKUP=0
+REPORT_READY=0
+
+say() {
+	printf '%s: %s\n' "${PROG}" "$*" >&2
+	# The redirections are in this order on purpose: stderr goes to /dev/null
+	# FIRST, so that a system with no writable /dev/kmsg, which is every
+	# bench, does not print the shell's own "cannot create" on every line.
+	printf '%s: %s\n' "${PROG}" "$*" 2>/dev/null >/dev/kmsg || true
+	if [ "${REPORT_READY}" = "1" ]; then
+		printf '    %s\n' "$*" >>"${BACKUP_REPORT}" 2>/dev/null || true
+	fi
+}
+
+die() {
+	printf '%s: error: %s\n' "${PROG}" "$*" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--bench) BENCH=1 ;;
+	--return-after-backup) RETURN_AFTER_BACKUP=1 ;;
+	--disk)
+		shift
+		[ $# -gt 0 ] || die "--disk needs a path"
+		DISK_OVERRIDE="$1"
+		;;
+	--part1)
+		shift
+		[ $# -gt 0 ] || die "--part1 needs a path"
+		PART1_OVERRIDE="$1"
+		;;
+	--part2)
+		shift
+		[ $# -gt 0 ] || die "--part2 needs a path"
+		PART2_OVERRIDE="$1"
+		;;
+	--dest)
+		shift
+		[ $# -gt 0 ] || die "--dest needs a path"
+		DEST_OVERRIDE="$1"
+		;;
+	--system-root)
+		shift
+		[ $# -gt 0 ] || die "--system-root needs a path"
+		SYSROOT_OVERRIDE="$1"
+		;;
+	--conf)
+		shift
+		[ $# -gt 0 ] || die "--conf needs a path"
+		CONF="$1"
+		;;
+	--layout)
+		shift
+		[ $# -gt 0 ] || die "--layout needs a path"
+		LAYOUT_OVERRIDE="$1"
+		;;
+	-h | --help)
+		sed -n '2,104p' "$0"
+		exit 0
+		;;
+	*) die "unknown argument: $1" ;;
+	esac
+	shift
+done
+
+if [ "${BENCH}" = "0" ]; then
+	if [ -n "${DISK_OVERRIDE}" ] || [ -n "${PART1_OVERRIDE}" ] ||
+		[ -n "${PART2_OVERRIDE}" ] || [ -n "${DEST_OVERRIDE}" ] ||
+		[ -n "${SYSROOT_OVERRIDE}" ]; then
+		die "--disk, --part1, --part2, --dest and --system-root point this at
+files instead of at the card, so they are only allowed with --bench. Nothing
+has been read and nothing written."
+	fi
+fi
+
+# --- the constants ----------------------------------------------------------
+
+[ -f "${CONF}" ] || die "no ${CONF}. Everything this payload knows about what
+it copies and where it writes lives there and is not compiled into this
+script; without it there is nothing to act on and it refuses to invent one."
+# shellcheck source=/dev/null
+. "${CONF}"
+
+LAYOUT="${LAYOUT_OVERRIDE:-/etc/libra2-linux/layout.conf}"
+[ -f "${LAYOUT}" ] || die "no ${LAYOUT}. The device nodes and the names on the
+card are derived from it and are never written down twice."
+# shellcheck source=/dev/null
+. "${LAYOUT}"
+
+for var in BACKUP_REPORT BACKUP_REPORT_SUFFIX BACKUP_SUBDIR \
+	BACKUP_HEAD_FILE BACKUP_P1_FILE BACKUP_P2_FILE BACKUP_SUMS_FILE \
+	BACKUP_README_FILE BACKUP_FREE_KIB_REQUIRED BACKUP_ROOTFS_MOUNT \
+	BACKUP_MOUNT_OPTIONS BACKUP_FIRMWARE_HARVEST BACKUP_FONT_HARVEST BACKUP_P3_TYPES \
+	BACKUP_EXPECT_SYSPARTTYPE BACKUP_EXPECT_P1_START BACKUP_EXPECT_P1_SECTORS \
+	BACKUP_EXPECT_P2_START BACKUP_EXPECT_P2_SECTORS BACKUP_EXPECT_P3_START \
+	BACKUP_DRAW_ROW_FIRST BACKUP_DRAW_ROW_STEP \
+	TARGET_DISK TARGET_ROOTFS_PART RECOVERY_PART LOG_PART LOG_MOUNTPOINT \
+	LOG_SUBDIR SERIAL_OFFSET HWCONFIG_OFFSET HWCONFIG_OFF_SYSPARTTYPE \
+	BT_FIRMWARE_SUBDIR BT_FIRMWARE_DIR BT_FIRMWARE_FW BT_FIRMWARE_CONFIG \
+	BT_STOCK_FIRMWARE_DIR BT_STOCK_FIRMWARE_FW BT_STOCK_FIRMWARE_CONFIG \
+	KOBO_FONTS_STOCK_DIR KOBO_FONTS_SUBDIR KOBO_FONTS_DIR KOBO_FONTS_README; do
+	eval "value=\${${var}:-}"
+	[ -n "${value}" ] || die "${var} is not set: read ${CONF} and ${LAYOUT}"
+done
+
+# THE SECTOR NUMBERS ARE DERIVED, NEVER TYPED, which is the rule tests/79 and
+# tests/82 already hold the updater and the finisher to.
+SERIAL_SECTOR=$((SERIAL_OFFSET / 512))
+HWCONFIG_SECTOR=$((HWCONFIG_OFFSET / 512))
+
+disk="${DISK_OVERRIDE:-${TARGET_DISK}}"
+part1="${PART1_OVERRIDE:-${TARGET_ROOTFS_PART}}"
+part2="${PART2_OVERRIDE:-${RECOVERY_PART}}"
+
+# The product's own name, from the one file that holds it. A generic word
+# rather than a guess if it is missing: this is a banner and the name of a log
+# file, not a decision.
+OS_NAME="$(head -1 /usr/share/libra2-linux/os-name 2>/dev/null | tr -d '\r\n')"
+[ -n "${OS_NAME}" ] || OS_NAME="this system"
+
+tmpdir="${TMPDIR:-/tmp}"
+work="${tmpdir}/${PROG}.$$"
+trap 'rm -rf "${work}"' EXIT INT TERM
+mkdir -p "${work}" || die "could not make ${work}"
+
+: >"${BACKUP_REPORT}" || die "could not write ${BACKUP_REPORT}"
+# What the two gates said, if /init ran them. It writes them to their own file
+# rather than to this one, because this script owns the report and truncates it
+# on the line above; seeding from there is what puts the gate transcript at the
+# top of the log that reaches the reader's card.
+if [ -f "${BACKUP_REPORT}.gates" ]; then
+	cat "${BACKUP_REPORT}.gates" >>"${BACKUP_REPORT}" 2>/dev/null || true
+	printf '\n' >>"${BACKUP_REPORT}"
+fi
+REPORT_READY=1
+
+# --- what reaches the reader ------------------------------------------------
+
+draw_row="${BACKUP_DRAW_ROW_FIRST}"
+panel=0
+
+# HOW WIDE A ROW IS, and why this payload folds its own sentences.
+#
+# fbink breaks a string that does not fit its row BY CHARACTER, in the middle
+# of whatever word it has reached. On the dev unit, build 300, that turned
+# every long sentence of this pass into "memory ca / rd.", "copied and chec /
+# ked." and "screen goes dar / k."; the photograph of that run is what round
+# 18c was opened by. So a sentence is folded HERE, at spaces, and each folded
+# row is drawn by its own fbink call.
+#
+# The width is asked of fbink rather than assumed. fbink -e prints its own
+# state and draws nothing while it does it, and the number to fold at is the
+# one fbink's own line breaker uses (fbink.c, "available_cols"):
+#
+#   MAXCOLS                     the row in characters, viewWidth / FONTW;
+#   minus one                   the left padding a CENTRED draw keeps, which
+#                               is what -m asks for on every line here;
+#   minus one more              the right padding it keeps as well when the
+#                               font divides the view exactly (isPerfectFit).
+#
+# On the dev unit that is 52 - 1 = 51, which is exactly where the photograph
+# breaks. Nothing is written down here that fbink can be asked for.
+#
+# GLASS_COLUMNS_FALLBACK is used only when fbink answers nothing usable, and
+# the log says so when it happens. 38 is the conservative floor rather than a
+# measurement: this panel's narrow side is 1264 px, the widest cell FBInk's
+# built-in font takes at this DPI is 32 px, so 39 columns fits whichever way
+# round fbink finds the framebuffer, less the one a centred draw keeps.
+GLASS_COLUMNS_FALLBACK=38
+glass_cols="${GLASS_COLUMNS_FALLBACK}"
+
+# glass_measure - the row width, out of fbink itself. Sets glass_cols.
+glass_measure() {
+	gm_state="$(fbink -e 2>/dev/null || true)"
+	gm_cols=""
+	case "${gm_state}" in
+	*MAXCOLS=*)
+		gm_cols="${gm_state##*MAXCOLS=}"
+		gm_cols="${gm_cols%%;*}"
+		;;
+	esac
+	# No MAXCOLS in the answer: derive it the way fbink does, from the view
+	# and the font cell, both of which are on the same line.
+	case "${gm_cols}" in
+	'' | *[!0-9]* | 0)
+		gm_width=""
+		gm_fontw=""
+		case "${gm_state}" in
+		*viewWidth=*)
+			gm_width="${gm_state##*viewWidth=}"
+			gm_width="${gm_width%%;*}"
+			;;
+		esac
+		case "${gm_state}" in
+		*FONTW=*)
+			gm_fontw="${gm_state##*FONTW=}"
+			gm_fontw="${gm_fontw%%;*}"
+			;;
+		esac
+		case "${gm_width}:${gm_fontw}" in
+		'':* | *:'' | *[!0-9]*:* | *:*[!0-9]* | *:0)
+			gm_cols=""
+			;;
+		*)
+			gm_cols=$((gm_width / gm_fontw))
+			;;
+		esac
+		;;
+	esac
+	case "${gm_cols}" in
+	'' | *[!0-9]* | 0)
+		say "fbink said nothing usable about its own geometry, so sentences are folded at ${GLASS_COLUMNS_FALLBACK} columns, which is the floor this panel cannot be narrower than"
+		glass_cols="${GLASS_COLUMNS_FALLBACK}"
+		return 0
+		;;
+	esac
+	# The padding a centred draw keeps for itself, which is what -m asks for
+	# on every line this payload draws.
+	gm_perfect=0
+	case "${gm_state}" in
+	*isPerfectFit=1*) gm_perfect=1 ;;
+	esac
+	gm_cols=$((gm_cols - 1))
+	[ "${gm_perfect}" = "0" ] || gm_cols=$((gm_cols - 1))
+	if [ "${gm_cols}" -lt 8 ]; then
+		say "fbink reports a row of ${gm_cols} characters, which is not a row anything can be said on; folding at ${GLASS_COLUMNS_FALLBACK} instead"
+		glass_cols="${GLASS_COLUMNS_FALLBACK}"
+		return 0
+	fi
+	glass_cols="${gm_cols}"
+	say "the glass takes ${glass_cols} characters a row, fbink's own number, and sentences are folded at spaces to fit it"
+	return 0
+}
+
+# glass_fold TEXT - TEXT folded to glass_cols columns at spaces, one folded
+# row per line on stdout. A word too long for a row of its own is broken
+# across rows rather than lost, which is the one case where a break inside a
+# word is the honest answer.
+#
+# Pure shell on purpose: there is no library on this payload, busybox here is
+# built without fold, and a fold that shelled out once per sentence would be
+# a fork per line on the one script that is already reading 700 MB.
+glass_fold() {
+	gf_row=""
+	# The split into words is the whole point of the unquoted expansion.
+	# shellcheck disable=SC2048,SC2086
+	for gf_word in $*; do
+		while [ "${#gf_word}" -gt "${glass_cols}" ]; do
+			if [ -n "${gf_row}" ]; then
+				printf '%s\n' "${gf_row}"
+				gf_row=""
+			fi
+			gf_head=""
+			while [ "${#gf_head}" -lt "${glass_cols}" ]; do
+				gf_head="${gf_head}${gf_word%"${gf_word#?}"}"
+				gf_word="${gf_word#?}"
+			done
+			printf '%s\n' "${gf_head}"
+		done
+		[ -n "${gf_word}" ] || continue
+		if [ -z "${gf_row}" ]; then
+			gf_row="${gf_word}"
+		elif [ $((${#gf_row} + 1 + ${#gf_word})) -le "${glass_cols}" ]; then
+			gf_row="${gf_row} ${gf_word}"
+		else
+			printf '%s\n' "${gf_row}"
+			gf_row="${gf_word}"
+		fi
+	done
+	[ -z "${gf_row}" ] || printf '%s\n' "${gf_row}"
+}
+
+# line TEXT - the reader's own sentence, on the glass, in the log on the card
+# and on the console. Detail for an engineer goes in brackets, which is the
+# register round 9c-2 settled for the updater and the one tests/8N enforces
+# here.
+#
+# The log and the console get the sentence whole: they are read on a computer
+# and a line break in the middle of one would only make it harder to grep.
+# The glass gets it folded, a row at a time. A sentence that folds to two rows
+# takes the row of air the next one would have started after, which is the
+# rhythm BACKUP_DRAW_ROW_STEP already gave a long line that fbink wrapped.
+line() {
+	printf '%s\n' "$*" >>"${BACKUP_REPORT}"
+	printf '%s\n' "$*"
+	[ "${panel}" = "1" ] || return 0
+	glass_text="$(glass_fold "$*")"
+	glass_ifs="${IFS}"
+	IFS='
+'
+	set -f
+	for glass_line in ${glass_text}; do
+		fbink -b -m -y "${draw_row}" "${glass_line}" >/dev/null 2>&1 || true
+		draw_row=$((draw_row + 1))
+	done
+	set +f
+	IFS="${glass_ifs}"
+	draw_row=$((draw_row + BACKUP_DRAW_ROW_STEP - 1))
+}
+
+# The panel, if there is one. /init has already run the shipped display
+# bring-up by the time this starts, so this only asks whether it worked.
+panel_start() {
+	[ "${BENCH}" = "0" ] || return 0
+	[ -e /dev/fb0 ] || {
+		say "no /dev/fb0, so nothing is drawn: every line still reaches the log and the console"
+		return 0
+	}
+	command -v fbink >/dev/null 2>&1 || {
+		say "no fbink on this payload, so nothing is drawn"
+		return 0
+	}
+	panel=1
+	glass_measure
+	new_page
+}
+
+# new_page - clear the glass and start again at the first row, under the
+# product's own name.
+#
+# There are two pages in a run and no more. The first is everything the copy
+# does: every line adds a row to what is already there rather than replacing
+# the screen, so the reader can see the whole run and not only its last
+# sentence. The second is the one the power-off draws, and it replaces the
+# first because by then the run is over and the only thing left on the glass
+# should be what the reader does next.
+#
+# The log and the console are not paged: they are one transcript and stay one.
+new_page() {
+	draw_row="${BACKUP_DRAW_ROW_FIRST}"
+	[ "${panel}" = "1" ] || return 0
+	fbink -c -b -m -y "${draw_row}" "${OS_NAME}" >/dev/null 2>&1 || true
+	draw_row=$((draw_row + BACKUP_DRAW_ROW_STEP))
+}
+
+# size_of PATH - the length of a file, without stat.
+#
+# There is no stat applet in this image (the busybox in out/rootfs.tar builds
+# without it), and "wc -c" would read the whole file, which on a 384 MiB image
+# is a fourth pass over the card for a number the directory entry already
+# holds. ls -l's fifth field is that number.
+size_of() {
+	# shellcheck disable=SC2012  # busybox find has no -printf, and there is
+	# no stat applet in this image; the names here are this payload's own and
+	# contain no spaces.
+	ls -l "$1" 2>/dev/null | awk '{print $5}' | head -1
+}
+
+# --- reading the card --------------------------------------------------------
+
+# stream_slot SRC SKIP_SECTORS COUNT_SECTORS - exactly that many sectors of
+# SRC, from that sector, on stdout.
+#
+# Whole mebibytes first where the start is aligned to one, because a partition
+# read 512 bytes at a time is a million syscalls on a core that has better
+# things to do; the tail goes by sectors. This is libra2-finish's read_slot
+# arithmetic in sectors rather than bytes, and it is written out again here
+# rather than shared because there is no library on this payload and a shell
+# function copied is honest about being a copy.
+stream_slot() {
+	ss_src="$1"
+	ss_skip="$2"
+	ss_count="$3"
+	ss_mib=0
+	if [ $((ss_skip % 2048)) -eq 0 ]; then
+		ss_mib=$((ss_count / 2048))
+	fi
+	if [ "${ss_mib}" -gt 0 ]; then
+		dd if="${ss_src}" bs=1048576 skip=$((ss_skip / 2048)) \
+			count="${ss_mib}" 2>/dev/null
+	fi
+	ss_rest=$((ss_count - ss_mib * 2048))
+	if [ "${ss_rest}" -gt 0 ]; then
+		dd if="${ss_src}" bs=512 skip=$((ss_skip + ss_mib * 2048)) \
+			count="${ss_rest}" 2>/dev/null
+	fi
+}
+
+# le32 FILE OFFSET - a little endian uint32 out of a file, as a decimal
+# number. The MBR's partition entries are the only place this is needed.
+le32() {
+	# shellcheck disable=SC2046  # the split into four words is the point: od
+	# prints the four bytes and they become $3 to $6.
+	set -- "$1" "$2" $(od -An -tu1 -v -j "$2" -N 4 "$1")
+	printf '%s\n' $(( $3 + ($4 << 8) + ($5 << 16) + ($6 << 24) ))
+}
+
+# u8 FILE OFFSET - one byte, as a decimal number.
+u8() {
+	od -An -tu1 -v -j "$2" -N 1 "$1" | tr -d ' \n'
+}
+
+# hex8 FILE OFFSET - one byte, as two lowercase hex digits.
+hex8() {
+	od -An -tx1 -v -j "$2" -N 1 "$1" | tr -d ' \n'
+}
+
+# THE CARD IS THE AUTHORITY ON ITS OWN GEOMETRY. The expected numbers in
+# backup.conf are the cross-check and not the source: they are what
+# docs/boot-chain.md section 7 measured and what the field re-read on
+# 2026-08-31, and a device whose table says something else gets a refusal
+# rather than a copy of the wrong regions.
+read_partition_table() {
+	rp_mbr="${work}/mbr.bin"
+	dd if="${disk}" of="${rp_mbr}" bs=512 count=1 2>/dev/null ||
+		return 1
+	[ "$(size_of "${rp_mbr}")" = "512" ] || return 1
+
+	if [ "$(hex8 "${rp_mbr}" 510)$(hex8 "${rp_mbr}" 511)" != "55aa" ]; then
+		say "no 55aa signature at the end of the first sector of ${disk}"
+		return 1
+	fi
+
+	# 446 is the offset of the first entry, 16 bytes each; 4 is the type
+	# byte, 8 the first LBA, 12 the sector count.
+	P1_START="$(le32 "${rp_mbr}" 454)"
+	P1_SECTORS="$(le32 "${rp_mbr}" 458)"
+	P2_START="$(le32 "${rp_mbr}" 470)"
+	P2_SECTORS="$(le32 "${rp_mbr}" 474)"
+	P3_START="$(le32 "${rp_mbr}" 486)"
+	P3_SECTORS="$(le32 "${rp_mbr}" 490)"
+	P3_TYPE="$(hex8 "${rp_mbr}" 482)"
+	return 0
+}
+
+check_partition_table() {
+	say "the table on the card: p1 ${P1_START}+${P1_SECTORS}, p2 ${P2_START}+${P2_SECTORS}, p3 ${P3_START}+${P3_SECTORS} type ${P3_TYPE}"
+	cp_bad=""
+	[ "${P1_START}" = "${BACKUP_EXPECT_P1_START}" ] ||
+		cp_bad="${cp_bad} p1 starts at ${P1_START} and this payload expects ${BACKUP_EXPECT_P1_START};"
+	[ "${P1_SECTORS}" = "${BACKUP_EXPECT_P1_SECTORS}" ] ||
+		cp_bad="${cp_bad} p1 is ${P1_SECTORS} sectors and this payload expects ${BACKUP_EXPECT_P1_SECTORS};"
+	[ "${P2_START}" = "${BACKUP_EXPECT_P2_START}" ] ||
+		cp_bad="${cp_bad} p2 starts at ${P2_START} and this payload expects ${BACKUP_EXPECT_P2_START};"
+	[ "${P2_SECTORS}" = "${BACKUP_EXPECT_P2_SECTORS}" ] ||
+		cp_bad="${cp_bad} p2 is ${P2_SECTORS} sectors and this payload expects ${BACKUP_EXPECT_P2_SECTORS};"
+	[ "${P3_START}" = "${BACKUP_EXPECT_P3_START}" ] ||
+		cp_bad="${cp_bad} p3 starts at ${P3_START} and this payload expects ${BACKUP_EXPECT_P3_START};"
+	cp_p3ok=0
+	for cp_t in ${BACKUP_P3_TYPES}; do
+		[ "${P3_TYPE}" = "${cp_t}" ] && cp_p3ok=1
+	done
+	[ "${cp_p3ok}" = "1" ] ||
+		cp_bad="${cp_bad} p3 is type ${P3_TYPE} and this payload expects one of ${BACKUP_P3_TYPES};"
+	[ -z "${cp_bad}" ] || {
+		say "the partition table is not the one this payload was written for:${cp_bad}"
+		return 1
+	}
+	return 0
+}
+
+# layout.conf's own header is the argument for this one: the partition roles
+# on an NTX device come from hwconfig.bSysPartType, the two plausible values
+# disagree about which partition is the rootfs and which is the recovery
+# filesystem, and a backup whose two halves are labelled the wrong way round
+# is a restore that puts the recovery filesystem where the system goes.
+check_syspart_type() {
+	cs_tmp="${work}/hwconfig.bin"
+	dd if="${disk}" of="${cs_tmp}" bs=512 skip="${HWCONFIG_SECTOR}" count=1 \
+		2>/dev/null || return 1
+	cs_value="$(u8 "${cs_tmp}" "${HWCONFIG_OFF_SYSPARTTYPE}")"
+	say "hwconfig byte ${HWCONFIG_OFF_SYSPARTTYPE} (bSysPartType) reads '${cs_value}', this payload expects ${BACKUP_EXPECT_SYSPARTTYPE}"
+	[ "${cs_value}" = "${BACKUP_EXPECT_SYSPARTTYPE}" ]
+}
+
+# The device's own name for itself, out of the serial number block at sector
+# 1, the way U-Boot's _load_ntx_sn reads it. Everything that is not a letter,
+# a digit or a dash becomes a space, and the first word of what is left is the
+# serial: the block is 512 bytes and the rest of it is padding.
+read_serial() {
+	rs_value="$(dd if="${disk}" bs=512 skip="${SERIAL_SECTOR}" count=1 2>/dev/null |
+		tr -c 'A-Za-z0-9-' ' ' | awk '{print $1}')"
+	case "${rs_value}" in
+	SN-*)
+		printf '%s\n' "${rs_value}"
+		return 0
+		;;
+	esac
+	say "the serial number block reads '${rs_value}', which does not begin SN-"
+	say "  the folder is named without it rather than with a guess in it"
+	printf 'no-serial\n'
+	return 0
+}
+
+# --- the copy ----------------------------------------------------------------
+
+# The page cache would answer a read-back out of RAM, which verifies the RAM
+# and not the card. This drops it first. It is a write to a /proc file and to
+# nothing else, it is the only thing in this payload that asks the kernel for
+# anything, and a kernel without the knob gets a line in the log rather than a
+# quietly weaker check.
+drop_caches() {
+	[ "${BENCH}" = "0" ] || return 0
+	sync
+	if [ -w /proc/sys/vm/drop_caches ]; then
+		printf '3\n' >/proc/sys/vm/drop_caches 2>/dev/null ||
+			say "could not drop the page cache; the read-back below may be answered from memory"
+	else
+		say "no writable /proc/sys/vm/drop_caches here, so the read-back below may be answered from memory"
+	fi
+}
+
+# copy_slot READER_NAME SRC SKIP_SECTORS COUNT_SECTORS DEST
+#
+# Copies, hashes what it read on the way past, checks the length of what
+# landed, drops the page cache and hashes the file back off the card. Three
+# passes over the region and not four: the source hash comes out of the same
+# read that made the copy.
+#
+# Returns 0 with COPY_MD5 set to the hash both ends agreed on.
+copy_slot() {
+	cp_name="$1"
+	cp_src="$2"
+	cp_skip="$3"
+	cp_count="$4"
+	cp_dest="$5"
+	cp_bytes=$((cp_count * 512))
+	COPY_MD5=""
+
+	[ -e "${cp_src}" ] || {
+		say "${cp_src} does not exist"
+		line "${cp_name} could not be read."
+		return 1
+	}
+
+	cp_started="$(date +%s 2>/dev/null || echo 0)"
+	cp_src_md5="$(stream_slot "${cp_src}" "${cp_skip}" "${cp_count}" |
+		tee "${cp_dest}" | md5sum | cut -d' ' -f1)"
+	sync
+	cp_ended="$(date +%s 2>/dev/null || echo 0)"
+
+	cp_got="$(size_of "${cp_dest}")"
+	if [ "${cp_got}" != "${cp_bytes}" ]; then
+		say "${cp_dest} is ${cp_got:-0} bytes and should be ${cp_bytes}: the copy stopped short"
+		line "${cp_name} could not be saved."
+		return 1
+	fi
+
+	drop_caches
+	cp_back_md5="$(md5sum "${cp_dest}" | cut -d' ' -f1)"
+	if [ "${cp_back_md5}" != "${cp_src_md5}" ]; then
+		say "${cp_dest}: read back ${cp_back_md5}, wrote ${cp_src_md5}"
+		line "${cp_name} did not come back the same."
+		return 1
+	fi
+
+	cp_mib=$((cp_bytes / 1048576))
+	cp_seconds=$((cp_ended - cp_started))
+	[ "${cp_seconds}" -gt 0 ] || cp_seconds=1
+	say "${cp_name}: ${cp_bytes} bytes from ${cp_src} sector ${cp_skip}, md5 ${cp_src_md5}, ${cp_seconds}s"
+	line "${cp_name} is copied and checked. (${cp_mib} MiB in ${cp_seconds} s)"
+	COPY_MD5="${cp_src_md5}"
+	return 0
+}
+
+# --- the note that goes with it ----------------------------------------------
+
+write_readme() {
+	head_mib=$((P1_START / 2048))
+	cat >"${folder}/${BACKUP_README_FILE}" <<README
+This folder is a recovery safety copy, taken by ${OS_NAME} before this
+installation changed the device. It contains the system that was installed
+at that time: Kobo software on a first install, or InkHub on a reinstall.
+Earlier backup folders are kept. Books and documents need a separate backup.
+Every file here came off this device and nothing has been sent anywhere.
+
+  ${BACKUP_HEAD_FILE}
+      The first ${head_mib} MiB of the device's storage: the part that starts it
+      up, and this screen's own calibration, which is different on every
+      device and exists nowhere else. It is everything in front of the first
+      partition.
+
+  ${BACKUP_P1_FILE}
+      The installed system, exactly as it was. This is the part that gets replaced.
+
+  ${BACKUP_P2_FILE}
+      Kobo's own recovery copy. Nothing in this install writes it.
+
+  ${BACKUP_SUMS_FILE}
+      What each of those should add up to. On a computer, in this folder:
+          md5sum -c ${BACKUP_SUMS_FILE}
+
+YOU DO NOT NEED ANY OF THIS TO GO BACK TO KOBO. Kobo's own restore rebuilds
+the device from the recovery part of its own storage, which is still there and
+is never written by this install. These files are the copy you keep in case
+you want this device back byte for byte, screen calibration and all.
+
+Go back to Kobo in Settings uses Kobo's original recovery partition, NOT this
+folder. After confirmation it performs a factory reset: InkHub, books,
+settings and this on-card backup folder are erased.
+
+Copy this folder, and your books and documents, to a computer before confirming
+that reset. A backup kept only on this card cannot protect against card failure.
+README
+}
+
+write_sums() {
+	# md5sum's own format, two spaces between the hash and the name, so
+	# "md5sum -c" reads it on any machine.
+	{
+		printf '%s  %s\n' "${HEAD_MD5}" "${BACKUP_HEAD_FILE}"
+		printf '%s  %s\n' "${P1_MD5}" "${BACKUP_P1_FILE}"
+		printf '%s  %s\n' "${P2_MD5}" "${BACKUP_P2_FILE}"
+	} >"${folder}/${BACKUP_SUMS_FILE}"
+}
+
+# --- the two Realtek blobs, while the system they live on is still there -----
+#
+# The reading, the version check and the renaming are
+# installer/harvest-bt-firmware.sh's, in this payload byte for byte. It
+# already knows Kobo's own names for the pair, btrtl's names for them, and the
+# list of versions somebody has looked at, and it refuses an unknown hash
+# rather than installing it with a warning. A second implementation of that
+# check is a second thing to get wrong in a radio's firmware loader.
+harvest_firmware() {
+	hf_root="$1"
+	hf_dir="${dest_root}/${LOG_SUBDIR}/${BT_FIRMWARE_SUBDIR}/${BT_FIRMWARE_DIR##*/}"
+
+	if [ ! -f "${hf_root}${BT_STOCK_FIRMWARE_DIR}/${BT_STOCK_FIRMWARE_FW}" ] ||
+		[ ! -f "${hf_root}${BT_STOCK_FIRMWARE_DIR}/${BT_STOCK_FIRMWARE_CONFIG}" ]; then
+		if [ -f "${hf_root}/usr/share/libra2-linux/os-name" ]; then
+			say "the system partition is already ours, so there are no Kobo blobs on it to take"
+			line "This device has already been changed once, so there was nothing to save for Bluetooth."
+		else
+			say "no ${BT_STOCK_FIRMWARE_DIR}/${BT_STOCK_FIRMWARE_FW} under ${hf_root}: this is not a stock Kobo system"
+			line "The two files Bluetooth needs are not on this device."
+		fi
+		return 1
+	fi
+
+	[ -x "${BACKUP_FIRMWARE_HARVEST}" ] || {
+		say "${BACKUP_FIRMWARE_HARVEST} is missing from this payload"
+		line "The two files Bluetooth needs could not be saved."
+		return 1
+	}
+
+	if ! "${BACKUP_FIRMWARE_HARVEST}" --from-root "${hf_root}" \
+		--to "${hf_dir}" --layout "${LAYOUT}" >>"${BACKUP_REPORT}" 2>&1; then
+		say "the harvest refused; its own lines are in this log"
+		line "The two files Bluetooth needs could not be saved."
+		return 1
+	fi
+
+	{
+		printf '%s  %s\n' \
+			"$(md5sum "${hf_dir}/${BT_FIRMWARE_FW}" | cut -d' ' -f1)" \
+			"${BT_FIRMWARE_FW}"
+		printf '%s  %s\n' \
+			"$(md5sum "${hf_dir}/${BT_FIRMWARE_CONFIG}" | cut -d' ' -f1)" \
+			"${BT_FIRMWARE_CONFIG}"
+	} >"${hf_dir}/${BACKUP_SUMS_FILE}"
+
+	say "the Bluetooth pair and their checksums are in ${hf_dir}"
+	line "The two files Bluetooth needs are saved, so it still works afterwards."
+	return 0
+}
+
+# --- the owner's own reading faces, off the same system (round 45) ----------
+#
+# The reading, the two suffixes and the README are
+# installer/harvest-kobo-fonts.sh's, in this payload byte for byte, for the
+# firmware harvest's reason. It writes to `fonts/kobo/` at the top of the FAT
+# partition, which is where our reader and KOReader both read a reader's own
+# fonts from.
+#
+# NOTHING HERE MAY STOP AN INSTALL, and nothing here writes to the partition
+# that is about to be overwritten. A device with no fonts on it, or a card that
+# would not take them, costs the owner their own faces and nothing else: the
+# reader has six open faces on the image and the release notes say fonts can be
+# dropped on the card at any time.
+harvest_fonts() {
+	hk_root="$1"
+	hk_dir="${dest_root}/${KOBO_FONTS_SUBDIR}/${KOBO_FONTS_DIR}"
+
+	if [ ! -d "${hk_root}${KOBO_FONTS_STOCK_DIR}" ]; then
+		if [ -f "${hk_root}/usr/share/libra2-linux/os-name" ]; then
+			say "the system partition is already ours, so there are no Kobo fonts on it to take"
+			line "InkHub is already installed; no stock Kobo fonts to copy."
+		else
+			say "no ${KOBO_FONTS_STOCK_DIR} under ${hk_root}: this is not a stock Kobo system"
+			line "No stock reading fonts found. InkHub includes reading fonts."
+		fi
+		line "Existing fonts on the card are kept. Installation can continue."
+		return 1
+	fi
+
+	[ -x "${BACKUP_FONT_HARVEST}" ] || {
+		say "${BACKUP_FONT_HARVEST} is missing from this payload"
+		line "The reading fonts that came with this device could not be saved."
+		line "Optional fonts only; InkHub includes fonts. Installation can continue."
+		return 1
+	}
+
+	if ! "${BACKUP_FONT_HARVEST}" --from-root "${hk_root}" \
+		--to "${hk_dir}" --layout "${LAYOUT}" >>"${BACKUP_REPORT}" 2>&1; then
+		say "the font harvest refused; its own lines are in this log"
+		line "The reading fonts that came with this device could not be saved."
+		line "Optional fonts only; InkHub includes fonts. Installation can continue."
+		return 1
+	fi
+
+	say "the Kobo fonts and their README are in ${hk_dir}"
+	line "The reading fonts that came with this device are saved onto the card."
+	return 0
+}
+
+# --- the log the power cycle cannot take away --------------------------------
+
+save_report() {
+	[ -n "${folder:-}" ] || return 0
+	[ -d "${folder}" ] || return 0
+	cp "${BACKUP_REPORT}" "${folder}/${OS_NAME}${BACKUP_REPORT_SUFFIX}" 2>/dev/null ||
+		say "could not put a copy of this log in the folder"
+	sync
+}
+
+unmount_all() {
+	[ "${BENCH}" = "0" ] || return 0
+	if [ "${system_mounted}" = "1" ]; then
+		umount "${BACKUP_ROOTFS_MOUNT}" 2>/dev/null ||
+			say "could not unmount ${part1} again"
+		system_mounted=0
+	fi
+	if [ "${dest_mounted}" = "1" ]; then
+		sync
+		umount "${LOG_MOUNTPOINT}" 2>/dev/null ||
+			say "could not unmount ${LOG_PART} again"
+		dest_mounted=0
+	fi
+}
+
+# --- the light, and the reader's own power off ------------------------------
+#
+# ON E INK NOTHING GOES DARK. The panel holds its last frame with no power at
+# all, so "hold the power button until the screen goes dark" describes
+# something that never happens on this hardware: what goes out is the
+# frontlight. Round 18c says the light instead, and makes the light worth
+# looking at.
+#
+# S20libra2-display brings the cool channel up at 200 of 2047 on every boot of
+# this payload, which is a reading light in a dark room and is not obviously
+# on in a lit one. Before the page that asks for the hold, this raises it to a
+# level nobody can miss.
+#
+# The node is the COOL channel, addressed by name and not by enumeration
+# order, which is the rule S20libra2-display states at length and the reason
+# it names 1-0036 rather than taking the first entry in the class. The name is
+# written here as well because this payload cannot source an init script, and
+# tests/87 holds the two spellings to each other.
+FRONTLIGHT_COOL_NODE=/sys/class/backlight/1-0036/brightness
+FRONTLIGHT_SHOW_LEVEL=800
+
+frontlight_up() {
+	[ "${BENCH}" = "0" ] || return 0
+	if printf '%s\n' "${FRONTLIGHT_SHOW_LEVEL}" >"${FRONTLIGHT_COOL_NODE}" 2>/dev/null; then
+		say "frontlight raised to ${FRONTLIGHT_SHOW_LEVEL} of 2047 on the cool channel, so the reader can see it go out"
+	else
+		say "could not write ${FRONTLIGHT_COOL_NODE}; the light stays wherever the display bring-up left it, and the page still says what to do"
+	fi
+	return 0
+}
+
+# KEY_POWER2, from the kernel's linux/input-event-codes.h (0x164). Mainline
+# patch 0031 puts the BD71828's own MID PUSH on it, and S46libra2-powerkey
+# waits for the same key on an installed system. Measured on build 300: a hold
+# of about four seconds crosses the chip's mid threshold and delivers this
+# key; the chip's own long push, which cuts the rail, is at about ten.
+#
+# This payload has no S46: nothing in this initramfs is watching the key, so
+# the wait is here, and it is what turns the reader's hold into a clean power
+# off with the card unmounted rather than a rail cut in the middle of a write.
+KEY_POWER2=356
+power_key=""
+
+# find_power_key - the power-key node, by capability. Sets power_key.
+#
+# Not gated on --bench, and deliberately: a bench has no libra2-input and no
+# power-key node, so it takes the same refusal a payload without the helper
+# would take, and tests/87 drives the whole ending by putting a stub of each on
+# PATH rather than by asking this script to pretend.
+find_power_key() {
+	command -v libra2-input >/dev/null 2>&1 || {
+		say "no libra2-input on this payload, so the mid push cannot be watched for"
+		return 1
+	}
+	power_key="$(libra2-input find powerkey 2>/dev/null)"
+	[ -n "${power_key}" ] || {
+		say "libra2-input found no power-key device, so the mid push cannot be watched for"
+		return 1
+	}
+	say "watching ${power_key} for the chip's mid push (key ${KEY_POWER2})"
+	return 0
+}
+
+# wait_for_power_off - block until the reader's hold crosses the chip's mid
+# threshold. Returns when it has.
+wait_for_power_off() {
+	while :; do
+		wp_act="$(libra2-input keywait "${power_key}" "${KEY_POWER2}" 2>/dev/null)" || {
+			say "the read on ${power_key} failed; waiting for the key again"
+			sleep 2
+			continue
+		}
+		if [ "${wp_act}" = "key ${KEY_POWER2} press" ]; then
+			say "the chip reported its mid push"
+			return 0
+		fi
+		say "${power_key} said '${wp_act}', which is not the mid push; waiting again"
+		sleep 1
+	done
+}
+
+dest_mounted=0
+system_mounted=0
+folder=""
+
+# --- 0. the panel, and the sentence that says what is about to happen --------
+
+panel_start
+
+line "Making a copy of this device onto its own memory card."
+line "This takes a few minutes. Do not unplug the cable."
+
+# --- 1. what this device is, before anything is mounted ----------------------
+
+if ! read_partition_table; then
+	line "This device's storage could not be read."
+	line "Nothing has been written. Unplug the cable and start again."
+	exit 1
+fi
+if ! check_partition_table || ! check_syspart_type; then
+	line "This device does not lay its storage out the way this installer expects."
+	line "Nothing has been written. Use the factory restore."
+	exit 1
+fi
+
+serial="$(read_serial)"
+today="$(date +%Y%m%d 2>/dev/null || echo unknown-date)"
+
+# --- 2. the folder, on the books partition and nowhere else ------------------
+
+if [ "${BENCH}" = "1" ]; then
+	dest_root="${DEST_OVERRIDE}"
+	[ -n "${dest_root}" ] || die "--bench needs --dest DIR"
+	[ -d "${dest_root}" ] || die "--dest is not a directory: ${dest_root}"
+else
+	dest_root="${LOG_MOUNTPOINT}"
+	mkdir -p "${dest_root}" 2>/dev/null
+	if ! mount -t vfat -o "${BACKUP_MOUNT_OPTIONS}" "${LOG_PART}" "${dest_root}" 2>/dev/null; then
+		say "could not mount ${LOG_PART} at ${dest_root}"
+		line "The part of this device your books are on could not be opened."
+		line "Nothing has been written. Unplug the cable and start again."
+		exit 1
+	fi
+	dest_mounted=1
+fi
+
+free_kib="$(df -k "${dest_root}" 2>/dev/null | awk 'NR>1 {print $4; exit}')"
+case "${free_kib}" in
+[0-9]*) ;;
+*)
+	say "df could not say how much room is free on ${dest_root}"
+	line "There is no way to tell how much room this device has left."
+	line "Nothing has been written. Unplug the cable and start again."
+	unmount_all
+	exit 1
+	;;
+esac
+if [ "${free_kib}" -lt "${BACKUP_FREE_KIB_REQUIRED}" ]; then
+	say "${free_kib} KiB free, and this needs ${BACKUP_FREE_KIB_REQUIRED} KiB"
+	line "There is not enough room on this device to keep a copy."
+	line "Free up about a gigabyte of books and start again. Nothing has been written."
+	unmount_all
+	exit 1
+fi
+say "${free_kib} KiB free on ${dest_root}"
+
+# A folder per run. A second backup on the same day does not overwrite the
+# first: it is put beside it, and the log says which one this is.
+base="${dest_root}/${LOG_SUBDIR}/${BACKUP_SUBDIR}/${today}-${serial}"
+folder="${base}"
+n=2
+while [ -e "${folder}" ]; do
+	folder="${base}-${n}"
+	n=$((n + 1))
+done
+if ! mkdir -p "${folder}"; then
+	say "could not make ${folder}"
+	line "The copy could not be started."
+	line "Nothing has been written. Unplug the cable and start again."
+	unmount_all
+	exit 1
+fi
+say "writing into ${folder}"
+
+# --- 3. the three regions ----------------------------------------------------
+
+started="$(date +%s 2>/dev/null || echo 0)"
+
+if ! copy_slot "The part that starts this device" "${disk}" 0 "${P1_START}" \
+	"${folder}/${BACKUP_HEAD_FILE}"; then
+	line "Nothing else on your device has been changed. Unplug the cable and start again."
+	save_report
+	unmount_all
+	exit 1
+fi
+HEAD_MD5="${COPY_MD5}"
+
+if ! copy_slot "The Kobo system" "${part1}" 0 "${P1_SECTORS}" \
+	"${folder}/${BACKUP_P1_FILE}"; then
+	line "Nothing else on your device has been changed. Unplug the cable and start again."
+	save_report
+	unmount_all
+	exit 1
+fi
+P1_MD5="${COPY_MD5}"
+
+if ! copy_slot "Kobo's own restore copy" "${part2}" 0 "${P2_SECTORS}" \
+	"${folder}/${BACKUP_P2_FILE}"; then
+	line "Nothing else on your device has been changed. Unplug the cable and start again."
+	save_report
+	unmount_all
+	exit 1
+fi
+P2_MD5="${COPY_MD5}"
+
+write_sums
+write_readme
+sync
+
+ended="$(date +%s 2>/dev/null || echo 0)"
+elapsed=$((ended - started))
+[ "${elapsed}" -gt 0 ] || elapsed=1
+total_mib=$(((P1_START + P1_SECTORS + P2_SECTORS) / 2048))
+say "${total_mib} MiB copied and checked in ${elapsed}s, $((total_mib / elapsed)) MiB/s over the whole pass"
+
+# --- 4. the two Realtek blobs, off the system before it is replaced ----------
+
+if [ "${BENCH}" = "1" ]; then
+	if [ -n "${SYSROOT_OVERRIDE}" ]; then
+		harvest_firmware "${SYSROOT_OVERRIDE}" || true
+		harvest_fonts "${SYSROOT_OVERRIDE}" || true
+	else
+		say "--bench with no --system-root, so no firmware was looked for"
+	fi
+else
+	mkdir -p "${BACKUP_ROOTFS_MOUNT}" 2>/dev/null
+	# READ ONLY, and it is the only time this payload touches the partition
+	# the install is about to overwrite. Both harvests read it in this one
+	# mount: the Realtek pair Bluetooth cannot work without, and the reading
+	# faces the device was sold with (round 45).
+	if mount -t ext4 -o ro "${part1}" "${BACKUP_ROOTFS_MOUNT}" 2>/dev/null; then
+		system_mounted=1
+		harvest_firmware "${BACKUP_ROOTFS_MOUNT}" || true
+		harvest_fonts "${BACKUP_ROOTFS_MOUNT}" || true
+	else
+		say "could not mount ${part1} read only at ${BACKUP_ROOTFS_MOUNT}"
+		line "The two files Bluetooth needs could not be read."
+		line "The reading fonts that came with this device could not be saved."
+	fi
+fi
+
+# --- 5. the verdict, and the one thing the reader does next ------------------
+#
+# THE ENDING IS A HOLD, A PAGE AND A CLEAN POWER OFF, and it is that shape
+# because of what the bench found on build 300, 2026-09-03:
+#
+#   - nothing on an E Ink panel goes dark, so the cue is the frontlight, and
+#     the light is raised first so it is worth watching;
+#   - stock Kobo writes "Powered off" on the glass when it goes down, and a
+#     reader who has just handed their device to a web page deserves the same
+#     confirmation rather than a screen that never changes;
+#   - THE WAY BACK INTO FASTBOOT IS THE CABLE, and it was found by trying
+#     every other way first. Holding the TOP button through the charger's own
+#     automatic restart boots the installed system, not the bootloader. Doing
+#     the sequence with the cable out does not reach fastboot at all. What
+#     works, and was watched working in 51 s: power off cleanly, unplug, wait
+#     a few seconds, plug back in, then hold the top button, press power ONCE
+#     BRIEFLY and keep holding the top button for about fifteen seconds. The
+#     press is brief because the bootloader keeps fastboot open for thirty
+#     seconds only while the power key is NOT held.
+#
+# The power off is this payload's only one and it is the reader's own hold,
+# answered: the chip's mid push arrives on KEY_POWER2 about four seconds in,
+# and the payload draws the last page, unmounts the card and calls
+# poweroff -f. Nothing here reboots, and there is still no way into fastboot
+# from a running kernel on this device.
+
+# The light first, so the last page is legible on a device whose reader had
+# the frontlight off.
+if [ "${RETURN_AFTER_BACKUP}" = "1" ]; then
+	# The caller may continue in this RAM boot, but only after the complete
+	# checksum list has been read back and both mounts have been released.
+	# This is not authorization to install: the worker must separately verify
+	# the release, required firmware and target roles before any raw write.
+	sync
+	if ! (cd "${folder}" && md5sum -c "${BACKUP_SUMS_FILE}"); then
+		line "The saved copy could not be verified. Installation has not started."
+		save_report
+		unmount_all
+		exit 1
+	fi
+	line "Backup complete."
+	line "Keep the cable connected. Returning to the installer."
+	save_report
+	sync
+	if [ "${BENCH}" = "0" ]; then
+		if [ "${system_mounted}" = "1" ]; then
+			umount "${BACKUP_ROOTFS_MOUNT}" || exit 1
+			system_mounted=0
+		fi
+		if [ "${dest_mounted}" = "1" ]; then
+			umount "${LOG_MOUNTPOINT}" || exit 1
+			dest_mounted=0
+		fi
+	fi
+	exit 0
+fi
+
+frontlight_up
+
+line "Backup complete."
+line "It is on this device, in the folder named backup."
+
+have_power_key=0
+if find_power_key; then
+	have_power_key=1
+	line "Now hold the power button until this page says Powered off."
+else
+	# Nothing in this session can watch the key, so this page may not promise
+	# a page. The light is the cue instead: the same hold, ending in the
+	# chip's own cut at about ten seconds rather than in a clean power off.
+	line "Now hold the power button until the light goes out."
+fi
+
+# The card carries the whole run before the reader is asked to touch anything.
+save_report
+
+if [ "${have_power_key}" = "0" ]; then
+	# The second page, drawn now rather than after a key nothing here can
+	# hear. It is the same page, less the word that would have been a
+	# promise, and it stays on the glass through the chip's own cut.
+	new_page
+	line "Unplug the cable, wait a few seconds, and plug it back in."
+	line "Then hold the TOP page button, press power once briefly, and keep holding the top button for fifteen seconds."
+	line "Then go back to the page on your computer."
+	save_report
+	sync
+	unmount_all
+	say "done. This session cannot watch the power key, so the reader's hold ends in the chip's own cut and nothing here powers the device off."
+	exit 0
+fi
+
+wait_for_power_off
+
+# The second page, and the last thing this payload draws.
+new_page
+line "Powered off."
+line "Unplug the cable, wait a few seconds, and plug it back in."
+line "Then hold the TOP page button, press power once briefly, and keep holding the top button for fifteen seconds."
+line "Then go back to the page on your computer."
+
+# The log on the card gets the last page too, and then the card is let go of.
+save_report
+sync
+unmount_all
+sync
+
+if [ "${BENCH}" = "1" ]; then
+	say "--bench: the device is not powered off. On a device the next and last thing that runs is 'poweroff -f', and nothing follows it."
+	exit 0
+fi
+
+say "powering off. The card is unmounted, everything is on it, and the reader's next step is the cable out, back in, and the button sequence."
+poweroff -f

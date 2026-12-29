@@ -1,0 +1,43 @@
+#!/bin/sh
+# RTL8723DS shares the SDIO supply. Bluetooth holds its runtime-PM reference
+# without loading the Wi-Fi driver, associating, or changing the Wi-Fi switch.
+set -eu
+control="${LIBRA2_RADIO_POWER_CONTROL:-/sys/bus/mmc/devices/mmc1:0001/power/control}"
+saved="${LIBRA2_RADIO_POWER_SAVED:-/run/libra2-bt-power-previous}"
+lock="${LIBRA2_RADIO_POWER_LOCK:-/run/libra2-radio-power.lock}"
+hci="${LIBRA2_RADIO_POWER_HCI:-/sys/class/bluetooth/hci0}"
+starting="${LIBRA2_RADIO_POWER_STARTING:-/run/libra2-bt-starting}"
+fail() { echo "libra2-radio-power: $*" >&2; exit 1; }
+exec 9>"$lock"
+flock -x 9 || fail "cannot lock shared radio power"
+case "${1:-}" in
+protect)
+    pid="$(cat "$starting" 2>/dev/null || true)"
+    live=0
+    case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null && live=1 ;; esac
+    if [ ! -d "$hci" ] && [ "$live" = 0 ]; then exit 0; fi
+    ;;
+acquire) ;;
+release)
+    [ ! -d "$hci" ] || fail "Bluetooth controller is still present; retaining its supply"
+    [ -f "$saved" ] || exit 0
+    previous="$(cat "$saved")"
+    case "$previous" in auto|on) ;; *) fail "invalid saved runtime power setting" ;; esac
+    printf '%s\n' "$previous" >"$control" || fail "cannot restore shared supply policy"
+    [ "$(cat "$control")" = "$previous" ] || fail "shared supply policy did not restore"
+    rm -f "$saved"
+    exit 0
+    ;;
+*) fail "usage: libra2-radio-power acquire|protect|release" ;;
+esac
+previous="$(cat "$control" 2>/dev/null)" || fail "shared SDIO power control is unavailable"
+case "$previous" in auto|on) ;; *) fail "unrecognized shared SDIO power control" ;; esac
+if [ ! -f "$saved" ]; then
+    printf '%s\n' "$previous" >"$saved.tmp"
+    mv "$saved.tmp" "$saved"
+fi
+printf 'on\n' >"$control" || fail "cannot retain the Bluetooth supply"
+[ "$(cat "$control")" = on ] || fail "Bluetooth supply hold did not apply"
+# Runtime resume is synchronous. Refuse startup/teardown if it did not work.
+status="${control%/*}/runtime_status"
+[ "$(cat "$status" 2>/dev/null)" = active ] || fail "shared SDIO supply did not resume"

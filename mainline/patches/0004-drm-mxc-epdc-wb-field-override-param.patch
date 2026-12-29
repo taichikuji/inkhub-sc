@@ -1,0 +1,254 @@
+Add wb_field1/wb_field2 parameters to override the EPDC_WB_FIELD1/2
+magic values, and read their power-on defaults before the first write.
+
+Round 3g's instrument, not a fix, following the 0002/0003 pattern
+(docs/plans/round-3g-wb-field.md; the experiment itself is DEVIATIONS
+item 120). The eventual rendering fix is 0005 or later; this patch
+changes nothing unless asked to.
+
+The evidence trail that puts the round here (docs/
+kernel-boot-experiments.md sections 17-20, DEVIATIONS items 104-120):
+grayscale on this panel is scrambled in ways six field sessions have
+photographed and two bench rounds have failed to model statically.
+The fetch path is exonerated with a field-anchored proof (item 117):
+the shipped, correctly-rendering vendor device hands EPDC_WVADDR an
+address congruent to 63 mod 512 and renders correctly, so the
+hardware honours WVADDR byte-exactly and walks the same container
+bytes mainline gives it; there is no transformation between the
+file's waveform data area and the register on either driver. The
+round-3f sweep then failed 219,960 fetch-path models against the four
+section-20 pinned-mode matrices (item 118), and the DU matrix's
+to-dependent diagonal boundary is structure no static
+(to, from) -> address map can produce (item 119). What remains is the
+one layer no working configuration of this panel has ever exercised:
+the EPDC's internal-WB engine and the two undocumented registers it
+is programmed by. The shipped vendor pipeline runs an EXTERNAL16
+working buffer built by the PXP (EPDC_FORMAT_WB_TYPE_WB_EXTERNAL16,
+mxc_epdc_v2_fb.c:2418-2425; pxp_wfe_a_process per update, :3859) and
+NEVER writes EPDC_WB_FIELD1/2 (item 104); mainline runs the internal
+engine and writes them with magic values -- 0xa003/0xc443 under P4N,
+0xa004/0xc554 under P5N (epdc_hw.c:213-220 before this patch) -- that
+Kemnade's LKML RFC posts without explanation and no public RM
+documents (item 107's gap). NXP's own epdc_v2_regs.h:245-267 decodes
+the bits: USAGE [15:13] (5 = CP, 6 = NP), FROM [12:8], TO [7:4],
+LEN [3:0]; whether LEN is the field length minus one or the literal
+length is item 108's still-open question, and the two readings make
+these values program materially different working-buffer layouts.
+This round varies the one thing no session has varied.
+
+The knob: wb_field1 and wb_field2 (int, default -1). At -1 the
+driver writes today's per-format values and behaviour is bit-for-bit
+identical: every "wb_fieldN >= 0" comparison is false, each ternary
+selects the original constant, and the probe-time warn/info branches
+are untaken -- the default path performs ZERO new register writes.
+0x0000-0xFFFF replaces the corresponding write in BOTH the P4N and
+P5N branches (the branch structure stays; only the written value
+changes -- simple and total, so the override cannot silently miss a
+format leg). Anything else is rejected back to -1 with a probe
+warning. Active overrides are announced once per probe in
+mxc_epdc_init_hw(), like buf_fmt and force_wv_mode; a rev < 30 EPDC
+(which never reaches the WB_FIELD writes, epdc_hw.c:210) gets a
+warning that the override cannot reach hardware. Nothing else in this
+driver reads or writes WB_FIELD0-3 (verified by grep: the only
+occurrences are these writes and epdc_regs.h's definitions).
+
+The POR readback, unconditional: the reset values of WB_FIELD1/2/3
+and EPDC_FORMAT are undocumented, the vendor never writes FIELD1/2
+(its only WB_FIELD write at all is FIELD3's PTS config when the
+advanced-waveform tail parses, mxc_epdc_v2_fb.c:2427-2441), and the
+vendor's working pipeline leaves the internal-WB engine in its
+power-on state -- so those four reset values may BE the working
+configuration, the cheapest possible answer. This patch dev_infos
+them once per init ("EPDC POR: ..."), placed with care because
+register access with gated clocks hangs or lies:
+
+  - epdc_init_settings() enables epdc_clk_axi and epdc_clk_pix at its
+    top (epdc_hw.c:182-183 before this patch), soft-resets the block
+    (:186-189), then clears CLKGATE and POLLS EPDC_CTRL until both
+    SFTRST and CLKGATE read zero (:192-194). The readback sits
+    immediately after that poll loop: the clocks are enabled by the
+    same function, the block is provably out of reset and ungated,
+    and the poll loop itself just demonstrated successful register
+    reads at this exact point. For comparison, the driver's only
+    other cold register read, the EPDC_VERSION probe read, works
+    with epdc_clk_axi alone (:478-480) -- the AXI clock is what
+    gates the register file, and it is on.
+  - The readback is strictly BEFORE the driver's first write to any
+    of the four registers: EPDC_FORMAT is first written at :209 and
+    WB_FIELD1/2 at :213-220 (both later in this same function), and
+    WB_FIELD3 is never written by this driver at all.
+  - The reads are side-effect-free: WB_FIELD0-3 and EPDC_FORMAT are
+    plain configuration registers with SET/CLEAR/TOGGLE aliases
+    (epdc_regs.h:19-38), not read-to-clear status or FIFO ports, and
+    EPDC_CTRL is already read in this window today.
+  - One honesty note: the SFTRST cycle above may itself restore
+    reset defaults, so on a re-init the printed values are
+    post-soft-reset defaults rather than untouched power-on values.
+    On the first init after power-on they are the PORs either way,
+    and the reset-default configuration is exactly what the
+    never-programmed engine would run with -- the quantity the
+    experiment wants.
+
+The field plan (DEVIATIONS item 120, restated with what the
+implementation's prediction work refined; buf_fmt=4 force_wv_mode=1
+throughout, one matrix raster -- bands, settle, bars -- and one photo
+per leg, rmmod between legs, all field-proven in section 20):
+
+  leg 1  defaults. Control: must reproduce section 20 leg 3's DU
+         matrix (the repeatability anchor -- if it does not, STOP,
+         nothing further means anything). Also collects the POR
+         line from dmesg.
+  leg 2  wb_field1=0xa004 wb_field2=0xc554. The P5N field values
+         over the same 4-bit buffer data.
+  leg 3  the POR values leg 1 read (or wb_field1=0 wb_field2=0 if
+         the PORs read zero).
+
+What each outcome kills (item 120's table): any leg matching item
+107's DU prediction (to-row 0 black, zero diagonal, rest hold) means
+the WB_FIELD values were the whole scrambler and the fix is a
+two-register 0005; legs that differ but none right mean WB_FIELD
+participates in addressing and three matrices under KNOWN field
+values triangulate the encoding; all legs identical means WB_FIELD1/2
+are dead here and the fix direction is the vendor's external16
+working buffer, a round of its own.
+
+The refinement, from the pre-registered prediction tables
+(tools/simulate-epdc-lut.py --predict-wb, tables verbatim in the
+round-3g DEVIATIONS entries): under a coherent or writer-side reading
+of the WB-entry layout, leg 2 maps DU to-rows to (2*to) mod 16 under
+BOTH LEN readings; under a reader-side reading, leg 2 is identical to
+leg 1 under LEN=length-1 but pairs to-rows to (to & ~1) under literal
+LEN. So leg 2 vs leg 1 separates the reader-side hypotheses' LEN
+question directly, an unchanged leg 2 is itself a verdict rather than
+a null, and a row-doubled leg 2 convicts the write/address side while
+leaving LEN to leg 3. The zero-value contingency leg predicts a
+constant LUT address under every reading -- an all-hold update that
+leaves the INIT-white screen visibly untouched, recognisable on
+sight.
+
+The knob writes only the two registers it names. Nothing in this
+patch changes VCOM, timings, waveform bytes, or update sequencing.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+@@ -24,6 +24,29 @@
+ #include "epdc_update.h"
+ #include "epdc_waveform.h"
+ 
++/*
++ * EPDC_WB_FIELD1/2 override (libra2 grayscale experiment, round 3g).
++ * -1 = write today's per-format magic values in epdc_init_settings()
++ * below (default; behaviour bit-for-bit identical to the unpatched
++ * driver). 0x0000-0xFFFF = write this value instead, in BOTH the P4N
++ * and P5N branches -- the branch structure stays, only the written
++ * value changes. The registers are undocumented (no public RM covers
++ * them); the values decode via the vendor's epdc_v2_regs.h WB_FIELD
++ * bit fields: USAGE [15:13] (5=CP, 6=NP), FROM [12:8], TO [7:4],
++ * LEN [3:0]. Range-checked and announced once per probe in
++ * mxc_epdc_init_hw(); nothing else reads or writes these registers
++ * anywhere in this driver.
++ */
++static int wb_field1 = -1;
++module_param(wb_field1, int, 0444);
++MODULE_PARM_DESC(wb_field1,
++		 "Override the EPDC_WB_FIELD1 (CP) value, 0x0-0xffff; -1=driver's per-format value (default)");
++
++static int wb_field2 = -1;
++module_param(wb_field2, int, 0444);
++MODULE_PARM_DESC(wb_field2,
++		 "Override the EPDC_WB_FIELD2 (NP) value, 0x0-0xffff; -1=driver's per-format value (default)");
++
+ void mxc_epdc_powerup(struct mxc_epdc *priv)
+ {
+ 	int ret = 0;
+@@ -193,6 +216,29 @@
+ 	while (epdc_read(priv, EPDC_CTRL) & (EPDC_CTRL_SFTRST | EPDC_CTRL_CLKGATE))
+ 		;
+ 
++	/*
++	 * Round 3g POR readback, unconditional: the reset values of the
++	 * WB_FIELD registers and EPDC_FORMAT are undocumented (no public
++	 * RM) and the vendor driver never writes WB_FIELD1/2 at all, so
++	 * the internal-WB engine's power-on configuration is unknown and
++	 * may be the working one. Read all four BEFORE this function's
++	 * first write to any of them (the EPDC_FORMAT write and the
++	 * WB_FIELD1/2 writes below are the driver's only writes to these
++	 * registers). This point is provably clocked: epdc_clk_axi and
++	 * epdc_clk_pix were enabled at the top of this function, and the
++	 * poll loop directly above read EPDC_CTRL until SFTRST and
++	 * CLKGATE both cleared -- the block is demonstrably out of reset,
++	 * ungated, and answering register reads. Note the SFTRST cycle
++	 * above may itself restore reset defaults; on the first enable
++	 * after power-on the values are the PORs either way.
++	 */
++	dev_info(priv->drm.dev,
++		 "EPDC POR: WB_FIELD1=0x%08x WB_FIELD2=0x%08x WB_FIELD3=0x%08x FORMAT=0x%08x\n",
++		 epdc_read(priv, EPDC_WB_FIELD1),
++		 epdc_read(priv, EPDC_WB_FIELD2),
++		 epdc_read(priv, EPDC_WB_FIELD3),
++		 epdc_read(priv, EPDC_FORMAT));
++
+ 	/* EPDC_CTRL */
+ 	reg_val = epdc_read(priv, EPDC_CTRL);
+ 	reg_val &= ~EPDC_CTRL_UPD_DATA_SWIZZLE_MASK;
+@@ -210,14 +256,18 @@
+ 	if (priv->rev >= 30) {
+ 		if (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P5N) {
+ 			/* 110 00101 0101 0100*/
+-			epdc_write(priv, EPDC_WB_FIELD2, 0xc554);
++			epdc_write(priv, EPDC_WB_FIELD2,
++				   wb_field2 >= 0 ? wb_field2 : 0xc554);
+ 			/* 101 00000 0000 0100*/
+-			epdc_write(priv, EPDC_WB_FIELD1, 0xa004);
++			epdc_write(priv, EPDC_WB_FIELD1,
++				   wb_field1 >= 0 ? wb_field1 : 0xa004);
+ 		} else {
+ 			/* 110 00101 0101 0100*/
+-			epdc_write(priv, EPDC_WB_FIELD2, 0xc443);
++			epdc_write(priv, EPDC_WB_FIELD2,
++				   wb_field2 >= 0 ? wb_field2 : 0xc443);
+ 			/* 101 00000 0000 0100*/
+-			epdc_write(priv, EPDC_WB_FIELD1, 0xa003);
++			epdc_write(priv, EPDC_WB_FIELD1,
++				   wb_field1 >= 0 ? wb_field1 : 0xa003);
+ 		}
+ 	}
+ 
+@@ -484,6 +534,37 @@
+ 				EPDC_VERSION_MINOR_OFFSET);
+ 	dev_dbg(priv->drm.dev, "EPDC version = %d\n", priv->rev);
+ 
++	/*
++	 * Validate and announce the round-3g WB_FIELD overrides once per
++	 * probe (the 0002/0003 pattern). Anything outside -1..0xFFFF
++	 * cannot be a 16-bit register image and falls back to -1, which
++	 * writes today's values.
++	 */
++	if (wb_field1 < -1 || wb_field1 > 0xFFFF) {
++		dev_warn(priv->drm.dev,
++			 "wb_field1=%d is outside 0x0-0xffff; keeping the driver's value\n",
++			 wb_field1);
++		wb_field1 = -1;
++	}
++	if (wb_field2 < -1 || wb_field2 > 0xFFFF) {
++		dev_warn(priv->drm.dev,
++			 "wb_field2=%d is outside 0x0-0xffff; keeping the driver's value\n",
++			 wb_field2);
++		wb_field2 = -1;
++	}
++	if ((wb_field1 >= 0 || wb_field2 >= 0) && priv->rev < 30)
++		dev_warn(priv->drm.dev,
++			 "wb_field override set, but EPDC rev %d < 30 never writes WB_FIELD1/2; the override cannot reach hardware\n",
++			 priv->rev);
++	if (wb_field1 >= 0)
++		dev_info(priv->drm.dev,
++			 "wb_field1=0x%04x: overriding the EPDC_WB_FIELD1 write in both format branches\n",
++			 wb_field1);
++	if (wb_field2 >= 0)
++		dev_info(priv->drm.dev,
++			 "wb_field2=0x%04x: overriding the EPDC_WB_FIELD2 write in both format branches\n",
++			 wb_field2);
++
+ 	/* Initialize EPDC pins */
+ 	pinctrl = devm_pinctrl_get_select_default(priv->drm.dev);
+ 	if (IS_ERR(pinctrl)) {

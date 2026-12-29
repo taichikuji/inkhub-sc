@@ -1,0 +1,790 @@
+Add the mxcfb ioctl compatibility surface: let the client choose the
+region, the waveform and the moment.
+
+Round 6a-2's second fix, and the one the round-6 spec opened the kernel
+gate for (docs/plans/round-6-snappiness-ui.md: "The mxcfb ioctl compat
+surface ... implemented as a thin translator onto our PROVEN machinery
+... the section-32-era gate (kernel work) is hereby OPENED for exactly
+this translator").
+
+The problem, measured. Section 35's golden row -- one anchored KOReader
+menu tap -- reads ev->drive 2353 ms, of which:
+
+  build     1028 ms   over a 1680x1264 rect
+  drive      402 ms   GC16, because GC16 is all this driver emits
+  convert   ~500 ms   the RGB->Y4 pass, also full-screen
+
+Every one of those three numbers is a consequence of the same thing:
+KOReader cannot say what it wants. It writes into the fbdev mmap, a
+50 ms timer flushes a page-aligned band, and the driver drives it with
+its own default waveform. The client's refresh finesse -- the thing
+that makes KOReader feel native on stock firmware, where it picks DU
+for a menu highlight, GC16 for a page turn, and names the exact
+rectangle -- is switched off by an absent interface. Mainline's DRM
+fbdev emulation answers exactly one ioctl, FBIO_WAITFORVSYNC, and
+returns -ENOTTY for everything else (drm_fb_helper.c:984-1018).
+
+This patch gives the client the microphone. It does NOT add an
+in-kernel refresh heuristic; the heuristic already exists, in
+userspace, tuned by people with the hardware, and it has been talking
+to a wall.
+
+WHAT IS IMPLEMENTED
+
+  MXCFB_SEND_UPDATE            v1 (64B), v1-ntx (68B), v2 (72B)
+  MXCFB_WAIT_FOR_UPDATE_COMPLETE   v1 (4B), v3 (8B)
+  MXCFB_SET_PWRDOWN_DELAY / MXCFB_GET_PWRDOWN_DELAY
+
+The numbers are not copied from a vendor header. They are the
+constants KOReader compiles into its own FFI for Kobo Mark 7 devices
+(out/dl/koreader/app-tree/koreader/ffi/mxcfb_kobo_h.lua:
+MXCFB_SEND_UPDATE_V2 = 1078478382 = 0x4048462E,
+MXCFB_WAIT_FOR_UPDATE_COMPLETE_V3 = 3221767727 = 0xC008462F). They are
+written here as _IOC() expressions so direction, type, number and
+payload size are all legible, and then static_assert'ed against those
+literal values: if anything perturbs them the BUILD fails, rather than
+the panel going quiet in the field. The bench proof of the arithmetic
+is in tests/56-mainline-kernel.sh, which extracts the definitions from
+this patch text and compiles them against the decimal constants read
+out of KOReader's own tree.
+
+The three SEND_UPDATE revisions differ only in a trailing
+alt-buffer/dither/quant block this driver does not implement; their
+first 36 bytes are identical. Exactly those 36 bytes are read,
+whichever revision arrived, so a client using any of the three gets
+identical behaviour instead of an -ENOTTY that would send it down a
+degraded fallback.
+
+WHAT IS REFUSED, DELIBERATELY
+
+Alternate update buffers, collision-test-only updates, colour-map,
+inversion and force-monochrome flags are rejected with -EINVAL rather
+than accepted and quietly ignored. Accepting a flag whose effect you
+do not implement means drawing something the client did not ask for;
+every client here has a fallback path and an error log, and both are
+better than a lie.
+
+WAVEFORM SAFETY
+
+DU (1) and GC16 (2) are the only waveform modes measured on this
+glass. The DU (from,to) matrix was photographed (section 25: to=0
+drives black, to=15 drives white, to=1..14 hold -- stock's DU
+semantics exactly), and GC16 has been the workhorse since round 4.
+KOReader's Kobo profile also asks for REAGL (6) as its partial mode
+and AUTO (257) for UI. Every mode this driver has not proven maps to
+GC16: always correct, never fast. That is a quality compromise, not a
+correctness one -- and it is precisely what the driver already did for
+every single update before this patch.
+
+DU is honoured because the client asking for it has already judged the
+region two-level, and that judgement is the entire reason DU feels
+right on stock. mxcfb_du=0 (0644, runtime-writable) takes it back, so
+the field session can A/B DU against GC16 on the same boot.
+
+AUTO stays AUTO here and resolves downstream exactly as it did before
+(external mode maps it to GC16). Making AUTO resolve to DU over
+bichrome content is the NEXT patch's business, kept separate because
+it changes behaviour for ioctl-less clients too and deserves its own
+line in the field log.
+
+HOW IT REACHES THE DRIVER WITHOUT TOUCHING SHARED DRM CODE
+
+drm_fbdev_ttm_driver_fbdev_probe() is exported (drm_fbdev_ttm.c:234)
+and is what DRM_FBDEV_TTM_DRIVER_OPS already pointed this driver at.
+mxc_epdc_fbdev_probe() calls it, takes a copy of the fb_ops it
+installed, replaces three entries (fb_open, fb_release, fb_ioctl) and
+re-points fb_info at the copy. Everything else -- the deferred-io
+write/read/blit handlers, mmap, destroy, and every DRM helper op --
+remains the shared helper's own function pointer, byte for byte. Not a
+line of drm_fbdev_ttm.c or drm_fb_helper.c is patched. Unknown ioctls
+chain to drm_fb_helper_ioctl(), so FBIO_WAITFORVSYNC still works and
+everything else still answers the honest -ENOTTY that lets a probing
+client choose its fallback.
+
+EXPLICIT-UPDATE MODE (the latch)
+
+The moment a client issues its first SEND_UPDATE it has declared that
+it decides when the panel is driven. Without a latch every KOReader
+frame would be driven TWICE: once by the 50 ms deferred-io timer with
+the driver's default waveform over a page-aligned band, and once by
+the client's ioctl with the right waveform over the right rectangle --
+doubling exactly the cost this round is trying to remove.
+
+So: the first SEND_UPDATE latches priv->mxcfb_explicit, and
+mxc_epdc_send_single_update() then returns immediately -- BEFORE the
+RGB->Y4 conversion, which is the expensive half. The shadow-to-GEM
+blit upstream of it still runs, so the GEM copy never goes stale and
+the auto path can resume at any moment with nothing to resync.
+
+The ioctl converts and drives out of the fbdev SHADOW buffer
+(info->screen_buffer) rather than the GEM. That is not a shortcut, it
+is strictly better: the shadow is the buffer userspace actually wrote,
+it is CACHED vmalloc memory rather than an uncached GEM mapping, and
+the conversion covers exactly the client's rectangle rather than a
+page-aligned band.
+
+The latch releases when the last USERSPACE opener of the fbdev node
+closes it -- counted in fb_open/fb_release, both of which fb_chrdev.c
+calls under info->lock, the same lock it holds across fb_ioctl. So a
+KOReader exit hands the panel back automatically, and so does a
+KOReader crash. Clients that never issue an ioctl -- the launcher,
+fbink writing bytes, the console -- are never latched, and their
+behaviour is bit-identical to before this patch.
+
+WAIT_FOR_UPDATE_COMPLETE, honestly
+
+This driver has no marker bookkeeping: full_marker_list is initialised
+and never populated. Rather than fake per-marker completion, the wait
+is for ALL outstanding updates, via the existing
+mxc_epdc_flush_updates(). That is a strict superset of the requested
+wait -- it can return later than the vendor would, never earlier --
+and returning early is the failure that would show as tearing, while
+returning late merely costs time. collision_test is answered 0
+because this driver resubmits collided regions itself (the round-4
+external-WB collision machinery), so there is nothing for the client
+to retry. KOReader's libra2 profile stubs this call out anyway
+(hasReliableMxcWaitFor = false), so the cost lands only on clients
+that ask for it deliberately, such as FBInk.
+
+WHAT THIS SHOULD DO TO THE GOLDEN ROW
+
+Registered prediction, to be judged against the re-measured section 35
+row and recorded either way (DEVIATIONS item 202). KOReader's menu tap
+refreshes a menu-sized region, not the screen. Against 1680x1264 =
+2,124,720 pixels, a 1680x200 band is 336,000 -- 6.3x fewer. Conversion
+and build both scale with area, so with patch 0011's faster walk on
+top:
+
+  convert   ~500 ms  ->  under 100 ms
+  build     1028 ms  ->  under 100 ms
+  drive      402 ms  ->  402 ms   (still GC16: AUTO is the next patch)
+  ev->drive 2353 ms  ->  under 900 ms
+
+Under 350 ms -- the round's acceptance number -- needs the drive stage
+too, which is why 0013 exists. If the rects logged by the 0010 trace
+do NOT shrink, the premise is wrong: it would mean KOReader is asking
+for full-screen updates, and the memo will say so with the numbers.
+
+No ARM compiler on this bench: plain kernel C throughout, the compile
+proof is the next Mac build (the standing 0005 arrangement).
+
+--- a/drivers/gpu/drm/mxc-epdc/Makefile
++++ b/drivers/gpu/drm/mxc-epdc/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+-mxc_epdc_drm-y := mxc_epdc_drv.o epdc_hw.o epdc_update.o epdc_waveform.o
++mxc_epdc_drm-y := mxc_epdc_drv.o epdc_hw.o epdc_update.o epdc_waveform.o \
++		  epdc_ioctl.o
+ 
+ obj-$(CONFIG_DRM_MXC_EPDC) += mxc_epdc_drm.o
+ 
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -121,6 +121,16 @@
+ 	/* region each LUT's entries were claimed in, for scrub-on-complete */
+ 	struct drm_rect extwb_lut_rect[64];
+ 
++	/*
++	 * mxcfb ioctl compatibility (libra2 round 6a-2, epdc_ioctl.c).
++	 * Both are read and written only under the fbdev node's
++	 * info->lock, which fb_chrdev.c holds across fb_open, fb_release
++	 * and fb_ioctl alike; mxcfb_explicit is additionally read from
++	 * the damage path, hence the READ_ONCE/WRITE_ONCE pairing there.
++	 */
++	bool mxcfb_explicit;	/* a client drives the panel; damage is passive */
++	int mxcfb_users;	/* userspace opens of the fbdev node */
++
+ 	/* waveform related stuff */
+ 	int trt_entries;
+ 	int temp_index;
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -31,6 +31,7 @@
+ #include <drm/drm_probe_helper.h>
+ #include "mxc_epdc.h"
+ #include "epdc_hw.h"
++#include "epdc_ioctl.h"
+ #include "epdc_update.h"
+ #include "epdc_waveform.h"
+ 
+@@ -321,7 +322,15 @@
+ 	.fops = &fops,
+ 	.dumb_create	    = drm_gem_dma_dumb_create,
+ 	.gem_prime_import_sg_table = drm_gem_dma_prime_import_sg_table,
+-	DRM_FBDEV_TTM_DRIVER_OPS,
++	/*
++	 * Round 6a-2: DRM_FBDEV_TTM_DRIVER_OPS spelled out with one
++	 * substitution. mxc_epdc_fbdev_probe() calls the exported
++	 * drm_fbdev_ttm_driver_fbdev_probe() that the macro would have
++	 * named -- the shared helper still builds the fb_info, the
++	 * shadow and the deferred-io state -- and then grafts the mxcfb
++	 * ioctl surface onto the fb_ops it installed. See epdc_ioctl.c.
++	 */
++	.fbdev_probe = mxc_epdc_fbdev_probe,
+ 
+ 	.name = DRIVER_NAME,
+ 	.desc = DRIVER_DESC,
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+@@ -3,6 +3,15 @@
+ int mxc_epdc_send_single_update(struct drm_rect *clip, int pitch,
+ 				void *vaddr,
+                                 struct mxc_epdc *priv);
++/*
++ * The same path, with the waveform and update mode chosen by the
++ * caller rather than defaulted: the mxcfb ioctl surface's entry point
++ * (libra2 round 6a-2, epdc_ioctl.c). waveform_mode is the client's
++ * request, sanitised inside against the modes proven on this panel.
++ */
++int mxc_epdc_send_explicit_update(struct drm_rect *clip, int pitch,
++				  void *vaddr, struct mxc_epdc *priv,
++				  u32 waveform_mode, u32 update_mode);
+ void mxc_epdc_draw_mode0(struct mxc_epdc *priv);
+ int mxc_epdc_init_update(struct mxc_epdc *priv);
+ void mxc_epdc_flush_updates(struct mxc_epdc *priv);
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -1423,8 +1423,55 @@
+ }
+ 
+ 
+-int mxc_epdc_send_single_update(struct drm_rect *clip, int pitch, void *vaddr,
+-				struct mxc_epdc *priv)
++/*
++ * Round 6a-2: the waveform vocabulary this panel has actually been
++ * measured with.
++ *
++ * DU (1) and GC16 (2) are it. The DU (from,to) matrix was
++ * photographed on this glass (docs/kernel-boot-experiments.md section
++ * 25: to=0 drives black, to=15 drives white, to=1..14 hold -- exactly
++ * stock's DU semantics), and GC16 has been the workhorse since round
++ * 4. Nothing else has been proven here, and the panel is
++ * irreplaceable.
++ *
++ * Clients speak a wider vocabulary. KOReader's Kobo Mark 7 profile
++ * asks for REAGL (6) as its partial mode, AUTO (257) for UI, DU (1)
++ * for fast, GC16 (2) for full. Everything this driver has not proven
++ * lands on GC16: always correct, never fast. That is a quality
++ * compromise, not a correctness one -- REAGL rendered as GC16 looks
++ * like a flash instead of a ghost-free partial, which is what this
++ * driver did for every update before this patch anyway.
++ *
++ * DU is honoured because the client asking for it has already decided
++ * the region is two-level; that judgement is the whole reason DU feels
++ * right on stock firmware. mxcfb_du=0 takes it back for an A/B.
++ */
++static bool mxcfb_du = true;
++module_param(mxcfb_du, bool, 0644);
++MODULE_PARM_DESC(mxcfb_du,
++		 "mxcfb ioctls: honour client DU (waveform 1) requests (default on; 0 forces every ioctl update to GC16)");
++
++static u32 epdc_sanitize_waveform(struct mxc_epdc *priv, u32 waveform_mode)
++{
++	switch (waveform_mode) {
++	case 1:				/* DU: proven, section 25 */
++		return mxcfb_du ? 1 : 2;
++	case 2:				/* GC16: proven since round 4 */
++		return 2;
++	case WAVEFORM_MODE_AUTO:
++		/* resolved downstream, in epdc_submit_update */
++		return WAVEFORM_MODE_AUTO;
++	default:
++		dev_dbg(priv->drm.dev,
++			"mxcfb: waveform %u is not proven on this panel, using GC16\n",
++			waveform_mode);
++		return 2;
++	}
++}
++
++static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
++			    struct mxc_epdc *priv, u32 waveform_mode,
++			    u32 update_mode)
+ {
+ 	struct update_desc_list *upd_desc;
+ 
+@@ -1487,9 +1534,9 @@
+ 	}
+ 	/* Initialize per-update marker list */
+ 	upd_desc->upd_data.update_region = *clip;
+-	upd_desc->upd_data.waveform_mode = WAVEFORM_MODE_AUTO;
++	upd_desc->upd_data.waveform_mode = waveform_mode;
+ 	upd_desc->upd_data.temp = TEMP_USE_AMBIENT;
+-	upd_desc->upd_data.update_mode = UPDATE_MODE_PARTIAL;
++	upd_desc->upd_data.update_mode = update_mode;
+ 	upd_desc->update_order = priv->order_cnt++;
+ 	list_add_tail(&upd_desc->list, &priv->upd_pending_list);
+ 
+@@ -1504,6 +1551,40 @@
+ 	return 0;
+ }
+ 
++/*
++ * The implicit path: damage arriving from the DRM/fbdev side, with no
++ * client opinion attached. Unchanged behaviour -- AUTO waveform,
++ * partial update -- except that it stands down while a client holds
++ * explicit control (libra2 round 6a-2; see the latch commentary in
++ * epdc_ioctl.c). Standing down BEFORE the RGB->Y4 conversion is the
++ * point: the conversion is a full pass over the damaged region against
++ * uncached memory, and doing it twice per frame -- once here, once in
++ * the client's ioctl -- would hand back the latency this round is
++ * trying to win. The shadow-to-GEM blit upstream of this function
++ * still happens, so the GEM copy stays current for whenever the auto
++ * path resumes.
++ */
++int mxc_epdc_send_single_update(struct drm_rect *clip, int pitch, void *vaddr,
++				struct mxc_epdc *priv)
++{
++	if (READ_ONCE(priv->mxcfb_explicit))
++		return 0;
++
++	return epdc_send_update(clip, pitch, vaddr, priv,
++				WAVEFORM_MODE_AUTO, UPDATE_MODE_PARTIAL);
++}
++
++/* the explicit path: a client's own region, waveform and update mode */
++int mxc_epdc_send_explicit_update(struct drm_rect *clip, int pitch,
++				  void *vaddr, struct mxc_epdc *priv,
++				  u32 waveform_mode, u32 update_mode)
++{
++	return epdc_send_update(clip, pitch, vaddr, priv,
++				epdc_sanitize_waveform(priv, waveform_mode),
++				update_mode == UPDATE_MODE_FULL ?
++					UPDATE_MODE_FULL : UPDATE_MODE_PARTIAL);
++}
++
+ static void epdc_intr_work_func(struct work_struct *work)
+ {
+ 	struct mxc_epdc *priv =
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * mxcfb ioctl compatibility for the mxc-epdc DRM driver.
++ * libra2 round 6a-2; see epdc_ioctl.c.
++ */
++#ifndef __EPDC_IOCTL_H__
++#define __EPDC_IOCTL_H__
++
++struct drm_fb_helper;
++struct drm_fb_helper_surface_size;
++
++int mxc_epdc_fbdev_probe(struct drm_fb_helper *fb_helper,
++			 struct drm_fb_helper_surface_size *sizes);
++
++#endif /* __EPDC_IOCTL_H__ */
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
+@@ -0,0 +1,412 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * mxcfb ioctl compatibility for the mxc-epdc DRM driver.
++ * libra2 round 6a-2 (docs/plans/round-6-snappiness-ui.md, 6a
++ * deliverable 2: "the mxcfb ioctl compat surface ... implemented as a
++ * thin translator onto our PROVEN machinery").
++ *
++ * WHY THIS EXISTS
++ *
++ * Every e-ink reader userspace on this hardware -- KOReader, FBInk,
++ * Plato, the stock stack -- talks to the panel through a small family
++ * of framebuffer ioctls that i.MX vendor kernels have carried since
++ * the i.MX508: MXCFB_SEND_UPDATE says "drive THIS rectangle with THIS
++ * waveform", MXCFB_WAIT_FOR_UPDATE_COMPLETE says "block until it has
++ * been driven". Mainline's DRM fbdev emulation offers neither: the
++ * only ioctl drm_fb_helper_ioctl() answers is FBIO_WAITFORVSYNC, and
++ * everything else returns -ENOTTY (drm_fb_helper.c:984-1018).
++ *
++ * Without that surface a client is BLIND. It cannot ask for DU where
++ * DU is right; it writes into the mmap and the deferred-io flush
++ * eventually drives whatever the driver's own default happens to be.
++ * The libra2 round 6a-1 measurement priced the blindness exactly: one
++ * KOReader menu tap cost 2,353 ms event-to-drive, of which 402 ms was
++ * a full GC16 waveform driving a region that a two-level DU would have
++ * finished in half the time, over a rect (1680x1264) that the client
++ * would have asked to be a band (docs/kernel-boot-experiments.md
++ * section 35).
++ *
++ * KOReader already knows, precisely, when to use DU and when to use
++ * GC16, and over what rectangle -- that knowledge is what makes it
++ * feel native on stock firmware. This file does not reimplement that
++ * judgement in the kernel. It hands the client the microphone.
++ *
++ * WHAT IT IS NOT
++ *
++ * It is not the vendor's ioctl set. Alternate update buffers,
++ * collision-test-only updates, in-kernel dithering, PxP colour
++ * conversion, the marker/collision bookkeeping the vendor exposes --
++ * none of that is implemented, and each is refused explicitly rather
++ * than accepted and silently ignored. What is implemented is the
++ * subset the field clients actually issue, translated onto machinery
++ * this driver already proves on glass.
++ *
++ * SAFETY
++ *
++ * DU (1) and GC16 (2) are the only two waveform modes measured on this
++ * panel (DEVIATIONS and docs/kernel-boot-experiments.md section 25 --
++ * the DU (from,to) matrix was photographed). Clients speak a richer
++ * vocabulary: KOReader's Kobo profile asks for REAGL (6) as its
++ * partial mode and AUTO (257) for UI. Every mode this driver has not
++ * proven is mapped to GC16, which is always correct and never fast.
++ * The panel is irreplaceable; an unproven waveform is not worth a
++ * millisecond.
++ */
++
++#include <linux/build_bug.h>
++#include <linux/errno.h>
++#include <linux/fb.h>
++#include <linux/ioctl.h>
++#include <linux/kernel.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/uaccess.h>
++
++#include <drm/drm_fb_helper.h>
++#include <drm/drm_fbdev_ttm.h>
++#include <drm/drm_rect.h>
++
++#include "mxc_epdc.h"
++#include "epdc_update.h"
++#include "epdc_ioctl.h"
++
++/*
++ * ---- The ABI, as the clients on this device actually encode it ----
++ *
++ * The numbers below are not guessed from a vendor header; they are the
++ * constants KOReader compiles into its FFI for Kobo Mark 7 devices
++ * (koreader/ffi/mxcfb_kobo_h.lua: MXCFB_SEND_UPDATE_V2 = 1078478382 =
++ * 0x4048462E, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V3 = 3221767727 =
++ * 0xC008462F). They are spelled here as _IOC() expressions -- so the
++ * direction, the 'F' type, the number and the payload SIZE are all
++ * visible -- and then static_assert'ed against the literal values the
++ * client will put on the wire. If a future refactor perturbs any
++ * field, the build fails rather than the panel going quiet.
++ *
++ * _IOC() is used in preference to _IOW()/_IOWR() deliberately: the
++ * size IS the ABI here (three SEND_UPDATE revisions differ in nothing
++ * but their trailing bytes), so stating it as a literal is clearer
++ * than deriving it from a padding-sensitive struct.
++ */
++#define MXCFB_SEND_UPDATE_V1		_IOC(_IOC_WRITE, 'F', 0x2E, 64)
++#define MXCFB_SEND_UPDATE_V1_NTX	_IOC(_IOC_WRITE, 'F', 0x2E, 68)
++#define MXCFB_SEND_UPDATE_V2		_IOC(_IOC_WRITE, 'F', 0x2E, 72)
++#define MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1 \
++					_IOC(_IOC_WRITE, 'F', 0x2F, 4)
++#define MXCFB_WAIT_FOR_UPDATE_COMPLETE_V3 \
++					_IOC(_IOC_READ | _IOC_WRITE, 'F', 0x2F, 8)
++#define MXCFB_SET_PWRDOWN_DELAY		_IOC(_IOC_WRITE, 'F', 0x30, 4)
++#define MXCFB_GET_PWRDOWN_DELAY		_IOC(_IOC_READ,  'F', 0x31, 4)
++
++static_assert(MXCFB_SEND_UPDATE_V1 == 0x4040462eU,
++	      "SEND_UPDATE V1 must match the constant clients send");
++static_assert(MXCFB_SEND_UPDATE_V1_NTX == 0x4044462eU,
++	      "SEND_UPDATE V1_NTX must match the constant clients send");
++static_assert(MXCFB_SEND_UPDATE_V2 == 0x4048462eU,
++	      "SEND_UPDATE V2 must match KOReader's mxcfb_kobo_h.lua");
++static_assert(MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1 == 0x4004462fU,
++	      "WAIT_FOR_UPDATE_COMPLETE V1 must match the constant clients send");
++static_assert(MXCFB_WAIT_FOR_UPDATE_COMPLETE_V3 == 0xc008462fU,
++	      "WAIT_FOR_UPDATE_COMPLETE V3 must match KOReader's mxcfb_kobo_h.lua");
++static_assert(MXCFB_SET_PWRDOWN_DELAY == 0x40044630U,
++	      "SET_PWRDOWN_DELAY must match the constant clients send");
++static_assert(MXCFB_GET_PWRDOWN_DELAY == 0x80044631U,
++	      "GET_PWRDOWN_DELAY must match the constant clients send");
++
++struct mxcfb_rect_uapi {
++	u32 top;
++	u32 left;
++	u32 width;
++	u32 height;
++};
++
++/*
++ * The head every SEND_UPDATE revision shares, byte for byte: V1 (64),
++ * V1_NTX (68) and V2 (72) differ only in the alt-buffer / dither /
++ * quant tail, which this driver does not implement. Exactly this many
++ * bytes are copied in, whichever revision arrived, and the tail is
++ * never read -- so a client using any of the three gets identical
++ * behaviour instead of an -ENOTTY that would send it down a fallback
++ * path.
++ */
++struct mxcfb_update_head {
++	struct mxcfb_rect_uapi update_region;
++	u32 waveform_mode;
++	u32 update_mode;
++	u32 update_marker;
++	s32 temp;
++	u32 flags;
++};
++static_assert(sizeof(struct mxcfb_update_head) == 36,
++	      "the SEND_UPDATE common head is 36 bytes in every revision");
++
++struct mxcfb_update_marker_data {
++	u32 update_marker;
++	u32 collision_test;
++};
++static_assert(sizeof(struct mxcfb_update_marker_data) == 8,
++	      "WAIT_FOR_UPDATE_COMPLETE V3 carries 8 bytes");
++
++/* the vendor flag bits, of which we honour none and refuse two */
++#define EPDC_FLAG_ENABLE_INVERSION	0x0001
++#define EPDC_FLAG_FORCE_MONOCHROME	0x0002
++#define EPDC_FLAG_USE_CMAP		0x0004
++#define EPDC_FLAG_USE_ALT_BUFFER	0x0100
++#define EPDC_FLAG_TEST_COLLISION	0x0200
++
++/*
++ * Flags that would change WHAT is driven, not merely how prettily.
++ * Accepting them silently would mean drawing something the client did
++ * not ask for, so they are refused: the client's own logs then say so,
++ * and its fallback path (KOReader has one for every optional feature)
++ * takes over.
++ */
++#define MXCFB_REFUSED_FLAGS	(EPDC_FLAG_USE_ALT_BUFFER | \
++				 EPDC_FLAG_TEST_COLLISION | \
++				 EPDC_FLAG_ENABLE_INVERSION | \
++				 EPDC_FLAG_FORCE_MONOCHROME | \
++				 EPDC_FLAG_USE_CMAP)
++
++static const struct fb_ops *mxc_epdc_fb_ops_ttm;
++static struct fb_ops mxc_epdc_fb_ops;
++
++static struct mxc_epdc *fb_info_to_mxc_epdc(struct fb_info *info)
++{
++	struct drm_fb_helper *fb_helper = info->par;
++
++	return container_of(fb_helper->dev, struct mxc_epdc, drm);
++}
++
++/*
++ * Explicit-update mode.
++ *
++ * The moment a client issues its first SEND_UPDATE it has declared
++ * that IT decides when the panel is driven, and the deferred-io
++ * auto-flush must stop second-guessing it -- otherwise every KOReader
++ * frame would be driven twice: once by the 50 ms flush timer with the
++ * driver's default waveform, and once by the client's ioctl with the
++ * right one. The latch is what stops that.
++ *
++ * While latched, the deferred-io path still runs and still blits the
++ * shadow into the GEM buffer -- so the GEM copy never goes stale --
++ * but mxc_epdc_send_single_update returns before converting or
++ * queueing anything, so no update reaches the panel from the timer.
++ * The ioctl then converts and drives the client's own rectangle
++ * straight out of the fbdev shadow buffer, which is not merely
++ * equivalent but cheaper: it reads CACHED vmalloc memory instead of
++ * the uncached GEM mapping, and it converts exactly the client's rect
++ * rather than a page-aligned band.
++ *
++ * Clients that never issue an ioctl -- the launcher, fbink writing
++ * bytes, the console -- are never latched and behave exactly as they
++ * did before this patch. The latch releases when the last userspace
++ * opener of the node closes it, so a KOReader exit hands the panel
++ * back to the auto-refresh path automatically, and a KOReader crash
++ * does too.
++ */
++static void mxcfb_latch_explicit(struct mxc_epdc *priv)
++{
++	if (priv->mxcfb_explicit)
++		return;
++
++	dev_info(priv->drm.dev,
++		 "mxcfb: a client has taken explicit update control; deferred-io auto-refresh is now passive\n");
++	WRITE_ONCE(priv->mxcfb_explicit, true);
++}
++
++static int mxcfb_send_update(struct fb_info *info, unsigned long arg)
++{
++	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
++	struct mxcfb_update_head u;
++	struct drm_rect rect;
++	u32 x2, y2;
++
++	if (copy_from_user(&u, (void __user *)arg, sizeof(u)))
++		return -EFAULT;
++
++	if (u.flags & MXCFB_REFUSED_FLAGS) {
++		dev_warn_once(priv->drm.dev,
++			      "mxcfb: refusing SEND_UPDATE flags 0x%x (alt buffer / collision test / cmap / inversion are not implemented)\n",
++			      u.flags & MXCFB_REFUSED_FLAGS);
++		return -EINVAL;
++	}
++
++	if (!info->screen_buffer)
++		return -ENODEV;
++
++	/*
++	 * Clamp to the panel. A region that is empty after clamping is a
++	 * no-op rather than an error: clients routinely compute regions
++	 * from layout arithmetic and a zero-area refresh means "nothing
++	 * to do", not "you are broken".
++	 */
++	if (u.update_region.left >= (u32)priv->epdc_mem_width ||
++	    u.update_region.top >= (u32)priv->epdc_mem_height ||
++	    !u.update_region.width || !u.update_region.height)
++		return 0;
++
++	x2 = min_t(u32, u.update_region.left + u.update_region.width,
++		   (u32)priv->epdc_mem_width);
++	y2 = min_t(u32, u.update_region.top + u.update_region.height,
++		   (u32)priv->epdc_mem_height);
++
++	drm_rect_init(&rect, u.update_region.left, u.update_region.top,
++		      x2 - u.update_region.left, y2 - u.update_region.top);
++
++	mxcfb_latch_explicit(priv);
++
++	return mxc_epdc_send_explicit_update(&rect, info->fix.line_length,
++					     info->screen_buffer, priv,
++					     u.waveform_mode, u.update_mode);
++}
++
++/*
++ * WAIT_FOR_UPDATE_COMPLETE, honestly implemented.
++ *
++ * The vendor tracks a per-update marker and wakes only the waiters for
++ * that marker. This driver has no marker bookkeeping -- full_marker_list
++ * is initialised and never populated -- so rather than fake one, the
++ * wait is for ALL outstanding updates to finish, which is a strict
++ * SUPERSET of the requested wait: it can return later than the vendor
++ * would, never earlier. Returning early is the failure that would show
++ * as tearing; returning late merely costs time.
++ *
++ * KOReader's libra2 profile stubs this call out anyway
++ * (hasReliableMxcWaitFor = false), so the cost lands only on clients
++ * that ask for it deliberately, such as FBInk.
++ *
++ * collision_test is answered 0: this driver resubmits collided regions
++ * itself (the round-4 external-WB collision machinery), so by the time
++ * the wait returns there is nothing for the client to retry.
++ */
++static int mxcfb_wait_for_update_complete(struct fb_info *info,
++					  unsigned long arg, bool v3)
++{
++	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
++	struct mxcfb_update_marker_data md;
++
++	if (v3) {
++		if (copy_from_user(&md, (void __user *)arg, sizeof(md)))
++			return -EFAULT;
++	}
++
++	mxc_epdc_flush_updates(priv);
++
++	if (v3) {
++		md.collision_test = 0;
++		if (copy_to_user((void __user *)arg, &md, sizeof(md)))
++			return -EFAULT;
++	}
++
++	return 0;
++}
++
++static int mxc_epdc_fb_ioctl(struct fb_info *info, unsigned int cmd,
++			     unsigned long arg)
++{
++	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
++	u32 val;
++
++	switch (cmd) {
++	case MXCFB_SEND_UPDATE_V1:
++	case MXCFB_SEND_UPDATE_V1_NTX:
++	case MXCFB_SEND_UPDATE_V2:
++		return mxcfb_send_update(info, arg);
++
++	case MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1:
++		return mxcfb_wait_for_update_complete(info, arg, false);
++
++	case MXCFB_WAIT_FOR_UPDATE_COMPLETE_V3:
++		return mxcfb_wait_for_update_complete(info, arg, true);
++
++	case MXCFB_SET_PWRDOWN_DELAY:
++		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
++			return -EFAULT;
++		priv->pwrdown_delay = (int)val;
++		return 0;
++
++	case MXCFB_GET_PWRDOWN_DELAY:
++		val = (u32)priv->pwrdown_delay;
++		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
++			return -EFAULT;
++		return 0;
++	}
++
++	/*
++	 * Everything else is the shared helper's business, which means
++	 * FBIO_WAITFORVSYNC and then -ENOTTY. An honest -ENOTTY is what
++	 * lets a probing client (they all probe) pick its fallback.
++	 */
++	return drm_fb_helper_ioctl(info, cmd, arg);
++}
++
++static int mxc_epdc_fb_open(struct fb_info *info, int user)
++{
++	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
++	int ret;
++
++	ret = mxc_epdc_fb_ops_ttm->fb_open(info, user);
++	if (ret)
++		return ret;
++
++	if (user)
++		priv->mxcfb_users++;
++
++	return 0;
++}
++
++static int mxc_epdc_fb_release(struct fb_info *info, int user)
++{
++	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
++
++	if (user && priv->mxcfb_users > 0)
++		priv->mxcfb_users--;
++
++	/* the last userspace opener has gone: auto-refresh resumes */
++	if (!priv->mxcfb_users && priv->mxcfb_explicit) {
++		dev_info(priv->drm.dev,
++			 "mxcfb: explicit update control released; deferred-io auto-refresh resumes\n");
++		WRITE_ONCE(priv->mxcfb_explicit, false);
++	}
++
++	return mxc_epdc_fb_ops_ttm->fb_release(info, user);
++}
++
++/*
++ * The graft point.
++ *
++ * drm_fbdev_ttm_driver_fbdev_probe() is the shared helper this driver
++ * has always used (it arrived through DRM_FBDEV_TTM_DRIVER_OPS); it is
++ * exported (drm_fbdev_ttm.c:234) and it is still what builds the
++ * fb_info, the vzalloc'd shadow and the deferred-io state. All this
++ * wrapper does is take a copy of the fb_ops it installed, replace
++ * three entries, and point fb_info at the copy. Not one line of shared
++ * DRM code is touched, and every operation not named here -- the
++ * deferred write/read/blit handlers, mmap, destroy -- is the helper's
++ * own function pointer, unchanged.
++ */
++int mxc_epdc_fbdev_probe(struct drm_fb_helper *fb_helper,
++			 struct drm_fb_helper_surface_size *sizes)
++{
++	struct fb_info *info;
++	int ret;
++
++	ret = drm_fbdev_ttm_driver_fbdev_probe(fb_helper, sizes);
++	if (ret)
++		return ret;
++
++	info = fb_helper->info;
++
++	mxc_epdc_fb_ops_ttm = info->fbops;
++	mxc_epdc_fb_ops = *info->fbops;
++	mxc_epdc_fb_ops.fb_open = mxc_epdc_fb_open;
++	mxc_epdc_fb_ops.fb_release = mxc_epdc_fb_release;
++	mxc_epdc_fb_ops.fb_ioctl = mxc_epdc_fb_ioctl;
++	info->fbops = &mxc_epdc_fb_ops;
++
++	dev_info(fb_helper->dev->dev,
++		 "mxcfb ioctl surface on %s: SEND_UPDATE (v1/v1-ntx/v2), WAIT_FOR_UPDATE_COMPLETE (v1/v3), PWRDOWN_DELAY\n",
++		 info->fix.id);
++
++	return 0;
++}

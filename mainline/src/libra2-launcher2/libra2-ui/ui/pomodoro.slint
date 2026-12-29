@@ -1,0 +1,122 @@
+import { Theme, Appearance } from "theme.slint";
+import { AppHeader } from "app-header.slint";
+export { Appearance }
+export struct TimerSegment { path: string }
+
+component TimerButton inherits Rectangle {
+    x: 0px; y: 0px;
+    in property <string> label;
+    in property <bool> filled: false;
+    callback clicked();
+    background: root.filled ? Theme.ink : Theme.paper;
+    border-color: Theme.ink; border-width: 3px;
+    Text { y: 0px; font-family: Theme.face-sans; font-size: Theme.size-value; vertical-alignment: center; overflow: elide; x: 12px; width: parent.width - 24px; height: parent.height;
+        text: root.label; horizontal-alignment: center;
+        color: root.filled ? Theme.paper : Theme.ink; }
+    TouchArea { clicked => { root.clicked(); } }
+}
+export component PomodoroWindow inherits Window {
+    in property <length> surface-w: 1264px;
+    in property <length> surface-h: 1680px;
+    in property <string> back-label: "My Apps";
+    in property <bool> settings-open: false;
+    in property <bool> focus-mode: true;
+    in property <bool> adjustable: true;
+    in property <string> phase: "Focus";
+    in property <string> countdown: "25:00";
+    in property <string> status: "Ready when you are";
+    in property <string> primary: "Start";
+    in property <string> next-label: "Next: 5-minute break";
+    in property <string> completed: "0";
+    in property <int> filled-segments: 60;
+    in property <[TimerSegment]> segments;
+    in property <[string]> durations;
+    in property <string> notice;
+    in property <string> confirmation;
+    callback act(int);
+    width: root.surface-w; height: root.surface-h;
+    title: "Pomodoro"; background: Theme.paper; default-font-family: Theme.face-serif;
+    AppHeader { x: 0px; y: 0px; width: parent.width;
+        heading: root.settings-open ? "Timer settings" : "Pomodoro";
+        back-label: root.settings-open ? "Pomodoro" : root.back-label;
+        action-label: root.settings-open ? "" : "Settings";
+        back => { root.act(1); } action => { root.act(2); }
+    }
+    if !root.settings-open: Rectangle {
+        x: 64px; y: 267px; width: parent.width - 128px; height: 100px;
+        TimerButton { width: parent.width / 2; height: parent.height; label: "Focus";
+            filled: root.focus-mode; clicked => { root.act(3); } }
+        TimerButton { x: parent.width / 2; width: parent.width / 2; height: parent.height; label: "Break";
+            filled: !root.focus-mode; clicked => { root.act(4); } }
+    }
+    if !root.settings-open: Rectangle {
+        x: 64px; y: 399px; width: parent.width - 128px; height: parent.height - 445px;
+        property <bool> landscape: root.surface-w > root.surface-h;
+        property <length> ring-size: self.landscape ? 630px : 720px;
+        Rectangle { x: parent.landscape ? 20px : (parent.width - self.width) / 2;
+            y: parent.landscape ? 40px : 8px; width: parent.ring-size; height: self.width;
+            for segment[i] in root.segments: Path { x: 0px; y: 0px; width: parent.width; height: parent.height;
+                viewbox-width: 720; viewbox-height: 720; commands: segment.path;
+                stroke: i < root.filled-segments ? Theme.ink : Theme.grey-rule;
+                stroke-width: 10px; fill: transparent;
+            }
+            Text { color: Theme.ink; font-family: Theme.face-sans; vertical-alignment: center; overflow: elide; x: 60px; y: parent.height * 0.22; width: parent.width - 120px; height: 70px;
+                text: root.phase; horizontal-alignment: center; font-size: Theme.size-row; }
+            Text { color: Theme.ink; font-family: Theme.face-sans; vertical-alignment: center; overflow: elide; x: 30px; y: parent.height * 0.34; width: parent.width - 60px; height: 190px;
+                text: root.countdown; horizontal-alignment: center; font-size: 144px; }
+            Text { color: Theme.ink; font-family: Theme.face-sans; vertical-alignment: center; overflow: elide; x: 60px; y: parent.height * 0.66; width: parent.width - 120px; height: 54px;
+                text: "Completed today"; horizontal-alignment: center; font-size: Theme.size-label; }
+            Text { color: Theme.ink; font-family: Theme.face-sans; vertical-alignment: center; overflow: elide; x: 60px; y: parent.height * 0.75; width: parent.width - 120px; height: 62px;
+                text: root.completed; horizontal-alignment: center; font-size: Theme.size-row; }
+        }
+        Rectangle { x: parent.landscape ? 730px : 0px;
+            y: parent.landscape ? 125px : 760px;
+            width: parent.landscape ? parent.width - 750px : parent.width;
+            height: 400px;
+            Text { x: 0px; y: 0px; color: Theme.ink; font-family: Theme.face-sans; font-size: Theme.size-value; vertical-alignment: center; overflow: elide; width: parent.width; height: 64px; text: root.status; horizontal-alignment: center; }
+            if root.adjustable: TimerButton { x: 0; y: 104px; width: 140px; height: 140px;
+                label: "−"; clicked => { root.act(6); } }
+            TimerButton { x: (parent.width - 360px) / 2; y: 94px; width: 360px; height: 160px;
+                label: root.primary; filled: true; clicked => { root.act(5); } }
+            if root.adjustable: TimerButton { x: parent.width - 140px; y: 104px; width: 140px; height: 140px;
+                label: "+"; clicked => { root.act(7); } }
+            if !root.adjustable: TimerButton { x: (parent.width - 240px) / 2; y: 283px;
+                width: 240px; height: 86px; label: "Reset"; clicked => { root.act(8); } }
+            if root.adjustable: Text { x: 0px; color: Theme.ink; font-family: Theme.face-sans; vertical-alignment: center; overflow: elide; y: 275px; width: parent.width; height: 60px;
+                text: root.focus-mode ? "Adjust by 5 minutes" : "Adjust by 1 minute";
+                horizontal-alignment: center; font-size: Theme.size-label; }
+        }
+        Text { color: Theme.ink; font-family: Theme.face-sans; font-size: Theme.size-value; vertical-alignment: center; overflow: elide; x: 0; y: parent.height - 65px; width: parent.width; height: 55px;
+            text: root.notice != "" ? root.notice : root.next-label; horizontal-alignment: center; }
+    }
+    if root.settings-open: Rectangle {
+        x: 64px; y: 280px; width: parent.width - 128px; height: parent.height - 330px;
+        for label[i] in ["Focus", "Short break", "Long break"]: Rectangle {
+            y: i * 165px; width: parent.width; height: 150px;
+            Text { y: 0px; color: Theme.ink; font-family: Theme.face-sans; vertical-alignment: center; overflow: elide; x: 0; width: parent.width - 550px; height: 130px; text: label; font-size: Theme.size-row; }
+            TimerButton { x: parent.width - 500px; y: 10px; width: 120px; height: 120px; label: "−";
+                clicked => { root.act(20 + i * 2); } }
+            Text { y: 0px; color: Theme.ink; font-family: Theme.face-sans; font-size: Theme.size-value; vertical-alignment: center; overflow: elide; x: parent.width - 360px; width: 220px; height: 140px; text: root.durations[i]; horizontal-alignment: center; }
+            TimerButton { x: parent.width - 120px; y: 10px; width: 120px; height: 120px; label: "+";
+                clicked => { root.act(21 + i * 2); } }
+            Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.grey-rule; }
+        }
+        Text { x: 0px; color: Theme.ink; font-family: Theme.face-sans; font-size: Theme.size-value; vertical-alignment: center; overflow: elide; y: 535px; width: parent.width; height: 72px; text: "Long break after 4 completed focus sessions."; }
+        Text { x: 0px; color: Theme.ink; font-family: Theme.face-sans; font-size: Theme.size-value; vertical-alignment: center; overflow: elide; y: 617px; width: parent.width; height: 72px; text: "New durations apply to your next session."; }
+        Text { x: 0px; color: Theme.ink; font-family: Theme.face-sans; font-size: Theme.size-value; vertical-alignment: center; overflow: elide; y: 699px; width: parent.width; height: 110px; wrap: word-wrap;
+            text: "The timer keeps time during sleep. Progress or completion appears when you wake the Kobo."; }
+    }
+    if root.confirmation != "": Rectangle {
+        width: parent.width; height: parent.height; background: Theme.paper;
+        TouchArea { }
+        Rectangle { x: 64px; y: (parent.height - 430px) / 2; width: parent.width - 128px; height: 430px;
+            border-width: 3px; border-color: Theme.ink;
+            Text { x: 42px; y: 45px; width: parent.width - 84px; height: 165px; text: root.confirmation;
+                color: Theme.ink; font-family: Theme.face-head; font-size: Theme.size-sub; wrap: word-wrap; }
+            TimerButton { x: 42px; y: 266px; width: (parent.width - 124px) / 2; height: 110px;
+                label: "Keep timer"; clicked => { root.act(10); } }
+            TimerButton { x: (parent.width + 40px) / 2; y: 266px; width: (parent.width - 124px) / 2; height: 110px;
+                label: "Start over"; filled: true; clicked => { root.act(11); } }
+        }
+    }
+}

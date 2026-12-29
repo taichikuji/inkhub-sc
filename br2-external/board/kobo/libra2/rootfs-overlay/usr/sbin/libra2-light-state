@@ -1,0 +1,58 @@
+#!/bin/sh
+# Save actual active channels at sleep/shutdown, never the temporary sleep zeros.
+# No periodic process or per-drag card writes. The format is data, never sourced.
+set -eu
+root=${LIBRA2_LIGHT_ROOT:-/sys/class/backlight}
+state=${LIBRA2_LIGHT_STATE:-/mnt/onboard/libra2-linux/frontlight.state}
+parked=${LIBRA2_LIGHT_PARKED:-/run/libra2-frontlight-before-sleep}
+number() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
+read_pair() {
+    warm='' cool=''
+    while read -r name value extra || [ -n "$name$value$extra" ]; do
+        [ -z "$extra" ] && number "$value" || return 1
+        case "$name" in
+            0-0036) [ -z "$warm" ] || return 1; warm=$value ;;
+            1-0036) [ -z "$cool" ] || return 1; cool=$value ;;
+            *) return 1 ;;
+        esac
+    done < "$1"
+    number "$warm" && number "$cool"
+}
+case "${1:-}" in
+save)
+    # A missing card must not create a shadow directory on the root filesystem.
+    [ -d "${state%/*}" ] || exit 1
+    if [ -e "$parked" ]; then
+        read_pair "$parked" || exit 1
+    else
+        read -r warm < "$root/0-0036/brightness"
+        read -r cool < "$root/1-0036/brightness"
+        number "$warm" && number "$cool" || exit 1
+    fi
+    body=$(printf '0-0036 %s\n1-0036 %s\n' "$warm" "$cool")
+    [ "$(cat "$state" 2>/dev/null || true)" != "$body" ] || exit 0
+    temp="$state.new.$$"
+    trap 'rm -f "$temp"' EXIT HUP INT TERM
+    printf '%s\n' "$body" > "$temp"
+    mv "$temp" "$state"
+    ;;
+restore)
+    [ -e "$state" ] || exit 1
+    # Validate the entire record before touching either channel. Corruption is dark.
+    if ! read_pair "$state"; then warm=0; cool=0; fi
+    read -r warm_max < "$root/0-0036/max_brightness"
+    read -r cool_max < "$root/1-0036/max_brightness"
+    number "$warm_max" && number "$cool_max" || exit 1
+    [ "$warm" -le "$warm_max" ] || warm=$warm_max
+    [ "$cool" -le "$cool_max" ] || cool=$cool_max
+    # Remove any bootloader/driver level before restoring the validated pair.
+    printf '0\n' > "$root/0-0036/brightness"
+    printf '0\n' > "$root/1-0036/brightness"
+    printf '%s\n' "$warm" > "$root/0-0036/brightness"
+    printf '%s\n' "$cool" > "$root/1-0036/brightness"
+    ;;
+*) echo "usage: $0 save|restore" >&2; exit 1 ;;
+esac

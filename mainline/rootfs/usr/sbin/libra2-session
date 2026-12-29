@@ -1,0 +1,216 @@
+#!/bin/sh
+#
+# libra2-session - start the launcher with somewhere for it to talk.
+#
+# WHAT THIS IS FOR. /etc/inittab respawns the launcher, and busybox init gives
+# a respawn entry the console for stdout and stderr. There is no console on
+# this device: the Libra 2 has no serial header without soldering and the
+# panel is the launcher's own. So every line the launcher has ever written -
+# which app was started, which app exited and with what, why a tile did
+# nothing, where the frontlight was left, the whole of what a bench reads
+# after a fault - went to /dev/console and stopped existing.
+#
+# The dev unit's answer, run by hand on every bench session, was to kill the
+# respawned launcher and start one with both streams appended to a file on the
+# card. This ships that: init respawns THIS, and this puts the launcher's two
+# streams in the log directory the other daemons use and then execs it.
+#
+# WHERE THE LOG GOES, AND WHY IT IS NOT SPELLED HERE. layout.conf names the
+# FAT partition and our directory on it, the same way S00libra2-logs,
+# S40libra2-wifi and libra2-powerd all find theirs, so one file keeps deciding
+# where the card is. launcher.log lands beside boot.log, wifi.log, power.log
+# and orientation.log, which is where anybody looking for evidence already
+# looks and what a reader can copy off over USB with no shell.
+#
+# WITH NO CARD IT STILL STARTS. p3 can be unmounted - a failed mount, or the
+# card handed to a computer - and a launcher that refused to start without
+# somewhere to log would be a black screen instead of a home screen. So the
+# mount is checked, and without it the streams stay where init put them and
+# one line says so. The launcher is started either way, always.
+#
+# The three overrides below do not exist on the device. They are here for the
+# reason S30libra2-usbnet's block gives for its own two: they are what lets a
+# test run this exact script against a layout, a mounts file and a launcher it
+# built itself, rather than asserting about a copy of it.
+
+layout="${LIBRA2_LAYOUT:-/etc/libra2-linux/layout.conf}"
+if [ -r "${layout}" ]; then
+	# shellcheck source=/dev/null
+	. "${layout}"
+fi
+onboard="${LOG_MOUNTPOINT:-/mnt/onboard}"
+machinery="${LOG_SUBDIR:-libra2-linux}"
+log_dir="${onboard}/${machinery}/log"
+log_file="${log_dir}/launcher.log"
+
+launcher="${LIBRA2_LAUNCHER:-/usr/bin/libra2-launcher2}"
+
+# TRANSPARENT IDLE, and this export is the whole of what enables it.
+#
+# libra2-ui's idlework::Work holds a SHARED lock on this file while the
+# launcher or the reader is rendering or doing background work, and drops it
+# only at an explicitly quiet wait. libra2-powerd takes the EXCLUSIVE lock
+# before it suspends behind the screen, so a suspend cannot begin in the
+# middle of a page being drawn. Work::from_env() reads exactly this variable
+# and does nothing at all without it, which is that module's own "the
+# supervisor enables this only for a complete set of participating apps".
+#
+# HERE, AND NOT BESIDE THE EXEC AT THE END. This script has FOUR
+# exec "${launcher}" sites: three early ones for a card that would not mount,
+# a log directory that would not be made and a log file that would not open.
+# The export sat above only the last of them and the launcher came up without
+# it on the bench, 22 September 2026. An unconditional export belongs above
+# every path out, not beside one of them.
+#
+# Nothing here creates the lock file: the daemon treats its existence as the
+# readiness signal, so the first app to take the lock is what creates it.
+INKHUB_IDLE_WORK_LOCK="${INKHUB_IDLE_WORK_LOCK:-/run/libra2-idle.work}"
+export INKHUB_IDLE_WORK_LOCK
+
+# The app images on the card, mounted before the launcher scans for apps.
+#
+# ROUND 25. An app can be one file on the FAT partition now
+# (docs/apps.md section 2), and KOReader is the first one that is:
+# /usr/sbin/libra2-appmount loop-mounts every <name>.img in the drop point
+# read-only at /apps-user/<name>/ and takes down any whose file has gone.
+#
+# HERE, AND SYNCHRONOUSLY, for one reason: the launcher scans /apps and
+# /apps-user once as it starts, so a mount that landed a moment after the exec
+# below would be an app missing from My Apps until the next restart. A loop
+# mount is milliseconds and there are one or two of them.
+#
+# Every failure inside it is a line in its own log and a skipped app, never a
+# non-zero exit, so this line cannot stop a launcher from starting. It is
+# guarded anyway, for the case it is not there at all: an image built before
+# round 25, or one built with the overlay half delivered, must still boot to a
+# home screen.
+APPMOUNT="${LIBRA2_APPMOUNT:-/usr/sbin/libra2-appmount}"
+
+# How big launcher.log is allowed to get before the last one is set aside.
+#
+# ONE MEGABYTE AND ONE GENERATION, and both halves are decisions rather than
+# measurements. This was the only log in the system with a bound until round 67
+# gave the rest one: powerd rotates power.log as it writes, and boot.log,
+# wifi.log, orientation.log and cpufreq.log rotate at their writer's start, all
+# four with this same function under this same name at 262144 bytes. This log
+# keeps the megabyte because it is different in kind - the launcher writes
+# while a reader reads, and a device left running for a fortnight would write a
+# card full, where a line a boot is a line a boot. A file that has reached the
+# bound is MOVED, not truncated, so the lines that explain a crash are still
+# there in launcher.log.1 after init has respawned the launcher on top of a
+# fresh launcher.log.
+#
+# It happens here, at start, and it cannot happen anywhere else: the launcher
+# holds the file open for append for its whole life, and rotating underneath
+# an open descriptor writes into a file nobody can find. Every respawn is a
+# start, so a launcher that keeps crashing rotates and a launcher that runs
+# for a month does not.
+LOG_MAX_BYTES=1048576
+
+say() {
+	printf 'libra2-session: %s\n' "$*"
+	logger -t libra2-session "$*" 2>/dev/null || true
+	return 0
+}
+
+# card_mounted - is p3 actually there?
+#
+# koreader-launch.sh's p3_mounted, asked the same way and for the same reason:
+# with p3 unmounted, /mnt/onboard is an ordinary empty directory on p1, so a
+# log "on the card" would land on the partition the next update replaces and
+# would look like it had worked. Field 2 of /proc/mounts is the mount point.
+card_mounted() {
+	awk -v m="${onboard}" '$2 == m { found = 1 } END { exit !found }' \
+		"${LIBRA2_SESSION_PROC_MOUNTS:-/proc/mounts}" 2>/dev/null
+}
+
+# rotate - set the log aside when it has reached the bound.
+#
+# Tolerant of everything: a card that will not take the rename, a wc that
+# cannot read the file, a directory that has gone between the check and the
+# move. None of them is a reason not to start a launcher.
+rotate() {
+	[ -f "${log_file}" ] || return 0
+	size="$(wc -c <"${log_file}" 2>/dev/null || echo 0)"
+	case "${size}" in
+	'' | *[!0-9]*) return 0 ;;
+	esac
+	[ "${size}" -ge "${LOG_MAX_BYTES}" ] || return 0
+	if mv "${log_file}" "${log_file}.1" 2>/dev/null; then
+		say "launcher.log had reached ${size} bytes, so it is now launcher.log.1"
+	else
+		say "launcher.log is ${size} bytes and could not be set aside - is the card read only?"
+	fi
+	return 0
+}
+
+[ -x "${launcher}" ] || {
+	say "no launcher at ${launcher} - there is nothing to start"
+	exit 1
+}
+
+if [ -x "${APPMOUNT}" ]; then
+	"${APPMOUNT}" || say "${APPMOUNT} exited non-zero, which it is not supposed to be able to do; starting the launcher anyway"
+else
+	say "no ${APPMOUNT}, so any app that lives in an image on the card is not mounted"
+fi
+
+if ! card_mounted; then
+	say "${onboard} is not mounted, so this launcher talks to the console and nowhere else"
+	exec "${launcher}"
+fi
+
+if ! mkdir -p "${log_dir}" 2>/dev/null; then
+	say "cannot make ${log_dir}, so this launcher talks to the console and nowhere else"
+	exec "${launcher}"
+fi
+
+rotate
+
+if ! : >>"${log_file}" 2>/dev/null; then
+	say "cannot write ${log_file}, so this launcher talks to the console and nowhere else"
+	exec "${launcher}"
+fi
+
+say "launcher output goes to ${log_file}"
+
+# The update record, settled before the launcher reads it.
+#
+# ROUND 9c-4. An install writes the system, reads it back and restarts; if the
+# read-back is wrong the record says so, and the device restarts anyway when a
+# reader holds the power button down. It can therefore come up running the
+# build whose install the record calls failed, which is proof that the install
+# worked, and the launcher would draw the failure and a route to a cable
+# regardless. So the updater is given one chance to settle that record here,
+# before the launcher opens it, and it does nothing at all unless the running
+# build and the recorded one are the same. Its output joins the launcher's, so
+# the evidence is in one file; nothing it can do is a reason not to start a
+# launcher.
+#
+# AND THE CACHES COME BACK ON THE SAME LINE, ROUND 9c-5. An install writes p1
+# whole and p1 carries /var/lib/libra2 - every cover, every thumbnail plate and
+# the reader's document cache - so the install copies that tree onto the card
+# before it writes and this is where it is put back. It has to be BEFORE the
+# exec below and not after it: the launcher reads Home's records and their
+# thumbnails as it starts, so a restore that landed a moment later would be a
+# carousel of no-cover plates on a device that had lost nothing. The updater
+# checks the copy against the running build and its own manifest and throws it
+# away rather than half trusting it, which is what makes this safe to run on
+# every boot: on all but the first boot after an install there is nothing on
+# the card to look at and this costs one stat.
+UPDATER="${LIBRA2_SESSION_UPDATER:-/usr/sbin/libra2-update}"
+if [ -x "${UPDATER}" ]; then
+	"${UPDATER}" self-heal >>"${log_file}" 2>&1 ||
+		say "${UPDATER} self-heal exited non-zero; starting the launcher anyway"
+else
+	say "no ${UPDATER}, so a record left mid-install is not settled here"
+fi
+{
+	printf -- '--------------------------------------------------------\n'
+	printf 'libra2-session: launcher started at %s\n' "$(date)"
+} >>"${log_file}" 2>/dev/null
+
+# exec, so there is no shell left between init and the launcher: init's
+# respawn watches the pid it started, and a wrapper that stayed would be the
+# process init supervises rather than the one on the panel.
+exec "${launcher}" >>"${log_file}" 2>&1

@@ -1,0 +1,485 @@
+drm/mxc-epdc: the display comes back after the mix was off
+
+Patch 0041 powers the Mega/Fast mix down in a suspend to mem, and the EPDC
+and the PXP live in it: every register in both blocks is at its power-on
+value on the way up, with the driver's software mirror still saying they
+are programmed. Build seven of 0041 on the bench showed the result: the
+first update after the wake ran a WFE pass into an unconfigured PXP,
+"pxp_wfe: no completion in 200 ms ... (irq 0x00000000 seen 0x00000000)",
+and the glass never repainted.
+
+This is the vendor's own resume, in shape and in scope (mxc_epdc_v2_fb.c
+mxc_epdc_fb_resume, pxp_dma_v3.c pxp_resume): on the way down the queue is
+drained, new updates are refused and the panel rails come down at once
+rather than pwrdown_delay_ms later, because the delayed powerdown sits on
+system_wq, which the freezer does not stop, and would otherwise fire over
+an I2C adapter already marked suspended or after the wake against a reset
+controller; on the way up epdc_init_settings rewrites the EPDC's register
+file from the mode the pipe came up with and the probe-time temperature
+index (no I2C, no thermal read, no INIT flash, no allocation, no working
+buffer refill: DRAM survived and the working buffer is the glass's state),
+the PXP is soft reset so its configure-once mirror matches the silicon and
+its stand-down is lifted, and the gate opens again. All of it is
+synchronous in the .resume callback, because the launcher's repaint comes
+through the ioctl door the moment the write to /sys/power/state returns.
+
+The GPC's pre_suspend and post_resume both run inside suspend_ops->enter,
+so no driver callback can see GPC_PGC_MF_PDN itself; gpc.c keeps a count
+of the sleeps that armed the mix and exports it (the driver is a module,
+gpc.c is built in) through a new include/soc/imx/gpc.h. The driver records
+it at suspend and compares at resume, for the log line and a cross-check
+against EPDC_CTRL.SFTRST; the re-init itself runs unconditionally, as the
+vendor's does, so a sleep whose wake source kept the mix on behaves the
+same way.
+
+Round 83, docs/plans/round-83-mega-fast-mix-in-sleep.md.
+
+diff -ruN a/arch/arm/mach-imx/gpc.c b/arch/arm/mach-imx/gpc.c
+--- a/arch/arm/mach-imx/gpc.c	2026-09-15 18:49:21
++++ b/arch/arm/mach-imx/gpc.c	2026-09-15 18:51:23
+@@ -4,12 +4,14 @@
+  * Copyright 2011 Linaro Ltd.
+  */
+ 
++#include <linux/export.h>
+ #include <linux/io.h>
+ #include <linux/irq.h>
+ #include <linux/irqchip.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
++#include <soc/imx/gpc.h>
+ 
+ #include "common.h"
+ #include "hardware.h"
+@@ -45,6 +47,11 @@
+  * place; until then a sleep with the mix off would lose the DDR.
+  */
+ static bool gpc_mf_mix_allowed;
++/*
++ * How many sleeps have armed the mix for power-down; read by drivers whose
++ * block lives in the mix, after resume, see include/soc/imx/gpc.h.
++ */
++static unsigned int gpc_mf_mix_off_count;
+ 
+ void imx_gpc_allow_mf_mix_off(bool allow)
+ {
+@@ -103,7 +110,14 @@
+ 
+ 	pr_info("Turn off M/F mix!\n");
+ 	writel_relaxed(0x1, gpc_base + GPC_PGC_MF_PDN);
++	gpc_mf_mix_off_count++;
+ }
++
++unsigned int imx_gpc_mf_mix_off_count(void)
++{
++	return READ_ONCE(gpc_mf_mix_off_count);
++}
++EXPORT_SYMBOL_GPL(imx_gpc_mf_mix_off_count);
+ 
+ void imx_gpc_pre_suspend(bool arm_power_off)
+ {
+diff -ruN a/drivers/gpu/drm/mxc-epdc/epdc_hw.c b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c	2026-09-15 18:51:10
+@@ -331,7 +331,8 @@
+ }
+ 
+ 
+-void epdc_init_settings(struct mxc_epdc *priv, struct drm_display_mode *m)
++void epdc_init_settings(struct mxc_epdc *priv, struct drm_display_mode *m,
++			int temp_index)
+ {
+ 	u32 reg_val;
+ 	int num_ce;
+@@ -502,9 +503,14 @@
+ 	       EPDC_FIFOCTRL_FIFO_L_LEVEL_MASK);
+ 	epdc_write(priv, EPDC_FIFOCTRL, reg_val);
+ 
+-	/* EPDC_TEMP - Use default temp to get index */
+-	epdc_write(priv, EPDC_TEMP,
+-		   mxc_epdc_fb_get_temp_index(priv, TEMP_USE_AMBIENT));
++	/*
++	 * EPDC_TEMP - the index the caller chose: the ambient reading at
++	 * pipe enable, the probe-time default index at a system resume
++	 * (exactly as the vendor's init_settings does, mxc_epdc_v2_fb.c:2454),
++	 * so that the resume hook makes no I2C or thermal call. Every update
++	 * rewrites it from the sensor anyway (epdc_update.c).
++	 */
++	epdc_write(priv, EPDC_TEMP, temp_index);
+ 
+ 	/* EPDC_RES */
+ 	epdc_set_screen_res(priv, m->hdisplay, m->vdisplay);
+@@ -696,7 +702,8 @@
+ 	clk_set_rate(priv->epdc_clk_pix, rounded_pix_clk);
+ 	clk_prepare_enable(priv->epdc_clk_pix);
+ 
+-	epdc_init_settings(priv, m);
++	epdc_init_settings(priv, m,
++			   mxc_epdc_fb_get_temp_index(priv, TEMP_USE_AMBIENT));
+ 
+ 	priv->in_init = true;
+ 	mxc_epdc_powerup(priv);
+@@ -712,6 +719,61 @@
+ 	priv->hw_ready = true;
+ 	priv->hw_initializing = false;
+ 
++}
++
++/*
++ * Round 83: put the controller's register file back after a system sleep.
++ * Patch 0041 powers the Mega/Fast mix down in a mem sleep, and the EPDC
++ * comes back with every register at its power-on value: SFTRST set,
++ * timing, format, addresses and IRQ mask gone. This is the vendor's
++ * resume, mxc_epdc_v2_fb.c:9145-9146: epdc_init_settings and nothing
++ * else. No INIT flash (the glass still shows the sleeping face and the
++ * working buffer in DRAM still describes it), no allocation, no power-up
++ * (the first update after resume powers the rails as every update does).
++ *
++ * Runs unconditionally, as the vendor's does: on a sleep in which the mix
++ * stayed on it costs one SFTRST cycle and about fifty register writes.
++ * `lost` is only for the log line and the cross-check, see
++ * mxc_epdc_pm_resume.
++ */
++void mxc_epdc_hw_resume(struct mxc_epdc *priv, bool lost)
++{
++	u32 ctrl;
++
++	/* no pipe, nothing to program: the mode and buffers arrive at pipe enable */
++	if (!priv->hw_ready || !priv->working_buffer_virt || !priv->epdc_mem_virt)
++		return;
++
++	/*
++	 * The cross-check. EPDC_CTRL is readable with the block gated
++	 * (epdc_init_settings polls it in exactly that state). A live block
++	 * has SFTRST clear (init cleared it, and powerdown sets CLKGATE
++	 * alone); only a block that has been through power-on reset reads
++	 * SFTRST set.
++	 */
++	clk_prepare_enable(priv->epdc_clk_axi);
++	clk_prepare_enable(priv->epdc_clk_pix);
++	ctrl = epdc_read(priv, EPDC_CTRL);
++	clk_disable_unprepare(priv->epdc_clk_pix);
++	clk_disable_unprepare(priv->epdc_clk_axi);
++
++	dev_info(priv->drm.dev,
++		 "resume: EPDC_CTRL 0x%08x, M/F mix %s; reprogramming the controller\n",
++		 ctrl, lost ? "was powered down" : "stayed on");
++	if (lost != !!(ctrl & EPDC_CTRL_SFTRST))
++		dev_warn(priv->drm.dev,
++			 "resume: the GPC says the mix %s but EPDC_CTRL.SFTRST reads %u\n",
++			 lost ? "went off" : "stayed on",
++			 !!(ctrl & EPDC_CTRL_SFTRST));
++
++	mutex_lock(&priv->queue_mutex);
++	epdc_init_settings(priv, &priv->cur_mode, priv->temp_index);
++	mutex_unlock(&priv->queue_mutex);
++
++	mutex_lock(&priv->power_mutex);
++	priv->powered = false;		/* the rails were taken down in suspend */
++	priv->powering_down = false;
++	mutex_unlock(&priv->power_mutex);
+ }
+ 
+ int mxc_epdc_init_hw(struct mxc_epdc *priv)
+diff -ruN a/drivers/gpu/drm/mxc-epdc/epdc_hw.h b/drivers/gpu/drm/mxc-epdc/epdc_hw.h
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.h	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.h	2026-09-15 18:51:10
+@@ -6,3 +6,10 @@
+ void mxc_epdc_powerup(struct mxc_epdc *priv);
+ void mxc_epdc_powerdown(struct mxc_epdc *priv);
+ 
++/*
++ * Round 83: the register file back after a system sleep that may have
++ * powered the Mega/Fast mix down (patch 0041). `lost` is what the GPC's
++ * count says, for the log line and a cross-check against EPDC_CTRL.
++ */
++void mxc_epdc_hw_resume(struct mxc_epdc *priv, bool lost);
++
+diff -ruN a/drivers/gpu/drm/mxc-epdc/epdc_pxp.c b/drivers/gpu/drm/mxc-epdc/epdc_pxp.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_pxp.c	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.c	2026-09-15 18:51:10
+@@ -743,6 +743,50 @@
+ 	return priv->pxp && priv->pxp->healthy;
+ }
+ 
++/*
++ * Round 83: the PXP after a system sleep. A Mega/Fast mix power-down
++ * (patch 0041) leaves HW_PXP_CTRL at SFTRST|CLKGATE and takes the
++ * 205-write WFE configuration and the STG1 LUT bitmap with it, while
++ * wfe_configured and wfe_lut_active still say they are there. The soft
++ * reset is the one write that squares the mirror with the silicon, and it
++ * is what the vendor's own pxp_resume does (pxp_dma_v3.c:5427-5441).
++ * IRQ_MASK and DATA_PATH_CTRL are written before every pass here and need
++ * no restore. The axi clock stays on by design and the interrupts stay
++ * requested; there is no suspend half, because the flush that precedes
++ * the sleep leaves no pass in flight.
++ *
++ * The stand-down is lifted here. Its rule is that an engine which missed
++ * a completion has not earned the next page; a block that has since been
++ * through a hardware reset has, and without this the first sleep after
++ * 0041 would leave the PXP stood down for the rest of the boot.
++ */
++void mxc_epdc_pxp_resume(struct mxc_epdc *priv)
++{
++	struct epdc_pxp *pxp = priv->pxp;
++	int ret;
++
++	if (!pxp)
++		return;
++
++	mutex_lock(&pxp->lock);
++	ret = epdc_pxp_soft_reset(pxp);
++	if (ret) {
++		pxp->healthy = false;
++		dev_warn(priv->drm.dev,
++			 "pxp: soft reset after resume timed out (%d); the PXP is stood down and the CPU converts and builds from here\n",
++			 ret);
++	} else {
++		if (!pxp->healthy)
++			dev_info(priv->drm.dev,
++				 "pxp: reset after resume; the stand-down is lifted\n");
++		pxp->healthy = true;
++	}
++	reinit_completion(&pxp->done);
++	reinit_completion(&pxp->wfe_done);
++	pxp->wfe_irq_seen = 0;
++	mutex_unlock(&pxp->lock);
++}
++
+ bool mxc_epdc_pxp_diff_take(struct mxc_epdc *priv)
+ {
+ 	struct epdc_pxp *pxp = priv->pxp;
+diff -ruN a/drivers/gpu/drm/mxc-epdc/epdc_pxp.h b/drivers/gpu/drm/mxc-epdc/epdc_pxp.h
+--- a/drivers/gpu/drm/mxc-epdc/epdc_pxp.h	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.h	2026-09-15 18:51:10
+@@ -931,6 +931,14 @@
+ bool mxc_epdc_pxp_ready(struct mxc_epdc *priv);
+ 
+ /*
++ * Round 83: after a system sleep. Soft resets the block so that the
++ * software mirror of the WFE configuration matches a PXP that may have
++ * lost every register with the Mega/Fast mix, and lifts the stand-down.
++ * A no-op when priv->pxp is NULL.
++ */
++void mxc_epdc_pxp_resume(struct mxc_epdc *priv);
++
++/*
+  * Convert one clip of an XRGB8888 buffer into the update buffer's one byte
+  * per pixel, on the PXP's documented legacy path: PS in, CSC2 to luminance,
+  * OUT as Y8, no rotation and no scaling.
+diff -ruN a/drivers/gpu/drm/mxc-epdc/epdc_update.c b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c	2026-09-15 18:51:10
+@@ -2897,6 +2897,71 @@
+ 	mutex_unlock(&priv->queue_mutex);
+ }
+ 
++/*
++ * Round 83, the suspend half. Called after mxc_epdc_flush_updates has
++ * drained the queue (that wait is up to 8 s).
++ */
++void mxc_epdc_suspend_updates(struct mxc_epdc *priv)
++{
++	bool powered;
++
++	mutex_lock(&priv->queue_mutex);
++	priv->suspended = true;
++	mutex_unlock(&priv->queue_mutex);
++
++	/*
++	 * The rails come down NOW, not pwrdown_delay_ms after the last
++	 * completion. epdc_done_work sits on system_wq, which the freezer
++	 * does not stop, and 300 ms (the production pwrdown_delay_ms) is
++	 * longer than the rest of the suspend sequence: left alone it fires
++	 * after the I2C adapter has been marked suspended (i2c-imx's
++	 * noirq suspend) or after the wake, against a controller that has
++	 * been through reset. The vendor will not sleep at all until its
++	 * power state is OFF (mxc_epdc_v2_fb.c:9088-9093); this makes it so
++	 * instead, while the I2C adapter the panel regulators live on is
++	 * still awake.
++	 */
++	cancel_delayed_work_sync(&priv->epdc_done_work);
++
++	mutex_lock(&priv->power_mutex);
++	powered = priv->powered;
++	mutex_unlock(&priv->power_mutex);
++	if (powered) {
++		/* the way init_sequence forces it, epdc_hw.c */
++		priv->powering_down = true;
++		mxc_epdc_powerdown(priv);
++	}
++	priv->updates_active = false;
++}
++
++/*
++ * Round 83, the resume half: nothing was lost in software, so this only
++ * lifts the gate and asks for the AUTOWV table to be rewritten.
++ */
++void mxc_epdc_resume_updates(struct mxc_epdc *priv)
++{
++	mutex_lock(&priv->queue_mutex);
++	/*
++	 * epdc_init_settings left AUTOWV_LUT at "all GC16"; the probe-time
++	 * table is rewritten by the next AUTO update when this is set,
++	 * exactly as after probe (epdc_waveform.c). Internal-mode hardware
++	 * AUTOWV only; external mode resolves AUTO in software, but the
++	 * state is kept identical to a boot.
++	 */
++	priv->wv_modes_update = true;
++	priv->updates_active = false;
++	priv->suspended = false;
++	mutex_unlock(&priv->queue_mutex);
++
++	/*
++	 * A pending or collision entry could only exist if the flush timed
++	 * out; give it a submitter.
++	 */
++	if (!list_empty(&priv->upd_pending_list) ||
++	    !list_empty(&priv->upd_buf_collision_list))
++		queue_work(priv->epdc_submit_workqueue, &priv->epdc_submit_work);
++}
++
+ void mxc_epdc_draw_mode0(struct mxc_epdc *priv)
+ {
+ 	int i;
+@@ -3773,7 +3838,13 @@
+ 
+ 	mutex_lock(&priv->queue_mutex);
+ 
+-	if (priv->waiting_for_idle) {
++	/*
++	 * Round 83: `suspended` closes the door between the suspend hook's
++	 * flush and the resume hook's reprogramming. Only the ownerless
++	 * deferred-io path can arrive here in that window (an ioctl caller
++	 * is frozen), and the answer is the one waiting_for_idle gives.
++	 */
++	if (priv->waiting_for_idle || priv->suspended) {
+ 		dev_dbg(priv->drm.dev, "EPDC not active. Update request abort.\n");
+ 		mutex_unlock(&priv->queue_mutex);
+ 		return -EPERM;
+diff -ruN a/drivers/gpu/drm/mxc-epdc/epdc_update.h b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h	2026-09-15 18:51:10
+@@ -31,6 +31,14 @@
+ void mxc_epdc_draw_mode0(struct mxc_epdc *priv);
+ int mxc_epdc_init_update(struct mxc_epdc *priv);
+ void mxc_epdc_flush_updates(struct mxc_epdc *priv);
++/*
++ * Round 83: the two halves of a system sleep around the update machinery.
++ * The suspend half gates new updates and takes the panel rails down at
++ * once; the resume half lifts the gate. Both expect the queue drained by
++ * mxc_epdc_flush_updates first.
++ */
++void mxc_epdc_suspend_updates(struct mxc_epdc *priv);
++void mxc_epdc_resume_updates(struct mxc_epdc *priv);
+ 
+ /*
+  * The panel-rail power-down delay, in milliseconds (libra2 round 7m).
+diff -ruN a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h	2026-09-15 18:51:10
+@@ -284,6 +284,23 @@
+ 	bool updates_active;
+ 	int wait_for_powerdown;
+ 
++	/*
++	 * Round 83: set by the system-suspend hook after the queue has
++	 * drained and cleared at the end of the resume hook. While it is
++	 * set epdc_send_update refuses new work, so nothing can be queued
++	 * into a controller whose registers are about to be lost with the
++	 * Mega/Fast mix (patch 0041).
++	 */
++	bool suspended;
++	/*
++	 * Round 83: the mode the pipe came up with, copied at pipe enable
++	 * so the resume hook can reprogram the timing without touching DRM
++	 * state.
++	 */
++	struct drm_display_mode cur_mode;
++	/* Round 83: imx_gpc_mf_mix_off_count() as the suspend hook saw it. */
++	unsigned int mf_mix_off_seen;
++
+ 	/* elements related to EPDC updates */
+ 	int num_luts;
+ 	int max_num_updates;
+diff -ruN a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c	2026-09-15 18:49:21
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c	2026-09-15 18:51:10
+@@ -9,6 +9,7 @@
+ #include <linux/fs.h>
+ #include <linux/of_graph.h>
+ #include <linux/platform_device.h>
++#include <soc/imx/gpc.h>
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+@@ -397,6 +398,8 @@
+ 	dev_info(priv->drm.dev, "Mode: %d x %d\n", m->hdisplay, m->vdisplay);
+ 	priv->epdc_mem_width = m->hdisplay;
+ 	priv->epdc_mem_height = m->vdisplay;
++	/* Round 83: kept for the system-resume reprogramming */
++	priv->cur_mode = *m;
+ 	mxc_epdc_upd_buf_alloc(priv);
+ 	priv->working_buffer_size = m->hdisplay * m->vdisplay * 2;
+ 	priv->working_buffer_virt =
+@@ -562,15 +565,36 @@
+ 	.patchlevel = DRIVER_PATCHLEVEL,
+ };
+ 
++/*
++ * Round 83: a suspend to mem may power the Mega/Fast mix down (patch 0041),
++ * and the EPDC and the PXP lose every register with it. Suspend drains the
++ * queue, gates new updates and takes the panel rails down while the I2C
++ * adapter they live on is still awake; resume reprograms both blocks the
++ * way the vendor's resume does and lifts the gate, all synchronously,
++ * because the launcher's repaint (SIGUSR1 from pm's restore_panel) goes
++ * through the ioctl door as soon as the write to /sys/power/state returns.
++ * Nothing here needs early or noirq: the re-init is register writes under
++ * the clk framework, and the regulator supplier links order fp9931 and its
++ * I2C adapter ahead of this device anyway.
++ */
+ static int mxc_epdc_pm_suspend(struct device *dev)
+ {
+ 	struct mxc_epdc *priv = dev_get_drvdata(dev);
++
+ 	mxc_epdc_flush_updates(priv);
++	mxc_epdc_suspend_updates(priv);
++	priv->mf_mix_off_seen = imx_gpc_mf_mix_off_count();
+ 	return 0;
+ }
+ 
+ static int mxc_epdc_pm_resume(struct device *dev)
+ {
++	struct mxc_epdc *priv = dev_get_drvdata(dev);
++	bool lost = imx_gpc_mf_mix_off_count() != priv->mf_mix_off_seen;
++
++	mxc_epdc_hw_resume(priv, lost);
++	mxc_epdc_pxp_resume(priv);
++	mxc_epdc_resume_updates(priv);
+ 	return 0;
+ }
+ 
+diff -ruN a/include/soc/imx/gpc.h b/include/soc/imx/gpc.h
+--- a/include/soc/imx/gpc.h	1970-01-01 01:00:00
++++ b/include/soc/imx/gpc.h	2026-09-15 18:51:10
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __SOC_IMX_GPC_H
++#define __SOC_IMX_GPC_H
++
++#if IS_ENABLED(CONFIG_HAVE_IMX_GPC)
++/*
++ * The number of suspends so far in which the GPC armed the Mega/Fast mix
++ * for power-down (i.MX6SLL, arch/arm/mach-imx/gpc.c). A driver whose block
++ * lives in the mix records it at suspend and compares at resume; a change
++ * means its registers were lost. It counts the arming, not the outcome:
++ * a sleep aborted before STOP counts too, and a re-init on such a sleep is
++ * harmless.
++ */
++unsigned int imx_gpc_mf_mix_off_count(void);
++#else
++static inline unsigned int imx_gpc_mf_mix_off_count(void) { return 0; }
++#endif
++
++#endif

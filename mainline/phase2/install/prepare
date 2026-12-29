@@ -1,0 +1,71 @@
+#!/bin/sh
+# Sourced only by the updater's explicit install-received command. Never
+# shipped in an installed rootfs: this is the RAM installation adapter.
+prepare_ram_install() {
+	[ "$(id -u)" = 0 ] || die "Installation requires the RAM tool."
+	/sbin/ram-boot-gate || die "This is not a RAM boot. Nothing has been installed."
+	/sbin/hwcfg-gate || die "This device did not pass its hardware check."
+	/sbin/ram-storage-clock || die "The storage clock could not be stabilised."
+	[ "${TARGET_DISK}" = /dev/mmcblk0 ] &&
+	[ "${TARGET_PART}" = /dev/mmcblk0p1 ] &&
+	[ "${RECOVERY_PART}" = /dev/mmcblk0p2 ] &&
+	[ "${LOG_PART}" = /dev/mmcblk0p3 ] || die "The storage roles are not the expected Kobo layout."
+	case "${FAKE_RELEASE}" in
+	"${LOG_MOUNTPOINT}/${LOG_SUBDIR}/install/session."*) ;;
+	*) die "The received files are not in an installer session."
+	esac
+	find_quiesce_target "${TARGET_PART}"
+	[ -z "${QUIESCE_MP}" ] || die "The installed system is already open. Nothing has been installed."
+	do_verify_received
+	# The backup owns its mounts and always creates a new dated folder. Prior
+	# stock backups survive reinstallations, including a retry after failure.
+	cd /
+	umount "${LOG_MOUNTPOINT}" || die "The card could not be closed before backup."
+	/sbin/libra2-backup --return-after-backup || die "Backup did not finish. Installation has not started."
+	mount -t vfat -o rw,noatime "${LOG_PART}" "${LOG_MOUNTPOINT}" || die "The card could not be reopened."
+	do_verify_received
+	# Keep the previous reading state reachable until the common updater
+	# preserves it, then stage 2 unmounts this read-only filesystem before dd.
+	old=/mnt/inkhub-install-old
+	mkdir -p "${old}"
+	mount -t ext4 -o ro,noload "${TARGET_PART}" "${old}" || die "The previous system could not be read safely."
+	STATE_ROOT="${old}/var/lib/libra2"
+	INSTALLED_VERSION=previous-system
+	INSTALLED_BUILD=0
+	# Validate both stock-named and previously preserved firmware through the
+	# same known-hash harvest. No client assertion can waive this check.
+	firmware="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${BT_FIRMWARE_SUBDIR}/${BT_FIRMWARE_DIR##*/}"
+	if ! /sbin/harvest-bt-firmware.sh --from-root "${old}" --to "${firmware}" --layout "${LAYOUT}"; then
+		fixture="$(mktemp -d /tmp/inkhub-firmware.XXXXXX)" || die "No temporary firmware workspace."
+		mkdir -p "${fixture}${BT_STOCK_FIRMWARE_DIR}"
+		firmware_ok=0
+		for source in "${old}${BT_FIRMWARE_DIR}" "${firmware}"; do
+			if cp "${source}/${BT_FIRMWARE_FW}" "${fixture}${BT_STOCK_FIRMWARE_DIR}/${BT_STOCK_FIRMWARE_FW}" &&
+			   cp "${source}/${BT_FIRMWARE_CONFIG}" "${fixture}${BT_STOCK_FIRMWARE_DIR}/${BT_STOCK_FIRMWARE_CONFIG}" &&
+			   /sbin/harvest-bt-firmware.sh --from-root "${fixture}" --to "${firmware}" --layout "${LAYOUT}"; then
+				firmware_ok=1
+				break
+			fi
+		done
+		rm -rf "${fixture}"
+		[ "${firmware_ok}" = 1 ] || die "The Bluetooth firmware could not be preserved. Nothing has been installed."
+	fi
+	(cd "${firmware}" && md5sum "${BT_FIRMWARE_FW}" "${BT_FIRMWARE_CONFIG}" > MD5SUMS) || die "The firmware checksums could not be saved."
+	sync
+	# Allow room for every uncompressed app and preservation, not only the tar.
+	needed=131072
+	for stem in $(apps_offered "${MANIFEST}"); do
+		bytes="$(app_num "${MANIFEST}" "${stem}" plain_size)"
+		is_number "${bytes}" || die "An app has no valid installation size."
+		needed=$((needed + (bytes + 1023) / 1024))
+	done
+	if [ -d "${STATE_ROOT}" ]; then
+		state_kb="$(du -sk "${STATE_ROOT}" | awk '{print $1}')"
+		is_number "${state_kb}" || die "Saved reading state could not be measured."
+		needed=$((needed + state_kb))
+	fi
+	[ "$(free_kb "${LOG_MOUNTPOINT}")" -ge "${needed}" ] || die "There is not enough free space for the apps and your saved reading state."
+	# The ordinary state/preservation location is what installed startup reads.
+	# The signed payload stays in the isolated incoming session.
+	check_power
+}

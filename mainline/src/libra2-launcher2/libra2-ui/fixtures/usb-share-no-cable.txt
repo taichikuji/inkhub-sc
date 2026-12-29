@@ -1,0 +1,1 @@
+libra2-usb: Plug the device into a computer first. (the USB cable is not in one)

@@ -1,0 +1,38 @@
+config BR2_PACKAGE_AVAHI_STATIC
+	bool "avahi (static)"
+	depends on BR2_USE_MMU # libdaemon uses fork()
+	depends on BR2_TOOLCHAIN_HAS_THREADS # dbus
+	select BR2_PACKAGE_LIBDAEMON
+	select BR2_PACKAGE_EXPAT
+	select BR2_PACKAGE_DBUS
+	help
+	  Avahi 0.8: avahi-daemon and the four client tools, so that
+	  this device answers to a name on the local network and can
+	  look one up. The daemon publishes
+	  "<the os-name file, lower case>.local" while Wi-Fi has an
+	  address, and /usr/sbin/libra2-resolve turns a ".local" name
+	  into an address for curl.
+
+	  IPv4 only, no autoipd, no dnsconfd, no Bonjour compatibility
+	  library, no default service files. See the .mk beside this
+	  file for why each of those is off.
+
+	  This is Buildroot's package/avahi without its
+	  "depends on !BR2_STATIC_LIBS" line, which is stale for this
+	  selection: nothing this image builds out of avahi dlopens
+	  anything, and the pieces that carry the loadable-module
+	  question - the Bonjour compatibility library, the Python
+	  bindings, the GTK and Qt front ends, the Mono bindings - are
+	  all off here.
+
+	  The name differs from the in-tree package on purpose.
+	  Buildroot includes every package/*/*.mk unconditionally, so
+	  two packages called avahi would give duplicate make targets
+	  and the build would die before it started. That is the same
+	  lesson br2-external/package/bluez5_static records.
+
+	  http://www.avahi.org
+
+comment "avahi (static) needs a toolchain w/ threads"
+	depends on BR2_USE_MMU
+	depends on !BR2_TOOLCHAIN_HAS_THREADS

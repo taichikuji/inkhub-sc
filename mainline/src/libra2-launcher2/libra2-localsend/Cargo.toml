@@ -1,0 +1,32 @@
+[package]
+name = "libra2-localsend"
+description = "LocalSend file transfers with a native InkHub interface"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+libra2-ui = { path = "../libra2-ui" }
+localsend = { path = "../../../localsend/core", features = ["discovery"] }
+slint.workspace = true
+libc.workspace = true
+anyhow = "1"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = "0.1"
+sha2 = "0.11"
+uuid = { version = "1", features = ["v4"] }
+pem = "4"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[build-dependencies]
+slint-build.workspace = true
+
+[features]
+harness = []
+
+[[bin]]
+name = "localsend-probe"
+path = "src/probe.rs"
+required-features = ["harness"]

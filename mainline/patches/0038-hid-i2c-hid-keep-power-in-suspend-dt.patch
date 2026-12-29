@@ -1,0 +1,209 @@
+hid: i2c-hid: keep the controller powered across a suspend on request
+
+Round 14o part C (docs/plans/round-14o-sleep-wake-latency.md, "Part C,
+measured"). The whole of this device's slow resume is one device, and it
+is one this repository put there.
+
+MEASURED, working reader, 5 September 2026, with CONFIG_PM_ADVANCED_DEBUG
+and /sys/power/pm_print_times at 1, the cycle at 7148:
+
+    PM: suspend devices took 0.020 seconds
+    PM: resume devices took 0.410 seconds
+    i2c_hid_of 1-0010 i2c_hid_core_pm_resume   399,063 us
+    aw99703 1-0036  aw99703_resume               58,109 us   (frontlight)
+    aw99703 0-0036  aw99703_resume               58,082 us   (frontlight)
+    gpio-keys       platform_pm_resume            6,188 us
+    ci_hdrc.0       platform_pm_resume            2,993 us
+    rtc0            rtc_resume                    1,369 us
+
+399,063 us of the 410 ms is the Elan 04F3:0732 touch controller at
+1-0010, and the other five devices together are 127 ms of it, two of
+them in parallel. The two frontlight channels are the next ceiling at
+58 ms.
+
+THE 399 MS IS OUR OWN 300 MS PLUS THE BOOT IT PAYS FOR.
+i2c_hid_core_suspend calls the transport's power_down whenever the
+device is not a wakeup source, and power_down asserts TP_RST and drops
+the supplies (i2c-hid-of.c:68-75). i2c_hid_core_resume then calls
+power_up, which releases reset and sleeps post-reset-deassert-delay-ms
+before any I2C traffic (:61-63). mainline/dts sets that property to 300
+because the controller's firmware needs that long to boot before it can
+answer a HID RESET at all: round 5b-prime, section 26 of
+docs/kernel-boot-experiments.md, patch 0009, DEVIATIONS items 157 to
+160. So every wake of this device reboots the touch firmware and then
+waits for it, and the 300 ms we knew about drags the rest of the boot
+in behind it.
+
+THE CORE ALREADY HAS THE PATH, and it is one HID command wide. When
+device_may_wakeup() is true the core skips both the power_down and the
+power_up, the controller sleeps on I2C_HID_PWR_SLEEP and comes back on
+I2C_HID_PWR_ON (i2c-hid-core.c:987,:1031), and that is a few
+milliseconds of I2C at 100 kHz. What was missing is a way to ask for
+that half of the wakeup-source behaviour without the other half.
+
+WAKEUP-SOURCE IS NOT THAT WAY AND IS REFUSED. Marking the node a wakeup
+source arms the INT line as a wake IRQ, so a finger on the glass, or a
+bag pressing it, would take the device out of deep sleep. This patch
+changes nothing about wake sources: the IRQ is still disabled across
+the suspend by the line above, and no interrupt of this device's is
+armed for wake by anything here.
+
+WHAT IT ADDS. One bool on struct i2chid_ops, keep_power_in_suspend, set
+by a transport; i2c-hid-of sets it from the devicetree boolean property
+keep-power-in-suspend, which is the name the mmc bindings already use
+for the same idea; and the core's two conditions read it beside
+device_may_wakeup. force_poweroff still powers the device down, which
+is the remove, the shutdown and the unpreparing panel, so nothing that
+takes the device away is affected.
+
+BIT-IDENTICAL FOR EVERY EXISTING USER, provably. The flag is a new
+member of a struct that all four transports allocate with devm_kzalloc
+(i2c-hid-of.c:86, i2c-hid-acpi.c:100, i2c-hid-of-elan.c:104,
+i2c-hid-of-goodix.c:83), so it is false everywhere the property is
+absent and both conditions collapse to the ones that were there. A node
+without the property runs today's driver.
+
+ONE COMBINATION IS REFUSED AT PROBE and it is a departure from the
+brief, made because the alternative is a device left in reset. A panel
+follower's suspend is force_poweroff (i2c-hid-core.c:1184), because the
+panel takes the power away regardless; its resume is the ordinary
+i2c_hid_core_resume, which with this flag set would skip the power_up
+that pairs with that forced power_down and leave the controller in
+reset from the first panel cycle onwards. The two cannot be combined,
+so the combination is refused loudly at probe rather than half working.
+This board's node has no panel property and is not a follower.
+
+HIBERNATION IS OUT OF SCOPE AND IS NOT REACHABLE HERE. i2c_hid_core_pm
+routes .restore through i2c_hid_core_resume as well, so a controller
+that really did lose power in a hibernate would not be powered up by
+one. CONFIG_HIBERNATION is not set in this build
+(mainline/config/libra2.fragment, and "# CONFIG_HIBERNATION is not set"
+in the generated config), and the property is documented as a suspend
+property. A transport that wants both wants a restore_sequence, which
+the ops struct already has.
+
+EXPECTED, and this is the falsification clause. "PM: resume devices
+took" under 0.070 seconds, with the frontlight's 58 ms as the new
+ceiling, and the i2c_hid_of line under 10 ms: about 340 ms off every
+wake, against a wake-press-to-page budget of 1.2 s. Wrong if the
+controller comes back deaf, which shows as a tap after a wake not
+turning a page, or as the section 26 signature (an interrupt storm and
+then silence) in dmesg. The retreat is one line of devicetree.
+
+THE ONE OPEN QUESTION IS SLEEP CURRENT, and it is narrower than it
+looks. On this board power_down removes no power: no vdd-supply and no
+vddl-supply are described, deliberately (DEVIATIONS items 153 and 158,
+the rail that feeds the controller is not known and was not invented),
+so both resolve to dummy regulators and the only thing power_down
+actually does here is assert TP_RST. What this patch changes about a
+sleeping device is therefore that the controller sits in HID SLEEP
+rather than in reset, on rails that were up either way. The difference
+between those two states is unmeasured: the bench cable charges, so a
+sleep current cannot be read on it, and no datasheet can be quoted
+because no source names the part (the controller self-reports Elan
+04F3:0732 and nothing more, DEVIATIONS item 153).
+--- a/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
++++ b/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
+@@ -44,6 +44,14 @@
+     description: HID descriptor address
+     $ref: /schemas/types.yaml#/definitions/uint32
+ 
++  keep-power-in-suspend:
++    type: boolean
++    description: Keep the controller powered and out of reset across a system
++      suspend, for controllers whose firmware boot after reset is long and
++      which sleep well on the HID SET_POWER command. Without it the device is
++      powered down on suspend unless it is a wakeup source, and every resume
++      pays a reset and post-reset-deassert-delay-ms again.
++
+   panel: true
+ 
+   post-power-on-delay-ms:
+--- a/drivers/hid/i2c-hid/i2c-hid.h
++++ b/drivers/hid/i2c-hid/i2c-hid.h
+@@ -28,12 +28,19 @@
+  * @power_down: do sequencing to power down the device.
+  * @shutdown_tail: called at the end of shutdown.
+  * @restore_sequence: hibernation restore sequence.
++ * @keep_power_in_suspend: leave the device powered and out of reset across a
++ *	system suspend, so that the core calls neither power_down on the way
++ *	in nor power_up on the way out. For controllers whose firmware boot
++ *	after a reset is long and which sleep on the HID SET_POWER command.
++ *	A forced power-off (remove, shutdown, an unpreparing panel) ignores
++ *	this and powers the device down anyway.
+  */
+ struct i2chid_ops {
+ 	int (*power_up)(struct i2chid_ops *ops);
+ 	void (*power_down)(struct i2chid_ops *ops);
+ 	void (*shutdown_tail)(struct i2chid_ops *ops);
+ 	void (*restore_sequence)(struct i2chid_ops *ops);
++	bool keep_power_in_suspend;
+ };
+ 
+ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -109,6 +109,16 @@
+ 	if (!device_property_read_u32(dev, "post-reset-deassert-delay-ms", &val))
+ 		ihid_of->post_reset_delay_ms = val;
+ 
++	/*
++	 * A controller that needs the delay above needs it on every resume as
++	 * well, because a power_down asserts reset and the power_up that
++	 * follows it reboots the firmware. Where the controller sleeps on the
++	 * HID SET_POWER command instead, this says so and the core keeps it
++	 * powered and out of reset across a system suspend.
++	 */
++	ihid_of->ops.keep_power_in_suspend =
++		device_property_read_bool(dev, "keep-power-in-suspend");
++
+ 	/* Start out with reset asserted */
+ 	ihid_of->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ihid_of->reset_gpio))
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -989,7 +989,16 @@
+ 
+ 	disable_irq(client->irq);
+ 
+-	if (force_poweroff || !device_may_wakeup(&client->dev))
++	/*
++	 * Powering down asserts reset, and the power_up on the way back pays
++	 * whatever the device costs to boot its firmware again. A transport
++	 * that asked to keep power is treated here exactly as a wakeup source
++	 * is: the sleep command above, the disabled IRQ, and nothing else.
++	 * force_poweroff is a remove, a shutdown or an unpreparing panel and
++	 * still powers the device down.
++	 */
++	if (force_poweroff || !(device_may_wakeup(&client->dev) ||
++				ihid->ops->keep_power_in_suspend))
+ 		i2c_hid_core_power_down(ihid);
+ 
+ 	return 0;
+@@ -1001,7 +1010,8 @@
+ 	struct hid_device *hid = ihid->hid;
+ 	int ret;
+ 
+-	if (!device_may_wakeup(&client->dev))
++	if (!(device_may_wakeup(&client->dev) ||
++	      ihid->ops->keep_power_in_suspend))
+ 		i2c_hid_core_power_up(ihid);
+ 
+ 	enable_irq(client->irq);
+@@ -1256,6 +1266,16 @@
+ 	ihid->wHIDDescRegister = cpu_to_le16(hid_descriptor_address);
+ 	ihid->is_panel_follower = drm_is_panel_follower(&client->dev);
+ 
++	/*
++	 * The two cannot be combined: a follower's power goes away with the
++	 * panel whatever this driver does, so the suspend forces the power
++	 * off and the resume would then skip the power_up that pairs with it.
++	 * Refuse rather than leave the device in reset on the first resume.
++	 */
++	if (ihid->is_panel_follower && ops->keep_power_in_suspend)
++		return dev_err_probe(&client->dev, -EINVAL,
++				     "keep-power-in-suspend is not usable on a panel follower\n");
++
+ 	init_waitqueue_head(&ihid->wait);
+ 	mutex_init(&ihid->cmd_lock);
+ 	mutex_init(&ihid->reset_lock);

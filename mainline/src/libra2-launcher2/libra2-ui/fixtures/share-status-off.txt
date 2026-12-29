@@ -1,0 +1,5 @@
+server	stopped
+wifi	down
+ip	-
+url	-
+dir	/mnt/onboard/books

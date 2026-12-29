@@ -1,0 +1,315 @@
+drm/mxc-epdc: programme the EPDC's QoS slice at probe, as stock does
+
+WRITTEN, MEASURED AND WITHDRAWN. THIS PATCH IS NOT IN
+mainline/patches/series AND MUST NOT BE ADDED TO IT WITHOUT READING THE
+MEASUREMENT AT THE BOTTOM OF THIS HEADER FIRST. It is kept in the
+directory because the finding is in it, because the register values and
+the clock rule in it are correct and hard-won, and because reinstating
+it is one line if a later round decides differently.
+
+The short version: it does exactly what stock does, it buys nothing
+measurable, and on this kernel it makes the system stop responding
+under memory contention while the panel is driving, five times out of
+five, until the 60 s hardware watchdog resets the unit. With
+epdc_qos=0, the same load, four times out of four, it does not.
+
+Display parity phase 3 (docs/display-parity/epdc-parity.md section 4).
+Five register writes this driver has never made, and two hardware facts
+about them that are not in the vendor source.
+
+WHAT STOCK DOES AND WE DID NOT. The i.MX6SLL has a NIC-301 QoS
+regulator block, the QoSC, at 0x02094000, with a slice per bus master
+and the EPDC's at +0x1800. The vendor programmes it from probe
+(_epdc_qos_setup, mxc_epdc_v2_fb.c:1383-1441) and its boot log on this
+exact device says so:
+
+    EPDC QoS mx6sll
+    [_epdc_qos_setup-1461] old masters=0x000001FF,epdQos=0x00000000
+    [_epdc_qos_setup-1465] new masters=0x00000000,epdQos=0xC0000000
+
+Ours made no reference to the block at all. Nothing in the pinned tree
+or the vendor's declares a device-tree node for it either, so this
+reaches it the way the vendor does: ioremap, five writes, read back.
+
+THE FIVE WRITES, and what each one means:
+
+    ctrl        = 0            ungate the QoSC, release its soft reset
+    0x40        = 0            every master's QoS regulation ON; the
+                               bits are DISABLES and power-on is 0x1ff,
+                               which is all of them off
+    0x1800      = 0            the same for the EPDC's own slice
+    0x1800+0xd0 = 0x0f020722   write QoS, the vendor's "init 7 with a
+                               red flag"
+    0x1800+0xe0 = 0x0f020722   read QoS, the same value
+
+WHAT IT IS FOR, and it is not milliseconds. The parity report prices
+this at zero in steady state and calls it underrun insurance, and the
+measurement below agrees with it exactly. The EPDC's TCE streams the
+working buffer to the panel in real time and cannot be stalled; when
+the interconnect makes it wait, the result is a TCE underrun, and the
+incident this exists to keep from recurring is
+kernel-boot-experiments section 24's hard hang.
+
+THE FINDING THAT IS NOT IN THE VENDOR SOURCE, and it cost the dev unit
+a reboot to get. THE QoSC'S EPDC SLICE IS BEHIND THE EPDC'S OWN CLOCKS.
+Driven from userspace with devmem, before a line of this patch was
+written: with the panel idle and the EPDC clocks gated, writing 0 to
+the QoSC ctrl register and then reading the EPDC slice at 0x02095800
+DOES NOT RETURN. The read hung the one A9 core and the watchdog
+rebooted the unit. Before that ctrl write the same read answers 0,
+because a gated QoSC reads back zeroes rather than forwarding to the
+slice, so nothing about the naive version looks dangerous until the
+moment it hangs.
+
+With epdc_pix and epdc_aclk enabled, the identical sequence reads back
+exactly stock's numbers:
+
+    masters 0x000001FF -> 0x00000000
+    slice   0xC0000000 -> 0x00000000
+    RD      0x07020222 -> 0x0F020722
+    WR      0x07020222 -> 0x0F020722
+
+So the call goes inside the clock window that already existed for the
+EPDC_VERSION read, and that window now enables epdc_pix as well as
+epdc_axi. That is not an embellishment: it is what the vendor's own
+window does either side of its call (:8537-8546), and this is why.
+
+NOT RE-APPLIED AT RESUME, and that is a gap rather than a decision. The
+vendor re-runs the setup from its resume path (:9150). Ours is empty,
+because suspend on 7.1.x is unvalidated and neutered (DEVIATIONS 172),
+so a resume call here would be code that no test and no field session
+can reach. The parity report's phase 10 owns suspend and resume; this
+is written down so that phase does not have to rediscover it. FOR
+REVIEW: the alternative is to add the call now and carry it untested.
+
+epdc_qos=0 leaves the block at its power-on defaults. It is 0444
+because the writes happen once at probe and a runtime knob would be a
+lie about when it takes effect; the leg is a reboot, which is what the
+measurement below used.
+
+MEASURED ON THE DEV UNIT, and this is where it stops being a patch and
+starts being a finding. Three things were measured rather than one,
+because a stage table cannot see insurance.
+
+The stage table, twelve turns, medians in ms, on one module with the
+QoS programmed live from userspace between the legs so that nothing
+else differed:
+
+    stage                without QoS    with QoS
+    press to damage            167.9       180.0
+    convert to levels           45.5        45.5
+    queue gap                   51.2        48.9
+    working buffer build       154.4       154.4
+    panel drive                272.9       272.8
+    press to glass             695.5       702.0
+
+Build and drive are identical to a tenth of a millisecond, which is
+the honest reading: the QoS changes neither. press-to-damage is
+KOReader's own render and moves by more than this between two legs of
+the same build.
+
+The contention leg, which is what the block is actually for. Four
+readers of a 32 MB tmpfs file against the one A9 core while the panel
+is driven twenty times, and the driver's own TCE underrun message as
+the verdict (epdc_update.c logs it on EPDC_IRQ_TCE_UNDERRUN_IRQ, which
+epdc_hw.c unmasks at init):
+
+    QoS at power-on defaults    TCE underruns 0
+    QoS programmed              TCE underruns 0
+
+So this load does not provoke an underrun either way, and no claim is
+made that it does.
+
+THE THIRD THING, WHICH IS WHY THIS PATCH IS WITHDRAWN. That contention
+leg does not always finish. With the QoS programmed, the unit stops
+answering part way through and comes back with the uptime reset: the
+60 s SoC watchdog of DEVIATIONS 266, which nothing in our userspace
+feeds and which only the kernel's own watchdogd holds off. Counted
+rather than noticed:
+
+    QoS programmed at probe (epdc_qos=1)     reset 5 runs out of 5
+    QoS left at power-on defaults (=0)       finished 4 runs out of 4
+    QoS toggled live mid-boot, either way    finished 2 runs out of 2
+    the same four hogs with NO panel updates, both states: finished
+
+So it is not the hogs, and it is not the panel: it is the two together
+with the EPDC's QoS regulation switched on and its read and write
+priority at the vendor's 0x0f020722. The off leg was run by putting
+"options mxc_epdc_drm epdc_qos=0" in /etc/modprobe.d and rebooting, so
+the two legs are the same module and the same image with one parameter
+between them. The record is in docs/display-perf/round7m-qos/.
+
+The one thing that does not fit is the middle row: twice, toggling the
+registers live with devmem in the middle of a boot and then running the
+leg, it finished. Two samples against five, and no mechanism to explain
+why the same register values would behave differently depending on who
+wrote them, so it is recorded rather than explained. If the reset rate
+with the QoS on is high but not one, two live successes are not
+surprising.
+
+WHAT THIS MEANS FOR THE PARITY REPORT, whose section 2 says "the risk
+is in NOT doing it (underrun hang)". On this kernel, measured, the risk
+is in doing it. That is worth writing down for whoever revisits phase 3
+with a PXP driver or a different memory configuration; it does not mean
+the vendor is wrong about its own stack, only that ours does not have
+whatever else the vendor's has around it.
+
+WHAT IS KEPT REGARDLESS. The register block, its offsets, the vendor's
+values and the clock rule are all correct and are all in the code and
+the comments above. The clock rule in particular cost the unit a
+reboot to find and is not written down anywhere else.
+
+FOR REVIEW: the alternatives are to leave it out (what this does), to
+list it with epdc_qos defaulting to 0 so that the code ships and the
+writes do not, or to reinstate it and accept the resets. The middle one
+is the least honest of the three, because a knob defaulting off is a
+patch nobody runs, so it is not what this does.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+@@ -12,6 +12,8 @@
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/io.h>
++#include <linux/sizes.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -181,6 +183,117 @@
+ 		 vcom_uv, -target, -applied, step);
+ 
+ 	return 0;
++}
++
++/*
++ * Round 7m: the EPDC's slice of the i.MX6SLL QoS controller, programmed
++ * at probe the way stock programs it.
++ *
++ * The QoSC is a NIC-301 QoS regulator block at 0x02094000. Neither the
++ * pinned tree's imx6sll.dtsi nor the vendor's declares a node for it,
++ * and no driver in either tree touches it, so this reaches it the way
++ * the vendor does: an ioremap of the block, five writes, and a read-back
++ * that goes in the log. It is 16 KiB and nothing else claims it (0x0209
++ * 8000 and 0x0209c000 are the next nodes on both trees), which is also
++ * why there is no request_mem_region: the vendor does not take one
++ * either, and taking one would make us fail a probe over a region
++ * nobody contends for.
++ *
++ * WHAT IT IS FOR, said plainly because the stage table will not show it.
++ * The parity report prices this at zero milliseconds in steady state
++ * (docs/display-parity/epdc-parity.md section 2): it is underrun
++ * insurance. The EPDC's TCE streams the working buffer to the panel in
++ * real time and cannot be stalled; when the interconnect makes it wait,
++ * the result is a TCE underrun, and the incident this exists to keep
++ * from recurring is kernel-boot-experiments section 24's hard hang.
++ *
++ * THE FIVE WRITES, from _epdc_qos_setup (mxc_epdc_v2_fb.c:1383-1441):
++ *
++ *   ctrl        = 0            ungate the QoSC and release its soft reset
++ *   0x40        = 0            every master's QoS regulation ON (the bits
++ *                              are disables; power-on is 0x1ff, all off)
++ *   0x1800      = 0            the same for the EPDC's own slice
++ *   0x1800+0xd0 = 0x0f020722   write QoS, the vendor's "init 7 with red
++ *                              flag"
++ *   0x1800+0xe0 = 0x0f020722   read QoS, the same
++ *
++ * IT MUST RUN WITH THE EPDC CLOCKS ENABLED, and that is not a style
++ * point. Measured on the dev unit, from userspace with devmem before a
++ * line of this was written: with the EPDC clocks gated, the read of the
++ * EPDC slice at 0x02095800 after the QoSC ctrl register is ungated does
++ * not return. It took the unit out and the watchdog rebooted it. With
++ * epdc_pix and epdc_aclk enabled the same sequence reads back exactly
++ * the numbers stock's own boot log prints. So the call sits inside the
++ * clock window that already exists for the EPDC_VERSION read, and that
++ * window now enables epdc_pix as well as epdc_axi, which is what the
++ * vendor's own window does either side of its call
++ * (mxc_epdc_v2_fb.c:8537-8546).
++ *
++ * NOT RE-APPLIED AT RESUME, and that is a gap rather than a decision.
++ * The vendor re-runs this from its resume path (:9150). Ours
++ * (mxc_epdc_drv.c's pm_resume) is empty because suspend on 7.1.x is
++ * unvalidated and neutered (DEVIATIONS 172), so a resume call would be
++ * code no test and no field session can reach. The parity report's
++ * phase 10 owns suspend and resume together; this is written down here
++ * so that phase does not have to rediscover it.
++ */
++#define EPDC_QOSC_BASE			0x02094000
++#define EPDC_QOSC_CTRL			0x0000
++#define EPDC_QOSC_MASTER_DISABLE	0x0040
++#define EPDC_QOSC_EPDC			0x1800
++#define EPDC_QOSC_WR			0x00d0
++#define EPDC_QOSC_RD			0x00e0
++/* "init 7 with red flag", the vendor's own comment on both values */
++#define EPDC_QOSC_QOS			0x0f020722
++
++static bool epdc_qos = true;
++module_param(epdc_qos, bool, 0444);
++MODULE_PARM_DESC(epdc_qos,
++		 "Programme the EPDC's slice of the i.MX6SLL QoS controller at probe, as stock does (default on)");
++
++static void epdc_qos_setup(struct mxc_epdc *priv)
++{
++	void __iomem *qosc;
++	u32 was_masters, was_epdc;
++
++	if (!epdc_qos) {
++		dev_info(priv->drm.dev,
++			 "epdc_qos=0: the QoS controller is left at its power-on defaults\n");
++		return;
++	}
++
++	qosc = ioremap(EPDC_QOSC_BASE, SZ_16K);
++	if (!qosc) {
++		dev_warn(priv->drm.dev,
++			 "EPDC QoS: cannot map the QoS controller at 0x%08x; the panel will run without underrun insurance\n",
++			 EPDC_QOSC_BASE);
++		return;
++	}
++
++	was_masters = readl(qosc + EPDC_QOSC_MASTER_DISABLE);
++
++	/* Ungate the controller and release its soft reset, then let every
++	 * master's QoS regulation run. */
++	writel(0, qosc + EPDC_QOSC_CTRL);
++	writel(0, qosc + EPDC_QOSC_MASTER_DISABLE);
++
++	/* The EPDC's own slice becomes readable only once the block above
++	 * is ungated, which is why this read is here and not with the one
++	 * above it. */
++	was_epdc = readl(qosc + EPDC_QOSC_EPDC);
++	writel(0, qosc + EPDC_QOSC_EPDC);
++
++	writel(EPDC_QOSC_QOS, qosc + EPDC_QOSC_EPDC + EPDC_QOSC_WR);
++	writel(EPDC_QOSC_QOS, qosc + EPDC_QOSC_EPDC + EPDC_QOSC_RD);
++
++	dev_info(priv->drm.dev,
++		 "EPDC QoS: masters 0x%08x -> 0x%08x, slice 0x%08x -> 0x%08x, RD 0x%08x, WR 0x%08x\n",
++		 was_masters, readl(qosc + EPDC_QOSC_MASTER_DISABLE),
++		 was_epdc, readl(qosc + EPDC_QOSC_EPDC),
++		 readl(qosc + EPDC_QOSC_EPDC + EPDC_QOSC_RD),
++		 readl(qosc + EPDC_QOSC_EPDC + EPDC_QOSC_WR));
++
++	iounmap(qosc);
+ }
+ 
+ void mxc_epdc_powerup(struct mxc_epdc *priv)
+@@ -771,8 +884,17 @@
+ 		return dev_err_probe(priv->drm.dev, PTR_ERR(priv->epdc_clk_pix),
+ 				     "Unable to get EPDC pix clk\n");
+ 
++	/*
++	 * Round 7m: epdc_pix joins this window, because the QoS controller's
++	 * EPDC slice is behind the EPDC's clocks and a read of it with them
++	 * gated does not return. The vendor's own window around the same two
++	 * things enables both (mxc_epdc_v2_fb.c:8537-8546).
++	 */
+ 	clk_prepare_enable(priv->epdc_clk_axi);
++	clk_prepare_enable(priv->epdc_clk_pix);
+ 	val = epdc_read(priv, EPDC_VERSION);
++	epdc_qos_setup(priv);
++	clk_disable_unprepare(priv->epdc_clk_pix);
+ 	clk_disable_unprepare(priv->epdc_clk_axi);
+ 	priv->rev = ((val & EPDC_VERSION_MAJOR_MASK) >>
+ 				EPDC_VERSION_MAJOR_OFFSET) * 10

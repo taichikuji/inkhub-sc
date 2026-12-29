@@ -1,0 +1,53 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0027] Reuse sorted stylesheet insertion predecessors
+
+Keep a per-element predecessor during one parse call. Start there only when
+its specificity does not exceed the new selector's; otherwise retain the
+original full search. This avoids repeated traversal for ordered rules while
+preserving descending specificity and reversed comma-group insertion order.
+No parsed rule, document state or cache format is added.
+
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -4789,6 +4789,9 @@
+     }
+     LVCssSelector* selector = NULL;
+     LVCssSelector* prev_selector;
++    // Most publisher rules arrive in source order at the same specificity.
++    // Retain a per-element insertion hint for this parse, not for the document.
++    std::vector<LVCssSelector*> insertion_hints;
+     int err_count = 0;
+     int rule_count = 0;
+     lUInt32 domVersionRequested = _doc->getDOMVersionRequested();
+@@ -4849,14 +4852,21 @@
+                 lUInt16 id = item->getElementNameId();
+                 if (_selectors.length() <= id)
+                     _selectors.set(id, NULL);
++                if (insertion_hints.size() <= id)
++                    insertion_hints.resize(id + 1, NULL);
+                 // insert with specificity sorting
+                 if (_selectors[id] == NULL || _selectors[id]->getSpecificity() > item->getSpecificity()) {
+                     // insert as first item
+                     item->setNext(_selectors[id]);
+                     _selectors[id] = item;
+                 } else {
+-                    // insert as internal item
+-                    for (LVCssSelector* p = _selectors[id]; p; p = p->getNext()) {
++                    // A hint is a valid predecessor only when it cannot skip
++                    // the insertion point. Grouped selectors arrive reversed,
++                    // so keep the full search for decreasing specificity/order.
++                    LVCssSelector* hint = insertion_hints[id];
++                    LVCssSelector* start = hint && hint->getSpecificity() <= item->getSpecificity()
++                        ? hint : _selectors[id];
++                    for (LVCssSelector* p = start; p; p = p->getNext()) {
+                         if (p->getNext() == NULL || p->getNext()->getSpecificity() > item->getSpecificity()) {
+                             item->setNext(p->getNext());
+                             p->setNext(item);
+@@ -4864,6 +4874,7 @@
+                         }
+                     }
+                 }
++                insertion_hints[id] = item;
+             }
+         }
+     }

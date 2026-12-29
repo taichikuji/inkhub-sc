@@ -1,0 +1,528 @@
+drm/mxc-epdc: a whole-panel deferred-io AUTO partial is a page change, and a page change is cleaned
+
+The launcher's pages ghost. Home, My Library, My Apps and Settings all
+carry the residue of the page before them, and they have done since
+patch 0024.
+
+WHAT 0024 DID, AND WHY THIS IS NOT A REVERT OF IT. Before 0024 every
+AUTO partial in external mode resolved to GC16. GC16 drives every pixel
+of its rect to black and back, so a page change flashed -- and the
+flash was also the scrub. 0024 took the whole class to GL16, which is
+the light sixteen-level partial: 70.6 ms and the flash off every UI
+update, measured on the dev unit (DEVIATIONS 326, the grey-band capture
+in docs/display-perf/round7m-greyui/). That was right and it stays.
+What went with the flash was the cleaning, and nothing replaced it,
+because the launcher cannot ask for a waveform.
+
+IT CANNOT ASK, BY DESIGN. The launcher issues no mxcfb ioctl at all. It
+writes pixels into the mapping, fbdev's deferred-io notices which pages
+were written, and the DRM helper turns that page range into a damage
+rect which arrives here through mxc_epdc_send_single_update
+(mxc_epdc_drv.c:451-458, the damage iterator; :396-403, the one
+full-screen clip at pipe_enable). There is no field in that path for a
+waveform and there is no client on the other end of it to consult. So
+the driver has to decide, which is what the AUTO resolution is for.
+
+THE RULE. An AUTO update whose damage rect is the whole panel and which
+arrived through deferred-io resolves to GC16. Every smaller AUTO partial
+stays GL16, exactly as 0024 left it.
+
+AND THE HARD PART: A RECT RULE ALONE CANNOT DO IT. KOReader's page turn
+is also a whole-panel AUTO partial. DEVIATIONS 334's flown capture shows
+twelve of them at 1680x1264, UPDATE_MODE_PARTIAL, resolving to GL16 and
+driving in 273 ms. To the rect and to the Y4 histogram, a launcher page
+change and a KOReader page turn are the same update. Answering both with
+GC16 would put the flash back on every page turn and 70 ms with it,
+which is the regression this line of work exists to avoid.
+
+THE DISCRIMINATOR IS THE ENTRY POINT, and it is exact rather than
+heuristic. This driver has two doors and they are both one-caller-wide:
+
+  - mxc_epdc_send_single_update() is the framebuffer damage path. Its
+    only callers are mxc_epdc_drv.c:401 (pipe_enable's one full-screen
+    clip) and mxc_epdc_drv.c:456 (pipe_update's damage iterator). It
+    hard-codes WAVEFORM_MODE_AUTO and UPDATE_MODE_PARTIAL, because
+    there is nobody to ask.
+  - mxc_epdc_send_explicit_update() is the mxcfb ioctl path. Its only
+    caller is epdc_ioctl.c:318, the MXCFB_SEND_UPDATE handler. It
+    carries the client's own waveform and update mode, and KOReader on
+    this device sends AUTO with PARTIAL through it.
+
+Both funnel into epdc_send_update(), so that is where the flag is set,
+on the descriptor, and it rides the descriptor to the resolution.
+
+A SECOND GUARANTEE SITS BEHIND THE FIRST, and it is worth naming because
+it means the KOReader case is unreachable even if the flag were wrong:
+while a client holds the explicit-update latch,
+mxc_epdc_send_single_update returns 0 before converting or queueing
+anything (the READ_ONCE(priv->mxcfb_explicit) test at its head, patches
+0012 and 0015). KOReader takes that latch on its first update, so while
+it is running there are no deferred-io updates on this device at all.
+
+WHOLE PANEL IS THE EXACT FRAME, and that is measured rather than
+preferred.
+
+A deferred-io damage rect here is always full width: the fbdev helper
+knows only which PAGES were written, so it can only report full-width
+rows, and every damage line in every capture under docs/display-perf/
+reads x1=0 with a width of 1680, without exception. So the real question
+is about the rows, and the rows are the launcher's LOGICAL X axis. The
+panel is landscape 1680x1264 and the UI is portrait 1264x1680, so the
+shipped rotation is a quarter turn and a framebuffer row is a column of
+the surface (mainline/src/libra2-launcher2/src/fb.rs:312-319, map_xy;
+:519-536, rows_for_rect, which says so in as many words).
+
+That disposes of the obvious worry. A page change under the status bar
+is NOT "1680x1264 minus the bar": the status bar is a band in logical Y,
+logical Y is the framebuffer's X axis, and a band in Y costs no rows at
+all. Any repaint spanning the portrait width -- which all four pages do,
+they are full-bleed -- damages every row, and the driver sees 0,0
+1680x1264 exactly. The captures agree: that rect is the commonest damage
+line in all of them, 114 in docs/display-perf/round7m-pt-flown-b231/
+trace.log and 16 in round7m-pt/b0-baseline/trace.log. And patch 0014's
+50 ms deferred-io window means the driver sees the UNION of a page
+change's blits rather than the pieces, so a page that repaints as
+several Slint dirty rects still arrives as one.
+
+A fraction was considered and refused. It would need a threshold no
+measurement sets, and it would catch things nobody has complained about
+and make them flash: the same baseline capture carries a 0,92 1680x1004
+and a 0,20 1680x1225, at 79 and 97 percent of the rows, which are a card
+opening across the page and a resize. The exact frame fires on precisely
+the class the owner named and cannot be reached by accident.
+
+THE TWO-LEVEL DU CASE IS UNTOUCHED, including a full-panel one such as
+the launcher's hand-over card. Patch 0013 resolves a two-level update to
+DU in epdc_send_update and patch 0022 asks the same question again over
+the pixels the build claimed, both before this point; an update that
+either of them answered no longer says AUTO when it reaches
+epdc_submit_update, so the arm here is never even asked about it. That
+is the same reason 0024 gave and it holds for the same code.
+
+FULL STILL KEEPS GC16 and always did. This adds a second route to GC16,
+not a route away from it.
+
+WHERE THE ARM SITS. In epdc_auto_register_mode, which is where 0024 put
+the last rung of the AUTO resolution, and for 0024's reason: resolving
+earlier would take AUTO away before the working-buffer build runs and
+silently switch patch 0022's second question off. Round 14 goes first
+inside that function because it is the narrower rule -- it takes one
+class of partial back from GL16 and leaves every other partial where
+round 7m put it.
+
+THE RECT IT READS is upd_data.update_region, the damage rect the trace
+prints as "damage rect=0,0 1680x1264", and NOT the box 0022 narrows the
+submitted rect to. Those genuinely differ: on the b231 capture a
+0,0 1680x1264 damage came out of the build as a 240,105 1312x1099 box.
+The question is "did the client replace the screen", and only the damage
+rect answers it.
+
+THE KNOB. defio_full_panel_gc16, bool, 0644, default on. The bench A/B
+is one write:
+
+    echo N >/sys/module/mxc_epdc_drm/parameters/defio_full_panel_gc16
+
+and with it off a whole-panel deferred-io AUTO partial resolves to GL16
+again, which is patch 0024's answer exactly. One kernel, one variable,
+the way patch 0016's gate is.
+
+IT IS NOT UNDER mxcfb_gl16, deliberately, and this is the one place this
+patch declines to reuse an existing gate. mxcfb_gl16 exists because
+register mode 3 has never been photographed rendering correctly through
+the external working buffer (DEVIATIONS 247). This change takes none of
+that risk: it hands one class back to GC16, the mode this driver has
+driven since round 4 and the one it drove for every page change before
+0024. Putting it behind the mode-3 gate would mean mxcfb_gl16=0, the
+retreat FROM mode 3, also switching off a rule that has nothing to do
+with mode 3.
+
+MERGING. epdc_submit_merge clears the flag unless BOTH halves carried
+it, and clears it beside the two fields upstream already collapses on
+disagreement, which is BEFORE the overlap test rather than after it. So
+merely attempting a merge against an ioctl update can only move the
+answer towards GL16. That is the safe direction: GC16 is the mode that
+flashes.
+
+NO NEW TRACE LINE. The five stage lines the 0010 instrument contract
+names are untouched and the submit line already carries wv, so a
+launcher page change reads wv=2 after this and wv=3 before it, with the
+damage line above it reading 0,0 1680x1264. A dev_dbg names the new
+branch for anyone reading the driver's own debug output.
+
+ONE BEHAVIOUR CHANGE OUTSIDE THE LAUNCHER, stated rather than left to be
+found. Between the moment an app is exec'd and the moment it takes the
+explicit-update latch, its own writes to /dev/fb0 are deferred-io
+updates like any other, so a full-screen one now drives GC16 instead of
+GL16: one extra flash, once, at app start. KOReader's own first frame is
+a flashing full refresh anyway, and the launcher's last frame before the
+hand-over is a card (DEVIATIONS 356), so this lands in the middle of a
+transition that already flashes.
+
+MEASURED: nothing, by the builder. The kernel builds and the extraction
+test in tests/56-mainline-kernel.sh proves the rule over every rect
+shape the panel can produce, including the KOReader page turn by name.
+What it does on the glass is the owner's leg: the four pages tapped
+through in sequence at the default and again with the knob at N, and
+tools/page-turn-probe.sh over twelve turns to confirm the turn is still
+GL16 at about 273 ms and about 695 ms press to glass.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -37,6 +37,22 @@
+ 	u32 epdc_offs;		/* Added to buffer ptr to resolve alignment */
+ 	u32 epdc_stride;	/* Depends on rotation & whether we skip PxP */
+ 	u32 update_order;	/* Numeric ordering value for update */
++	/*
++	 * libra2 round 14: which of this driver's two entry points the
++	 * update arrived through. True for the framebuffer damage path
++	 * (mxc_epdc_send_single_update, the only caller of which is
++	 * mxc_epdc_drv.c's pipe_enable and pipe_update), false for the
++	 * mxcfb ioctl (mxc_epdc_send_explicit_update, whose only caller
++	 * is epdc_ioctl.c's MXCFB_SEND_UPDATE).
++	 *
++	 * It is recorded HERE, at the entry point, because by the time a
++	 * waveform is chosen the two are indistinguishable: the
++	 * launcher's page change and KOReader's page turn both arrive as
++	 * AUTO, UPDATE_MODE_PARTIAL, over the whole panel. The rect
++	 * cannot tell them apart and neither can the histogram. The
++	 * caller can. See epdc_defio_page_change().
++	 */
++	bool defio;
+ };
+ 
+ /* This structure represents a list node containing both
+@@ -499,6 +515,19 @@
+ 	if (a->waveform_mode != b->waveform_mode)
+ 		a->waveform_mode = WAVEFORM_MODE_AUTO;
+ 
++	/*
++	 * libra2 round 14: the merged update is a deferred-io page change
++	 * only if BOTH halves were. Cleared here, beside the two fields
++	 * upstream already collapses when they disagree, and BEFORE the
++	 * overlap test rather than after it, so that merely ATTEMPTING a
++	 * merge against an ioctl update can only move the answer towards
++	 * GL16. That is the safe direction: GC16 is the mode that
++	 * flashes, and the one thing this round must not do is flash a
++	 * page turn.
++	 */
++	if (!update_to_merge->defio)
++		upd_desc_list->defio = false;
++
+ 	if ((arect->x1 > brect->x2) ||
+ 	    (brect->x1 > arect->x2) ||
+ 	    (arect->y1 > brect->y2) ||
+@@ -1495,11 +1524,23 @@
+  * gate and everything known about mode 3 belong in one place; declared
+  * here because this is where the answer is needed.
+  */
+-static u32 epdc_auto_register_mode(struct mxc_epdc *priv, u32 update_mode);
++static u32 epdc_auto_register_mode(struct mxc_epdc *priv, u32 update_mode,
++				   const struct update_desc_list *desc);
+ 
++/*
++ * Round 14: the descriptor is carried in as well as the mode, because
++ * the last rung of the AUTO resolution now asks two things the mode
++ * alone cannot answer -- which entry point the update came in through,
++ * and what its damage rect was before patch 0022 narrowed the
++ * submitted box to the pixels the build claimed. It is const: this
++ * function reads the descriptor and never edits it. NULL is legal and
++ * means "no descriptor behind this submit", which is mxc_epdc_draw_
++ * mode0's probe-time INIT and nothing else.
++ */
+ static void epdc_submit_update(struct mxc_epdc *priv,
+ 			       u32 lut_num, u32 waveform_mode, u32 update_mode,
+-			       bool use_dry_run, bool use_test_mode, u32 np_val)
++			       bool use_dry_run, bool use_test_mode, u32 np_val,
++			       const struct update_desc_list *desc)
+ {
+ 	u32 reg_val = 0;
+ 
+@@ -1549,11 +1590,15 @@
+ 	 * the shift-path conversion, merged updates whose modes
+ 	 * disagreed, anything with an intermediate grey in it -- and
+ 	 * epdc_auto_register_mode below is where a sixteen-level answer
+-	 * is chosen for it. force_wv_mode above still takes precedence,
+-	 * and the 6a-2 resolution stands down for it.
++	 * is chosen for it -- GL16 for a partial since round 7m, and
++	 * GC16 again for the one class of partial that is a whole-panel
++	 * page change arriving through deferred-io (round 14).
++	 * force_wv_mode above still takes precedence, and the 6a-2
++	 * resolution stands down for it.
+ 	 */
+ 	if (priv->wb_external && waveform_mode == WAVEFORM_MODE_AUTO)
+-		waveform_mode = epdc_auto_register_mode(priv, update_mode);
++		waveform_mode = epdc_auto_register_mode(priv, update_mode,
++							desc);
+ 
+ 	if (waveform_mode == WAVEFORM_MODE_AUTO)
+ 		reg_val |= EPDC_UPD_CTRL_AUTOWV;
+@@ -2114,7 +2159,8 @@
+ 			   waveform_mode,
+ 			   upd_data_list->update_desc->upd_data.update_mode,
+ 			   false,
+-			   false, 0);
++			   false, 0,
++			   upd_data_list->update_desc);
+ 
+ 	/* Release buffer queues */
+ 	mutex_unlock(&priv->queue_mutex);
+@@ -2173,8 +2219,15 @@
+ 
+ 	/* Program EPDC update to process buffer */
+ 	epdc_set_update_area(priv, priv->epdc_mem_phys, 0, 0, xres, yres, 0);
++	/*
++	 * No descriptor: this is the probe-time INIT submit. There is no
++	 * update on any queue behind it, it names mode_init explicitly
++	 * rather than AUTO, and so it never reaches the AUTO resolution
++	 * at all. epdc_auto_register_mode refuses a NULL rather than
++	 * dereferencing one, if it ever does.
++	 */
+ 	epdc_submit_update(priv, 0, priv->wv_modes.mode_init, UPDATE_MODE_FULL,
+-		false, true, 0xFF);
++		false, true, 0xFF, NULL);
+ 
+ 	dev_dbg(priv->drm.dev, "Mode0 update - Waiting for LUT to complete...\n");
+ 
+@@ -2385,6 +2438,175 @@
+ 		levels);
+ 
+ 	return 1;	/* DU: exact over the claimed pixels, half the drive */
++}
++
++/*
++ * Round 14: the launcher's pages ghost, because nothing clears them any
++ * more.
++ *
++ * The launcher draws through the framebuffer and says nothing. It
++ * issues no mxcfb ioctl at all, by design: it writes pixels into the
++ * mapping, fbdev's deferred-io notices which pages were written, and
++ * the DRM helper turns that page range into a damage rect which reaches
++ * this driver through mxc_epdc_send_single_update (mxc_epdc_drv.c:451
++ * to 458, the damage iterator; :396 to 403, the one full-screen clip at
++ * pipe_enable). There is no field anywhere in that path for "and please
++ * clean the screen while you are at it".
++ *
++ * Before patch 0024 it did not need one. Every AUTO partial resolved to
++ * GC16, and GC16 drives every pixel to black and back, so the flash on
++ * a page change was also the scrub. 0024 took the whole class to GL16 --
++ * 70.6 ms and the flash off every UI update, measured (DEVIATIONS 326)
++ * -- and took the scrub with it. On the four pages the owner uses most,
++ * Home, My Library, My Apps and Settings, the residue of the previous
++ * page now accumulates with nothing to clear it.
++ *
++ * SO THE RULE IS: a whole-panel AUTO partial that came in through
++ * deferred-io is a page change, and a page change is cleaned. Anything
++ * smaller stays exactly as 0024 left it, because anything smaller is a
++ * row highlight, a key, a cell, a clock tick -- an update that is not
++ * replacing the screen and must not flash.
++ *
++ * AND WHY A RECT RULE ALONE CANNOT DO IT. KOReader's page turn is also
++ * a whole-panel AUTO partial: 1680x1264, UPDATE_MODE_PARTIAL, resolving
++ * to GL16 at 273 ms (DEVIATIONS 334's flown capture, where every one of
++ * twelve turns reads wv=3). To the rect and to the histogram the two
++ * are the same update. Making them both GC16 would put the flash back
++ * on every page turn and 70 ms with it, which is the regression this
++ * whole line of work exists to avoid. The discriminator is the entry
++ * point, and it is exact rather than heuristic:
++ *
++ *   - mxc_epdc_send_single_update() is the framebuffer damage path and
++ *     has exactly two callers, both in mxc_epdc_drv.c, both handing it
++ *     a clip they got from DRM. It hard-codes WAVEFORM_MODE_AUTO and
++ *     UPDATE_MODE_PARTIAL because there is no client to ask.
++ *   - mxc_epdc_send_explicit_update() is the mxcfb ioctl path and has
++ *     exactly one caller, epdc_ioctl.c's MXCFB_SEND_UPDATE handler. It
++ *     carries the client's own waveform and update mode. KOReader is
++ *     that client, and on this device it asks for AUTO with PARTIAL.
++ *
++ * Both funnel into epdc_send_update(), which is where the flag is set,
++ * and it rides the descriptor from there to here.
++ *
++ * There is a second guarantee behind the first, and it is worth stating
++ * because it means the KOReader case cannot be reached even if the flag
++ * were wrong: while a client holds the explicit-update latch,
++ * mxc_epdc_send_single_update returns 0 without converting or queueing
++ * anything (the READ_ONCE(priv->mxcfb_explicit) test at its head, patch
++ * 0012 and 0015). KOReader takes that latch on its first update, so for
++ * as long as it is running there are no deferred-io updates at all.
++ *
++ * ON by default, and one write takes it back:
++ *
++ *   echo N >/sys/module/mxc_epdc_drm/parameters/defio_full_panel_gc16
++ *
++ * With it off, a whole-panel deferred-io AUTO partial resolves to GL16
++ * again, which is patch 0024's answer exactly -- so the bench A/B is
++ * one kernel and one variable, the way patch 0016's gate is.
++ *
++ * IT IS NOT UNDER mxcfb_gl16, deliberately. That gate exists because
++ * register mode 3 has never been photographed rendering correctly
++ * through the external working buffer (DEVIATIONS 247), and this change
++ * takes none of that risk: it hands the whole-panel case back to GC16,
++ * the mode this driver has driven since round 4 and the one it drove
++ * for every page change before 0024. Putting it behind the mode-3 gate
++ * would mean mxcfb_gl16=0 -- the retreat FROM mode 3 -- also switching
++ * off a rule that has nothing to do with mode 3.
++ */
++static bool defio_full_panel_gc16 = true;
++module_param(defio_full_panel_gc16, bool, 0644);
++MODULE_PARM_DESC(defio_full_panel_gc16,
++		 "Resolve a whole-panel deferred-io AUTO partial (a launcher page change) to GC16, the cleaning waveform, instead of GL16 (default on; 0 restores patch 0024's answer exactly)");
++
++/* DEFIO-FULL-BEGIN (bench self-test marker; keep self-contained) */
++/*
++ * The whole of the round 14 rule, as one function with no kernel type
++ * in it, so that tests/56-mainline-kernel.sh can lift it out of this
++ * patch text, compile it natively and run it over every rect this panel
++ * can produce -- including, by name, the KOReader page turn that must
++ * NOT come out of it true. It is the same treatment 0005's entry
++ * builder, 0018's conversion walks, 0022's claimed box, 0027's copy and
++ * 0028's allocator rule get.
++ *
++ * Non-zero means "clean this one": answer GC16 rather than GL16.
++ *
++ * WHOLE PANEL IS THE EXACT FRAME, not a fraction of it, and that is a
++ * measurement rather than a preference.
++ *
++ * A deferred-io damage rect on this device is always full width. The
++ * fbdev helper knows only which PAGES of the mapping were written, so
++ * it can only report full-width rows: every damage line in every
++ * capture in docs/display-perf/ reads x1=0 and a width of 1680, without
++ * exception. So the width half of the test is satisfied by construction
++ * on this path, and what is really being asked is about the rows.
++ *
++ * The rows are the launcher's LOGICAL X axis. The panel is landscape
++ * 1680x1264 and the UI is portrait 1264x1680, so the shipped rotation
++ * is a quarter turn and a framebuffer row is a column of the surface
++ * (mainline/src/libra2-launcher2/src/fb.rs:312-319, map_xy; :519-536,
++ * rows_for_rect). That is what disposes of the obvious worry. A page
++ * change under the status bar is NOT "1680x1264 minus the bar": the
++ * status bar is a band in logical Y, logical Y is the framebuffer's X
++ * axis, and a band in Y costs no rows at all. Any repaint that spans
++ * the portrait width -- which every one of the four pages does, they
++ * are full-bleed -- damages every row, and the driver sees 0,0
++ * 1680x1264 exactly.
++ *
++ * The captures agree: 0,0 1680x1264 is the single commonest damage rect
++ * in all of them (114 lines in docs/display-perf/round7m-pt-flown-b231/
++ * trace.log, 16 in round7m-pt/b0-baseline/), and patch 0014's 50 ms
++ * deferred-io window means the driver sees the UNION of a page change's
++ * blits rather than the pieces, so a page that repaints in several
++ * Slint dirty rects still arrives as one.
++ *
++ * A fraction was considered and refused. It would need a threshold no
++ * measurement sets, and it would catch updates nobody has complained
++ * about and make them flash: the same baseline capture holds a
++ * 0,92 1680x1004 and a 0,20 1680x1225, which are a card opening across
++ * the page and a resize, at 79 and 97 percent of the rows. The exact
++ * frame is the rule that fires on precisely the class the owner named
++ * and cannot be reached by accident.
++ */
++static int epdc_defio_page_change(int enabled, int defio, int partial,
++				  int x1, int y1, int x2, int y2,
++				  int panel_w, int panel_h)
++{
++	if (!enabled || !defio || !partial)
++		return 0;
++
++	return x1 == 0 && y1 == 0 &&
++	       (x2 - x1) == panel_w &&
++	       (y2 - y1) == panel_h;
++}
++/* DEFIO-FULL-END */
++
++/*
++ * The kernel side of the same question: pull the four numbers and the
++ * two booleans out of the descriptor and ask.
++ *
++ * The rect read here is upd_data.update_region, which is the damage
++ * rect as epdc_send_update logged it -- the "damage rect=0,0 1680x1264"
++ * line of the trace -- and NOT the box patch 0022 narrows the submitted
++ * rect to. Those differ: on the b231 capture a 0,0 1680x1264 damage
++ * came out of the build as a 240,105 1312x1099 box. The question being
++ * asked is "did the client replace the screen", and only the damage
++ * rect answers it.
++ */
++static bool epdc_defio_whole_panel(struct mxc_epdc *priv, u32 update_mode,
++				   const struct update_desc_list *desc)
++{
++	const struct drm_rect *r;
++
++	if (!desc)
++		return false;
++
++	r = &desc->upd_data.update_region;
++
++	return epdc_defio_page_change(defio_full_panel_gc16, desc->defio,
++				      update_mode == UPDATE_MODE_PARTIAL,
++				      r->x1, r->y1, r->x2, r->y2,
++				      priv->epdc_mem_width,
++				      priv->epdc_mem_height) != 0;
+ }
+ 
+ /*
+@@ -2432,8 +2654,21 @@
+  * caller and on for another, and the photograph would then be evidence
+  * about neither.
+  */
+-static u32 epdc_auto_register_mode(struct mxc_epdc *priv, u32 update_mode)
++static u32 epdc_auto_register_mode(struct mxc_epdc *priv, u32 update_mode,
++				   const struct update_desc_list *desc)
+ {
++	/*
++	 * Round 14 goes first, because it is the narrower rule: it takes
++	 * back one class of partial that round 7m had given to GL16, and
++	 * leaves every other partial exactly where 7m put it.
++	 */
++	if (epdc_defio_whole_panel(priv, update_mode, desc)) {
++		dev_dbg(priv->drm.dev,
++			"wb_mode=external: whole-panel defio AUTO partial -> gc16 (%d)\n",
++			priv->wv_modes.mode_gc16);
++		return priv->wv_modes.mode_gc16;
++	}
++
+ 	if (update_mode == UPDATE_MODE_PARTIAL && mxcfb_gl16) {
+ 		dev_dbg(priv->drm.dev,
+ 			"wb_mode=external: AUTO partial -> gl16 (%d)\n",
+@@ -2449,7 +2684,7 @@
+ 
+ static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
+ 			    struct mxc_epdc *priv, u32 waveform_mode,
+-			    u32 update_mode)
++			    u32 update_mode, bool defio)
+ {
+ 	struct update_desc_list *upd_desc;
+ 	u32 levels;
+@@ -2540,6 +2775,13 @@
+ 	upd_desc->upd_data.temp = TEMP_USE_AMBIENT;
+ 	upd_desc->upd_data.update_mode = update_mode;
+ 	upd_desc->update_order = priv->order_cnt++;
++	/*
++	 * Round 14: which door this came in through, recorded at the door.
++	 * kzalloc above already leaves it false, and it is set explicitly
++	 * anyway: a flag that means "flash the whole panel" when it is
++	 * wrong is not one to leave to a zeroing allocator.
++	 */
++	upd_desc->defio = defio;
+ 	list_add_tail(&upd_desc->list, &priv->upd_pending_list);
+ 
+ 	/* Queued update scheme processing */
+@@ -2573,7 +2815,8 @@
+ 		return 0;
+ 
+ 	return epdc_send_update(clip, pitch, vaddr, priv,
+-				WAVEFORM_MODE_AUTO, UPDATE_MODE_PARTIAL);
++				WAVEFORM_MODE_AUTO, UPDATE_MODE_PARTIAL,
++				true);
+ }
+ 
+ /* the explicit path: a client's own region, waveform and update mode */
+@@ -2584,7 +2827,8 @@
+ 	return epdc_send_update(clip, pitch, vaddr, priv,
+ 				epdc_sanitize_waveform(priv, waveform_mode),
+ 				update_mode == UPDATE_MODE_FULL ?
+-					UPDATE_MODE_FULL : UPDATE_MODE_PARTIAL);
++					UPDATE_MODE_FULL : UPDATE_MODE_PARTIAL,
++				false);
+ }
+ 
+ static void epdc_intr_work_func(struct work_struct *work)

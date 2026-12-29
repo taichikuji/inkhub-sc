@@ -1,0 +1,14 @@
+[Unit]
+Description=InkHub guarded Paper Pure startup after encrypted home is ready
+Requires=home.mount
+After=home.mount xochitl-home-ready.target
+ConditionPathExists=/home/root/inkhub-dev/startup/paper-pure-boot.sh
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/paper-pure-boot.sh
+TimeoutStartSec=60
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

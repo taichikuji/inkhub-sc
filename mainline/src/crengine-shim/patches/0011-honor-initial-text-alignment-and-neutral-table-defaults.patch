@@ -1,0 +1,74 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0011] Honor CSS-wide text alignment and neutral EPUB table defaults
+
+Initial text alignment is start (direction-aware), while unset inherits.
+The last-line initial value is auto. Preserve author styles rather than
+leaving the earlier header centering in force. Remove decorative default
+cell/caption fills and use HTML table vertical-alignment inheritance.
+Paragraphs inherit alignment after the engine default macro, so publisher
+heading containers can center their title paragraphs.
+
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -2098,14 +2098,26 @@
+                     n = parse_name(decl, css_ws_names, -1);
+                     break;
+                 case cssd_text_align:
+-                    n = parse_name(decl, css_ta_names, -1);
++                    // CSS-wide values must reset an earlier declaration,
++                    // including a UA header alignment. Start follows direction.
++                    if (substr_icompare("initial", decl))
++                        n = css_ta_start;
++                    else if (substr_icompare("unset", decl))
++                        n = css_ta_inherit;
++                    else
++                        n = parse_name(decl, css_ta_names, -1);
+                     if (n >= css_ta_auto) // only accepted with text-align-last
+                         n = -1;
+                     break;
+                 case cssd_text_align_last:
+                 case cssd_text_align_last2:
+                     prop_code = cssd_text_align_last;
+-                    n = parse_name(decl, css_ta_names, -1);
++                    if (substr_icompare("initial", decl))
++                        n = css_ta_auto;
++                    else if (substr_icompare("unset", decl))
++                        n = css_ta_inherit;
++                    else
++                        n = parse_name(decl, css_ta_names, -1);
+                     break;
+                 case cssd_text_decoration:
+                 case cssd_text_decoration2:
+--- a/crengine/data/css/epub.css
++++ b/crengine/data/css/epub.css
+@@ -42,6 +42,8 @@
+ /* Block elements */
+ p {
+     $def.all
++    /* Container alignment must reach title and other semantic paragraphs. */
++    text-align: inherit;
+ }
+ 
+ blockquote {
+@@ -134,6 +136,8 @@
+ }
+ 
+ /* Tables */
++thead, tbody, tfoot, table > tr { vertical-align: middle; }
++tr, td, th { vertical-align: inherit; }
+ table {
+     font-size: 80%;
+     margin: 3px 0;
+@@ -148,12 +152,10 @@
+ th {
+     font-weight: bold;
+     text-align: center;
+-    background-color: #DDD;
+ }
+ table caption {
+     text-indent: 0;
+     padding: 4px;
+-    background-color: #EEE;
+ }
+ 
+ /* Monospace block elements */

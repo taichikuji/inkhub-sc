@@ -1,0 +1,239 @@
+// Five letters (round 41d, docs/round-41d-games.md).
+//
+// A TENTH COMPILATION ROOT (build.rs, src/fiveletters/ui.rs). The shipped
+// launcher carries not one byte of it, for ui/calculator.slint's own reason.
+//
+// WHAT IT SHARES RATHER THAN COPIES. The theme, the app header,
+// and the KEYBOARD: the band this game is typed on is the reader's own,
+// ui/keyboard.slint's Keyboard laid out by src/keyboard.rs, with Enter on the
+// commit key. Not a board of this app's.
+//
+// WHAT IT DECIDES: nothing. Every rectangle, every letter and every mark
+// arrives as a model from src/fiveletters/layout.rs and src/fiveletters/view.rs.
+//
+// THE THREE MARKS, IN INK. A filled cell is the right letter in the right
+// place; an outlined cell is a letter that is in the word somewhere else; a
+// plain cell is a miss. There is no colour to lose and no grey to fade: the
+// difference between the three is the weight of the rule round the cell and
+// whether the ground is ink or paper, which is what this panel has.
+//
+// AND THE KEYBOARD'S CAPS TAKE THE SAME MARKS. The filled one is the cap
+// component's own `filled`, which is exactly what it already draws for the
+// commit key. The outline is the one mark that component has no idea of, so it
+// arrives here as a model of RINGS drawn over the band. That is one new mark
+// in one app rather than a new field on the KeyCap every screen in this tree
+// shares.
+//
+// NOTHING ON THE BOARD IS TAPPED. The letters arrive from the keyboard, so
+// there is no touch area over a slot: thirty of them would be thirty ways to
+// do nothing.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { LightSheet } from "chrome.slint";
+import { AppHeader } from "app-header.slint";
+import { Keyboard, KeyCaps, KeyCap } from "keyboard.slint";
+
+// One slot of the board, as src/fiveletters/layout.rs lays it out and
+// src/fiveletters/view.rs fills it in.
+export struct Slot {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    // The letter, in capitals, or nothing at all for a slot not yet typed.
+    letter: string,
+    // src/fiveletters/view.rs's own numbering: 0 nothing, 1 a miss, 2 the
+    // letter is somewhere else, 3 the letter is right here.
+    mark: int,
+    // A small cell, so the letter is set at the smaller of the two sizes below.
+    // A BOOLEAN AND NOT A SIZE, because the software renderer bakes glyphs at
+    // the sizes it can FOLD out of a font-size binding and a size arriving as
+    // a property folds to nothing at all (round 41a's own measurement).
+    small: bool,
+}
+
+// One ring over a keyboard cap: the mark for a letter that is in the answer
+// somewhere else.
+export struct Ring {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+}
+
+export component FiveWindow inherits Window {
+    in property <string> back-label: "My Apps";
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    in property <[Slot]> slots;
+
+    in property <string> note: "";
+    in property <length> note-x;
+    in property <length> note-y;
+    in property <length> note-w;
+    in property <length> note-h;
+
+    // The two controls, which are not the keyboard.
+    in property <[KeyCap]> caps;
+
+    // The reader's own keyboard, and the rings this game draws over it.
+    in property <[KeyCap]> keys;
+    in property <[Ring]> rings;
+    in property <length> keyboard-top;
+
+    callback cap-pressed(int);
+    callback key-pressed(int);
+    callback back();
+
+    title: "Five letters";
+    width: root.surface-w;
+    height: root.surface-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0;
+        heading: "Five letters";
+        back-label: root.back-label;
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // --- the sentence --------------------------------------------------------
+    //
+    // A RUNNING LINE, which is the one kind ui/theme.slint's own note says
+    // takes a width and word-wrap rather than a width and elide: it is the
+    // legend on the first open and a sentence about the streak after it.
+    Text {
+        x: root.note-x;
+        y: root.note-y;
+        width: root.note-w;
+        height: root.note-h;
+        text: root.note;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    // --- the board -----------------------------------------------------------
+    for s[i] in root.slots: Rectangle {
+        x: s.x;
+        y: s.y;
+        width: s.w;
+        height: s.h;
+
+        // Ink under a paper letter for the right letter in the right place,
+        // paper under an ink letter for everything else.
+        property <bool> reversed: s.mark == 3;
+        property <color> mark: self.reversed ? Theme.paper : Theme.ink;
+
+        background: self.reversed ? Theme.ink : Theme.paper;
+        // The rule round a slot: heavy for a letter that is in the word
+        // somewhere else, a hairline of INK for everything else. Ink and not
+        // the hairline grey the rest of this UI frames things with, because a
+        // grey rule at this size on this panel is the one thing a reader
+        // cannot see from reading distance.
+        border-color: self.reversed ? Theme.paper : Theme.ink;
+        border-width: s.mark == 2 ? 7px : 2px;
+
+        if s.letter != "" && !s.small: Text {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            text: s.letter;
+            font-family: Theme.face-sans;
+            font-size: 64px;
+            color: parent.mark;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if s.letter != "" && s.small: Text {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            text: s.letter;
+            font-family: Theme.face-sans;
+            font-size: 36px;
+            color: parent.mark;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // --- the two controls ----------------------------------------------------
+    KeyCaps {
+        keys: root.caps;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.cap-pressed(i); }
+    }
+
+    // --- the reader's own keyboard -------------------------------------------
+    Keyboard {
+        keys: root.keys;
+        top: root.keyboard-top;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.key-pressed(i); }
+    }
+
+    // --- and this game's own mark on it --------------------------------------
+    //
+    // Declared AFTER the band so a ring is drawn over the cap it belongs to,
+    // and carrying no touch area at all: the cap under it already has one and
+    // a second would swallow the press.
+    for r[i] in root.rings: Rectangle {
+        x: r.x;
+        y: r.y;
+        width: r.w;
+        height: r.h;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 7px;
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open && root.has-frontlight: LightSheet {
+        x: 0;
+        y: 0;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: root.surface-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

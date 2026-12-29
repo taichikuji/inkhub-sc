@@ -1,0 +1,41 @@
+# libra2-linux out-of-tree rtl8723ds source lock.
+#
+# Path (b) for the radio: the vendor-lineage Realtek driver, the one round 2a
+# proved on this exact board (commit 45bfc28: associated and took a DHCP lease
+# in six seconds) and which the move off Kobo's 4.1.15 kernel took away from
+# us, because Kobo shipped only a prebuilt blob with vermagic 4.1.15 and no
+# source. This is that driver's source lineage, built from scratch against our
+# own 7.1.10 tree. It rides ALONGSIDE rtw88_8723ds, never instead of it, so a
+# field session can put the two against each other on one boot.
+#
+# Pinned by git commit id, not by the SHA-256 of a tarball, for the two reasons
+# mainline/sources.lock already sets out: GitHub's codeload tarballs are
+# generated on demand and are not guaranteed byte-stable, and a commit id is a
+# hash over the tree and its history. build-rtl8723ds.sh checks out this commit
+# and then fails loud unless "git rev-parse HEAD" comes back equal to it.
+#
+# Why this tree:
+#
+#   github.com/armbian/rtl8723ds is the only public tree of this driver with
+#   Linux 7.1 support. Two commits carry it, both 2026-05-25:
+#     8310502c769a  fix: pppoe struct access for kernel v7.1
+#     cf4b63ae238c  fix: cfg80211 ops API change for kernel v7.1
+#   It is a fork of lwfinger/rtl8723ds, which has been dead since 2023-11-14
+#   and tops out at 6.7. Buildroot pins the Benetti fork, which reaches 6.18
+#   and no further. GPL-2.0, same as the kernel.
+#
+# Why this commit and not cf4b63ae238c:
+#
+#   2e63716 is the head, and the only thing between it and cf4b63ae238c. It
+#   adds compat for 7.2: the cfg80211_rtw_remain_on_channel signature change,
+#   and a mechanical strncpy-to-strscpy sweep that is WRONG at twelve of its
+#   eighteen sites (armbian/rtl8723ds PR #10, open, unmerged). Taking the
+#   earlier commit would dodge the defect by also dropping the good half of
+#   the same commit. We take the head and fix the defect ourselves, in
+#   mainline/patches-rtl8723ds/0001, which is the patch that also explains
+#   which six sites upstream got right and why they are left alone.
+#
+# Format, one record per line, whitespace separated:
+#   <name>  <commit>  <url>
+
+rtl8723ds  2e63716ff6357fe188f0118d6f4c9f4694912f71  https://github.com/armbian/rtl8723ds.git

@@ -1,0 +1,113 @@
+Bluetooth: a dedicated bond we asked for survives a No Bonding answer
+
+Nothing on this device could be paired with. Diagnosed on the bench,
+7 September 2026, with a UE Wonderboom 2 and bluetoothd in debug: the
+pairing runs to the end, bluetoothctl prints "Pairing successful", and
+the next connection finds no keys at all. The launcher's Bluetooth page
+was not the problem and neither was the helper. The bond dies in the
+kernel, between the key arriving and anybody being told to keep it.
+
+THE CHAIN, ALL OF IT IN THIS TREE.
+
+  1. bluetoothd asks for a dedicated bond. mgmt's pair_device sets
+     auth_type = HCI_AT_DEDICATED_BONDING and hands it to
+     hci_connect_acl(), which puts it in conn->auth_type
+     (net/bluetooth/mgmt.c, net/bluetooth/hci_conn.c).
+
+  2. The speaker answers No Bonding. It has no use for a lasting bond
+     of its own, which is an ordinary and legitimate answer: each side
+     states its own requirement in its IO Capability Reply.
+
+  3. hci_get_auth_req() "follows that lead" and overwrites ours with
+     theirs (net/bluetooth/hci_event.c):
+
+         if (conn->remote_auth == HCI_AT_NO_BONDING ||
+             conn->remote_auth == HCI_AT_NO_BONDING_MITM)
+                 return conn->remote_auth | (conn->auth_type & 0x01);
+
+     conn->auth_type is 0x02 going in and 0x00 coming out, and the
+     caller assigns the result straight back to conn->auth_type.
+
+  4. hci_persistent_key() then judges the key (net/bluetooth/hci_core.c).
+     It is an unauthenticated P-192 combination key, so the legacy and
+     debug branches do not answer it, and the three that could all now
+     fail: neither side is above no-bonding, the local side is no longer
+     at dedicated bonding because step 3 erased that, and the remote side
+     never was. It returns false.
+
+  5. mgmt_new_link_key() therefore reports the key with store_hint 0,
+     bluetoothd writes nothing to /var/lib/bluetooth, and the device is
+     paired for exactly as long as the link lasts. Round 15c-2's helper
+     reads the bond back rather than believing the transcript, so what
+     the reader saw was an honest "the keys did not last".
+
+The remote's answer is about the remote. It says the speaker will not
+keep a key; it does not say we may not keep ours. Android's stack keeps
+such bonds, which is why a phone pairs with this same speaker once and
+never again, and why every Bluetooth speaker on sale behaves as though
+bonding were normal.
+
+WHAT THIS DOES. One guard, at the top of hci_get_auth_req(): when THIS
+side initiated the authentication and asked for a dedicated bond, that
+requirement is returned unchanged and the remote's No Bonding is not
+allowed to erase it. HCI_CONN_AUTH_INITIATOR is the flag the stack
+already sets when it sends HCI_OP_AUTH_REQUESTED itself
+(hci_event.c, hci_conn.c), so the guard is exactly "we asked for this",
+and conn->auth_type is exactly what mgmt put there. Nothing else in the
+function moves: a remote-initiated pairing, a general bond and every
+no-bonding case this side did not ask for follow the lead as before.
+
+Step 4 then answers itself with no change of its own:
+hci_persistent_key()'s "Local side had dedicated bonding as requirement"
+branch sees 0x02 and returns true, the key is reported with
+store_hint 1, and bluetoothd stores it.
+
+WHAT THIS DOES NOT DO.
+
+  - It does not touch hci_persistent_key(). That function is right; it
+    was being lied to about what this side had asked for.
+
+  - It does not raise any requirement. The value returned is the one
+    this side already held, so the IO Capability Reply carries a
+    dedicated bond with the MITM bit exactly as mgmt set it. A speaker
+    with no keypad still pairs Just Works, and the key is still an
+    unauthenticated combination key. What changes is only that it is
+    kept.
+
+  - It does not make the remote bond. The speaker keeps whatever it
+    keeps; this is about our side of the pair.
+
+  - It does not touch the LE path. HOGP page turners bond over SMP with
+    LTKs, which never reach this function.
+
+The other half of that bench session is not a kernel matter and is not
+here: after the key exchange the speaker disconnected with reason 3,
+because an image built with --disable-a2dp offers a speaker no profile
+to connect. Round 34a's bluez-alsa work is what answers that.
+
+Applies to the pinned mainline tree, Linux 7.1.10 (mainline/sources.lock).
+The same two functions are byte for byte identical in Kobo's 4.1.15
+vendor drop, so the diagnosis reads the same in either tree; this patch
+is against the one the device runs.
+
+--- a/net/bluetooth/hci_event.c
++++ b/net/bluetooth/hci_event.c
+@@ -5233,6 +5233,18 @@
+
+ static u8 hci_get_auth_req(struct hci_conn *conn)
+ {
++	/* A dedicated bond this side asked for is not the remote's to cancel.
++	 *
++	 * hci_persistent_key() stores the link key only when one of the two
++	 * sides asked for a dedicated or a general bond, so downgrading our
++	 * own requirement here does not merely lower it: it throws the key
++	 * away once the pairing has succeeded.
++	 */
++	if (test_bit(HCI_CONN_AUTH_INITIATOR, &conn->flags) &&
++	    (conn->auth_type == HCI_AT_DEDICATED_BONDING ||
++	     conn->auth_type == HCI_AT_DEDICATED_BONDING_MITM))
++		return conn->auth_type;
++
+ 	/* If remote requests no-bonding follow that lead */
+ 	if (conn->remote_auth == HCI_AT_NO_BONDING ||
+ 	    conn->remote_auth == HCI_AT_NO_BONDING_MITM)

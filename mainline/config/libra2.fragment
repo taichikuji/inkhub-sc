@@ -1,0 +1,516 @@
+# Kernel config fragment for the experimental mainline Libra 2 build.
+#
+# Merged on top of the pinned tree's own arch/arm/configs/kobo_defconfig with
+# scripts/kconfig/merge_config.sh, exactly the way kernel/libra2.fragment is
+# merged on top of Kobo's imx_v7_kobo_defconfig. Nothing hand-edits a
+# generated .config: scripts/in-container/build-mainline.sh fails the build if
+# any line here does not survive olddefconfig, and tests/56-mainline-kernel.sh
+# re-checks it afterwards.
+#
+# Most of this is already set in kobo_defconfig, and that is the point. The
+# fragment is the contract: it states every option this device's hardware and
+# this project's debugging story depend on, so that a defconfig change
+# upstream breaks the build here rather than producing a kernel that quietly
+# cannot talk to the machine.
+#
+# Lines are grouped by what they are for, and each group says why.
+
+# --- The SoC ---
+CONFIG_SOC_IMX6SLL=y
+
+# --- Internal storage: the rootfs lives on mmc0, which is usdhc2 ---
+CONFIG_MMC=y
+CONFIG_MMC_SDHCI=y
+CONFIG_MMC_SDHCI_PLTFM=y
+CONFIG_MMC_SDHCI_ESDHC_IMX=y
+CONFIG_EXT4_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
+CONFIG_NLS_UTF8=y
+CONFIG_BLK_DEV_LOOP=y
+
+# --- The USB gadget: the debug lifeline, and now the drive as well ---
+#
+# HISTORY, because this block used to say the opposite and the reason it did
+# is still true. Rounds 2 to 12 built CONFIG_USB_ETH=y rather than =m, and the
+# argument is docs/kernel-boot-experiments.md section 6: on a device with no
+# serial console the first evidence that an experimental kernel booted at all
+# is a USB device appearing on the host, and a gadget built as a module cannot
+# provide that, because a module needs a rootfs that may never mount. Built in,
+# the legacy gadget binds the UDC at kernel init, before any filesystem.
+#
+# That block also stated the consequence, and round 13 is the round the
+# consequence stopped being acceptable: a built-in LEGACY gadget owns the
+# controller, so the configfs gadget cannot claim it at run time even though it
+# is built. The legacy ethernet gadget can only ever be a network adapter, so
+# with it in the controller there is no way to hand the books partition to a
+# computer as a drive without taking ssh away first.
+#
+# So CONFIG_USB_ETH IS OFF NOW, and the gadget is assembled in configfs by
+# /etc/init.d/S05libra2-usbgadget: one device, a CDC ECM network interface and
+# a mass storage LUN, up together and staying up together. docs/apps.md
+# section 15 is the contract, DEVIATIONS 359 is the round.
+#
+# WHAT THIS COSTS, STATED RATHER THAN DISCOVERED. The lifeline moves from
+# kernel init to the sixth script in rcS. A kernel that panics before the
+# rootfs mounts now enumerates NOTHING, where before it enumerated an ethernet
+# adapter. Three things make that trade payable, and none of them was true in
+# round 2: the panel works, so a boot that gets nowhere says so on the glass;
+# the FAT partition holds the boot log; and the standalone boot path is proven
+# rather than experimental. If a future kernel round is back to first light on
+# an unproven tree, put CONFIG_USB_ETH=y back for that round and accept that
+# the drive is off while it is there. The two cannot both be true.
+#
+# CONFIG_USB_ETH is written as a comment rather than an assignment because
+# merge_config honours the "is not set" form and this file's own checker only
+# reads assignments; tests/56-mainline-kernel.sh checks the generated .config
+# for it directly, the same way it does for WATCHDOG_NOWAYOUT and HIDRAW.
+CONFIG_USB_CHIPIDEA=y
+CONFIG_USB_CHIPIDEA_UDC=y
+CONFIG_USB_GADGET=y
+# CONFIG_USB_ETH is not set
+
+# The configfs gadget stack, every symbol S05libra2-usbgadget writes a
+# directory for. kobo_defconfig already sets all of these (arch/arm/configs/
+# kobo_defconfig:213-222), so most of these lines restate a default, and that
+# is the item-103 contract: the route breaks the build here rather than
+# producing a kernel whose /sys/kernel/config has no usb_gadget in it and a
+# device with no network and no drive.
+#
+# ECM is the function the gadget is built with; RNDIS is built too and is one
+# word in layout.conf away, because Windows has no ECM driver and the bench may
+# one day need to look at this device from one. NCM, EEM, SUBSET, ACM, SERIAL,
+# OBEX, HID, PRINTER, FS and LB_SS are kobo_defconfig's and are not named here:
+# nothing in this project asks for them and an unnamed default may go.
+CONFIG_CONFIGFS_FS=y
+CONFIG_USB_LIBCOMPOSITE=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_CONFIGFS_RNDIS=y
+CONFIG_USB_CONFIGFS_MASS_STORAGE=y
+CONFIG_USB_F_ECM=y
+CONFIG_USB_F_RNDIS=y
+CONFIG_USB_F_MASS_STORAGE=y
+
+# The block layer, because the LUN's backing store is /dev/mmcblk0p3 itself
+# rather than a file. Stated for the same reason as the rest: without it
+# USB_CONFIGFS_MASS_STORAGE has no dependency to satisfy and silently is not
+# there.
+CONFIG_BLOCK=y
+
+# --- Main PMIC: ROHM BD71828 at i2c3 0x4b ---
+# The power key is part of the MFD and has no config symbol of its own; it
+# arrives through MFD_ROHM_PWRBUTTON, which MFD_ROHM_BD71828 selects.
+# RTC_DRV_BD70528 is the counter-intuitively named driver for the BD71828's
+# RTC, and CHARGER_BD71828 is its fuel gauge.
+#
+# CHARGER_BD71828 is =y, not =m, since round 2c DTS pass 2: the field boot is
+# a RAM-only initramfs whose module set is assembled by hand, and section 15
+# of docs/kernel-boot-experiments.md came back with no /sys/class/power_supply
+# nodes because the =m driver never made the trip. Battery and charger state
+# are a field-test target now, so the driver rides built in, like the gadget.
+# It binds as an MFD cell ("bd71828-power", rohm-bd71828.c:170) with no DTS
+# child node; its one devicetree input, the charger sense resistor, is already
+# on the pmic node.
+CONFIG_MFD_ROHM_BD71828=y
+CONFIG_REGULATOR_BD71828=y
+CONFIG_GPIO_BD71828=m
+CONFIG_CHARGER_BD71828=y
+CONFIG_COMMON_CLK_BD718XX=m
+
+# THE PMIC'S RTC IS BUILT IN AS OF ROUND 15, and it was =m from round 2c until
+# then. docs/power/sleep.md section 10 is the finding, in one line: as a module
+# it never registered at all, because this image has no module autoloader
+# (BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_DEVTMPFS, so devtmpfs alone: no mdev -s,
+# no hotplug helper, no udev) and nothing modprobes it by hand. So the only RTC
+# that ever registered was the built-in SNVS, which took rtc0, which is the
+# device CONFIG_RTC_HCTOSYS_DEVICE reads at boot, and the SNVS counter on this
+# board reads seconds since boot rather than wall time.
+#
+# hctosys does not run at a fixed initcall; it fires the moment a device whose
+# name matches registers (drivers/rtc/class.c), which is long before any
+# userspace could modprobe anything. A module was never going to work here.
+# The device tree's new rtc0/rtc1 aliases are the other half of this change and
+# neither half is any use alone.
+CONFIG_RTC_DRV_BD70528=y
+
+# --- The SNVS RTC, which round 2b measured to be the only thing on this
+#     device that can wake a scheduled sleep (round-2b.md Addendum B) ---
+CONFIG_RTC_DRV_SNVS=y
+
+# --- The watchdog, which is a trap rather than a feature here ---
+#
+# The device tree enables the SoC's WDOG1 and the stock kernel runs an
+# out-of-tree feeder that opens it and kicks it every 57 seconds inside a 60
+# second timeout, with nowayout. Kobo's U-Boot never enables it: the one call
+# that would returns early because this device's PMIC is not a Ricoh. See
+# docs/kernel-boot-experiments.md section 9.2 for the full chain.
+#
+# These four lines are the mitigation, and it is a mitigation by inaction. With
+# HANDLE_BOOT_ENABLED and an OPEN_TIMEOUT of 0, if the watchdog somehow IS
+# already running when this kernel starts, the watchdog core pings it from a
+# kernel worker forever, until some userspace opens the device. Nothing in this
+# project's userspace does, and nothing should: opening /dev/watchdog0 is what
+# starts the hardware watchdog, so a "safety" kicker would create the very risk
+# it was added to manage.
+#
+# CONFIG_WATCHDOG_NOWAYOUT must stay unset, so it is stated here as a comment
+# that merge_config honours; tests/56-mainline-kernel.sh checks the generated
+# .config for it directly, because this file's own checker only reads
+# assignments.
+CONFIG_WATCHDOG=y
+CONFIG_WATCHDOG_CORE=y
+CONFIG_IMX2_WDT=y
+CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
+CONFIG_WATCHDOG_OPEN_TIMEOUT=0
+# CONFIG_WATCHDOG_NOWAYOUT is not set
+
+# --- E Ink: the display controller and its power IC ---
+# DRM_MXC_EPDC is Andreas Kemnade's driver and is not in mainline; see
+# docs/mainline.md section 3. The EPDC node went "okay" in round 3, and both
+# drivers STAY modules on purpose: modules ride the hand-packed initramfs,
+# section 16 of docs/kernel-boot-experiments.md proved that path, and a
+# first-light experiment on an irreplaceable panel wants modprobe-order
+# control over exactly when the display chain powers up.
+CONFIG_DRM=y
+CONFIG_DRM_MXC_EPDC=m
+CONFIG_REGULATOR_FP9931=m
+
+# The round 3 test route is fbdev, not DRM-native: mxc_epdc_drm opts into the
+# generic fbdev client (DRM_FBDEV_TTM_DRIVER_OPS at mxc_epdc_drv.c:291,
+# drm_client_setup at :363), so these two turn the bound module into a
+# /dev/fb0 that busybox can write a test pattern into: no DRM-aware
+# userspace needed for first light. Both symbols are "default FB" and
+# kobo_defconfig has CONFIG_FB=y (:327), so today these restate defaults;
+# they are stated so the test route breaks the build instead of silently
+# vanishing if a defconfig or Kconfig default moves. The framebuffer console
+# on top is already kobo_defconfig's (FRAMEBUFFER_CONSOLE=y, :191).
+CONFIG_FB=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FB_DEVICE=y
+
+# The epd-thermal zone's plumbing, which is display plumbing, not telemetry:
+# the EPDC probe hard-fails if the zone named by epd-thermal-zone does not
+# resolve (epdc_hw.c:455-459), and the zone only comes into existence when
+# the fp9931's temperature reading reaches the thermal core. That chain is:
+# fp9931 registers a hwmon temp channel if IS_REACHABLE(CONFIG_HWMON)
+# (fp9931.c:487-494), silently skipped otherwise, and the hwmon core turns
+# it into the DT thermal zone only under THERMAL_OF
+# (hwmon_thermal_register_sensors, hwmon.c:264-296). THERMAL=y is
+# kobo_defconfig's (:157); HWMON and THERMAL_OF are only Kconfig defaults
+# (both "default y"). All three stated: a kernel missing any one of them has
+# no display, not merely no thermometer.
+CONFIG_THERMAL=y
+CONFIG_THERMAL_OF=y
+CONFIG_HWMON=y
+
+# --- Input: Elan touch (HID-over-I2C), page buttons, and evdev for all of it ---
+#
+# KEYBOARD_GPIO is not only for the page buttons. The BD71828 MFD registers an
+# MFD cell literally named "gpio-keys" for the power key
+# (drivers/mfd/rohm-bd71828.c:178), so the power button is handled by the
+# ordinary gpio_keys driver and there is no separate symbol for it. Without
+# this, a device whose only proven wake source is that button has no button.
+#
+# TOUCHSCREEN_ELAN (elants_i2c) is RETIRED as of round 5b, with its DTS node:
+# section 16 of docs/kernel-boot-experiments.md proved the controller speaks
+# Elan's HID-over-I2C dialect (finger-correlated "unknown packet 3f 00 01 07"
+# lines, vendor HID_I2C_FINGER_HEADER 0x3F), which elants_i2c does not.
+# The route is now the generic i2c-hid transport (DEVIATIONS item 153 argues
+# generic over I2C_HID_OF_ELAN: no source names the exact Elan part, and the
+# elan binding requires a supply rail this board cannot honestly name).
+#
+# I2C_HID_OF is the one non-default addition: kobo_defconfig builds no i2c-hid
+# transport driver at all (its stale sibling of this line in a built config
+# reads "# CONFIG_I2C_HID_OF is not set"). It is =y, not =m, for exactly the
+# reason TOUCHSCREEN_ELAN was =y since round 2c: touch is a field-test target
+# and a =m driver that misses the hand-packed initramfs is a touchscreen that
+# silently is not there. The rest is the item-103 method: defaults and
+# kobo_defconfig lines stated as contract so the route breaks the build
+# instead of silently vanishing: HID=y (default y, drivers/hid/Kconfig:17),
+# HID_GENERIC=y (default HID, :85), HID_MULTITOUCH=y (kobo_defconfig:193, the
+# driver that turns a HID digitizer's reports into MT evdev events), I2C_HID=y
+# (the menu gate, default y, drivers/hid/i2c-hid/Kconfig:4), INPUT_EVDEV=y
+# (kobo_defconfig:119).
+CONFIG_INPUT_EVDEV=y
+CONFIG_KEYBOARD_GPIO=y
+CONFIG_HID=y
+CONFIG_HID_GENERIC=y
+CONFIG_HID_MULTITOUCH=y
+CONFIG_I2C_HID=y
+CONFIG_I2C_HID_OF=y
+
+# The round 5b'' delivery-gap instrument (DEVIATIONS items 161-163): section
+# 27 of docs/kernel-boot-experiments.md measured HID input reports streaming
+# over I2C (IRQ counter 4 -> 1872 under a finger) with zero bytes reaching any
+# evdev node and zero dmesg errors. The discriminating instrument is HID
+# debugfs: /sys/kernel/debug/hid/<dev>/events taps the report stream at the
+# top of __hid_input_report (hid-core.c:2157-2158), BEFORE every silent drop
+# point in hid-core, and rdesc serves the parsed descriptor. Both ride on
+# CONFIG_DEBUG_FS alone (drivers/hid/Makefile:6 compiles hid-debug.o under
+# it, no symbol of its own). kobo_defconfig already says =y (:323), so this
+# line restates a default the round's field capture now depends on: the
+# item-103 contract reason, not a build change.
+#
+# CONFIG_HIDRAW stays OFF, stated as a comment the same way as
+# WATCHDOG_NOWAYOUT (tests/56 checks the generated config, since this file's
+# checker only reads assignments). Two reasons on the record: this round's
+# instruments are passive by design, and item 162's finding: the kernel that
+# flew section 27 had no hidraw at all, so the recorded "/dev/hidraw0 open"
+# cannot have executed a single line of hidraw_open, which exonerates the HID
+# open path for the network death and removes the reason to fear (or need)
+# the node. If a later round wants raw captures, it flips this deliberately.
+CONFIG_DEBUG_FS=y
+# CONFIG_HIDRAW is not set
+
+# --- Frontlight: two Awinic AW99703 channels ---
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_BACKLIGHT_AW99703=m
+
+# --- WiFi: RTL8723DS on SDIO ---
+# rtw88's own initialisation path, which is the whole reason this round exists
+# for the radio: the vendor driver currently reads the chip's efuse as all
+# 0xFF. Note that unlike the vendor driver, rtw88 does NOT embed its firmware
+# and will want rtw88/rtw8723d_fw.bin in /lib/firmware. See docs/mainline.md.
+#
+# The two debug switches are the section 15 open item: the radio probes clean
+# and hears zero BSS, and without rtw88's debugfs the coex and RF state can
+# only be guessed at. Both are bool, so they cost nothing at module load time;
+# RTW88_DEBUG additionally gates rtw_dbg() prints into dmesg. Both symbols
+# exist in this tree (drivers/net/wireless/realtek/rtw88/Kconfig:250,258).
+CONFIG_RTW88=m
+CONFIG_RTW88_8723DS=m
+CONFIG_RTW88_DEBUG=y
+CONFIG_RTW88_DEBUGFS=y
+
+# --- Modules, since most of the above are modules ---
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+
+# --- Debugging levers the stock kernel does not have ---
+# backups/recon/config.gz has none of these three: no sysrq, no IPv6, and no
+# kexec. All of them are worth having on a machine with no console.
+#
+# CONTRACT CHANGE (round 5a', the kernel diet below): IPv6 moves =y -> =m.
+# The lever survives - the module rides the p1 rootfs and a modprobe away -
+# but it no longer rides the zImage, because the a' standalone-boot route
+# lives under the stock loader's fixed 11,264-sector read window
+# (docs/standalone-boot.md section 1.5) and the IPv6 core is one of the
+# largest single builtins in the image that no field session has ever used:
+# every link this project has ever had is IPv4 (192.168.2.2 over RNDIS).
+CONFIG_MAGIC_SYSRQ=y
+# CONFIG_IPV6 is not set
+CONFIG_KEXEC=y
+
+# --- The round 5a' kernel diet: fit the stock loader's fixed read window ---
+#
+# docs/kernel-boot-experiments.md section 29: U-Boot NEVER reads the card env
+# on this hardware, so the only standalone-boot route is a' - our zImage in
+# the KERNEL slot, read by load_ntxkernel as a FIXED 11,264-sector window
+# (5,767,168 bytes, DEFAULT_LOAD_KERNEL_SZ, ntx_comm.c:60,:1268-1270).
+# Anything past that byte is silently not loaded and the failure mode is a
+# truncated kernel that crashes with no console. Kernel #16's zImage measured
+# 5,818,992 bytes - 51,824 over. The diet target is the window minus a
+# 100 KiB safety margin (layout.conf KERNEL_LOADER_WINDOW/_MARGIN;
+# tests/56-mainline-kernel.sh asserts it against every build from now on).
+#
+# Rules the diet obeys: nothing field-proven moves (EPDC/display, HID/i2c-hid
+# input, MMC, USB gadget, BD71828, thermal chain, SDIO/WiFi -- parked but
+# instrumented); only builtins matter (=m costs the zImage nothing); every
+# removal is justified here; where a removal was uncertain it was NOT made
+# and the size is noted as left on the table (DEVIATIONS item 171).
+#
+# The single biggest cut: the lock-correctness checker. kobo_defconfig (the
+# fork's own debug defconfig) ships CONFIG_PROVE_LOCKING=y, which selects
+# LOCKDEP, DEBUG_SPINLOCK, DEBUG_MUTEXES, DEBUG_RT_MUTEXES, DEBUG_RWSEMS,
+# DEBUG_LOCK_ALLOC, TRACE_IRQFLAGS and (through TRACE_IRQFLAGS'
+# PREEMPTIRQ_TRACEPOINTS) the whole TRACING/EVENT_TRACING/RING_BUFFER
+# infrastructure, and instruments every lock acquisition in the kernel. No
+# field session in this repo's history ever recorded a lockdep splat, and no
+# DEVIATIONS entry argues for it; it is upstream's debugging default, not
+# ours. Turning it off removes checker code inlined at every lock site plus
+# the tracing core it drags in.
+# CONFIG_PROVE_LOCKING is not set
+# CONFIG_LOCKDEP is not set
+# CONFIG_DEBUG_LOCK_ALLOC is not set
+# CONFIG_DEBUG_SPINLOCK is not set
+# CONFIG_DEBUG_MUTEXES is not set
+# CONFIG_DEBUG_RT_MUTEXES is not set
+# CONFIG_DEBUG_RWSEMS is not set
+# CONFIG_DEBUG_WW_MUTEX_SLOWPATH is not set
+# CONFIG_RCU_TRACE is not set
+#
+# KALLSYMS_ALL was only ever =y because LOCKDEP selects it (it wants data
+# symbols for its reports). With lockdep gone it would linger from the old
+# .config, carrying every data symbol's name in the image. KALLSYMS proper
+# STAYS, stated =y explicitly now that nothing selects it: a machine with no
+# console debugs by oops text over SSH, and an unsymbolized backtrace is
+# worth very little.
+CONFIG_KALLSYMS=y
+# CONFIG_KALLSYMS_ALL is not set
+#
+# perf: kobo_defconfig sets it, nothing here has ever run perf(1), and the
+# rootfs does not even carry the tool. Pure profiling machinery.
+# CONFIG_PERF_EVENTS is not set
+#
+# io_uring: an async-I/O syscall interface for high-performance servers.
+# busybox and dropbear open files the old way; nothing in any rootfs this
+# project builds links liburing.
+# CONFIG_IO_URING is not set
+#
+# FUSE: userspace filesystems. kobo_defconfig has it for Kobo's own use
+# (Nickel mounts things); our userspace has no fusermount and no FUSE
+# daemon. Off rather than =m because a module nothing can ever mount with
+# is dead weight in /lib/modules too.
+# CONFIG_FUSE_FS is not set
+#
+# Initramfs decompressors: the a' route boots with NO initrd at all
+# (mmcboot passes '-' to bootz, docs/standalone-boot.md section 1.1), and
+# the fastboot RAM-boot payloads this project actually flies are gzip cpio
+# (out/phase2/initramfs-build/initramfs.cpio.gz). RD_GZIP stays, stated as
+# the contract; the other five formats have never been used and each drags
+# its decompression library into the image - zstd's is the big one.
+CONFIG_RD_GZIP=y
+# CONFIG_RD_BZIP2 is not set
+# CONFIG_RD_LZMA is not set
+# CONFIG_RD_XZ is not set
+# CONFIG_RD_LZO is not set
+# CONFIG_RD_LZ4 is not set
+# CONFIG_RD_ZSTD is not set
+# CONFIG_XZ_DEC is not set
+#
+# kdump: CRASH_DUMP came in as a default alongside KEXEC. Capturing a crash
+# kernel needs a crashkernel= reservation this cmdline (composed by U-Boot,
+# not by us - section 1.2) will never carry. KEXEC itself stays: it is the
+# one way to chain-load a replacement kernel from a running one without a
+# card write, which on this device is a capability worth its few KiB.
+# CONFIG_CRASH_DUMP is not set
+
+# Kionix KX122 accelerometer at i2c1 0x1e, through the KX022A driver: the
+# register maps are identical (docs/orientation-survey.md section 2.1).
+# Selects IIO_KX022A, IIO_BUFFER, IIO_TRIGGERED_BUFFER and REGMAP_I2C.
+CONFIG_IIO_KX022A_I2C=y
+# libra2-orientd uinput device, which carries the NTX MSC_RAW rotation
+# codes KOReader already understands (docs/apps.md section 10).
+CONFIG_INPUT_UINPUT=y
+
+# --- Bluetooth: the RTL8723DS's other half, H5 on uart2 over serdev ---
+#
+# The radio in this device is a combo part. Its WiFi side has been on SDIO
+# since round 2c; this is the Bluetooth side, which the tree had never
+# described. docs/bluetooth-survey.md is the survey and the device tree's
+# bluetooth node under &uart2 is the other half of this change: without both,
+# either the driver has nothing to bind to or the node has no driver.
+#
+# WHY THESE STAY MODULES, which is the whole off-by-default contract.
+# S47libra2-bluetooth does nothing at all unless the switch file on the card
+# says "on" (docs/apps.md section 9). "Off" is implemented by not loading
+# hci_uart: loading it opens the serdev port, and h5_btrtl_open() drives the
+# enable line (BT_DIS) low, then high, and waits 500 ms for the controller
+# (hci_h5.c:1014-1021). A built-in driver would do all of that at every boot,
+# for every owner, whatever the switch said. The same ordering is why the
+# firmware can live on the card: S47 copies the harvested pair into
+# /lib/firmware/rtl_bt/ before it modprobes, and btrtl only asks
+# request_firmware() for it at hci_dev_open, which is later still.
+#
+# BT, BT_HCIUART, BT_RTL, BT_HIDP and UHID are already =m in kobo_defconfig
+# and BT_HCIUART_SERDEV is already =y; they are restated here for the item-103
+# reason, so a defconfig change upstream breaks the build rather than
+# producing a kernel that cannot talk to this chip. BT_HCIUART_RTL is the one
+# genuine addition. It is a bool inside a tristate module, so it compiles into
+# hci_uart.ko rather than adding anything to the zImage, and it selects
+# BT_HCIUART_3WIRE (the H5 framing this chip speaks) and BT_RTL (btrtl.ko, the
+# firmware loader). Its own dependencies, GPIOLIB and SERIAL_DEV_CTRL_TTYPORT,
+# are both already satisfied (drivers/bluetooth/Kconfig:227-234).
+CONFIG_BT=m
+CONFIG_BT_HCIUART=m
+CONFIG_BT_HCIUART_SERDEV=y
+CONFIG_BT_HCIUART_RTL=y
+CONFIG_BT_HCIUART_3WIRE=y
+CONFIG_BT_RTL=m
+CONFIG_SERIAL_DEV_BUS=y
+CONFIG_SERIAL_DEV_CTRL_TTYPORT=y
+
+# The input half, which is the only half this device has a use for. HIDP is
+# classic HID inside the kernel, for keyboards and page turners that speak
+# BR/EDR; UHID is the node bluetoothd's hog plugin writes to for the BLE ones.
+# Both are modules and both are named in layout.conf's BT_INPUT_MODULES, which
+# is a list of their own since round 34a: S47libra2-bluetooth loads them on
+# every switch-on rather than only on the first, because after the first the
+# radio is worked by binding the serdev node and the radio's own module list
+# is never walked again. They are named explicitly because busybox modprobe
+# will not resolve the bt-proto-6 alias bluetoothd triggers.
+# INPUT_EVDEV, HID and HID_GENERIC are stated in the input block above and are
+# what turns either of them into a /dev/input node.
+CONFIG_BT_HIDP=m
+CONFIG_UHID=m
+
+# RFKILL, because hci_register_dev() registers an rfkill switch for every
+# adapter (net/bluetooth/hci_core.c). Nothing in this project's userland
+# touches it - the switch is the file on the card and the power is the module
+# - but a soft-blocked adapter that nothing could unblock would be a dead
+# radio with no explanation, so the core that owns the block stays in.
+CONFIG_RFKILL=y
+
+# BlueZ needs the kernel's crypto through AF_ALG, and this is the part of the
+# Bluetooth story that has nothing to do with the radio.
+#
+# bluetoothd opens two AF_ALG sockets in bt_crypto_new(): a "skcipher" bound
+# to ecb(aes) and a "hash" bound to cmac(aes) (bluez 5.79
+# src/shared/crypto.c:85-127). If either bind fails the function returns NULL,
+# and its callers are not decoration: src/adapter.c:4181 generates the
+# adapter's identity resolving key with it, src/adapter.c:9767 generates a
+# static LE address, and src/shared/gatt-db.c:255 gives every GATT database
+# the hash a bonded client caches against. A NULL there is a daemon that runs
+# and quietly does less, which is the silent fallback this tree forbids.
+#
+# CRYPTO_USER_API itself has no prompt; the two lines below select it.
+# CRYPTO_CMAC moves from =m to =y deliberately: BT selects it (=m with BT=m),
+# and a module reached only through a request_module("crypto-cmac(aes)")
+# alias is one more thing that has to work at exactly the wrong moment.
+# CRYPTO_AES and CRYPTO_ECB are already =y from kobo_defconfig and are
+# restated because the ecb(aes) bind is what needs them.
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_CRYPTO_USER_API_SKCIPHER=y
+CONFIG_CRYPTO_CMAC=y
+CONFIG_CRYPTO_AES=y
+CONFIG_CRYPTO_ECB=y
+
+# --- Suspend, as round 14's investigation left it (docs/power/sleep.md) ---
+#
+# THESE FOUR CHANGE NOTHING AND THAT IS WHY THEY ARE HERE. Section 5.2 of that
+# document: suspend to RAM, both wake sources and the panel behaviour need
+# nothing this kernel does not already have, and all four of these hold as
+# Kconfig defaults today. Stating them is the item-103 contract, the same
+# reason the MMC and gadget blocks restate defaults: a defconfig change
+# upstream that took sleep away would break the build here rather than produce
+# a device that cannot be put to sleep and cannot say why.
+#
+# What is deliberately NOT here, from section 5.3: PM_WAKELOCKS,
+# PM_AUTOSLEEP and PM_USERSPACE_AUTOSLEEP. Nothing in this userspace uses
+# /sys/power/wake_lock, and autosleep is precisely the "the device sleeps out
+# from under the acceptance test" failure that S45libra2-power was once
+# neutered to prevent (DEVIATIONS 172). Round 14f un-neutered that script and
+# these three still stay out, for the better reason: when this device sleeps it
+# is because libra2-powerd decided so, against an idle clock, an inhibit file
+# and a marker saying a computer has the card. A kernel that sleeps by itself
+# knows none of that (DEVIATIONS 376).
+CONFIG_SUSPEND=y
+CONFIG_PM=y
+CONFIG_PM_SLEEP=y
+CONFIG_SUSPEND_FREEZER=y
+
+# The one suspend line that is a real change, and it is an instrument rather
+# than a feature. PM_ADVANCED_DEBUG adds the per-device power/ attributes and
+# /sys/power/pm_print_times, which is the only thing in this build that will
+# name WHICH device blocked a suspend and where the time went. Without it a
+# suspend that does not come back leaves nothing to read, on a machine with no
+# console. docs/power/sleep.md section 5.1 asked for it for the bench round;
+# it can come back out once a sleep cycle is proven on the working unit, and
+# whoever takes it out should say so here.
+CONFIG_PM_ADVANCED_DEBUG=y
+
+# Round 77: make scheduler-driven scaling available for measured comparison.
+# S15 keeps performance as the default until the on-device comparison passes.
+CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y

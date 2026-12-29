@@ -1,0 +1,169 @@
+#!/bin/sh
+#
+# S60libra2-wifi-test - the whole point of this payload.
+#
+# Runs last, after the USB lifeline and dropbear, so that if anything here
+# wedges the machine there is already a way in. It loads rtw88 for the 8723DS,
+# brings wlan0 up, and writes the one page report the session is here to read.
+#
+# It does NOT scan, associate, or listen. wifi-listen does the listening, by
+# hand, over ssh, when the operator is ready: monitor mode is the only
+# interface type that keeps mac80211 from parking the hardware in idle power
+# save, and it is a deliberate act, not a boot-time one.
+#
+# Nothing here touches the frontlight, the panel, the EPDC or the regulators.
+# The screen stays exactly as the bootloader left it.
+
+set -u
+
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+# shellcheck source=/dev/null
+. /etc/libra2-linux/wifi-test.conf
+
+IFACE="${WIFI_IFACE}"
+REPORT="${WIFI_TEST_REPORT}"
+MODULES="${WIFI_MODULES_MAINLINE}"
+
+say() {
+	printf 'libra2-wifi-test: %s\n' "$*"
+	logger -t libra2-wifi-test "$*" 2>/dev/null || true
+}
+
+# report LINE - to the report file and to the console, so the answer exists in
+# both places whatever happens to the link.
+report() {
+	printf '%s\n' "$*" >>"${REPORT}"
+	printf '%s\n' "$*"
+}
+
+module_loaded() {
+	[ -r /proc/modules ] || return 1
+	cut -d' ' -f1 /proc/modules | grep -qx "$1"
+}
+
+start() {
+	release="$(uname -r)"
+	moddir="/lib/modules/${release}"
+
+	report ""
+	report "kernel"
+	report "------"
+	report "$(uname -a)"
+	report ""
+
+	report "radio"
+	report "-----"
+
+	if [ ! -d "${moddir}" ]; then
+		report "FAIL: this payload carries no modules for ${release}."
+		finish
+		return
+	fi
+	[ -f "${moddir}/modules.dep" ] || depmod -a 2>/dev/null
+
+	for m in ${MODULES}; do
+		if module_loaded "${m}"; then
+			report "${m}: already loaded"
+			continue
+		fi
+		if modprobe "${m}" 2>&1; then
+			report "${m}: modprobe ok"
+		else
+			report "${m}: modprobe FAILED"
+		fi
+	done
+
+	# The interface appears when the driver has finished probing, which
+	# includes downloading firmware over SDIO. It is not instant.
+	waited=0
+	while [ ! -e "/sys/class/net/${IFACE}" ]; do
+		if [ "${waited}" -ge "${WIFI_TEST_IFACE_WAIT_SECONDS}" ]; then
+			break
+		fi
+		sleep 1
+		waited=$((waited + 1))
+	done
+
+	if [ ! -e "/sys/class/net/${IFACE}" ]; then
+		report "FAIL: no ${IFACE} after ${WIFI_TEST_IFACE_WAIT_SECONDS} s."
+		report "rtw88 did not bind, or bound and failed to register an"
+		report "interface. The dmesg below is the evidence."
+		finish
+		return
+	fi
+
+	report "${IFACE}: registered after ${waited} s"
+
+	# What it bound to. The driver name and the SDIO address are read out of
+	# sysfs rather than parsed out of dmesg, because sysfs is the state of the
+	# machine now and dmesg is what it said earlier.
+	drv="$(readlink -f "/sys/class/net/${IFACE}/device/driver" 2>/dev/null)"
+	dev="$(readlink -f "/sys/class/net/${IFACE}/device" 2>/dev/null)"
+	report "bound by: ${drv:-nothing}"
+	report "bound to: ${dev:-nothing}"
+	for f in vendor device; do
+		if [ -r "/sys/class/net/${IFACE}/device/${f}" ]; then
+			report "sdio ${f}: $(cat "/sys/class/net/${IFACE}/device/${f}")"
+		fi
+	done
+
+	mac="$(cat "/sys/class/net/${IFACE}/address" 2>/dev/null)"
+	report "MAC: ${mac:-unreadable}"
+	case "${mac}" in
+	"${WIFI_TEST_MAC_FACTORY_PREFIX}"*)
+		report "  -> a factory Realtek address. The efuse READ CORRECTLY."
+		;;
+	"${WIFI_TEST_MAC_REALTEK_PREFIX}"*)
+		report "  -> the Realtek default address. The efuse did NOT read;"
+		report "     this is what DEVIATIONS item 228's 'HW Autoload fail'"
+		report "     looks like from userspace."
+		;;
+	*)
+		report "  -> neither the factory prefix (${WIFI_TEST_MAC_FACTORY_PREFIX})"
+		report "     nor the Realtek default (${WIFI_TEST_MAC_REALTEK_PREFIX})."
+		report "     Treat it as a random address: the efuse did not read."
+		;;
+	esac
+
+	if ip link set "${IFACE}" up 2>&1; then
+		report "${IFACE}: up"
+	else
+		report "${IFACE}: FAILED to come up"
+	fi
+	report "operstate: $(cat "/sys/class/net/${IFACE}/operstate" 2>/dev/null)"
+
+	finish
+}
+
+finish() {
+	report ""
+	report "rtw88 in dmesg"
+	report "--------------"
+	dmesg | grep -i -E 'rtw|8723|mmc1' | head -n 40 >>"${REPORT}" 2>/dev/null
+	dmesg | grep -i -E 'rtw|8723|mmc1' | head -n 40 2>/dev/null
+
+	report ""
+	report "what to do next"
+	report "---------------"
+	report "  wifi-listen 30      sit on channels 1, 6 and 11 and count frames"
+	report "Read docs/kernel-boot-experiments.md section 36 for how to read it."
+	report ""
+	report "Nothing in this payload has written to the eMMC. The way out is a"
+	report "power cycle, and the device boots its own firmware afterwards."
+
+	say "report written to ${REPORT}"
+	say "ssh root@${USB_NET_ADDR} and read it"
+}
+
+case "${1:-start}" in
+start) start ;;
+stop) : ;;
+restart) start ;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac
+
+exit 0

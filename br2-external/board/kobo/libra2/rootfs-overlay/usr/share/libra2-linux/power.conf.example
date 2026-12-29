@@ -1,0 +1,222 @@
+# libra2-linux power settings.
+#
+# HOW TO USE THIS FILE
+#
+#   cp power.conf.example power.conf
+#
+# and edit power.conf. This file is the example; the device only reads
+# power.conf. Every line here is commented out and shows the built-in default,
+# so a power.conf with everything still commented behaves exactly like no
+# power.conf at all.
+#
+# You can edit it from any computer: plug the device in over USB and it appears
+# on the FAT partition next to your books. Nothing needs a shell.
+#
+# The device rereads this file when it starts. To pick up a change without a
+# reboot, from an ssh shell:
+#
+#   libra2-powerd reload
+#
+# which is what the Settings page does after it writes a row. Restarting the
+# whole thing works too:
+#
+#   /etc/init.d/S45libra2-power restart
+#
+# Anything this file gets wrong is reported rather than guessed at: an unknown
+# setting, a value that is not a number, a number outside its range, all get a
+# line in the log saying so, and that one setting keeps its default. Check with
+#
+#   pm status
+#
+# which prints the settings as the device actually read them.
+#
+# ---------------------------------------------------------------------------
+# ONE THING TO KNOW FIRST: what ends a sleep
+# ---------------------------------------------------------------------------
+#
+# All of this is measured on this device, on this kernel:
+#
+#   deep sleep (mem)   what the power button, the sleep cover and the idle
+#                      timer all do. It ends when you press the power key,
+#                      when you open the cover, when the USB cable goes in or
+#                      comes out, and at an alarm the device set for itself.
+#   standby            a shallower sleep. Nothing on this device asks for it.
+#                      It is still reachable, as "pm suspend --standby", for
+#                      reproducing an old measurement on purpose.
+#
+# The alarm is the one that matters here, and it is what makes the row below
+# behave the way it reads.
+#
+# ---------------------------------------------------------------------------
+# When the device goes to sleep on its own
+# ---------------------------------------------------------------------------
+
+# THE TWO TIMERS, and they are the two rows on the Settings page: "Sleep after"
+# and "Power off after". Both are counted from the last thing a PERSON did.
+# Touching the screen, pressing a page button, pressing the power key and
+# opening the sleep cover all count as something; a charger going in does not,
+# and neither does anything the device does on its own.
+#
+# Both take a number of minutes or the word "never", which is the same setting
+# as 0 and the same word the rows use.
+
+# Minutes of nothing at all before the device goes to sleep.
+#idle_minutes = 10
+
+# Minutes of nothing at all before the device switches off altogether. This one
+# counts the time spent asleep as well, so the default is an hour of you being
+# away rather than an hour of the screen being on.
+#
+# THE POWER OFF HAPPENS WHILE YOU ARE AWAY. Before every sleep the device sets
+# an alarm for whatever is left of this number, wakes itself at it, and
+# switches off. You come back to a device that is off and start it with one
+# press, which is what a Kobo does.
+#
+# It never fires while the device is plugged in. A device left charging should
+# be there in the morning, so a cable stops the power off, and no alarm is set
+# for a sleep that begins on one. A cable stops the power off only; nothing but
+# the hook file stops the device sleeping. Once this many minutes have passed
+# on a cable the device carries on sleeping on the timer above, rather than
+# standing awake waiting for a switch off that cannot happen there.
+#
+# Because it is counted from the last thing you did rather than from the sleep,
+# "sleep after 15, power off after 30" gives you fifteen minutes of sleep and
+# then the power off, not fifteen plus thirty.
+#
+# Set it to never if you would rather it only ever slept.
+#power_off_minutes = 60
+
+# Whether to sleep on the idle timer while plugged in. The default is yes: a
+# charger does not stop a Kobo going to sleep and it does not stop this one.
+# Set it to no for a session over the USB cable, so the device does not go down
+# under you while you work; an established ssh session already holds the timer
+# off on its own (ssh_inhibits below). The power button always works.
+#suspend_on_power = yes
+
+# Whether an established ssh session holds BOTH timers off. The default is yes:
+# a device that suspends while you are typing at it is not a pleasant thing to
+# work on, and one that switches off under you is worse. The power button still
+# works.
+#ssh_inhibits = yes
+
+# The port ssh_inhibits watches. Dropbear's.
+#ssh_port = 22
+
+# ---------------------------------------------------------------------------
+# The power button
+# ---------------------------------------------------------------------------
+
+# A press shorter than this suspends the device. A press longer than this is
+# left alone, because holding the button is the hardware poweroff gesture and
+# the PMIC handles that without any help from us.
+#long_press_ms = 2000
+
+# How long after a suspend a further press is treated as contact bounce rather
+# than as a new request.
+#debounce_ms = 400
+
+# How long after waking up input is ignored, and a sleep asked for through
+# 'libra2-powerd sleep' is dropped. This is not a comfort setting: the button
+# press that wakes the device is delivered to us once userspace runs again, and
+# without this window its release reads as a fresh request to sleep, so the
+# device would go straight back down. The app in front owns that same key while
+# it holds the inhibitor hook, so a request this early is the one press
+# arriving twice; the daemon says in the log when it drops one.
+#resume_settle_ms = 1000
+
+# ---------------------------------------------------------------------------
+# The battery
+# ---------------------------------------------------------------------------
+
+# At or below this, a line appears on the screen. Once per percentage point on
+# the way down, not once per check.
+#low_battery_warn_percent = 5
+
+# At or below this, while discharging, the device powers itself off. This is
+# the difference between a flat battery and a filesystem that was in the middle
+# of a write when the power went.
+#low_battery_off_percent = 2
+
+# The power off above is refused while voltage_now is above this many
+# microvolts, and the refusal is written to the log. The percentage is the
+# kernel's gauge, which counts charge against a capacity it learned and can be
+# wrong; the voltage is the pack itself, and a pack at 3.75 V is not flat.
+# 0 disables the gate and trusts the percentage alone.
+#low_battery_off_max_voltage_uv = 3750000
+
+# How often a battery reading is appended to the log, in minutes. 0 turns the
+# readings off. The lines look like
+#
+#   2026-08-29T20:14:03 87 Discharging -215000 4121000
+#
+# which is timestamp, percent, status, current_now, voltage_now: the raw sysfs
+# values, so a measurement of drain does not depend on anything this software
+# decided to round.
+#battery_log_minutes = 5
+
+# ---------------------------------------------------------------------------
+# Around the sleep itself
+# ---------------------------------------------------------------------------
+
+# What to do with WiFi before suspending.
+#
+#   down  unload the driver completely and power the chip down. The default.
+#   keep  leave the radio loaded.
+#
+# Leave this at down.
+#
+# "keep" is a MEASURED failure, not an untried alternative. With 8723ds loaded
+# across a suspend the driver wedges, looping
+#
+#   RTW: _rtw_pwr_wakeup wait bInSuspend timeout
+#
+# and takes the radio with it until a full unload and reload. The setting still
+# exists so the failure can be reproduced on purpose, and for the day a driver
+# fix makes it worth retrying.
+#wifi_on_suspend = down
+
+# Whether to set the Kobo NTX suspend flag, /sys/power/state-extended, before
+# suspending.
+#
+# Every other Kobo does. KOReader sets it and gives up on the attempt if the
+# write fails; Nickel does the same. On THIS device setting it makes the kernel
+# REFUSE the suspend that follows, while a bare write to /sys/power/state
+# suspends cleanly, and the flag was the only thing that differed between the
+# two attempts. So it is off, and this is one of the very few places where the
+# device disagrees with the best available source for the hardware.
+#
+# Turning it on is safe to try: a refused suspend is retried without the flag
+# rather than reported as a failure. If it ever works, say so, because it would
+# mean the root cause has moved.
+#use_state_extended = no
+
+# How often the daemon looks at the battery and the idle clock, in seconds.
+#poll_seconds = 5
+
+# Whether plugging the USB cable in, or pulling it out, wakes a sleeping
+# device.
+#
+# The default is yes because that is what a stock Libra 2 does: tested on the
+# same bench, stock wakes on the plug and on the unplug, so this is the
+# hardware's own behaviour rather than something this OS chose. It comes from
+# the power chip, which has one interrupt line for everything it reports, and
+# the power button needs that line awake.
+#
+# Set it to no if you would rather a device in a bag stayed dark when a cable
+# moves. It costs one thing and nothing else: the arrival of a charger is
+# noticed the next time you wake the device rather than the moment it happens.
+# CHARGING IS NOT AFFECTED either way - a sleeping device charges exactly as it
+# did, because charging is the power chip's job and the power chip does not
+# sleep.
+#
+# This one is read by /etc/init.d/S45libra2-power at boot, once, and not by
+# libra2-powerd. So "libra2-powerd reload" does not pick a change up; restart
+# the script, or reboot:
+#
+#   /etc/init.d/S45libra2-power restart
+#cable_wakes = yes
+
+# There used to be a screen_row here, the text row the low-battery warning was
+# drawn on. Round 7f took it away with the drawing: nothing on this image
+# writes to the panel through fbink any more, and where a low-battery message
+# goes is the launcher's business now.

@@ -1,0 +1,413 @@
+#!/bin/sh
+#
+# S05libra2-usbgadget - the one USB gadget this device shows a computer.
+#
+# It builds a composite gadget in configfs with TWO functions in one
+# configuration, binds it to the USB device controller, and stops. Everything
+# after that is /usr/sbin/libra2-usb.
+#
+#   ecm.usb0          the network the whole project runs on. usb0 appears
+#                     here; S30libra2-usbnet gives it its address and starts
+#                     the DHCP server, exactly as it did before.
+#   mass_storage.0    the drive, with lun.0 REMOVABLE and NO MEDIUM. Nothing
+#                     of the reader's is exposed until somebody asks.
+#
+# On an installed device it builds both. On a RAM-boot payload it builds the
+# network alone, because the payload carries a gadget.conf that says so: the
+# drop-in below is the whole of that mechanism, and there is no second script.
+#
+# WHY BOTH FUNCTIONS ARE HERE AT BOOT, AND THE STORAGE ONE STAYS EMPTY.
+#
+# The obvious design is to add the storage function when the reader asks for
+# it and remove it when they eject. The kernel does not allow that while the
+# network is up. Linking a function into a configuration returns -EINVAL
+# outright if a UDC is bound (drivers/usb/gadget/configfs.c:446), and
+# unlinking one force-unbinds the whole gadget on the way out (:501-502). So
+# either shape of "add the function later" ends with the device dropping off
+# the USB bus and coming back as a new one - which takes the network, every
+# ssh session on it, and the launcher's own connection with it.
+#
+# A removable LUN needs none of that. The function sits in the configuration
+# from boot with no backing file, which a computer reads as a card reader with
+# no card in it. Sharing the card is writing the partition into lun.0/file and
+# unsharing is emptying it; the network never notices. The LUN is created
+# removable by the kernel itself (f_mass_storage.c:3519-3521), which is why
+# this script does not have to ask for it, and asks anyway, below.
+#
+# WHY THIS RUNS AT S05.
+#
+# It is the earliest a userspace gadget can be built: after syslogd, so the
+# lines below go somewhere a person can read, and well before the display
+# stack, which is the slow part of this boot. Until round 13 the gadget was
+# built into the kernel and enumerated before any filesystem existed; that
+# cost, and why it is payable now, is written out in
+# mainline/config/libra2.fragment.
+#
+# Nothing here may hang a boot. Every failure says what happened and returns,
+# because a device stuck in this script has no console to say so with.
+#
+# Everything this reads from the system, overridable from the environment for
+# the same reason S15libra2-cpufreq's two roots are: it is what lets
+# tests/86-usb-share.sh run this exact script against a configfs tree it built
+# itself and then read the gadget that came out. None of these overrides
+# exists on the device.
+#
+# shellcheck source=/dev/null
+. "${LIBRA2_GADGET_LAYOUT:-/etc/libra2-linux/layout.conf}"
+
+# THE ONE DROP-IN, AND WHAT IT IS FOR.
+#
+# An installed system has no /etc/libra2-linux/gadget.conf and this reads
+# layout.conf and nothing else. The three RAM-boot payloads carry one, and all
+# it does is empty USB_GADGET_STORAGE_FUNCTION, which builds the gadget with
+# the network function alone.
+#
+# The reason is the payloads' own claim rather than a size: Live mounts the
+# reader's card READ ONLY and the wifi test payload does not mount it at all,
+# so neither has a drive to offer a computer, and the finisher is mid-install
+# on a partition it is checking. Handing any of them a LUN that could be
+# loaded with the card would be a write path into a borrowed device, which is
+# the one thing all three say they do not have.
+#
+# Sourced AFTER layout.conf so it can only narrow what layout.conf said, and
+# read by this script alone. /usr/sbin/libra2-usb still reads layout.conf,
+# still looks for the function's name in the gadget, finds no such directory
+# and says the device cannot show a drive to a computer, which on those
+# payloads is exactly true.
+GADGET_CONF="${LIBRA2_GADGET_CONF:-/etc/libra2-linux/gadget.conf}"
+if [ -f "${GADGET_CONF}" ]; then
+	# shellcheck source=/dev/null
+	. "${GADGET_CONF}"
+fi
+
+NAME_FILE="${LIBRA2_GADGET_NAME_FILE:-/usr/share/libra2-linux/os-name}"
+CONFIGFS="${LIBRA2_GADGET_CONFIGFS:-${USB_GADGET_CONFIGFS}}"
+UDC_DIR="${LIBRA2_GADGET_UDC_DIR:-/sys/class/udc}"
+NET_DIR="${LIBRA2_GADGET_NET_DIR:-/sys/class/net}"
+USB_HELPER="${LIBRA2_GADGET_USB_HELPER:-/usr/sbin/libra2-usb}"
+G="${CONFIGFS}/usb_gadget/${USB_GADGET_NAME}"
+STRINGS="${G}/strings/0x409"
+CFG="${G}/configs/${USB_GADGET_CONFIG}"
+NET_FUNC="${USB_GADGET_NET_FUNCTION}.usb0"
+SERIAL_FUNC="${USB_GADGET_SERIAL_FUNCTION:-}"
+WAIT_SECONDS=10
+
+say() {
+	printf 'libra2-usbgadget: %s\n' "$*"
+	logger -t libra2-usbgadget "$*" 2>/dev/null || true
+}
+
+# write VALUE PATH - one attribute, and a plain line when the kernel says no.
+#
+# Every one of these is a real failure. A gadget that is missing an attribute
+# it was told to set is not a gadget with a small blemish, it is a device that
+# may not enumerate at all, so each refusal is printed with the value that was
+# refused rather than folded into one summary at the end.
+write() {
+	if printf '%s' "$1" >"$2" 2>/dev/null; then
+		return 0
+	fi
+	say "the kernel refused ${2##*/} = $1 (${2})"
+	return 1
+}
+
+mount_configfs() {
+	# usb_gadget being there IS configfs being mounted with gadget support
+	# in it, and it is the thing this script actually needs. Asked first so
+	# that a second run, and a run against a tree somebody else prepared,
+	# do not try to mount over a filesystem that is already doing its job.
+	if [ -d "${CONFIGFS}/usb_gadget" ]; then
+		return 0
+	fi
+	if mountpoint -q "${CONFIGFS}" 2>/dev/null; then
+		return 0
+	fi
+	mkdir -p "${CONFIGFS}"
+	if mount -t configfs none "${CONFIGFS}"; then
+		say "mounted configfs on ${CONFIGFS}"
+		return 0
+	fi
+	say "configfs will not mount, so there is no gadget this boot (${CONFIGFS})"
+	return 1
+}
+
+# The controller. The name in layout.conf is the one this SoC has; anything
+# else in /sys/class/udc is taken instead, because a gadget bound to the
+# controller that is actually there beats a gadget bound to nothing.
+#
+# It prints THE NAME AND NOTHING ELSE. Its caller reads it with a command
+# substitution, so a "say" in here would be captured along with the name and
+# written into the UDC file as a second line: a gadget that never binds, over
+# a log line explaining that it did.
+pick_udc() {
+	if [ -e "${UDC_DIR}/${USB_GADGET_UDC}" ]; then
+		printf '%s\n' "${USB_GADGET_UDC}"
+		return 0
+	fi
+	for u in "${UDC_DIR}"/*; do
+		[ -e "${u}" ] || continue
+		printf '%s\n' "${u##*/}"
+		return 0
+	done
+	return 1
+}
+
+# The product string the computer shows, from the one file the product is
+# named in. Missing, the gadget still comes up and says what it is called
+# instead, because a nameless network is better than no network.
+product_string() {
+	if [ -r "${NAME_FILE}" ]; then
+		head -n 1 "${NAME_FILE}" | tr -d '\r\n'
+		return 0
+	fi
+	say "no ${NAME_FILE}, so the computer will see the gadget's own name"
+	printf '%s' "${USB_GADGET_NAME}"
+}
+
+# The name the computer shows for the drive itself, in the SCSI inquiry.
+# Eight characters of vendor, sixteen of product, four of revision, which is
+# the field layout f_mass_storage builds its own default from. The product
+# half is the one file the product is named in; the vendor half is not, so
+# that a computer showing the drive and a person reading the screen see the
+# same word.
+inquiry_string() {
+	printf '%-8.8s%-16.16s%-4.4s' "Linux" "$(product_string)" "0001"
+}
+
+start() {
+	if [ -e "${G}/UDC" ] && [ -n "$(cat "${G}/UDC" 2>/dev/null)" ]; then
+		say "the gadget is already bound to $(cat "${G}/UDC")"
+		return 0
+	fi
+
+	mount_configfs || return 0
+
+	if [ ! -d "${CONFIGFS}/usb_gadget" ]; then
+		say "this kernel builds no configfs gadget support, so there is no network and no drive this boot (no ${CONFIGFS}/usb_gadget)"
+		return 0
+	fi
+
+	mkdir -p "${G}" || {
+		say "could not create the gadget directory (${G})"
+		return 0
+	}
+
+	write "${USB_GADGET_VENDOR_ID}" "${G}/idVendor" || true
+	write "${USB_GADGET_PRODUCT_ID}" "${G}/idProduct" || true
+	write "${USB_GADGET_DEVICE_CLASS}" "${G}/bDeviceClass" || true
+	write "${USB_GADGET_DEVICE_SUBCLASS}" "${G}/bDeviceSubClass" || true
+	write "${USB_GADGET_DEVICE_PROTOCOL}" "${G}/bDeviceProtocol" || true
+
+	mkdir -p "${STRINGS}" || {
+		say "could not create the string table (${STRINGS})"
+		return 0
+	}
+	write "${USB_GADGET_MANUFACTURER}" "${STRINGS}/manufacturer" || true
+	write "$(product_string)" "${STRINGS}/product" || true
+	write "${USB_GADGET_SERIAL}" "${STRINGS}/serialnumber" || true
+
+	# The network function. Its netdev is named usb%d by u_ether's own
+	# default, which is usb0, which is USB_NET_IFACE - the name S30 goes
+	# looking for. It is not written here: gether_set_ifname insists on a
+	# single %d in the name it is given (u_ether.c), so writing "usb0" would
+	# be refused and writing "usb%d" would restate the default.
+	if ! mkdir -p "${G}/functions/${NET_FUNC}"; then
+		say "this kernel has no ${USB_GADGET_NET_FUNCTION} function, so there is no network this boot (${G}/functions/${NET_FUNC})"
+		return 0
+	fi
+	# The fixed MACs, for the reason layout.conf gives: a random pair on
+	# every boot makes the host see a brand new interface each time. Not
+	# fatal - a link with the wrong MACs is still a link.
+	write "${USB_NET_DEV_MAC}" "${G}/functions/${NET_FUNC}/dev_addr" || true
+	write "${USB_NET_HOST_MAC}" "${G}/functions/${NET_FUNC}/host_addr" || true
+
+	# The drive, empty. Every attribute is written even where it restates a
+	# kernel default, because the defaults are the kernel's to change and
+	# what this LUN is is this project's to state: removable, writable, not
+	# a CD, and carrying no medium until somebody asks.
+	#
+	# Unless there is no drive to offer at all, which is what an empty
+	# USB_GADGET_STORAGE_FUNCTION means and only a payload's gadget.conf
+	# says. Then the gadget is the network and nothing else, said out loud
+	# so a person reading the log knows it was a decision.
+	if [ -z "${USB_GADGET_STORAGE_FUNCTION}" ]; then
+		say "this system offers no drive to a computer, so the gadget is network only (${GADGET_CONF})"
+	elif mkdir -p "${G}/functions/${USB_GADGET_STORAGE_FUNCTION}"; then
+		lun="${G}/functions/${USB_GADGET_STORAGE_FUNCTION}/${USB_GADGET_STORAGE_LUN}"
+		# lun.0 arrives with the function, made by the kernel itself
+		# (f_mass_storage.c:3518-3521), so this mkdir is a no-op there
+		# and asks for nothing: -p returns success on a directory that
+		# already exists without calling mkdir at all, which matters
+		# because asking configfs for a second lun.0 is an error.
+		mkdir -p "${lun}" 2>/dev/null || true
+		write 1 "${lun}/removable" || true
+		write 0 "${lun}/ro" || true
+		write 0 "${lun}/cdrom" || true
+		write "$(inquiry_string)" "${lun}/inquiry_string" || true
+	else
+		# Loud, and not fatal. Without it the reader has no way to put a
+		# book on the device over the cable, and that is worth a line in
+		# the log; with the network still up they can at least be told.
+		say "this kernel has no mass storage function, so the card cannot be shared (${G}/functions/${USB_GADGET_STORAGE_FUNCTION})"
+	fi
+
+	mkdir -p "${CFG}/strings/0x409" || {
+		say "could not create the configuration (${CFG})"
+		return 0
+	}
+	write "${USB_GADGET_ATTRIBUTES}" "${CFG}/bmAttributes" || true
+	if [ -n "${USB_GADGET_STORAGE_FUNCTION}" ]; then
+		write "Network and storage" "${CFG}/strings/0x409/configuration" || true
+	else
+		write "Network" "${CFG}/strings/0x409/configuration" || true
+	fi
+
+	# The empty word is skipped rather than looked up: with no storage
+	# function, "${G}/functions/" is a directory that exists, so a test for
+	# the directory alone would try to link the functions directory itself
+	# into the configuration.
+	# Only the dedicated RAM installer requests serial. Installed systems and
+	# existing RAM payloads retain their current USB configuration.
+	if [ -n "${SERIAL_FUNC}" ]; then
+		[ "${SERIAL_FUNC}" = acm.inkhub ] || { say "invalid installer serial function"; return 1; }
+		mkdir -p "${G}/functions/${SERIAL_FUNC}" || return 1
+	fi
+	for f in "${NET_FUNC}" "${USB_GADGET_STORAGE_FUNCTION}" "${SERIAL_FUNC}"; do
+		[ -n "${f}" ] || continue
+		[ -d "${G}/functions/${f}" ] || continue
+		[ -e "${CFG}/${f}" ] && continue
+		ln -s "${G}/functions/${f}" "${CFG}/${f}" 2>/dev/null ||
+			say "could not put ${f} in the configuration (${CFG}/${f})"
+	done
+
+	udc="$(pick_udc)" || {
+		say "there is no USB device controller on this machine, so there is no network this boot (${UDC_DIR} is empty)"
+		return 0
+	}
+	if [ "${udc}" != "${USB_GADGET_UDC}" ]; then
+		say "no ${USB_GADGET_UDC} in ${UDC_DIR}, taking ${udc} instead"
+	fi
+	if ! write "${udc}" "${G}/UDC"; then
+		say "FAILED to bind the gadget, so there is no SSH lifeline this boot (UDC ${udc})"
+		return 0
+	fi
+	in_it="${NET_FUNC}"
+	if [ -n "${USB_GADGET_STORAGE_FUNCTION}" ]; then
+		in_it="${NET_FUNC} and ${USB_GADGET_STORAGE_FUNCTION}"
+	fi
+	say "bound the gadget to ${udc} (${USB_GADGET_VENDOR_ID}:${USB_GADGET_PRODUCT_ID}, ${in_it})"
+
+	i=0
+	while [ "${i}" -lt "${WAIT_SECONDS}" ]; do
+		if [ -e "${NET_DIR}/${USB_NET_IFACE}" ]; then
+			say "${USB_NET_IFACE} is here, waiting for its address"
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	say "the gadget bound but ${USB_NET_IFACE} never appeared, so there is no SSH lifeline this boot"
+	names=""
+	for n in "${NET_DIR}"/*; do
+		[ -e "${n}" ] || continue
+		names="${names}${n##*/} "
+	done
+	say "network interfaces: ${names:-none}"
+	return 0
+}
+
+# rebind - the UDC off and on again, so the host enumerates a fresh device.
+#
+# ROUND 14i, and it is here rather than in pm because this script owns the
+# gadget and its UDC file. Two writers of one configfs attribute is how a
+# gadget ends up unbound with nobody left who knows it was.
+#
+# WHAT IT IS FOR. Measured on the dev unit, 2026-09-03: after a suspend to RAM
+# the device side comes back and the Mac keeps the 169.254 address it gave
+# itself, never asking for a lease again. Only a physical replug fixed it.
+# Writing an empty line to UDC is an unbind, which drops the D+ pullup and is
+# a disconnect on the wire; writing the controller's name back is a connect.
+# The host enumerates a new device and its DHCP client asks, which is the whole
+# point.
+#
+# WHAT SURVIVES IT. usb0 does: the netdev belongs to the function instance,
+# created when functions/ecm.usb0 was made, and unbinding the gadget from its
+# controller does not take it. So the address stays, udhcpd keeps running, and
+# S30libra2-usbnet has nothing to redo.
+#
+# A NEWLINE, NOT AN EMPTY WRITE. gadget_dev_desc_UDC_store unregisters on a
+# name whose first byte is '\n' or '\0', and a zero-length write never reaches
+# the store at all: configfs calls it from write(2), and truncating the file
+# without writing calls nothing. "> UDC" looks like an unbind and is not one.
+#
+# Not fatal, and quiet about a machine with no gadget on it: the payloads that
+# build no gadget and a build host that has no configfs both land here.
+rebind() {
+	if [ ! -e "${G}/UDC" ]; then
+		say "there is no gadget here to rebind (${G}/UDC)"
+		return 0
+	fi
+	bound="$(cat "${G}/UDC" 2>/dev/null)"
+	if [ -z "${bound}" ]; then
+		say "the gadget is bound to nothing, so there is nothing to rebind"
+		return 0
+	fi
+
+	if ! printf '\n' >"${G}/UDC" 2>/dev/null; then
+		say "the kernel refused the unbind, so the host still sees the old connection (${G}/UDC)"
+		return 0
+	fi
+	# Long enough for the host to see the disconnect and short enough that
+	# nobody watching a resume notices. A USB disconnect is a couple of
+	# microseconds of SE0 on the wire; what takes time is the host stack
+	# debouncing it.
+	usleep 200000 2>/dev/null || sleep 1
+	if ! write "${bound}" "${G}/UDC"; then
+		say "FAILED to bind the gadget back to ${bound}, so there is no network on the cable until this script is restarted"
+		return 0
+	fi
+	say "rebound the gadget to ${bound}, so the host sees a fresh plug and asks for an address"
+	return 0
+}
+
+stop() {
+	[ -d "${G}" ] || return 0
+
+	# Hand the card back BEFORE the gadget goes, or a shutdown in the
+	# middle of a share leaves p3 unmounted and the reader's next boot
+	# starts with no card. Best effort by design: this runs on the way
+	# down, and nothing here may hold up a power off.
+	if [ -x "${USB_HELPER}" ]; then
+		"${USB_HELPER}" unshare >/dev/null 2>&1 || true
+	fi
+
+	: >"${G}/UDC" 2>/dev/null || true
+	for l in "${CFG}"/*.*; do
+		[ -L "${l}" ] || continue
+		rm -f "${l}"
+	done
+	# Innermost first, because configfs refuses to remove a group that
+	# still has anything in it, and a half torn down gadget is a directory
+	# that exists, is bound to nothing, and stops the next start from
+	# rebuilding what is missing.
+	rmdir "${CFG}/strings/0x409" "${CFG}" "${G}/configs" 2>/dev/null || true
+	rmdir "${G}/functions"/*.* 2>/dev/null || true
+	rmdir "${G}/functions" 2>/dev/null || true
+	rmdir "${STRINGS}" "${G}/strings" "${G}" 2>/dev/null || true
+	say "the gadget is gone"
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+rebind) rebind ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart|rebind}"
+	exit 1
+	;;
+esac

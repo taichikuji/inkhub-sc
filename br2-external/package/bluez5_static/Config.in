@@ -1,0 +1,42 @@
+config BR2_PACKAGE_BLUEZ5_STATIC
+	bool "bluez5 (static)"
+	depends on BR2_USE_WCHAR # libglib2
+	depends on BR2_TOOLCHAIN_HAS_THREADS # dbus, libglib2
+	depends on BR2_USE_MMU # dbus
+	depends on BR2_TOOLCHAIN_HEADERS_AT_LEAST_3_4
+	depends on BR2_TOOLCHAIN_HAS_SYNC_4
+	select BR2_PACKAGE_DBUS
+	select BR2_PACKAGE_LIBGLIB2
+	select BR2_PACKAGE_READLINE
+	help
+	  BlueZ 5.79: bluetoothd, bluetoothctl and btmon, with the HID,
+	  HoG, A2DP and AVRCP plugins on and everything else off.
+	  Bluetooth keyboards and page-turner remotes over classic HID
+	  and over HoG, and, since round 34a, a speaker or a pair of
+	  headphones over A2DP.
+
+	  The board still has no codec and no speaker. The SINK is the
+	  codec: the audio profile is what lets this device offer one a
+	  connection at all, and bluez_alsa_static is what puts samples
+	  through it. AVRCP comes with A2DP because BlueZ does not link
+	  without it, and it is also where the volume control lives.
+
+	  The LE Audio set - asha, bap, bass, mcp, vcp - stays off.
+
+	  This is Buildroot's package/bluez5_utils without its
+	  "depends on !BR2_STATIC_LIBS # uses dlfcn" line, which is
+	  stale for this selection: bluez only dlopens with external
+	  plugins on, and they are off. Proven, not assumed -
+	  docs/bluetooth-static-prototype.md links the whole set static
+	  against musl and runs it.
+
+	  The name differs from the in-tree package on purpose.
+	  Buildroot includes every package/*/*.mk unconditionally, so
+	  two packages called bluez5_utils would give duplicate make
+	  targets.
+
+	  http://www.bluez.org
+
+comment "bluez5 (static) needs a toolchain w/ wchar, threads"
+	depends on BR2_USE_MMU
+	depends on !BR2_USE_WCHAR || !BR2_TOOLCHAIN_HAS_THREADS

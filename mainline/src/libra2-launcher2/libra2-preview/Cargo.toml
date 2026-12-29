@@ -1,0 +1,36 @@
+[package]
+name = "libra2-preview"
+description = "libra2-linux preview harness - every screen, rendered to a bitmap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libra2-ui = { path = "../libra2-ui" }
+libra2-launcher = { path = "../libra2-launcher" }
+libra2-reader = { path = "../libra2-reader" }
+libra2-files = { path = "../libra2-files" }
+libra2-calculator = { path = "../libra2-calculator" }
+libra2-chess = { path = "../libra2-chess" }
+libra2-sudoku = { path = "../libra2-sudoku" }
+libra2-2048 = { path = "../libra2-2048" }
+libra2-notes = { path = "../libra2-notes" }
+libra2-blocks = { path = "../libra2-blocks" }
+libra2-fiveletters = { path = "../libra2-fiveletters" }
+slint.workspace = true
+libc.workspace = true
+vt100.workspace = true
+
+[features]
+# ON FOR THE HARNESS ONLY, and it means what it always meant. This binary
+# compiles every Slint root in the workspace into one process, and rustc on it
+# is 18.5 to 19 GB resident. Cargo builds every binary target of a package
+# before it runs an integration test, so without this gate a plain
+# `cargo test --workspace` would pay for it and be killed for memory in a
+# 24 GB VM. Nothing ships with it.
+harness = []
+
+[[bin]]
+name = "preview"
+path = "src/main.rs"
+required-features = ["harness"]

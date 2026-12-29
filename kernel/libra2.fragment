@@ -1,0 +1,51 @@
+# Kernel config fragment for libra2-linux, merged on top of Kobo's own
+# arch/arm/configs/imx_v7_kobo_defconfig with scripts/kconfig/merge_config.sh.
+#
+# Everything here is a requirement from the spec. Most of it is already set in
+# Kobo's defconfig - that is the point: the fragment states the contract, and
+# scripts/in-container/build-kernel.sh fails the build if the generated .config
+# does not honour it. Nothing here hand-edits a generated .config.
+#
+# Round 1 boots the STOCK kernel, so this build is documentation and a round-2
+# starting point rather than something that ships. See DEVIATIONS.md.
+
+# --- E-ink: the EPDC framebuffer driver ---
+CONFIG_FB=y
+CONFIG_FB_MXC=y
+CONFIG_FB_MXC_EINK_PANEL=y
+CONFIG_FB_MXC_EINK_V2_PANEL=y
+
+# --- Input: touch and page buttons come through evdev ---
+CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
+
+# --- USB gadget: the debug lifeline, plus mass storage for file transfer ---
+CONFIG_USB_GADGET=y
+CONFIG_USB_ETH=m
+CONFIG_USB_ETH_RNDIS=y
+CONFIG_USB_MASS_STORAGE=m
+CONFIG_USB_CONFIGFS=m
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_CONFIGFS_RNDIS=y
+CONFIG_USB_CONFIGFS_MASS_STORAGE=y
+CONFIG_USB_F_ECM=m
+CONFIG_USB_F_RNDIS=m
+CONFIG_USB_F_MASS_STORAGE=m
+
+# --- Filesystems ---
+CONFIG_EXT4_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_FAT_DEFAULT_CODEPAGE=437
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
+CONFIG_NLS_UTF8=y
+CONFIG_BLK_DEV_LOOP=y
+
+# --- Modules: /lib/modules is grafted from the stock rootfs, so the kernel has
+#     to be able to load them.
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+
+# --- sysrq: flash-rootfs.sh reboots through /proc/sysrq-trigger so it never
+#     has to run a shutdown script off the partition it just overwrote.
+CONFIG_MAGIC_SYSRQ=y

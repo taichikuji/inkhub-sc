@@ -1,0 +1,40 @@
+hid: i2c-hid-of: allow wake capability with a disabled boot policy
+
+I2C core registers the wake IRQ for wakeup-source before transport probe.
+An optional property disables the initial policy without removing that
+capability. Userspace can then enable touch only for transparent idle and
+leave it disabled for explicit sleep. Existing boards are unchanged.
+
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -84,6 +84,14 @@
+ 	int ret;
+ 	u32 val;
+ 
++	/* Keep explicit sleep non-touch-wakeable until userspace opts in. */
++	if (device_property_read_bool(dev, "wakeup-disabled-on-boot")) {
++		if (!device_can_wakeup(dev))
++			return -EINVAL;
++		ret = device_set_wakeup_enable(dev, false);
++		if (ret)
++			return ret;
++	}
+ 	ihid_of = devm_kzalloc(dev, sizeof(*ihid_of), GFP_KERNEL);
+ 	if (!ihid_of)
+ 		return -ENOMEM;
+--- a/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
++++ b/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
+@@ -44,6 +44,13 @@
+     description: HID descriptor address
+     $ref: /schemas/types.yaml#/definitions/uint32
+ 
++  wakeup-disabled-on-boot:
++    type: boolean
++    description: |
++      Start with system wake disabled while retaining wakeup-source
++      capability. Userspace can enable wake through power/wakeup for
++      interactive idle and disable it for explicit sleep.
++
+   keep-power-in-suspend:
+     type: boolean
+     description: Keep the controller powered and out of reset across a system

@@ -1,0 +1,672 @@
+imx6sll: the Mega/Fast mix powers down in a deep sleep
+
+What NXP's 4.1.15 tree does for the 6SX, 6UL, 6ULL and 6SLL and mainline
+never gained: before a suspend to mem, if no enabled wake source lives in
+the Mega/Fast mix (the domain holding nearly every peripheral, the MMDC
+included), GPC_PGC_MF_PDN is set so the GPC powers the mix down with the
+ARM core, and it is cleared again on resume. The mask of IMR bits whose
+sources are in the mix is the SoC's own value from NXP's imx6sll.dtsi
+(fsl,mf-mix-wakeup-irq), carried here as the 6SLL default and overridable
+by that property on the gpc node. The power-down is allowed only once
+pm_info carries an MMDC table.
+
+Because the MMDC goes with the mix: its registers are read once into
+pm_info (NXP's 6SLL table, with NXP's pinned values chosen at run time
+from the MDMISC DDR_TYPE field, LPDDR2 on the Libra 2, LPDDR3 kept for
+the other boards), the IOMUXC GPR DRAM_RESET, DRAM_RESET_BYPASS and
+DRAM_CKE_BYPASS bits go on before the sleep through the GPR block's own
+mapping (the IOMUXC mapping is exactly the node's 0x4000, so "iomuxc +
+0x4000" is not a mapped address with the MMU on; six builds hung there),
+SDCKE0 and SDCKE1 are held at 0x1000 so the DDR keeps self-refresh, and
+on the physical resume with the mix off the registers are restored, the
+DDR parked in self-refresh through LPMD and released after the bypass
+bits are dropped and the read FIFOs reset, waiting for the LPMD exit as
+the vendor does.
+
+The console UART is in the mix and loses its registers, so the ten NXP
+saves and restores are saved and restored around cpu_suspend when the mix
+is off; the console's address comes from the stdout-path.
+
+Breadcrumbs, left in until the round closes: SNVS_LPGPR is written along
+the resume (it does not survive a power-button reset on this board) and
+the white power LED (GPIO4_IO17) is lit at the resume entry and put out
+at the end of the assembly.
+
+Measured on the Kobo Libra 2, 15 September 2026, by the PMIC's coulomb
+counter: a deep sleep with the mix left at run voltage cost 60 to 72 mA
+whatever peripheral rail was cut; with this patch and the resume of the
+EPDC, PXP and SDMA in 0042 and 0043, a 20-minute off-cable sleep drew
+13 mA mean. docs/power/kobo-sleep-drain-2026-09-14.md and
+docs/plans/round-83-mega-fast-mix-in-sleep.md are the record.
+
+--- a/arch/arm/mach-imx/common.h	2026-09-15 16:40:48
++++ b/arch/arm/mach-imx/common.h	2026-09-15 18:48:51
+@@ -76,6 +76,8 @@
+ void imx7_src_init(void);
+ void imx_gpc_pre_suspend(bool arm_power_off);
+ void imx_gpc_post_resume(void);
++bool imx_gpc_is_mf_mix_off(void);
++void imx_gpc_allow_mf_mix_off(bool allow);
+ void imx_gpc_mask_all(void);
+ void imx_gpc_restore_all(void);
+ void imx_gpc_hwirq_mask(unsigned int hwirq);
+--- a/arch/arm/mach-imx/gpc.c	2026-09-15 16:40:48
++++ b/arch/arm/mach-imx/gpc.c	2026-09-15 18:48:51
+@@ -16,6 +16,7 @@
+ 
+ #define GPC_CNTR		0x0
+ #define GPC_IMR1		0x008
++#define GPC_PGC_MF_PDN		0x220
+ #define GPC_PGC_CPU_PDN		0x2a0
+ #define GPC_PGC_CPU_PUPSCR	0x2a4
+ #define GPC_PGC_CPU_PDNSCR	0x2a8
+@@ -30,7 +31,26 @@
+ static void __iomem *gpc_base;
+ static u32 gpc_wake_irqs[IMR_NUM];
+ static u32 gpc_saved_imrs[IMR_NUM];
++/*
++ * The interrupts whose sources live in the Mega/Fast mix, one bit per GPC
++ * IMR bit. If a wake source is among them the mix has to stay powered for
++ * the sleep; if none is, the mix goes off and comes back on resume. The
++ * i.MX6SLL value is the one NXP's tree carries as fsl,mf-mix-wakeup-irq on
++ * the SoC's gpc node; the property is honoured when a DT names it.
++ */
++static u32 gpc_mf_irqs[IMR_NUM];
++static const u32 imx6sll_mf_irqs[IMR_NUM] = { 0x7c00000, 0x7d00, 0x0, 0x1400640 };
++/*
++ * Set by pm-imx6.c once the OCRAM suspend path with the MMDC restore is in
++ * place; until then a sleep with the mix off would lose the DDR.
++ */
++static bool gpc_mf_mix_allowed;
+ 
++void imx_gpc_allow_mf_mix_off(bool allow)
++{
++	gpc_mf_mix_allowed = allow;
++}
++
+ void imx_gpc_set_arm_power_up_timing(u32 sw2iso, u32 sw)
+ {
+ 	writel_relaxed((sw2iso << GPC_PGC_SW2ISO_SHIFT) |
+@@ -57,6 +77,32 @@
+ 	if (power_off)
+ 		val |= 1 << GPC_CNTR_L2_PGE_SHIFT;
+ 	writel_relaxed(val, gpc_base + GPC_CNTR);
++}
++
++bool imx_gpc_is_mf_mix_off(void)
++{
++	return readl_relaxed(gpc_base + GPC_PGC_MF_PDN) != 0;
++}
++
++/*
++ * Power the Mega/Fast mix down for the coming sleep, unless a wake source
++ * lives in it. NXP's kernel does this for the 6SX, 6UL, 6ULL and 6SLL; the
++ * Kobo's 4.1.15 does it on the Libra 2 every sleep, and without it the
++ * whole peripheral mix sits at run voltage for the night (measured at
++ * 60 to 70 mA on the bench, 15 September 2026).
++ */
++static void imx_gpc_mf_mix_off(void)
++{
++	int i;
++
++	if (!gpc_mf_mix_allowed)
++		return;
++	for (i = 0; i < IMR_NUM; i++)
++		if (gpc_wake_irqs[i] & gpc_mf_irqs[i])
++			return;
++
++	pr_info("Turn off M/F mix!\n");
++	writel_relaxed(0x1, gpc_base + GPC_PGC_MF_PDN);
+ }
+ 
+ void imx_gpc_pre_suspend(bool arm_power_off)
+@@ -64,6 +110,10 @@
+ 	void __iomem *reg_imr1 = gpc_base + GPC_IMR1;
+ 	int i;
+ 
++	/* power down the mega-fast power domain */
++	if (arm_power_off && cpu_is_imx6sll())
++		imx_gpc_mf_mix_off();
++
+ 	/* Tell GPC to power off ARM core when suspend */
+ 	if (arm_power_off)
+ 		imx_gpc_set_arm_power_in_lpm(arm_power_off);
+@@ -81,6 +131,9 @@
+ 
+ 	/* Keep ARM core powered on for other low-power modes */
+ 	imx_gpc_set_arm_power_in_lpm(false);
++	/* Keep M/F mix powered on for other low-power modes */
++	if (cpu_is_imx6sll())
++		writel_relaxed(0x0, gpc_base + GPC_PGC_MF_PDN);
+ 
+ 	for (i = 0; i < IMR_NUM; i++)
+ 		writel_relaxed(gpc_saved_imrs[i], reg_imr1 + i * 4);
+@@ -256,6 +309,15 @@
+ 	for (i = 0; i < IMR_NUM; i++)
+ 		writel_relaxed(~0, gpc_base + GPC_IMR1 + i * 4);
+ 
++	/* Read supported wakeup source in M/F domain */
++	if (cpu_is_imx6sll()) {
++		for (i = 0; i < IMR_NUM; i++)
++			gpc_mf_irqs[i] = imx6sll_mf_irqs[i];
++		if (of_property_read_u32_array(node, "fsl,mf-mix-wakeup-irq",
++					       gpc_mf_irqs, IMR_NUM))
++			pr_info("gpc: M/F mix wakeup mask from the SoC default\n");
++	}
++
+ 	/*
+ 	 * Clear the OF_POPULATED flag set in of_irq_init so that
+ 	 * later the GPC power domain driver will not be skipped.
+--- a/arch/arm/mach-imx/pm-imx6.c	2026-09-15 16:40:48
++++ b/arch/arm/mach-imx/pm-imx6.c	2026-09-15 18:48:51
+@@ -28,6 +28,24 @@
+ #include "common.h"
+ #include "hardware.h"
+ 
++/*
++ * The console UART lives in the Mega/Fast mix and loses its registers when
++ * the mix is powered down for a sleep; these are the ten NXP's kernel saves
++ * and restores around it (pm-imx6.c in the 4.1.15 tree).
++ */
++#define UART_UCR1	0x80
++#define UART_UCR2	0x84
++#define UART_UCR3	0x88
++#define UART_UCR4	0x8c
++#define UART_UFCR	0x90
++#define UART_UESC	0x9c
++#define UART_UTIM	0xa0
++#define UART_UBIR	0xa4
++#define UART_UBMR	0xa8
++#define UART_UTS	0xb4
++/* MDMISC DDR_TYPE as the MMDC driver reads it; mxc.h names only LPDDR2 (1) */
++#define IMX_MMDC_DDR_TYPE_LPDDR3	3
++
+ #define CCR				0x0
+ #define BM_CCR_WB_COUNT			(0x7 << 16)
+ #define BM_CCR_RBC_BYPASS_COUNT		(0x3f << 21)
+@@ -60,8 +78,11 @@
+ 
+ #define MX6Q_SUSPEND_OCRAM_SIZE		0x1000
+ #define MX6_MAX_MMDC_IO_NUM		33
++#define MX6_MAX_MMDC_NUM		36
+ 
+ static void __iomem *ccm_base;
++static void __iomem *console_base;
++static void __iomem *snvs_crumb; /* SNVS_LPGPR, the resume breadcrumb */
+ static void __iomem *suspend_ocram_base;
+ static void (*imx6_suspend_in_ocram_fn)(void __iomem *ocram_vbase);
+ 
+@@ -93,6 +114,9 @@
+ 	const char *pl310_compat;
+ 	const u32 mmdc_io_num;
+ 	const u32 *mmdc_io_offset;
++	const u32 mmdc_num;
++	const u32 *mmdc_offset;
++	const char *gpr_compat; /* IOMUXC GPR, its own block; needed with mmdc_num */
+ };
+ 
+ static const u32 imx6q_mmdc_io_offset[] __initconst = {
+@@ -179,6 +203,23 @@
+ 	.mmdc_io_offset = imx6sl_mmdc_io_offset,
+ };
+ 
++/*
++ * The MMDC's own registers, lost with the Mega/Fast mix and put back by the
++ * resume assembly before the DDR leaves self-refresh. NXP's 4.1.15
++ * imx6sll_mmdc_lpddr3_offset, verbatim; the values are read once at init,
++ * and for LPDDR3 a handful are pinned to what NXP pins them to.
++ */
++static const u32 imx6sll_mmdc_offset[] __initconst = {
++	0x01c, 0x85c, 0x800, 0x890,
++	0x8b8, 0x81c, 0x820, 0x824, 0x828, 0x82c,
++	0x830, 0x834, 0x838, 0x83c, 0x848, 0x850,
++	0x8c0, 0x8b8, 0x004, 0x008,
++	0x00c, 0x010, 0x038, 0x014,
++	0x018, 0x01c, 0x02c, 0x030,
++	0x040, 0x000, 0x020, 0x818,
++	0x800, 0x004, 0x01c,
++};
++
+ static const struct imx6_pm_socdata imx6sll_pm_data __initconst = {
+ 	.mmdc_compat = "fsl,imx6sll-mmdc",
+ 	.src_compat = "fsl,imx6sll-src",
+@@ -187,6 +228,9 @@
+ 	.pl310_compat = "arm,pl310-cache",
+ 	.mmdc_io_num = ARRAY_SIZE(imx6sll_mmdc_io_offset),
+ 	.mmdc_io_offset = imx6sll_mmdc_io_offset,
++	.mmdc_num = ARRAY_SIZE(imx6sll_mmdc_offset),
++	.mmdc_offset = imx6sll_mmdc_offset,
++	.gpr_compat = "fsl,imx6sll-iomuxc-gpr",
+ };
+ 
+ static const struct imx6_pm_socdata imx6sx_pm_data __initconst = {
+@@ -229,6 +273,14 @@
+ 	struct imx6_pm_base l2_base;
+ 	u32 mmdc_io_num; /* Number of MMDC IOs which need saved/restored. */
+ 	u32 mmdc_io_val[MX6_MAX_MMDC_IO_NUM][2]; /* To save offset and value */
++	u32 mmdc_num; /* Number of MMDC registers which need saved/restored. */
++	u32 mmdc_val[MX6_MAX_MMDC_NUM][2];
++	/*
++	 * IOMUXC GPR, mapped on its own: the IOMUXC mapping is exactly the
++	 * node's 0x4000, so "iomuxc + 0x4000" is not a mapped address with
++	 * the MMU on. Last, so no offset above it moves.
++	 */
++	struct imx6_pm_base gpr_base;
+ } __aligned(8);
+ 
+ void imx6_set_int_mem_clk_lpm(bool enable)
+@@ -380,8 +432,44 @@
+ 	return 0;
+ }
+ 
++static void imx6_console_save(unsigned int *regs)
++{
++	if (!console_base)
++		return;
++
++	regs[0] = readl_relaxed(console_base + UART_UCR1);
++	regs[1] = readl_relaxed(console_base + UART_UCR2);
++	regs[2] = readl_relaxed(console_base + UART_UCR3);
++	regs[3] = readl_relaxed(console_base + UART_UCR4);
++	regs[4] = readl_relaxed(console_base + UART_UFCR);
++	regs[5] = readl_relaxed(console_base + UART_UESC);
++	regs[6] = readl_relaxed(console_base + UART_UTIM);
++	regs[7] = readl_relaxed(console_base + UART_UBIR);
++	regs[8] = readl_relaxed(console_base + UART_UBMR);
++	regs[9] = readl_relaxed(console_base + UART_UTS);
++}
++
++static void imx6_console_restore(unsigned int *regs)
++{
++	if (!console_base)
++		return;
++
++	writel_relaxed(regs[4], console_base + UART_UFCR);
++	writel_relaxed(regs[5], console_base + UART_UESC);
++	writel_relaxed(regs[6], console_base + UART_UTIM);
++	writel_relaxed(regs[7], console_base + UART_UBIR);
++	writel_relaxed(regs[8], console_base + UART_UBMR);
++	writel_relaxed(regs[9], console_base + UART_UTS);
++	writel_relaxed(regs[0], console_base + UART_UCR1);
++	writel_relaxed(regs[1] | 0x1, console_base + UART_UCR2);
++	writel_relaxed(regs[2], console_base + UART_UCR3);
++	writel_relaxed(regs[3], console_base + UART_UCR4);
++}
++
+ static int imx6q_pm_enter(suspend_state_t state)
+ {
++	unsigned int console_saved_reg[10] = {0};
++
+ 	switch (state) {
+ 	case PM_SUSPEND_STANDBY:
+ 		imx6_set_lpm(STOP_POWER_ON);
+@@ -408,8 +496,22 @@
+ 			imx6_enable_rbc(true);
+ 		imx_gpc_pre_suspend(true);
+ 		imx_anatop_pre_suspend();
++		if (cpu_is_imx6sll() && imx_gpc_is_mf_mix_off())
++			imx6_console_save(console_saved_reg);
++		/*
++		 * 0x50: about to sleep, from C with the MMU on. A reset that
++		 * reads it back proves the register survives; the assembly's
++		 * 1 to 8 then say how far the resume ran, and 0x60 that it
++		 * came back to C.
++		 */
++		if (snvs_crumb)
++			writel_relaxed(0x50, snvs_crumb);
+ 		/* Zzz ... */
+ 		cpu_suspend(0, imx6q_suspend_finish);
++		if (snvs_crumb)
++			writel_relaxed(0x60, snvs_crumb);
++		if (cpu_is_imx6sll() && imx_gpc_is_mf_mix_off())
++			imx6_console_restore(console_saved_reg);
+ 		if (cpu_is_imx6q() || cpu_is_imx6dl())
+ 			imx_smp_prepare();
+ 		imx_anatop_post_resume();
+@@ -566,6 +668,58 @@
+ 		pm_info->mmdc_io_val[i][1] =
+ 			readl_relaxed(pm_info->iomuxc_base.vbase +
+ 			mmdc_offset_array[i]);
++	}
++
++	/* the MMDC registers themselves, for a sleep with the M/F mix off */
++	pm_info->mmdc_num = socdata->mmdc_num;
++	if (pm_info->mmdc_num) {
++		ret = socdata->gpr_compat ?
++			imx6_pm_get_base(&pm_info->gpr_base, socdata->gpr_compat) :
++			-ENODEV;
++		if (ret) {
++			pr_warn("%s: no IOMUXC GPR base (%d), so the M/F mix stays on in suspend\n",
++				__func__, ret);
++			pm_info->mmdc_num = 0;
++			ret = 0;
++		}
++	}
++	for (i = 0; i < pm_info->mmdc_num; i++) {
++		pm_info->mmdc_val[i][0] = socdata->mmdc_offset[i];
++		pm_info->mmdc_val[i][1] =
++			readl_relaxed(pm_info->mmdc_base.vbase +
++			socdata->mmdc_offset[i]);
++	}
++	/*
++	 * NXP pins these on the 6SLL rather than restoring the snapshot:
++	 * MDSCR with CON_REQ, the ZQ calibration and delay-line measurement
++	 * (MPZQHWCTRL, MPMUR0 with FRC_MSR, which self-clears and so never
++	 * reads back set), MPPDCMPR2, MDPDC and MDMISC. MDMISC DDR_TYPE is 1
++	 * for LPDDR2, which the Kobo Libra 2 is (MDMISC 0x00201688 in Kobo's
++	 * u-boot DCD, board/freescale/mx6sll_ntx/imximage_lpddr2_512M.inc),
++	 * and 3 for LPDDR3; both sets are NXP's 4.1.15 values verbatim.
++	 */
++	if (cpu_is_imx6sll() && pm_info->mmdc_num &&
++	    pm_info->ddr_type == IMX_MMDC_DDR_TYPE_LPDDR3) {
++		pm_info->mmdc_val[0][1] = 0x8000;
++		pm_info->mmdc_val[2][1] = 0xa1390003;
++		pm_info->mmdc_val[3][1] = 0x400000;
++		pm_info->mmdc_val[4][1] = 0x800;
++		pm_info->mmdc_val[17][1] = 0x800;
++		pm_info->mmdc_val[18][1] = 0x20052;
++		pm_info->mmdc_val[24][1] = 0x201718;
++		pm_info->mmdc_val[25][1] = 0x8000;
++		pm_info->mmdc_val[32][1] = 0xa1310003;
++	} else if (cpu_is_imx6sll() && pm_info->mmdc_num &&
++		   pm_info->ddr_type == IMX_DDR_TYPE_LPDDR2) {
++		pm_info->mmdc_val[0][1] = 0x8000;
++		pm_info->mmdc_val[2][1] = 0xa1390003;
++		pm_info->mmdc_val[3][1] = 0x300000;
++		pm_info->mmdc_val[4][1] = 0x800;
++		pm_info->mmdc_val[17][1] = 0x800;
++		pm_info->mmdc_val[18][1] = 0x20024;
++		pm_info->mmdc_val[24][1] = 0x201688;
++		pm_info->mmdc_val[25][1] = 0x8000;
++		pm_info->mmdc_val[32][1] = 0xa1310003;
+ 	}
+ 
+ 	imx6_suspend_in_ocram_fn = fncpy(
+@@ -575,6 +729,14 @@
+ 
+ 	__arm_iomem_set_ro(suspend_ocram_base, MX6Q_SUSPEND_OCRAM_SIZE);
+ 
++	/*
++	 * Only now may the GPC power the Mega/Fast mix down: the assembly
++	 * just copied is what puts the MMDC back, and without the GPR base
++	 * the CKE bypass that keeps the DDR in self-refresh is never set.
++	 * Any earlier return from this function leaves the mix on.
++	 */
++	imx_gpc_allow_mf_mix_off(pm_info->mmdc_num != 0);
++
+ 	goto put_device;
+ 
+ pl310_cache_map_failed:
+@@ -678,11 +840,35 @@
+ void __init imx6sl_pm_init(void)
+ {
+ 	struct regmap *gpr;
++	struct device_node *np;
+ 
+ 	if (cpu_is_imx6sl()) {
+ 		imx6_pm_common_init(&imx6sl_pm_data);
+ 	} else {
+ 		imx6_pm_common_init(&imx6sll_pm_data);
++		/*
++		 * The console is in the Mega/Fast mix and goes with it; keep
++		 * its address so the sleep can save and restore it.
++		 */
++		if (of_stdout)
++			console_base = of_iomap(of_stdout, 0);
++		/*
++		 * The breadcrumb the last resume left in SNVS_LPGPR (see
++		 * suspend-imx6.S): 0 is a resume that never started or a
++		 * kernel that never slept, 8 is a resume that ran to its end.
++		 */
++		np = of_find_compatible_node(NULL, NULL, "fsl,sec-v4.0-mon");
++		if (np) {
++			void __iomem *snvs = of_iomap(np, 0);
++
++			if (snvs) {
++				pr_info("imx6 pm: the last resume's breadcrumb is 0x%x\n",
++					readl_relaxed(snvs + 0x68));
++				writel_relaxed(0, snvs + 0x68);
++				snvs_crumb = snvs + 0x68;
++			}
++			of_node_put(np);
++		}
+ 		gpr = syscon_regmap_lookup_by_compatible("fsl,imx6q-iomuxc-gpr");
+ 		if (!IS_ERR(gpr))
+ 			regmap_update_bits(gpr, IOMUXC_GPR5,
+--- a/arch/arm/mach-imx/suspend-imx6.S	2026-09-15 17:04:12
++++ b/arch/arm/mach-imx/suspend-imx6.S	2026-09-15 18:48:51
+@@ -57,6 +57,29 @@
+ #define PM_INFO_MX6Q_L2_V_OFFSET		0x3C
+ #define PM_INFO_MMDC_IO_NUM_OFFSET		0x40
+ #define PM_INFO_MMDC_IO_VAL_OFFSET		0x44
++/* below offsets depend on MX6_MAX_MMDC_IO_NUM(33) definition */
++#define PM_INFO_MMDC_NUM_OFFSET			0x14C
++#define PM_INFO_MMDC_VAL_OFFSET			0x150
++#define PM_INFO_MX6Q_GPR_P_OFFSET		0x270
++#define PM_INFO_MX6Q_GPR_V_OFFSET		0x274
++#define MX6Q_GPC_PGC_MF_PDN	0x220
++/*
++ * Breadcrumbs for a resume nobody can watch: SNVS_LPGPR (physical
++ * 0x020CC068 on the i.MX6 family) survives a warm reset, so the physical
++ * resume path drops a step number into it as it goes and the next boot
++ * prints what it finds. Only from the resume entry, where the MMU is off
++ * and every address is physical anyway.
++ */
++#define MX6_SNVS_LPGPR_PHYS	0x020CC068
++/*
++ * And a crumb a person can see: the Kobo Libra 2's white power LED is
++ * GPIO4_IO17, active low, off while the device runs. The physical resume
++ * entry lights it and the end of the assembly puts it out, so a resume
++ * that never started leaves it dark and one that died on the way leaves
++ * it lit. SNVS_LPGPR turned out not to survive a power-button reset.
++ */
++#define MX6_LED_GPIO_DR_PHYS	0x020A8000
++#define MX6_LED_BIT		17
+ 
+ #define MX6Q_SRC_GPR1	0x20
+ #define MX6Q_SRC_GPR2	0x24
+@@ -89,6 +112,26 @@
+ 
+ 	.endm
+ 
++	.macro	crumb, step
++	ldr	r4, =MX6_SNVS_LPGPR_PHYS
++	mov	r9, #\step
++	str	r9, [r4]
++	.endm
++
++	.macro	led_on
++	ldr	r4, =MX6_LED_GPIO_DR_PHYS
++	ldr	r9, [r4]
++	bic	r9, r9, #(1 << MX6_LED_BIT)
++	str	r9, [r4]
++	.endm
++
++	.macro	led_off
++	ldr	r4, =MX6_LED_GPIO_DR_PHYS
++	ldr	r9, [r4]
++	orr	r9, r9, #(1 << MX6_LED_BIT)
++	str	r9, [r4]
++	.endm
++
+ 	.macro	resume_mmdc
+ 
+ 	/* restore MMDC IO */
+@@ -106,6 +149,96 @@
+ 	subs	r6, r6, #0x1
+ 	bne	1b
+ 
++	/*
++	 * A sleep with the Mega/Fast mix off took the MMDC's registers with
++	 * it; the DDR kept itself in self-refresh behind the DRAM_CKE_BYPASS
++	 * bits set on the way down. Put the registers back, park the DDR in
++	 * self-refresh through LPMD, release the bypass bits, reset the read
++	 * FIFOs, then leave LPMD; the normal DVFS exit below follows.
++	 */
++	ldr	r6, [r0, #PM_INFO_MMDC_NUM_OFFSET]
++	cmp	r6, #0x0
++	beq	9f
++	/* r10 = IOMUXC GPR, its own mapping */
++	cmp	r5, #0x0
++	ldreq	r10, [r0, #PM_INFO_MX6Q_GPR_V_OFFSET]
++	ldrne	r10, [r0, #PM_INFO_MX6Q_GPR_P_OFFSET]
++	cmp	r5, #0x0
++	beq	7f
++	crumb	2
++	/* was the last sleep with the M/F mix off? */
++	ldr	r9, [r0, #PM_INFO_MX6Q_GPC_P_OFFSET]
++	ldr	r6, [r9, #MX6Q_GPC_PGC_MF_PDN]
++	cmp	r6, #0x0
++	beq	7f
++	ldr	r11, [r0, #PM_INFO_MX6Q_MMDC_P_OFFSET]
++	crumb	3
++	/* restore MMDC settings */
++	ldr	r6, [r0, #PM_INFO_MMDC_NUM_OFFSET]
++	ldr	r7, =PM_INFO_MMDC_VAL_OFFSET
++	add	r7, r7, r0
++6:
++	ldr	r8, [r7], #0x4
++	ldr	r9, [r7], #0x4
++	str	r9, [r11, r8]
++	subs	r6, r6, #0x1
++	bne	6b
++	crumb	4
++	/* let DDR enter self-refresh */
++	ldr	r7, [r11, #MX6Q_MMDC_MAPSR]
++	orr	r7, r7, #(1 << 20)
++	str	r7, [r11, #MX6Q_MMDC_MAPSR]
++8:
++	ldr	r7, [r11, #MX6Q_MMDC_MAPSR]
++	ands	r7, r7, #(1 << 24)
++	beq	8b
++	crumb	5
++	/* IOMUXC GPR DRAM_RESET_BYPASS, DRAM_CKE_BYPASS off */
++	ldr	r4, [r10, #0x8]
++	bic	r4, r4, #(0x1 << 27)
++	str	r4, [r10, #0x8]
++	ldr	r4, [r10, #0x8]
++	bic	r4, r4, #(0x1 << 31)
++	str	r4, [r10, #0x8]
++	/* reset read FIFO, RST_RD_FIFO, twice */
++	ldr	r7, =MX6Q_MMDC_MPDGCTRL0
++	ldr	r6, [r11, r7]
++	orr	r6, r6, #(1 << 31)
++	str	r6, [r11, r7]
++16:
++	ldr	r6, [r11, r7]
++	ands	r6, r6, #(1 << 31)
++	bne	16b
++	ldr	r6, [r11, r7]
++	orr	r6, r6, #(1 << 31)
++	str	r6, [r11, r7]
++17:
++	ldr	r6, [r11, r7]
++	ands	r6, r6, #(1 << 31)
++	bne	17b
++	crumb	6
++	/* let DDR out of self-refresh */
++	ldr	r7, [r11, #MX6Q_MMDC_MAPSR]
++	bic	r7, r7, #(1 << 20)
++	str	r7, [r11, #MX6Q_MMDC_MAPSR]
++18:
++	ldr	r7, [r11, #MX6Q_MMDC_MAPSR]
++	ands	r7, r7, #(1 << 24)
++	bne	18b
++	/* kick off MMDC: no command pending, CON_REQ off */
++	mov	r4, #0x0
++	str	r4, [r11, #0x1c]
++	crumb	7
++	b	9f
++7:
++	/* the mix stayed on: only the bypass bits to release */
++	ldr	r4, [r10, #0x8]
++	bic	r4, r4, #(0x1 << 27)
++	str	r4, [r10, #0x8]
++	ldr	r4, [r10, #0x8]
++	bic	r4, r4, #(0x1 << 31)
++	str	r4, [r10, #0x8]
++9:
+ 	cmp	r5, #0x0
+ 	ldreq	r11, [r0, #PM_INFO_MX6Q_MMDC_V_OFFSET]
+ 	ldrne	r11, [r0, #PM_INFO_MX6Q_MMDC_P_OFFSET]
+@@ -209,6 +342,21 @@
+ 	ldr	r7, [r0, #PM_INFO_MMDC_IO_NUM_OFFSET]
+ 	ldr	r8, =PM_INFO_MMDC_IO_VAL_OFFSET
+ 	add	r8, r8, r0
++	/*
++	 * A SoC that powers its Mega/Fast mix down (it carries an MMDC
++	 * table) keeps SDCKE0 and SDCKE1 at 0x1000 rather than 0: the pads
++	 * have to hold CKE through the MMDC's power-down or the DDR drops
++	 * out of self-refresh. NXP's 4.1.15 sets the same for the 6SLL,
++	 * which has no DRAM RESET pin, whatever the DDR type; its IO table
++	 * ends with those two pads. The test comes before the LPDDR2 one
++	 * because mainline's LPDDR2 treatment is for the 6SL's table, which
++	 * ends CKE0, CKE1, RESET, and on the 6SLL would put the RESET value
++	 * on SDCKE1.
++	 */
++	ldr	r9, [r0, #PM_INFO_MMDC_NUM_OFFSET]
++	cmp	r9, #0x0
++	subne	r7, r7, #0x2
++	bne	set_mmdc_io_lpm
+ 	/* LPDDR2's last 3 IOs need special setting */
+ 	cmp	r3, #IMX_DDR_TYPE_LPDDR2
+ 	subeq	r7, r7, #0x3
+@@ -218,6 +366,9 @@
+ 	subs	r7, r7, #0x1
+ 	bne	set_mmdc_io_lpm
+ 
++	ldr	r9, [r0, #PM_INFO_MMDC_NUM_OFFSET]
++	cmp	r9, #0x0
++	bne	set_mmdc_io_lpm_mf
+ 	cmp 	r3, #IMX_DDR_TYPE_LPDDR2
+ 	bne	set_mmdc_io_lpm_done
+ 	ldr	r6, =0x1000
+@@ -228,7 +379,36 @@
+ 	ldr	r6, =0x80000
+ 	ldr	r9, [r8]
+ 	str	r6, [r11, r9]
++	b	set_mmdc_io_lpm_done
++set_mmdc_io_lpm_mf:
++	ldr	r6, =0x1000
++	ldr	r9, [r8], #0x8
++	str	r6, [r11, r9]
++	ldr	r9, [r8], #0x8
++	str	r6, [r11, r9]
+ set_mmdc_io_lpm_done:
++	/*
++	 * A SoC whose Mega/Fast mix may go off carries an MMDC table; the
++	 * DRAM has to hold its reset and CKE through the mix's power-down,
++	 * so the IOMUXC GPR bypass bits go on here and come off on resume.
++	 */
++	ldr	r6, [r0, #PM_INFO_MMDC_NUM_OFFSET]
++	cmp	r6, #0x0
++	beq	set_mmdc_lpm_done
++	ldr	r10, [r0, #PM_INFO_MX6Q_GPR_V_OFFSET]
++	/* IOMUXC GPR DRAM_RESET */
++	ldr	r6, [r10, #0x8]
++	orr	r6, r6, #(0x1 << 28)
++	str	r6, [r10, #0x8]
++	/* IOMUXC GPR DRAM_RESET_BYPASS */
++	ldr	r6, [r10, #0x8]
++	orr	r6, r6, #(0x1 << 27)
++	str	r6, [r10, #0x8]
++	/* IOMUXC GPR DRAM_CKE_BYPASS */
++	ldr	r6, [r10, #0x8]
++	orr	r6, r6, #(0x1 << 31)
++	str	r6, [r10, #0x8]
++set_mmdc_lpm_done:
+ 
+ 	/*
+ 	 * mask all GPC interrupts before
+@@ -326,7 +506,11 @@
+ 
+ 	ldr	r3, [r0, #PM_INFO_DDR_TYPE_OFFSET]
+ 	mov	r5, #0x1
++	led_on
++	crumb	1
+ 	resume_mmdc
++	crumb	8
++	led_off
+ 
+ 	ret	lr
+ ENDPROC(imx6_suspend)

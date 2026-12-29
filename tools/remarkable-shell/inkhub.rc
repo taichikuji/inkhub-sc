@@ -1,0 +1,16 @@
+# InkHub's interactive shell on the reMarkables, read through ENV.
+#
+# The Terminal starts /bin/sh as a login shell with the tree's bin first on
+# PATH. On this board /bin/sh is bash, and a login sh reads the tablet's own
+# /etc/profile, which REPLACES PATH with the board's directories (its line 4
+# and line 15), so a reader who typed fastfetch was told there was no such
+# command (bench, 17 September 2026, 16:20). bash invoked as sh reads the
+# file ENV names after the profiles, for an interactive shell, and busybox
+# ash does the same; so the tree's bin is put back in front here, once,
+# after the profile has had its say. Nothing else is set: the profile's
+# prompt and aliases stand.
+case ":$PATH:" in
+    *":$INKHUB_REMARKABLE_ROOT/bin:"*) ;;
+    *) PATH="$INKHUB_REMARKABLE_ROOT/bin:$PATH" ;;
+esac
+export PATH

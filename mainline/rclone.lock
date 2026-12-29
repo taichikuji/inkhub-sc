@@ -1,0 +1,6 @@
+RCLONE_VERSION=1.75.1
+RCLONE_SHA256=33c683053b677d9a89d4a985e8a25cfed7c8a95dd8379e367a5c73d8745356c3
+# The binary inside that archive, which is what the reMarkable payload
+# stages as bin/rclone and what tools/remarkable2-deploy.sh weighs at
+# stage: the archive is gone by then.
+RCLONE_BINARY_SHA256=41fcd7285bc93b5000c9a677fe26e962e1f19202108b908998e5b98eb38bd330

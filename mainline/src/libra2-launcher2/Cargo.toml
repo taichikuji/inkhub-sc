@@ -1,0 +1,208 @@
+[workspace]
+resolver = "2"
+
+# ROUND 50: ONE PACKAGE BECAME FOURTEEN.
+#
+# Until this round the launcher, the reader, the calibre daemon, nine apps and
+# two harnesses were ONE cargo package with fourteen binary targets, and every
+# one of them pulled the modules it wanted in by path:
+# `#[path = "../fb.rs"] mod fb;` appeared in twelve files. The consequences
+# were the ones this workspace exists to end:
+#
+#   - one change to any module retested all 2,370 tests of everything;
+#   - `slint::include_modules!()` expands to the LAST root the build script
+#     compiled, so every app binary and the reader carried the whole launcher
+#     UI to satisfy three by-path modules that named `crate::MainWindow`;
+#   - cargo builds every binary target of a package before it runs one
+#     integration test, and rustc on either harness binary is 18.5 to 19 GB
+#     resident, which is why `harness` had to exist as a gate at all.
+#
+# The workspace root stays at mainline/src/libra2-launcher2 rather than moving
+# to a new directory, because every build script, every 89-series test, the
+# image build and the release tool name that path, and because the engine is a
+# relative path dependency from it. The directory is now the workspace and
+# `libra2-launcher` is the member named after the thing it builds.
+#
+# THE TARGET DIRECTORY IS SHARED BY BEING A WORKSPACE: cargo puts one `target/`
+# at this root, so libra2-ui is compiled once and every member links the same
+# artefact. Nothing sets CARGO_TARGET_DIR.
+members = [
+    "inkhub-platform",
+    "inkhub-platform-linux",
+    "inkhub-packages",
+    "inkhub-koreader",
+    # The vendored software TCON for the reMarkable 2 panel: yobert/swtcon
+    # 0.1.0 plus InkHub's changes, GPL-3.0-or-later, the record of what
+    # changed in tools/remarkable2-vendor/swtcon-0.1.0-inkhub.patch and the
+    # reasons in vendor/swtcon/NOTICE. A member rather than a registry
+    # dependency because it is ours now: it is read, changed and tested here.
+    "vendor/swtcon",
+    # The shared crate, first because everything else depends on it.
+    "libra2-ui",
+    # The two shipped programs that are not apps.
+    "libra2-launcher",
+    "libra2-reader",
+    # One crate per app, in the order they were written.
+    "libra2-files",
+    "libra2-calibred",
+    "libra2-radiod",
+    "libra2-calculator",
+    "libra2-chess",
+    "libra2-sudoku",
+    "libra2-minesweeper",
+    "libra2-solitaire",
+    "libra2-2048",
+    "libra2-notes",
+    "libra2-blocks",
+    "libra2-fiveletters",
+    # Round 63's Reading stats, which is the first app of ours that is about
+    # the reader's own record rather than about a thing on the card.
+    "libra2-stats",
+    "libra2-listen",
+    "libra2-localsend",
+    "libra2-pomodoro",
+    # The two harnesses. Their binaries are behind `harness` for the reason
+    # they always were: rustc on either is 18.5 to 19 GB resident, and nothing
+    # that only wants a test should pay for them.
+    "libra2-hittest",
+    "libra2-preview",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[workspace.dependencies]
+# Slint with NO backend: we are the platform. The software renderer is the
+# whole point on a GPU-less i.MX6SLL, and its dirty-region tracking is what
+# feeds partial refreshes to the EPDC (DEVIATIONS 181).
+# "std" is required, and not for convenience: register_font_from_path is
+# gated on it (i-slint-renderer-software/lib.rs:1193, behind
+# #[cfg(feature = "std")]), and that is the call that lets a reader drop a TTF
+# onto the card and have the UI use it.
+#
+# std drags in parley and fontique for SYSTEM font enumeration, and fontique
+# wants to link libfontconfig - which cannot work here, because this binary is
+# static (the p1 rootfs is static musl with no dynamic loader at all). The
+# fontconfig-dlopen feature below is the supported escape: fontique dlopens
+# libfontconfig rather than linking it, so the link succeeds. In a static
+# binary that dlopen will fail at runtime, which costs exactly the thing we do
+# not want anyway - enumerating fonts installed on a system that has none.
+# Fonts we register by path still work, which is the whole requirement.
+slint = { version = "1.17", default-features = false, features = [
+    "compat-1-2",
+    "std",
+    "renderer-software",
+    # Path rendering is NOT implied by renderer-software, and its absence is
+    # silent: every Path draws nothing at all, with no warning at build or run
+    # time. Proven by rendering three probe paths - bare, filled-viewbox and
+    # stroked-viewbox - and measuring zero ink in all three, then finding
+    # neither zeno nor lyon in the dependency tree. This feature is what pulls
+    # them in, and it is what every icon in ui/icons.slint depends on.
+    "software-renderer-path",
+    "libm",
+    "unsafe-single-threaded",
+] }
+
+# Named directly only to reach its fontconfig-dlopen feature; Slint pulls the
+# crate in anyway. Cargo unifies features, so this turns dlopen on for the
+# fontique underneath Slint.
+i-slint-common = { version = "1.17", features = ["fontconfig-dlopen"] }
+
+# Named directly for one reason: RendererSealed, which carries
+# register_font_from_path. Slint 1.17 exposes no free function for it when you
+# bring your own platform, so the trait has to be imported by name.
+i-slint-core = "1.17"
+libc = "0.2"
+
+# The terminal's emulation core, chosen in docs/terminal-survey.md: bytes in
+# through `process`, cells out through `screen().cell()`, scrollback built in.
+# MIT, and its whole dependency tree is vte, unicode-width and itoa - no PTY,
+# no fonts, no threads, which is what makes it fit a single-threaded launcher
+# that already owns its own poll loop. The PTY is libc::openpty by hand for
+# the same reason: libc is already here and a crate would only wrap it.
+vt100 = "0.16"
+
+# The weather response, parsed (round 8b). Named directly rather than hand
+# rolled: a JSON parser is the definition of a thing that already exists as
+# open source, and the one place this launcher must not have a bug of its own
+# is the code reading bytes that arrived over a network.
+#
+# No derive: libra2-ui's weather.rs walks serde_json::Value by hand, so
+# serde_derive stays a build dependency of something else and no proc macro is
+# added to any of these binaries' compiles.
+serde_json = "1.0"
+
+slint-build = "1.17"
+
+# The glyph atlases are baked by build scripts, so the rasteriser is a BUILD
+# dependency and never reaches the device: the shipped binaries carry one-bit
+# bitmaps and no font machinery at all. It also means a face whose ink does
+# not fit the cell fails the build rather than clipping descenders on the
+# glass, where nobody would know why.
+fontdue = "0.9"
+
+# Exact versions live in Cargo.lock, which is committed and which the build
+# passes --locked against. That is Rust's form of the hash pinning the rest of
+# this tree uses: the manifests say what we depend on, the lock says exactly
+# which bytes, and a drift fails the build loud rather than quietly resolving
+# something new.
+
+# --- the profiles, which are the workspace's and not any member's -------------
+
+[profile.dev]
+# Line tables only: the debug binaries (tests, hittest, preview) are never
+# stepped through with a debugger, and full debuginfo on the Slint crates is
+# what pushed rustc past the container's memory when two builds overlapped.
+debug = "line-tables-only"
+
+[profile.release]
+# p1 has 222 MiB free and the device has 509 MiB of RAM; size beats speed
+# everywhere except the render loop, which lto already handles.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# THE BENCH PROFILE (6 September 2026). The release profile's whole-program
+# optimisation and single codegen unit cost five to eight minutes and 14 GB
+# of rustc per binary, which is the right price for a binary that is proved
+# and kept, and the wrong price for one change on the bench. `fast` is the
+# release profile with the two expensive knobs off and incremental on: the
+# same opt-level, so timings on the glass mean the same, a bigger binary, and
+# a rebuild after one change in a couple of minutes. The build scripts take
+# it when LIBRA2_BENCH=1; nothing kept is built with it.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+# THE PIXEL CHAIN, AT SPEED, AND ONLY IT (the reMarkable 2 reader
+# performance round). `opt-level = "s"` above is the Kobo's decision and it is
+# the right one for that board: p1 has 222 MiB free and 509 MiB of RAM, and a
+# bigger binary there costs memory a reader is already short of. This board is
+# 1 GB and its page turn is not the engine: 26 to 40 ms of a 220 to 370 ms
+# turn is crengine and the rest is five passes over 2,628,288 pixels in the
+# four crates named here - the levels and the widen, the Slint composite, the
+# blit, and the reader loop round all of them. Those passes are exactly what
+# "s" gives up, so they get 3 and nothing else does.
+#
+# THE RELEASE PROFILE IS NOT TOUCHED. Nothing kept is built with `fast`
+# (see the note above), so the Kobo's shipped binaries and the reMarkable 1's
+# are the size they were.
+#
+# The memory rule is measured rather than assumed: one rustc may not exceed
+# 8 GB and the container is capped at 12 GB. Peak container memory for one
+# -j1 build, read off /sys/fs/cgroup/memory.peak on the Max, is recorded in
+# docs/ports/remarkable-2.md beside the sizes.
+[profile.fast.package.libra2-reader]
+opt-level = 3
+[profile.fast.package.libra2-ui]
+opt-level = 3
+[profile.fast.package.i-slint-core]
+opt-level = 3
+[profile.fast.package.i-slint-renderer-software]
+opt-level = 3

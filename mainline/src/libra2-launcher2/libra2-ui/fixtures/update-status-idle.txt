@@ -1,0 +1,5 @@
+installed_version	0.7.0
+installed_build	200
+can_verify	yes
+phase	idle
+available	no

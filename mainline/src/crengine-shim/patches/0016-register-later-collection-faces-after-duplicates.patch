@@ -1,0 +1,26 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0016] Keep registering collection faces after a duplicate
+
+A collection can repeat an earlier face definition. Returning false at that
+point both discards a successful registration and skips later unique faces.
+Skip only the duplicate, retaining the result accumulated so far. A file
+containing only already registered faces still returns false.
+
+The shim regression constructs regular/duplicate/bold faces from the shipped
+Gelasio fonts and optionally probes the owner's original Georgia collection
+in an otherwise empty font manager.
+
+diff --git a/crengine/src/lvfont/lvfreetypefontman.cpp b/crengine/src/lvfont/lvfreetypefontman.cpp
+--- a/crengine/src/lvfont/lvfreetypefontman.cpp
++++ b/crengine/src/lvfont/lvfreetypefontman.cpp
+@@ -1479,7 +1479,9 @@ bool LVFreeTypeFontManager::RegisterFont(lString8 name) {
+ 
+         if (_cache.findDuplicate(&def)) {
+             CRLog::trace("font definition is duplicate");
+-            return false;
++            if (index >= num_faces - 1)
++                break;
++            continue;
+         }
+         _cache.update(&def, LVFontRef(NULL));
+         if (scal && !def.getItalic()) {

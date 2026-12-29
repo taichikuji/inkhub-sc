@@ -1,0 +1,158 @@
+#!/bin/sh
+#
+# hwcfg-gate - refuse to test on a board revision this payload was not built
+# for. Runs on the device as the FIRST thing /init does, and on the bench
+# against captured sector files.
+#
+# What it reads: the NTX hwconfig record, sector 1024 of the internal eMMC, two
+# sectors, raw. dd with skip= reads sectors; nothing is mounted, and nothing is
+# written. That is the whole interaction this payload has with storage.
+#
+# What it decides: byte 16 is bPCB, the board revision, and byte 60 is bPMIC,
+# which power management chipset is fitted. Our development unit and the
+# working unit both read bPCB=101, bPMIC=6. A device tree derived from one
+# board revision, driving a different revision's PMIC, is how a battery gets
+# misread or worse (docs/eink-prior-art.md). If the numbers differ, this test
+# does not run.
+#
+# Usage:
+#   hwcfg-gate                 read the device named in wifi-test.conf
+#   hwcfg-gate --file PATH     read a captured sector file instead, from its
+#                              first byte (the bench dry run)
+#   hwcfg-gate --conf PATH     take the constants from somewhere else
+#
+# Exit status: 0 the gate passes, 1 the gate refuses, 2 the record could not be
+# read at all. There is no fourth answer and no default: a gate that guesses is
+# not a gate.
+#
+# POSIX sh, busybox ash and macOS /bin/sh clean. No bashisms, no arrays, no
+# process substitution.
+
+set -u
+
+PROG=hwcfg-gate
+CONF="${WIFI_TEST_CONF:-/etc/libra2-linux/wifi-test.conf}"
+SOURCE_FILE=""
+
+say() { printf '%s: %s\n' "${PROG}" "$*"; }
+die() {
+	printf '%s: error: %s\n' "${PROG}" "$*" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--file)
+		shift
+		[ $# -gt 0 ] || die "--file needs a path"
+		SOURCE_FILE="$1"
+		;;
+	--conf)
+		shift
+		[ $# -gt 0 ] || die "--conf needs a path"
+		CONF="$1"
+		;;
+	-h | --help)
+		sed -n '2,30p' "$0"
+		exit 0
+		;;
+	*) die "unknown argument: $1" ;;
+	esac
+	shift
+done
+
+[ -f "${CONF}" ] || die "no ${CONF}. This payload's expected values live there
+and are not compiled into this script; without it there is nothing to compare
+against and the gate refuses to invent one."
+
+# shellcheck source=/dev/null
+. "${CONF}"
+
+for var in WIFI_TEST_HWCFG_DEV WIFI_TEST_HWCFG_SECTOR WIFI_TEST_HWCFG_SECTORS \
+	WIFI_TEST_HWCFG_MAGIC WIFI_TEST_HWCFG_BPCB_OFFSET \
+	WIFI_TEST_HWCFG_BPMIC_OFFSET WIFI_TEST_EXPECT_BPCB \
+	WIFI_TEST_EXPECT_BPMIC; do
+	eval "value=\${${var}:-}"
+	[ -n "${value}" ] || die "${CONF} does not set ${var}"
+done
+
+# --- read the record --------------------------------------------------------
+
+tmp="${TMPDIR:-/tmp}/hwcfg-gate.$$"
+trap 'rm -f "${tmp}"' EXIT INT TERM
+
+if [ -n "${SOURCE_FILE}" ]; then
+	[ -f "${SOURCE_FILE}" ] || die "no such file: ${SOURCE_FILE}"
+	origin="${SOURCE_FILE}, from its first byte"
+	dd if="${SOURCE_FILE}" of="${tmp}" bs=512 \
+		count="${WIFI_TEST_HWCFG_SECTORS}" 2>/dev/null ||
+		die "could not read ${SOURCE_FILE}"
+else
+	[ -e "${WIFI_TEST_HWCFG_DEV}" ] ||
+		die "${WIFI_TEST_HWCFG_DEV} does not exist. The eMMC did not enumerate,
+so the board revision cannot be read and nothing else may start."
+	origin="${WIFI_TEST_HWCFG_DEV}, sector ${WIFI_TEST_HWCFG_SECTOR}, ${WIFI_TEST_HWCFG_SECTORS} sectors, read only"
+	dd if="${WIFI_TEST_HWCFG_DEV}" of="${tmp}" bs=512 \
+		skip="${WIFI_TEST_HWCFG_SECTOR}" \
+		count="${WIFI_TEST_HWCFG_SECTORS}" 2>/dev/null ||
+		die "could not read ${WIFI_TEST_HWCFG_DEV} at sector ${WIFI_TEST_HWCFG_SECTOR}"
+fi
+
+size="$(wc -c <"${tmp}" | tr -d ' ')"
+[ "${size}" -ge 64 ] ||
+	die "read only ${size} bytes of the hwconfig record, and the fields this
+gate decodes live in the first 64"
+
+say "source: ${origin}"
+
+# --- decode -----------------------------------------------------------------
+
+magic="$(dd if="${tmp}" bs=1 count=9 2>/dev/null)"
+if [ "${magic}" != "${WIFI_TEST_HWCFG_MAGIC}" ]; then
+	say "magic is '${magic}', not '${WIFI_TEST_HWCFG_MAGIC}'"
+	say "VERDICT: FAIL. That is not an NTX hwconfig record, so no field in it"
+	say "  can be trusted, bPCB and bPMIC included."
+	say "STOPPING. Nothing else in this payload will start."
+	exit 1
+fi
+say "magic: '${magic}'"
+
+bytes="$(od -An -tu1 -v -N 64 "${tmp}")"
+
+# byte_at OFFSET - the unsigned byte at that zero-based offset of the record.
+# The positional parameters are set inside the function, so they are the
+# function's own and the caller's arguments are untouched.
+byte_at() {
+	index=$(($1 + 1))
+	# shellcheck disable=SC2086
+	set -- ${bytes}
+	eval "printf '%s' \"\${${index}}\""
+}
+
+bpcb="$(byte_at "${WIFI_TEST_HWCFG_BPCB_OFFSET}")"
+bpmic="$(byte_at "${WIFI_TEST_HWCFG_BPMIC_OFFSET}")"
+
+say "bPCB  (byte ${WIFI_TEST_HWCFG_BPCB_OFFSET}) = ${bpcb}, this payload expects ${WIFI_TEST_EXPECT_BPCB}"
+say "bPMIC (byte ${WIFI_TEST_HWCFG_BPMIC_OFFSET}) = ${bpmic}, this payload expects ${WIFI_TEST_EXPECT_BPMIC}"
+
+verdict=0
+[ "${bpcb}" = "${WIFI_TEST_EXPECT_BPCB}" ] || verdict=1
+[ "${bpmic}" = "${WIFI_TEST_EXPECT_BPMIC}" ] || verdict=1
+
+if [ "${verdict}" -ne 0 ]; then
+	say ""
+	say "*******************************************************************"
+	say "VERDICT: FAIL. This is not the board revision this payload was built"
+	say "  for. Our device tree was derived from a bPCB=${WIFI_TEST_EXPECT_BPCB},"
+	say "  bPMIC=${WIFI_TEST_EXPECT_BPMIC} unit. A different revision fits a"
+	say "  different power management chipset, and driving it with this tree"
+	say "  can misread the battery or worse."
+	say "STOPPING. No radio, no display, no regulators, nothing else starts."
+	say "Power the device off. Nothing has been written to it."
+	say "*******************************************************************"
+	exit 1
+fi
+
+say "VERDICT: PASS. Same board revision as the unit this device tree was"
+say "  derived from, on both bytes."
+exit 0

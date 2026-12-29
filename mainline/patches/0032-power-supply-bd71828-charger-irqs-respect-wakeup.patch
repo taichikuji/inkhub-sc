@@ -1,0 +1,294 @@
+power: supply: bd71828: the charger's interrupts respect the wakeup setting
+
+Round 14h. The owner's report from the bench, build 300, 2026-09-03:
+"removing from usb cable a sleeping kobo running inkhub on macos takes
+it out of sleep", and "also plugging in a sleeping device takes it out
+of sleep". Both are this driver.
+
+IT IS NOT A BUG, AND THE PATCH IS STILL RIGHT. A stock Libra 2 was
+tested on the same bench and does exactly the same thing, so a cable
+wake is what this hardware does and what its owner expects. What this
+patch fixes is not the behaviour, it is that the switch which is
+supposed to control the behaviour does nothing at all. After it the
+device's own power/wakeup file means what it says, and whether a cable
+wakes a sleeping device becomes a choice somebody can make. Our
+userspace leaves it at the stock answer.
+
+MEASURED, dev unit, build 300, 2026-09-03. A sleep asked for with
+"libra2-powerd sleep" at 00:58:32, then the cable pulled out. The device
+resumed at once; the log recorded the resume 67 seconds later, which is
+how long the cable took to come out.
+
+    /sys/power/pm_wakeup_irq                    148
+
+    /proc/interrupts, line 148
+        gpio-mxc  19 Level     bd71828_irq
+
+which is the PMIC's single interrupt line, and the three counters that
+matter across the unplug and the replug:
+
+    bd71828-pwr-dcin-out    2 -> 3   on the unplug
+    bd71828-pwr-dcin-in     2 -> 3   on the replug
+    gpio_keys (hwirq 16)    1 -> 1   the power key, which never moved
+
+THE SYSFS SWITCH WAS TRIED FIRST AND DOES NOTHING. Before that test,
+"disabled" was written to
+
+    /sys/bus/platform/devices/bd71828-power.4.auto/power/wakeup
+
+It read back "disabled" and changed nothing whatsoever. The reason is in
+this file: bd71828_power_probe() calls device_set_wakeup_capable() and
+device_set_wakeup_enable(), and then nothing in this driver has ever
+called device_may_wakeup(). The flag was a value with no reader. On the
+same unit the wake-enabled devices were snvs-rtc-lp, alarmtimer,
+bd71828-power.4.auto, bd71828-rtc.5.auto, gpio-keys.6.auto (the power
+key) and gpio-keys (the cover), and only the charger's was a lie.
+
+THE MECHANISM, which is the reason this belongs in the kernel and not in
+a script. Every interrupt this driver requests is a regmap-irq child
+behind ONE parent line, and that parent line is a wake source because
+the PMIC's power key needs it to be: drivers/mfd/rohm-bd71828.c binds
+KEY_POWER to BD71828_INT_SHORTPUSH with .wakeup = 1, gpio_keys calls
+enable_irq_wake() on the child, and regmap_irq_set_wake() propagates the
+wake up to the parent (drivers/base/regmap/regmap-irq.c). The chip
+asserts that one line for ANY unmasked source it has, so a child left
+unmasked across a suspend is a wake source whether or not anybody asked
+for one.
+
+This driver requests thirteen of them on the BD71828 - chg-done, DCIN in
+and out, the VBAT low pair, the two battery-temperature pairs and the
+two chip-temperature pairs - and masked none of them for a suspend,
+because it had no dev_pm_ops at all. Nothing in userspace could fix
+that: the mask bits are the PMIC's, the only door to them is
+regmap-irq's, and the only key to that door is disable_irq() on the
+child virq, which is a kernel call.
+
+WHAT THIS ADDS. A dev_pm_ops with one suspend callback and one resume
+callback.
+
+Suspend, when !device_may_wakeup(dev), calls disable_irq() on every
+interrupt this driver holds. On a regmap-irq child that is not a lazy
+disable: regmap_irq_disable() sets the bit in the mask buffer, and the
+chip bus lock that disable_irq() takes and releases around it writes the
+buffer to the PMIC over I2C before the call returns
+(regmap_irq_sync_unlock). So the chip stops driving its interrupt line
+for these events before the SoC goes down, and pulling the cable out of
+a sleeping device does nothing at all.
+
+Resume enables them again and then calls power_supply_changed() on both
+supplies. That call is the point of the second half: a cable that
+arrived or left while the interrupts were masked has to be visible to
+userspace on the way back up, and reporting it unconditionally is the
+only way to be sure. Whether an event masked at the chip re-asserts the
+line the moment it is unmasked is the chip's business and is not
+documented in the datasheet this driver was written from; a supply that
+came back wrong would be a bug nobody could see from userspace.
+
+When device_may_wakeup(dev) is true - which is the default this driver
+sets at probe, so it is what an untouched device does - BOTH callbacks
+return immediately and the behaviour is bit for bit what it was.
+
+irqs_disabled, and NOT device_may_wakeup(), is what resume asks.
+disable_irq() and enable_irq() are depth counted and an unbalanced
+enable_irq() is a WARN, so resume undoes what suspend actually did
+rather than re-deciding it from a flag that could in principle have
+changed in between.
+
+THE PLAIN SUSPEND CALLBACK, not suspend_late or suspend_noirq, and that
+is deliberate. disable_irq() on this chip is an I2C transfer, so it
+needs the I2C bus alive and a context that can sleep. This platform
+device is a child of the PMIC's I2C client, dpm_suspend() walks children
+before parents, and the plain ->suspend stage runs before
+suspend_device_irqs(). A noirq callback would be asked to talk to a
+controller that is already down.
+
+WHAT THIS DOES NOT TOUCH. The power key, the cover and both RTCs stay
+wake sources: they are other devices' interrupts on other cells, and
+this patch masks only the ones this driver requested itself. The
+BD71815 and BD72720 paths get the same behaviour because they run the
+same code, and it is the same fix for the same reason on both; neither
+chip is on this board and neither was measured.
+
+THE ROOTFS HALF SHIPS IN THE SAME IMAGE, and by default it changes
+nothing. This patch gives the wakeup setting a reader; S45libra2-power
+writes "disabled" into it at boot ONLY when power.conf says
+"cable_wakes = no", and the default is yes, which is stock's answer. So
+an untouched device behaves as it always has, and a reader who would
+rather a device in a bag stayed dark when a cable moves now has a switch
+that works. docs/power/sleep.md carries the consequence of turning it
+off: a sleeping device charges without waking, and the cable's arrival
+is noticed when it next wakes.
+
+MEASURED: the kernel builds. tests/56-mainline-kernel.sh pins the shape.
+What only the bench can answer is the cycle itself, with
+"cable_wakes = no" set - a sleep, an unplug and a replug with no resume
+in the log, and the charger state correct the moment the device is woken
+by the button afterwards - and, with the setting left at yes, that
+nothing about a stock-shaped cable wake has changed.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/power/supply/bd71828-power.c
++++ b/drivers/power/supply/bd71828-power.c
+@@ -9,6 +9,7 @@
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/property.h>
+ #include <linux/power_supply.h>
+ #include <linux/slab.h>
+@@ -143,6 +144,18 @@
+ 	int rsens;
+ 	int (*get_temp)(struct bd71828_power *pwr, int *temp);
+ 	int (*bat_inserted)(struct bd71828_power *pwr);
++
++	/*
++	 * libra2 round 14h: every interrupt bd7182x_get_irqs() actually got,
++	 * in the order it asked for them, so that a suspend can mask them in
++	 * the PMIC when this device is not a wake source and a resume can put
++	 * them back. num_irqs counts the ones this driver really holds, which
++	 * on a probe that failed part way through is not the size of the
++	 * table it was reading from.
++	 */
++	int *irqs;
++	int num_irqs;
++	bool irqs_disabled;
+ };
+ 
+ static int bd7182x_write16(struct bd71828_power *pwr, int reg, u16 val)
+@@ -1092,6 +1105,11 @@
+ 	default:
+ 		return -EINVAL;
+ 	}
++
++	pwr->irqs = devm_kcalloc(&pdev->dev, num_irqs, sizeof(*pwr->irqs),
++				 GFP_KERNEL);
++	if (!pwr->irqs)
++		return -ENOMEM;
+ 
+ 	for (i = 0; i < num_irqs; i++) {
+ 		irq = platform_get_irq_byname(pdev, irqs[i].name);
+@@ -1101,6 +1119,14 @@
+ 						irqs[i].name, pwr);
+ 		if (ret)
+ 			break;
++
++		/*
++		 * libra2 round 14h: kept so that bd71828_power_suspend() can
++		 * mask this interrupt in the PMIC. Recorded only after the
++		 * request succeeded, so the array holds exactly the interrupts
++		 * this driver owns and nothing it merely tried for.
++		 */
++		pwr->irqs[pwr->num_irqs++] = irq;
+ 	}
+ 
+ 	return ret;
+@@ -1246,6 +1272,100 @@
+ 	return 0;
+ }
+ 
++/*
++ * libra2 round 14h: this driver's interrupts obey this device's own wakeup
++ * setting.
++ *
++ * THE FAULT. On the Kobo Libra 2 a sleeping device woke the instant the USB
++ * cable was pulled out, and again the instant it was pushed back in. Measured
++ * on the dev unit, build 300, 2026-09-03: a sleep at 00:58:32, an unplug, and
++ * a resume 67 seconds later with /sys/power/pm_wakeup_irq reading 148, which
++ * is "gpio-mxc 19 Level bd71828_irq" - the PMIC's single interrupt line.
++ * /proc/interrupts had bd71828-pwr-dcin-out at 2 before and 3 after, and
++ * bd71828-pwr-dcin-in went 2 to 3 on the replug, while the power key's own
++ * child (gpio_keys, hwirq 16 on the same line) stayed at 1 throughout.
++ *
++ * WHY THE SYSFS SWITCH DID NOTHING. Writing "disabled" to this device's
++ * power/wakeup was tried first. It read back "disabled" and changed nothing,
++ * because until this patch no code in this driver ever asked
++ * device_may_wakeup(). probe() calls device_set_wakeup_enable(dev, 1) and then
++ * nothing consults the answer, so the flag was a value with no reader.
++ *
++ * THE MECHANISM. Every interrupt this driver requests is a regmap-irq child
++ * behind one parent line, and that parent line is a wake source because the
++ * PMIC's power key needs it to be (drivers/mfd/rohm-bd71828.c binds KEY_POWER
++ * to BD71828_INT_SHORTPUSH with .wakeup = 1, and regmap_irq_set_wake
++ * propagates the wake to the parent). The chip asserts that one line for ANY
++ * unmasked source, so a child left unmasked across the suspend is a wake
++ * source whether or not anybody wanted one. This driver requests thirteen of
++ * them on the BD71828 - DCIN in and out, charge done, the battery voltage
++ * pair and the two temperature pairs - and masked none of them for a suspend,
++ * because it had no PM ops at all.
++ *
++ * WHAT THIS DOES. When the device is not a wake source, suspend calls
++ * disable_irq() on every interrupt the driver holds. On a regmap-irq child
++ * that is not a lazy disable: regmap_irq_disable() sets the bit in the mask
++ * buffer and the bus lock this driver's disable_irq() takes writes it to the
++ * chip over I2C before the call returns, so the PMIC itself stops driving the
++ * line for these events. Resume enables them again and then reports the
++ * supplies, because a cable that arrived or left while they were masked has
++ * to be visible to userspace on the way back up. The report is made
++ * unconditionally rather than left to the latched status bits: whether an
++ * event masked at the chip re-asserts the line the moment it is unmasked is
++ * the chip's business, and a supply that came back wrong would be a bug
++ * nobody could see from userspace.
++ *
++ * WHEN THE DEVICE IS A WAKE SOURCE - which is the default this driver sets at
++ * probe - both callbacks do nothing at all and the behaviour is exactly what
++ * it was before this patch.
++ *
++ * irqs_disabled, not device_may_wakeup(), is what resume asks. disable_irq()
++ * and enable_irq() are depth counted and an unbalanced enable_irq() is a
++ * kernel warning, so resume undoes what suspend actually did rather than
++ * re-deciding it from a flag that could have been written in between.
++ *
++ * THE POWER KEY, THE COVER AND THE RTC ARE UNTOUCHED. They are other devices'
++ * interrupts, on other cells, and this patch masks only the ones this driver
++ * requested itself.
++ */
++static int bd71828_power_suspend(struct device *dev)
++{
++	struct bd71828_power *pwr = dev_get_drvdata(dev);
++	int i;
++
++	if (device_may_wakeup(dev))
++		return 0;
++
++	for (i = 0; i < pwr->num_irqs; i++)
++		disable_irq(pwr->irqs[i]);
++
++	pwr->irqs_disabled = true;
++
++	return 0;
++}
++
++static int bd71828_power_resume(struct device *dev)
++{
++	struct bd71828_power *pwr = dev_get_drvdata(dev);
++	int i;
++
++	if (!pwr->irqs_disabled)
++		return 0;
++
++	for (i = 0; i < pwr->num_irqs; i++)
++		enable_irq(pwr->irqs[i]);
++
++	pwr->irqs_disabled = false;
++
++	power_supply_changed(pwr->ac);
++	power_supply_changed(pwr->bat);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(bd71828_power_pm_ops, bd71828_power_suspend,
++				bd71828_power_resume);
++
+ static const struct platform_device_id bd71828_charger_id[] = {
+ 	{ "bd71815-power", ROHM_CHIP_TYPE_BD71815 },
+ 	{ "bd71828-power", ROHM_CHIP_TYPE_BD71828 },
+@@ -1257,6 +1377,7 @@
+ static struct platform_driver bd71828_power_driver = {
+ 	.driver = {
+ 		.name = "bd718xx-power",
++		.pm = pm_sleep_ptr(&bd71828_power_pm_ops),
+ 	},
+ 	.probe = bd71828_power_probe,
+ 	.id_table = bd71828_charger_id,

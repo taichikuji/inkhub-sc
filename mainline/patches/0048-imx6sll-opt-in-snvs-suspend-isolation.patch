@@ -1,0 +1,74 @@
+imx6sll: opt-in bench switch for stock HIGH/SNVS suspend isolation
+
+NXP 4.1.15 arch/arm/mach-imx/anatop.c selects MISC0 bit 12 for
+DISCON_HIGH_SNVS on 6SLL, after the 2P5 and FET suspend preparation,
+and clears it after those operations on resume. Mainline applies only
+the different 6SL bit 13. Keep this experiment disabled by default;
+anatop.sll_snvs_isolation enables it for a matched bench comparison.
+Only 6SLL is affected. Restore the original bit rather than assuming
+it was clear. No PMIC voltage or run-state regulator policy is changed.
+
+--- a/arch/arm/mach-imx/anatop.c
++++ b/arch/arm/mach-imx/anatop.c
+@@ -9,6 +9,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/moduleparam.h>
+ #include <linux/regmap.h>
+ #include "common.h"
+ #include "hardware.h"
+@@ -33,6 +34,37 @@
+ #define BM_ANADIG_ANA_MISC0_DISCON_HIGH_SNVS	0x2000
+ 
+ static struct regmap *anatop;
++static bool sll_snvs_isolation;
++module_param_named(sll_snvs_isolation, sll_snvs_isolation, bool, 0644);
++static bool sll_snvs_restore;
++static u32 sll_snvs_before;
++
++/* Stock uses bit 12 on 6SLL, not the 6SL bit 13 above. */
++#define BM_IMX6SLL_DISCON_HIGH_SNVS BIT(12)
++static void imx6sll_snvs_prepare(void)
++{
++	u32 val;
++
++	sll_snvs_restore = false;
++	if (!cpu_is_imx6sll() || !sll_snvs_isolation)
++		return;
++	if (regmap_read(anatop, ANADIG_ANA_MISC0, &val))
++		return;
++	sll_snvs_before = val & BM_IMX6SLL_DISCON_HIGH_SNVS;
++	if (!regmap_write(anatop, ANADIG_ANA_MISC0 + REG_SET,
++			  BM_IMX6SLL_DISCON_HIGH_SNVS))
++		sll_snvs_restore = true;
++}
++
++static void imx6sll_snvs_restore(void)
++{
++	if (!sll_snvs_restore)
++		return;
++	regmap_write(anatop, ANADIG_ANA_MISC0 +
++		     (sll_snvs_before ? REG_SET : REG_CLR),
++		     BM_IMX6SLL_DISCON_HIGH_SNVS);
++	sll_snvs_restore = false;
++}
+ 
+ static void imx_anatop_enable_weak2p5(bool enable)
+ {
+@@ -104,6 +136,7 @@
+ 
+ 	if (cpu_is_imx6sl())
+ 		imx_anatop_disconnect_high_snvs(true);
++	imx6sll_snvs_prepare();
+ }
+ 
+ /* GPC_PGC_MF_PDN still holds the sleep's decision here; the GPC's own
+@@ -120,6 +153,7 @@
+ 
+ 	if (cpu_is_imx6sl())
+ 		imx_anatop_disconnect_high_snvs(false);
++	imx6sll_snvs_restore();
+ }
+ 
+ void __init imx_init_revision_from_anatop(void)

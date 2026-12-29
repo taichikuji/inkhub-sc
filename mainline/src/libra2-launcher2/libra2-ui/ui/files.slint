@@ -1,0 +1,690 @@
+import { AppHeader } from "app-header.slint";
+// FILES: the card, as a place the reader can work in (round 26).
+//
+// The folder browser used to be a screen of the launcher's, on My Library's
+// overflow under `Manage books`. The ruling of 4 September 2026 is that a
+// state-of-the-art file manager should be its own app under My Apps, so this
+// is that app's whole surface, and Manage books is now the library's own books
+// and nothing else.
+//
+// THIS IS A THIRD COMPILATION ROOT, the way ui/reader.slint is a second one
+// (build.rs, src/files/ui.rs). The shipped launcher carries not one byte of
+// it: `slint::include_modules!()` expands to the LAST root build.rs compiled,
+// which is ui/app.slint, and this one is reached only by the module that
+// includes it by name. What the arrangement costs is that a component private
+// to ui/app.slint cannot be imported here; what it buys is that the launcher's
+// own binary does not grow because a second app exists.
+//
+// WHAT IT SHARES RATHER THAN COPIES. The theme, the icons, PageHead, the
+// PagingBar, the keyboard and My Library's own menu box are imported from the
+// files that already own them, so a folder list and a book list are drawn in
+// one register and a menu here is the same box a menu is anywhere else on this
+// device. Nothing about the arrangement of this app is invented twice.
+//
+// WHAT IT DECIDES: nothing. Which rows there are, what is on them, which menu
+// is open and where its box goes are all Rust's (src/files/browse.rs),
+// published as models, which is the division every other screen in this tree
+// keeps.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for: a label carries a width and `overflow: elide`, a running line carries a
+// width and `wrap: word-wrap`.
+
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import {
+    IcChevronBack, IcChevronRight, IcFolder, IcBook, IcText, IcPencil,
+} from "icons.slint";
+import { PagingBar, LightSheet } from "chrome.slint";
+// The board, and the one sheet in this UI that takes a name. Both are
+// imported rather than drawn again: a second field would be a second caret
+// rule, a second refusal that keeps the typing, and a second thing to keep
+// right. `title` on RenameSheet is round 26's one addition to it, so that the
+// same sheet can make a folder as well as rename one.
+import { Keyboard, KeyCap, RenameSheet } from "keyboard.slint";
+// The destructive dialog, whole. There is ONE of those on this device and it
+// must read the same wherever it is raised - the reversed buttons, the paper
+// dismiss and the words are all argued in the file it lives in.
+import { ConfirmDelete } from "screens.slint";
+// And My Library's own menu box, so a menu here is the box a menu is
+// everywhere else on this device rather than a second geometry.
+import { LibMenu, MenuRow } from "library.slint";
+
+/// One row of the listing.
+///
+/// Every field is a finished string. `meta` is composed in Rust by
+/// `files::Entry::right_column`, which is the same function My Library's own
+/// rows are built with, so a folder and a book say what they are the same way
+/// on both screens.
+export struct FilesRow {
+    name: string,
+    is-dir: bool,
+    /// `FOLDER`, or `EPUB · 412 KB`.
+    meta: string,
+    /// Does an installed app claim this extension? It decides the glyph, and
+    /// it is the same `opens=` answer a tap on the row is routed by, so the
+    /// glyph cannot promise something the tap will not deliver.
+    claimed: bool,
+}
+
+// One row, in My Library's own list register: a glyph, the name in the serif,
+// the details in caps sans at the right-hand end, an ellipsis for the row's
+// own menu, and a hairline under it.
+component Row inherits Rectangle {
+    in property <FilesRow> entry;
+    callback opened();
+    callback menu();
+
+    background: Theme.paper;
+
+    Rectangle {
+        x: Theme.margin;
+        y: (parent.height - 56px) / 2;
+        width: 56px;
+        height: 56px;
+        // The glyph says what a tap will do before you make it: a folder goes
+        // in, a claimed file opens in the app that claims it, and a plain page
+        // is a file nothing installed can read. Nothing here is greyed to say
+        // so: a row that cannot open still renames, moves, deletes and has a
+        // details sheet, which is the whole of what a file manager is for.
+        if root.entry.is-dir: IcFolder { size: 56px; tone: Theme.ink; }
+        if !root.entry.is-dir && root.entry.claimed: IcBook { size: 56px; tone: Theme.ink; }
+        if !root.entry.is-dir && !root.entry.claimed: IcText { size: 56px; tone: Theme.ink; }
+    }
+
+    // A LABEL. The name, ending well short of the details column.
+    Text {
+        x: 148px;
+        y: 42px;
+        width: Theme.page-w - 148px - Theme.margin - Theme.lib-action-w - 380px;
+        height: 52px;
+        text: root.entry.name;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // A VALUE, one line, anchored by its own width and ending where the
+    // ellipsis begins.
+    Text {
+        width: min(self.preferred-width, Theme.row-value-w);
+        x: Theme.page-w - Theme.margin - Theme.lib-action-w - 16px - self.width;
+        y: 42px;
+        height: 52px;
+        text: root.entry.meta;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.grey-mid;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    // The row body opens; it stops well short of the ellipsis.
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: Theme.page-w - Theme.margin - Theme.lib-action-w;
+        height: parent.height;
+        clicked => { root.opened(); }
+    }
+
+    // THE ELLIPSIS IS THE ROW'S MENU, which is My Library's own arrangement
+    // and not the pencil-and-bin strip this screen used to carry. There are
+    // four things to do to a row now - rename, move, delete, details - and
+    // four controls on a row would be a strip a thumb cannot aim at.
+    //
+    // ON MY LIBRARY'S OWN COLUMN, and that is not a style choice: the paging
+    // bar's upper chevron has a 130 px target from x 1128, so an ellipsis
+    // against the bezel would be under it on the first row of every page and
+    // the bar would take the press. My Library puts its dots on
+    // `lib-content-right` less `lib-value-inset`, which clears the rail, and
+    // this uses the same column. The TARGET still runs out to the bezel, where
+    // it overlaps the rail on the top and bottom rows and the rail wins,
+    // exactly as My Library's rows do.
+    Rectangle {
+        x: Theme.lib-content-right - Theme.lib-value-inset - Theme.lib-dot / 2
+            - Theme.lib-dot-pitch;
+        y: (parent.height - Theme.lib-dot) / 2;
+        width: 2 * Theme.lib-dot-pitch + Theme.lib-dot;
+        height: Theme.lib-dot;
+        background: transparent;
+        Rectangle {
+            x: 0; y: 0; width: Theme.lib-dot; height: Theme.lib-dot;
+            border-radius: Theme.lib-dot / 2;
+            background: Theme.ink;
+        }
+        Rectangle {
+            x: Theme.lib-dot-pitch; y: 0;
+            width: Theme.lib-dot; height: Theme.lib-dot;
+            border-radius: Theme.lib-dot / 2;
+            background: Theme.ink;
+        }
+        Rectangle {
+            x: 2 * Theme.lib-dot-pitch; y: 0;
+            width: Theme.lib-dot; height: Theme.lib-dot;
+            border-radius: Theme.lib-dot / 2;
+            background: Theme.ink;
+        }
+    }
+    TouchArea {
+        x: Theme.page-w - Theme.margin - Theme.lib-action-w;
+        y: 0;
+        width: Theme.lib-action-w + Theme.margin;
+        height: parent.height;
+        clicked => { root.menu(); }
+    }
+
+    Rectangle {
+        x: Theme.margin;
+        y: parent.height - Theme.hairline;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+}
+
+/// One row of the move chooser: a folder, and whether it is where the file
+/// already is.
+export struct MoveRow {
+    /// What the reader reads: `Card`, `Card/books`, `Card/books/sf`.
+    label: string,
+    /// The folder the file is in now. It is drawn like every other row and it
+    /// simply does nothing, which is this UI's rule rather than a grey.
+    current: bool,
+}
+
+// The move chooser: every folder on the card, as a list, with the one the file
+// is already in marked.
+//
+// A LIST AND NOT A TREE. A tree needs a control per node to open it and a
+// second gesture to choose one, on a panel that repaints in a third of a
+// second; a flat list of paths is one tap, and the card's own depth is two or
+// three folders. `src/files/browse.rs` walks it and composes the labels.
+export component MoveSheet inherits Rectangle {
+    in property <string> name;
+    in property <[MoveRow]> folders;
+    in-out property <int> page: 0;
+    in property <int> pages: 1;
+    callback picked(int);
+    callback cancelled();
+
+    out property <int> shown: Math.clamp(root.page, 0, root.pages - 1);
+    out property <int> first: root.shown * Theme.lib-rows;
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+
+    AppHeader {
+        x: 0;
+        y: 0;
+        heading: "Move to";
+        back-label: "Files";
+        back => { root.cancelled(); }
+    }
+
+    // A LABEL: which file is being moved.
+    Text {
+        x: Theme.margin;
+        y: 223px + 20px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: 56px;
+        text: root.name;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    for folder[i] in root.folders: Rectangle {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        background: transparent;
+
+        if i >= root.first && i < root.first + Theme.lib-rows: Rectangle {
+            x: 0;
+            y: (Theme.lib-top - 41px) + 40px + (i - root.first) * Theme.lib-row-h;
+            width: Theme.page-w;
+            height: Theme.lib-row-h;
+            background: Theme.paper;
+
+            IcFolder {
+                x: Theme.margin;
+                y: (parent.height - 56px) / 2;
+                size: 56px;
+                tone: Theme.ink;
+            }
+            // A LABEL.
+            Text {
+                x: 148px;
+                y: 0;
+                width: Theme.page-w - 148px - Theme.margin - 300px;
+                height: parent.height;
+                text: folder.label;
+                font-family: Theme.face-serif;
+                font-size: Theme.size-row;
+                color: Theme.ink;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            // A VALUE. The folder the file is already in says so in words
+            // rather than by being greyed out, which is this UI's rule.
+            if folder.current: Text {
+                width: min(self.preferred-width, Theme.row-value-w);
+                x: Theme.lib-content-right - Theme.lib-value-inset - self.width;
+                y: 0;
+                height: parent.height;
+                text: "Here now";
+                font-family: Theme.face-sans;
+                font-size: Theme.size-label;
+                color: Theme.grey-mid;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            TouchArea {
+                x: 0; y: 0; width: parent.width; height: parent.height;
+                clicked => { root.picked(i); }
+            }
+            Rectangle {
+                x: Theme.margin;
+                y: parent.height - Theme.hairline;
+                width: Theme.page-w - 2 * Theme.margin;
+                height: Theme.hairline;
+                background: Theme.grey-rule;
+            }
+        }
+    }
+
+    if root.pages > 1: PagingBar {
+        page: root.shown;
+        pages: root.pages;
+        // The sheet's rows start 40 px lower than the listing's, under the
+        // name of the file being moved.
+        list-top: (Theme.lib-top - 41px) + 40px;
+        list-pitch: Theme.lib-row-h;
+        list-rows: Theme.lib-rows;
+        // MANAGE BOOKS' OWN HEAD FLOOR and not this app's head rule, which is
+        // 60 px higher. The two listings are one row type in one register, so
+        // they get one rail: a chevron that sat above the first row here and
+        // inside it on Manage books would be the same list drawn two ways.
+        head-floor: (Theme.lib-top - 41px) - 12px;
+        to-page(p) => { root.page = p; }
+    }
+}
+
+/// One fact on the details sheet.
+export struct Fact {
+    label: string,
+    value: string,
+}
+
+// The details sheet: what this device knows about one file, which is what the
+// filesystem knows and nothing more. Nothing here reads a byte of the file.
+export component DetailsSheet inherits Rectangle {
+    in property <string> name;
+    in property <[Fact]> facts;
+    callback dismissed();
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+
+    AppHeader {
+        x: 0;
+        y: 0;
+        heading: "Details";
+        back-label: "Files";
+        back => { root.dismissed(); }
+    }
+
+    // A LABEL: the file's own name, in the register a page title's subject
+    // takes.
+    Text {
+        x: Theme.margin;
+        y: 223px + 30px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: 70px;
+        text: root.name;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    for fact[i] in root.facts: Rectangle {
+        x: 0;
+        y: 223px + 130px + i * 150px;
+        width: Theme.page-w;
+        height: 150px;
+        background: Theme.paper;
+
+        // A LABEL, in caps sans, which is this UI's register for the name of
+        // a fact.
+        Text {
+            x: Theme.margin;
+            y: 20px;
+            width: Theme.page-w - 2 * Theme.margin;
+            height: 40px;
+            text: fact.label;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-label;
+            color: Theme.grey-mid;
+            overflow: elide;
+        }
+        // A RUNNING LINE: a path can be long and must wrap rather than be
+        // cut, because a path a reader cannot read is a fact that is not
+        // there.
+        Text {
+            x: Theme.margin;
+            y: 62px;
+            width: Theme.page-w - 2 * Theme.margin;
+            height: 80px;
+            text: fact.value;
+            font-family: Theme.face-serif;
+            font-size: Theme.size-row;
+            color: Theme.ink;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            x: Theme.margin;
+            y: parent.height - Theme.hairline;
+            width: Theme.page-w - 2 * Theme.margin;
+            height: Theme.hairline;
+            background: Theme.grey-rule;
+        }
+    }
+}
+
+// --- the window ------------------------------------------------------------
+
+export component FilesWindow inherits Window {
+    in property <bool> has-frontlight: true;
+    in property <bool> private-storage: false;
+    in property <string> back-label: "My Apps";
+    in property <string> parent-label: "";
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    /// The listing, and where it is.
+    in property <[FilesRow]> rows;
+    /// The path, as the reader should read it: `Card/books/sf`.
+    in property <string> path: "Card";
+    /// False when the card is not there. Then there is nothing to browse, and
+    /// saying so is the whole content of the page.
+    in property <bool> mounted: false;
+    /// One line, when something refused to happen. Empty the rest of the time.
+    in property <string> notice: "";
+    in property <int> page: 0;
+    in property <int> pages: 1;
+
+    /// Which menu is open: "", "row" or "over".
+    in property <string> menu: "";
+    in property <[MenuRow]> menu-rows;
+    in property <length> menu-x: 0px;
+    in property <length> menu-y: 0px;
+    in property <length> menu-w: 380px;
+    in property <int> menu-notch: 0;
+    in property <length> menu-notch-at: 0px;
+
+    /// Which sheet is up: "", "name", "confirm", "move" or "details".
+    in property <string> sheet: "";
+    in property <string> sheet-title: "";
+    in property <string> sheet-commit: "Save";
+    in property <string> sheet-notice: "";
+    in-out property <string> sheet-text: "";
+    in property <int> sheet-caret: 0;
+    in property <string> sheet-name: "";
+    in property <bool> sheet-is-dir: false;
+    in property <[MoveRow]> move-folders;
+    in-out property <int> move-page: 0;
+    in property <int> move-pages: 1;
+    in property <[Fact]> details-facts;
+
+    /// The board, from src/keyboard.rs, exactly as the launcher publishes it.
+    in property <[KeyCap]> keys;
+    /// Where the board's band starts, from src/keyboard.rs::TOP. Passed in for
+    /// the reason the key rectangles are: one definition.
+    in property <length> keyboard-top: 1040px;
+    out property <bool> keyboard-showing: TextInputInterface.text-input-focused;
+
+    callback opened(int);
+    callback row-menu(int);
+    callback back();
+    callback overflow();
+    callback paged(int);
+    callback menu-chosen(int);
+    callback menu-dismissed();
+    callback sheet-committed();
+    callback sheet-cancelled();
+    callback move-picked(int);
+    callback key-pressed(int);
+
+    out property <int> first: root.page * Theme.lib-rows;
+
+    title: "Files";
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0;
+        heading: root.mounted ? root.path : (root.private-storage ? "Folder unavailable" : "No card");
+        heading-tail: root.mounted ? 136px : 0px;
+        back-label: root.parent-label == "" ? root.back-label : root.parent-label;
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // The overflow, at the right-hand end of the title's line: the same three
+    // dots My Library draws, in the same box.
+    if root.mounted: Rectangle {
+        x: Theme.page-w - Theme.margin - Theme.lib-dot - 2 * Theme.lib-dot-pitch;
+        y: 171px;
+        width: 2 * Theme.lib-dot-pitch + Theme.lib-dot;
+        height: Theme.lib-dot;
+        background: transparent;
+        Rectangle {
+            x: 0; y: 0; width: Theme.lib-dot; height: Theme.lib-dot;
+            border-radius: Theme.lib-dot / 2;
+            background: Theme.ink;
+        }
+        Rectangle {
+            x: Theme.lib-dot-pitch; y: 0;
+            width: Theme.lib-dot; height: Theme.lib-dot;
+            border-radius: Theme.lib-dot / 2;
+            background: Theme.ink;
+        }
+        Rectangle {
+            x: 2 * Theme.lib-dot-pitch; y: 0;
+            width: Theme.lib-dot; height: Theme.lib-dot;
+            border-radius: Theme.lib-dot / 2;
+            background: Theme.ink;
+        }
+    }
+    if root.mounted: TouchArea {
+        x: Theme.page-w - 200px;
+        y: 123px;
+        width: 200px;
+        height: 98px;
+        clicked => { root.overflow(); }
+    }
+
+    // Something refused to happen, in words, where the reader is looking. Not
+    // a toast and not a log line: this device has no notification surface and
+    // a delete that quietly did nothing is the worst outcome available.
+    if root.notice != "": Text {
+        x: Theme.margin;
+        y: 223px + 8px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: 52px;
+        text: root.notice;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // --- the rows -----------------------------------------------------------
+    for entry[i] in root.rows: Rectangle {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        background: transparent;
+
+        if i >= root.first && i < root.first + Theme.lib-rows: Row {
+            entry: entry;
+            x: 0;
+            y: (Theme.lib-top - 41px) + (i - root.first) * Theme.lib-row-h;
+            width: Theme.page-w;
+            height: Theme.lib-row-h;
+            opened => { root.opened(i); }
+            menu => { root.row-menu(i); }
+        }
+    }
+
+    // --- the two empty states, which are different things --------------------
+    if !root.mounted: Text {
+        x: Theme.margin;
+        y: (Theme.lib-top - 41px) + 80px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: 200px;
+        text: root.private-storage ? "The books folder is not available." : "The card is not there. Files works on the card, and there is nothing to show without it.";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+    // A LABEL.
+    if root.mounted && root.rows.length == 0: Text {
+        x: Theme.margin;
+        y: (Theme.lib-top - 41px) + 60px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: 70px;
+        text: "Nothing here yet";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-head;
+        color: Theme.ink;
+        overflow: elide;
+    }
+    if root.mounted && root.rows.length == 0: Text {
+        x: Theme.margin;
+        y: (Theme.lib-top - 41px) + 150px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: 120px;
+        text: root.private-storage ? "Files and folders you add to Books appear here." : "Files and folders you copy to the card appear here.";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+
+    // --- the paging bar ------------------------------------------------------
+    //
+    // THIS LIST, and not My Library's (round 60): the rail spans the rows
+    // exactly, so the bar is told the list it is drawn beside. Manage books'
+    // own register, which is what this listing is.
+    if root.mounted && root.pages > 1: PagingBar {
+        page: root.page;
+        pages: root.pages;
+        list-top: (Theme.lib-top - 41px);
+        list-pitch: Theme.lib-row-h;
+        list-rows: Theme.lib-rows;
+        // MANAGE BOOKS' OWN HEAD FLOOR and not this app's head rule, which is
+        // 60 px higher. The two listings are one row type in one register, so
+        // they get one rail: a chevron that sat above the first row here and
+        // inside it on Manage books would be the same list drawn two ways.
+        head-floor: (Theme.lib-top - 41px) - 12px;
+        to-page(p) => { root.paged(p); }
+    }
+
+    // --- the menus -----------------------------------------------------------
+    if root.menu != "": TouchArea {
+        x: 0; y: 0; width: Theme.page-w; height: Theme.page-h;
+        clicked => { root.menu-dismissed(); }
+    }
+    if root.menu != "": LibMenu {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: root.menu-w;
+        rows: root.menu-rows;
+        notch: root.menu-notch;
+        notch-at: root.menu-notch-at;
+        chosen(i) => { root.menu-chosen(i); }
+    }
+
+    // --- the sheets -----------------------------------------------------------
+    if root.sheet == "move": MoveSheet {
+        name: root.sheet-name;
+        folders: root.move-folders;
+        page <=> root.move-page;
+        pages: root.move-pages;
+        picked(i) => { root.move-picked(i); }
+        cancelled => { root.sheet-cancelled(); }
+    }
+    if root.sheet == "details": DetailsSheet {
+        name: root.sheet-name;
+        facts: root.details-facts;
+        dismissed => { root.sheet-cancelled(); }
+    }
+    if root.sheet == "confirm": ConfirmDelete {
+        name: root.sheet-name;
+        is-dir: root.sheet-is-dir;
+        confirmed => { root.sheet-committed(); }
+        cancelled => { root.sheet-cancelled(); }
+    }
+    if root.sheet == "name": RenameSheet {
+        title: root.sheet-title;
+        commit-label: root.sheet-commit;
+        notice: root.sheet-notice;
+        is-dir: root.sheet-is-dir;
+        text <=> root.sheet-text;
+        caret: root.sheet-caret;
+        committed => { root.sheet-committed(); }
+        cancelled => { root.sheet-cancelled(); }
+    }
+
+    // The board, last, so it lies over the sheet that raised it. It is shown
+    // by Slint's own focus flag and not by a flag of ours, exactly as the
+    // launcher shows it: raising the sheet creates a TextInput, the sheet
+    // focuses it, and the board is up for as long as something has focus.
+    if root.keyboard-showing: Keyboard {
+        keys: root.keys;
+        top: root.keyboard-top;
+        tapped(i) => { root.key-pressed(i); }
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open: LightSheet {
+        x: 0;
+        y: 0;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: Theme.page-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

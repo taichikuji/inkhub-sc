@@ -1,0 +1,61 @@
+Silence the startup-script-updated dialog: there is no such script here.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree, after 0001-0003; upstream file
+frontend/device/kobo/device.lua. The round 5c-2b fix for the
+cosmetic first-boot dialog of docs/kernel-boot-experiments.md
+section 32 ("KOReader's startup script has been updated. You'll
+need to completely exit KOReader to finalize the update.").
+
+The mechanism, read from the release: reader.lua:227-239 shows the
+dialog whenever Device:isStartupScriptUpToDate() is false. The
+generic default returns true (frontend/device/generic/device.lua,
+"Device specific method..."); the Kobo override
+(kobo/device.lua:1644-1648 pristine) compares
+md5.sumFile("/tmp/koreader.sh") against md5.sumFile("koreader.sh"),
+because upstream's platform/kobo/koreader.sh copies itself to
+/tmp/koreader.sh and execs the copy (shipped koreader.sh:18-20) -
+the check tells the user the RUNNING copy is stale after an OTA
+update replaced the one in the app dir. Our wrapper
+(koreader-launch.sh) replaces koreader.sh entirely and never stages
+that copy, so md5.sumFile("/tmp/koreader.sh") returns nil
+(ffi/MD5.lua:17-33, sumFile returns nil,err when io.open fails),
+nil ~= <hash of the shipped koreader.sh> (found: the wrapper cd's
+into the payload), and the dialog fires on EVERY launch, not just
+the first.
+
+Why patch rather than plant: the alternative - the wrapper cp'ing
+the shipped koreader.sh to /tmp/koreader.sh each boot - satisfies
+the comparison but fakes a stock artifact on a system that is not
+stock Kobo, the exact move patch 0001 refused for
+/bin/kobo_config.sh, and it re-runs (and can silently fail) every
+launch. The truthful statement is made once, here: on this platform
+there is no upstream-managed startup script to be stale, so the
+answer is the generic default's. Environment-gated like the 0001
+probe patch: outside our wrapper the file behaves byte-for-byte
+like upstream.
+
+--- a/frontend/device/kobo/device.lua
++++ b/frontend/device/kobo/device.lua
+@@ -1668,6 +1668,21 @@
+ end
+ 
+ function Kobo:isStartupScriptUpToDate()
++    -- libra2-linux: upstream's platform/kobo/koreader.sh copies itself to
++    -- /tmp/koreader.sh and execs the copy (shipped koreader.sh:18-20), so
++    -- this compares the RUNNING script against a possibly-OTA-updated one
++    -- in the app dir. Our wrapper (koreader-launch.sh) replaces
++    -- koreader.sh entirely and never stages that copy, so
++    -- md5.sumFile("/tmp/koreader.sh") returns nil (ffi/MD5.lua sumFile,
++    -- io.open fails) and the "startup script has been updated" dialog
++    -- (reader.lua:227) would fire on EVERY launch. There is no
++    -- upstream-managed startup script on this platform: report up to
++    -- date, as the generic Device default does
++    -- (frontend/device/generic/device.lua). Environment-gated like the
++    -- 0001 probe patch: outside our wrapper, upstream behavior.
++    if os.getenv("LIBRA2_PLATFORM") then
++        return true
++    end
+     local md5 = require("ffi/MD5")
+     -- Compare the hash of the *active* script to the *potential* one.
+     return md5.sumFile("/tmp/koreader.sh") == md5.sumFile("koreader.sh")

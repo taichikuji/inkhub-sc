@@ -1,0 +1,26 @@
+diff --git a/crengine/src/lvrend.cpp b/crengine/src/lvrend.cpp
+--- a/crengine/src/lvrend.cpp
++++ b/crengine/src/lvrend.cpp
+@@ -10144,6 +10144,22 @@
+     // display before stylesheet is applied (for fallback below if legacy mode)
+     css_display_t orig_elem_display = pstyle->display;
+ 
++    // Reader fallback: an explicitly marked semantic list entry stays together
++    // when it fits on a page. Do this BEFORE the CSS cascade, not in an attribute
++    // selector whose specificity could defeat a publisher's div { ... auto }.
++    // Oversized entries remain splittable and forced breaks still take priority.
++    lString32 roles = enode->getAttributeValue("role");
++    for (int start = 0, end = 0; start < roles.length(); start = end + 1) {
++        end = start;
++        while (end < roles.length() && roles[end] != ' ' && roles[end] != '\t'
++               && roles[end] != '\n' && roles[end] != '\r' && roles[end] != '\f')
++            ++end;
++        if (roles.substr(start, end - start) == U"listitem") {
++            pstyle->page_break_inside = css_pb_avoid;
++            break;
++        }
++    }
++
+     //////////////////////////////////////////////////////
+     // apply style sheet
+     //////////////////////////////////////////////////////

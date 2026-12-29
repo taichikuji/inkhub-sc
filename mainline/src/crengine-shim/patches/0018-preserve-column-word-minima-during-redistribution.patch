@@ -1,0 +1,37 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0018] Preserve fitting column minima during width redistribution
+
+When whole words fit across a table, reduce only widths above each column's
+minimum. The old proportional reduction shrank complete columns, then a
+negative equal-share correction could push a different column below its
+minimum. This split short numbers and abbreviations despite enough space.
+Retain the existing fallback when the minimum type size still cannot fit.
+
+diff --git a/crengine/src/lvrend.cpp b/crengine/src/lvrend.cpp
+--- a/crengine/src/lvrend.cpp
++++ b/crengine/src/lvrend.cpp
+@@ -1390,10 +1390,22 @@
+             sumMinWidths += cols[i]->min_width; // will be handy later
+         }
+         if (sumwidth > assignable_width && sumwidth > 0) {
+-            // too wide! rescale down
++            // If all word minima fit, take width only from the excess above
++            // them. Scaling the complete widths below their minima and then
++            // repairing them creates a negative redistribution remainder:
++            // the later equal-share pass can break another column's words.
++            bool preserve_minima = sumMinWidths <= assignable_width;
++            int available_excess = assignable_width - sumMinWidths;
++            int current_excess = sumwidth - sumMinWidths;
+             int newsumwidth = 0;
+             for (i = 0; i < cols.length(); i++) {
+-                cols[i]->width = cols[i]->width * assignable_width / sumwidth;
++                if (preserve_minima) {
++                    cols[i]->width = cols[i]->min_width + (int)(
++                        (lInt64)(cols[i]->width - cols[i]->min_width) * available_excess / current_excess);
++                } else {
++                    // Impossible minima retain the bounded fitting fallback.
++                    cols[i]->width = (int)((lInt64)cols[i]->width * assignable_width / sumwidth);
++                }
+                 newsumwidth += cols[i]->width;
+             }
+             sumwidth = newsumwidth;

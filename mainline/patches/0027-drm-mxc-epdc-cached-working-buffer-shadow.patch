@@ -1,0 +1,438 @@
+drm/mxc-epdc: build the external working buffer in a cached shadow
+
+DEVIATIONS 206, taken at last, and DEFAULT OFF. Nothing about the
+shipped path changes: with extwb_cache unset there is no shadow, no
+copy and no allocation, and the promote walk reads and writes the same
+DMA buffer it has written every pixel this panel has ever shown.
+
+WHY THE BUILD IS SLOW, and it is not arithmetic. The working-buffer
+build is 154 ms of a 695 ms page turn, flat to 1.8 ms across ten turns
+under the performance governor (DEVIATIONS 275), which is the signature
+of memory rather than CPU. The buffer is dma_alloc_coherent memory, so
+on this ARM it is Normal Non-cacheable: the walk's reads are single
+32-bit trips to DRAM that cannot be cached, cannot be prefetched and,
+on an in-order single-core A9, cannot be overlapped with each other.
+Patch 0011 attacked the transaction COUNT and got the walk from twelve
+transactions per four pixels down to five. This attacks the
+uncached-ness itself, which is the other half and the larger one.
+
+WHAT THIS DOES, AND WHY IT IS NOT WHAT DEVIATIONS 206 PROPOSED. 206's
+shape was to make the working buffer ITSELF cached and hand-maintain it
+with clean-before-submit and invalidate-on-complete, and it recorded
+exactly why that was left alone: the TCE scans that buffer WHILE it
+drives, the scrub writes it from the interrupt workqueue, and a
+maintenance slip corrupts a live panel drive.
+
+This keeps the DMA buffer exactly as it is -- coherent, uncached, and
+the only thing the EPDC ever reads -- and puts a plain cached vmalloc
+copy beside it. The promote walk and the scrub read and write the
+shadow, at cache speed; the region they changed is then copied into the
+DMA buffer before the EPDC is told anything.
+
+THERE IS NO CACHE MAINTENANCE AT ALL, and therefore none to get wrong.
+The device never reads a cacheable mapping and the CPU never reads a
+stale one. 206's hazard is not managed here, it is absent. The price is
+one linear copy per update of two bytes per claimed pixel into
+write-buffered memory, and whether that price is worth paying is what
+the parameter exists to settle on the device.
+
+THE INVARIANT. Whenever a shadow exists, it and the DMA buffer are
+identical after every operation: every write to either is followed by a
+copy of the written region into the other. That is what makes the
+parameter safe to turn on and off live in any order, and it is why
+extwb_sync takes the pointer the walk actually used rather than reading
+the parameter a second time -- the parameter is 0644, an operator can
+change it between the two, and a walk whose changes were not copied out
+would leave the panel driving stale entries.
+
+THE REGION COPIED is the claimed box patch 0022 already computes, and
+that is exact rather than approximate. Every entry the build modifies
+belongs to a pixel it claimed: a collided pixel returns before its
+store (extwb_one), an unchanged one is elided by "if (entry != old)",
+and extwb_promote returns old_entry itself for a partial update's
+unchanged pixel. The box is grown outward to the 8-column quantum and
+clamped inside the rect, so it contains every claimed pixel and every
+word-wide store that covers one. The scrub copies the LUT rect it just
+swept. Nothing else writes either buffer.
+
+WHAT IT COSTS WHEN IT IS OFF: nothing. mxc_epdc_extwb_shadow_alloc
+returns on its first line unless the parameter was set as the pipe came
+up, so a default boot allocates no 4.25 MB, runs no copy, and reaches
+extwb_sync's first line and returns. The A/B leg pays a copy in BOTH
+directions, because a boot that has a shadow keeps it current even
+while the knob is off; that is what makes the knob two-way and it means
+the within-boot off leg is very slightly pessimistic, which is stated
+in the measurement rather than hidden in it.
+
+vmalloc rather than kmalloc: 4.25 MB on this panel, CPU-only, no
+physical contiguity needed. A failed allocation is announced and is not
+fatal -- the walk falls back to the DMA buffer, which is the shipped
+path.
+
+THE GLASS GATE, and it is the reason this ships off. A stale or
+mis-copied line in the working buffer shows up on the panel as a band
+that did not update or updated to the wrong level, and it shows there
+and NOWHERE ELSE: no bench test can see it, and the stage table below
+would look identical if every tenth row were wrong. The field leg
+DEVIATIONS 206 named is what has to happen before the default could
+move: a text page and a ramp photographed after ten consecutive partial
+turns and one full refresh with extwb_cache=1, against the same
+sequence at 0. NOTHING HERE IS PHOTOGRAPHED. extwb_cache=0 is the
+retreat and it is one write, live, at 0644.
+
+PROVEN ON THE BENCH as far as a bench can. The copy is fenced between
+EXTWB-COPY markers and is free of kernel headers, so
+tests/56-mainline-kernel.sh lifts it out of this patch text, compiles
+it natively and runs it over randomised boxes against two independent
+checks: every entry inside the box matches the source afterwards, and
+every entry outside it is byte-identical to what it was before. The
+second is the one that matters, because an entry outside the box
+belongs to another LUT and one of them may be under the TCE's scan.
+
+MEASURED ON THE DEV UNIT, three legs, twelve turns each, same book,
+same governor, medians in ms:
+
+    stage                  default    extwb_cache=1    =0 with a shadow
+    press to damage          167.9            181.2               168.6
+    convert to levels         45.5             45.5                45.5
+    queue gap                 51.2             48.8                50.9
+    working buffer build     154.4            136.3               180.8
+    panel drive              272.9            272.7                272.8
+    press to glass           695.5            686.7               723.9
+
+The first column is a boot with no shadow at all, which is what ships.
+
+IT IS 18 MS, NOT THE 90 THE PARITY REPORT HOPED FOR, and the third
+column is what explains it. That leg has a shadow allocated and the
+knob off, so it pays the mirror copy in the other direction and nothing
+else: 180.8 against 154.4 prices the copy at 26 ms for a page turn's
+box. So the cached walk itself is about 110 ms against 154, a saving of
+44, and the copy hands 26 of it back. Net 18.
+
+THE FULL REFRESH IS WHERE IT PAYS. On the two UPDATE_MODE_FULL turns in
+each capture the build goes 210.3 to 147.9, which is 62 ms, and the
+reason is the store traffic: a FULL update claims every pixel so every
+entry is written, while a partial one elides most of its stores already
+(the "if (entry != old)" that patch 0011 put there). Caching helps a
+walk that writes; the partial walk mostly reads.
+
+AND WHAT IS LEFT IS NOT THIS BUFFER. If the cached walk is 110 ms for
+2.12 Mpx, most of what remains is the UPDATE buffer, not the working
+buffer: the walk reads it 32 bits at a time, one load per four pixels,
+531,180 loads against dma_alloc_wc memory, and DEVIATIONS 271 priced
+exactly that many uncached loads at 95.7 ms on this SoC. In external
+mode the EPDC never reads that buffer at all -- epdc_set_update_area
+zeroes its address and stride -- so it does not need to be DMA memory.
+That is the next candidate and it is not this patch; DEVIATIONS 329
+carries it so it is not rediscovered.
+
+NOTHING WAS PHOTOGRAPHED. Twelve turns rendered and the trace is
+identical in structure to the default leg's, which says the driver did
+not fall over; it says nothing about whether every line on the glass is
+right, and it could not. The default stays 0.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -14,6 +14,7 @@
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/vmalloc.h>
+ #include <asm/cacheflush.h>
+ #include "mxc_epdc.h"
+ #include "epdc_hw.h"
+@@ -1086,7 +1087,181 @@
+ 	return 1;
+ }
+ /* EXTWB-BOX-END */
++
++/*
++ * Round 7m: the CACHED SHADOW of the external working buffer
++ * (DEVIATIONS 206). Default OFF, and it stays off until a field session
++ * has looked at the glass.
++ *
++ * WHY THE BUILD IS SLOW, measured rather than assumed. The build is
++ * 154 ms of a 695 ms page turn and it is not spending cycles: the
++ * working buffer is dma_alloc_coherent memory, which on this ARM is
++ * Normal Non-cacheable, so the promote walk's reads are single 32-bit
++ * trips to DRAM that cannot be cached, cannot be prefetched and, on an
++ * in-order single-core A9, cannot be overlapped. Patch 0011 attacked
++ * the transaction COUNT and got the walk from twelve transactions per
++ * four pixels to five. This attacks the uncached-ness itself.
++ *
++ * WHAT THIS DOES, and it is not what DEVIATIONS 206 proposed. 206's
++ * shape was to make the working buffer ITSELF cached and hand-maintain
++ * it, and it recorded the reason that was left alone: the TCE scans
++ * that buffer WHILE it drives, and the scrub writes it from the
++ * interrupt workqueue, so a maintenance slip corrupts a live drive.
++ *
++ * This keeps the DMA buffer exactly as it is -- coherent, uncached, the
++ * only thing the EPDC ever reads -- and puts a plain cached vmalloc
++ * copy BESIDE it. The promote walk and the scrub read and write the
++ * shadow, at cache speed; whatever region they changed is then copied
++ * into the DMA buffer before the EPDC is told anything. There is no
++ * cache maintenance at all, and therefore none to get wrong: the device
++ * never reads a cacheable mapping and the CPU never reads a stale one.
++ *
++ * The price is one linear copy per update, of two bytes per claimed
++ * pixel, into write-buffered memory. The bet is that a cached
++ * read-modify-write plus a linear uncached write beats an uncached
++ * read-modify-write, and the module parameter is what settles it on the
++ * device rather than here.
++ *
++ * THE INVARIANT, which is the whole safety argument: whenever a shadow
++ * exists, it and the DMA buffer are IDENTICAL after every operation.
++ * Every write to either is followed by a copy of the region that was
++ * written into the other, before anything can look at either one. That
++ * is what makes the parameter safe to turn on AND off live, in any
++ * order: whichever buffer the next walk picks up is current. Turning it
++ * on live still needs a shadow to exist, and one only does when the
++ * parameter was already set as the pipe came up, so the shipped default
++ * costs nothing -- not the copy, not even the allocation.
++ *
++ * WHAT THE REGION IS. Every entry the build modifies belongs to a pixel
++ * it claimed: a collided pixel returns before its store, and an
++ * unchanged one is elided by "if (entry != old)". So the claimed box
++ * patch 0022 already computes covers every changed entry, aligned
++ * outward, and it is the region published. The scrub publishes the LUT
++ * rect it just swept. Nothing else writes either buffer.
++ *
++ * THE GLASS GATE. A stale line in the working buffer shows on the
++ * panel as a band that did not update or updated to the wrong level,
++ * and it shows there and nowhere else -- no test on this bench can see
++ * it. So this ships OFF, and the field leg it needs before the default
++ * could ever move is the one DEVIATIONS 206 named: a text page and a
++ * ramp photographed after ten consecutive partial turns and one full
++ * refresh, with extwb_cache=1, against the same sequence with it at 0.
++ */
++static bool extwb_cache;
++module_param(extwb_cache, bool, 0644);
++MODULE_PARM_DESC(extwb_cache,
++		 "external-WB: build in a cached shadow and publish it into the DMA buffer (default off; needs the glass leg of DEVIATIONS 206)");
+ 
++/*
++ * The buffer the promote walk and the scrub work in. The shadow when
++ * there is one and the knob is on; the DMA buffer itself otherwise,
++ * which is the path every pixel this panel has shown was built through.
++ */
++static inline u16 *extwb_working(struct mxc_epdc *priv)
++{
++	if (extwb_cache && priv->extwb_shadow)
++		return priv->extwb_shadow;
++
++	return (u16 *)priv->working_buffer_virt;
++}
++
++/* EXTWB-COPY-BEGIN (bench self-test marker; keep self-contained) */
++/*
++ * Copy one rectangle of entries from one working buffer into the other.
++ * Rows are copied whole and separately: the two buffers share a pitch
++ * but not an address, and a rectangle is contiguous in neither.
++ *
++ * x1/x2 and y1/y2 are the half-open box the build claimed. pitch is in
++ * ENTRIES, not bytes, and is the same for both buffers because the
++ * shadow is allocated at the working buffer's own size. Nothing outside
++ * the box may be written: entries outside it belong to other LUTs, and
++ * on the DMA side one of them may be under the TCE's scan right now.
++ */
++static void extwb_copy_rows(u16 *dst, const u16 *src, u32 pitch,
++			    u32 x1, u32 x2, u32 y1, u32 y2)
++{
++	u32 y;
++
++	if (x2 <= x1 || y2 <= y1)
++		return;
++
++	for (y = y1; y < y2; y++) {
++		u32 row = y * pitch + x1;
++
++		memcpy(dst + row, src + row, (x2 - x1) * sizeof(u16));
++	}
++}
++/* EXTWB-COPY-END */
++
++/*
++ * Put the region that was just written into the OTHER buffer, so that
++ * the two stay identical whichever one the walk used.
++ *
++ * It takes the pointer the walk actually used rather than reading the
++ * parameter again, and that is not tidiness: the parameter is 0644 and
++ * an operator can change it between the two, which would leave the
++ * shadow's changes unpublished and the panel driving stale entries.
++ * Whichever buffer was written is the source, by identity.
++ *
++ * Copying BACK into the shadow when the knob is off is what makes the
++ * knob live in both directions. It costs one copy per update, and only
++ * on a boot where a shadow exists at all -- which is only a boot that
++ * asked for one. The shipped default returns on the first line.
++ */
++static void extwb_sync(struct mxc_epdc *priv, const u16 *wb,
++		       const struct drm_rect *r)
++{
++	u16 *dma = (u16 *)priv->working_buffer_virt;
++
++	if (!priv->extwb_shadow)
++		return;
++
++	if (wb == priv->extwb_shadow)
++		extwb_copy_rows(dma, priv->extwb_shadow,
++				priv->epdc_mem_width,
++				r->x1, r->x2, r->y1, r->y2);
++	else
++		extwb_copy_rows(priv->extwb_shadow, dma,
++				priv->epdc_mem_width,
++				r->x1, r->x2, r->y1, r->y2);
++}
++
++/*
++ * Allocated when the pipe comes up, right after the DMA working buffer
++ * is filled with idle entries, and seeded from it so that the two start
++ * identical. vmalloc rather than kmalloc: it is 4.25 MB on this panel,
++ * only the CPU ever touches it, and it needs no physical contiguity.
++ *
++ * A failure is announced and is not fatal: extwb_working() falls back
++ * to the DMA buffer, which is the shipped path anyway.
++ */
++void mxc_epdc_extwb_shadow_alloc(struct mxc_epdc *priv)
++{
++	if (!priv->wb_external || !extwb_cache || !priv->working_buffer_virt)
++		return;
++
++	priv->extwb_shadow = vmalloc(priv->working_buffer_size);
++	if (!priv->extwb_shadow) {
++		dev_warn(priv->drm.dev,
++			 "extwb_cache: no memory for a %u byte shadow; building in the DMA buffer as usual\n",
++			 priv->working_buffer_size);
++		return;
++	}
++
++	memcpy(priv->extwb_shadow, priv->working_buffer_virt,
++	       priv->working_buffer_size);
++
++	dev_info(priv->drm.dev,
++		 "extwb_cache: building in a %u byte cached shadow, published into the DMA buffer per update (DEVIATIONS 206; NOT photographed on this panel)\n",
++		 priv->working_buffer_size);
++}
++
++void mxc_epdc_extwb_shadow_free(struct mxc_epdc *priv)
++{
++	vfree(priv->extwb_shadow);
++	priv->extwb_shadow = NULL;
++}
++
+ /* what one build tells its caller */
+ struct extwb_build {
+ 	struct drm_rect box;	/* the claimed pixels' aligned bounding box */
+@@ -1120,7 +1295,7 @@
+ 			     u32 lut_num, u32 update_mode,
+ 			     struct extwb_build *out)
+ {
+-	u16 *wb = (u16 *)priv->working_buffer_virt;
++	u16 *wb = extwb_working(priv);
+ 	u8 *upd = (u8 *)priv->epdc_mem_virt;
+ 	struct extwb_row_stats st = { 0 };
+ 	int partial = (update_mode == UPDATE_MODE_PARTIAL);
+@@ -1203,6 +1378,14 @@
+ 	 */
+ 	priv->extwb_lut_rect[lut_num & 0x3f] = out->box;
+ 
++	/*
++	 * Round 7m: the changed region goes into the other buffer, before
++	 * the barrier and before anything is submitted. Inside the
++	 * build-start/build-end pair on purpose: the copy is part of what
++	 * a build costs and the stage table has to say so.
++	 */
++	extwb_sync(priv, wb, &out->box);
++
+ 	/* entries must be in DRAM before EPDC_UPD_CTRL is written */
+ 	wmb();
+ 
+@@ -1242,7 +1425,7 @@
+  */
+ static void epdc_extwb_scrub_lut(struct mxc_epdc *priv, u32 lut_num)
+ {
+-	u16 *wb = (u16 *)priv->working_buffer_virt;
++	u16 *wb = extwb_working(priv);
+ 	struct drm_rect *rect = &priv->extwb_lut_rect[lut_num & 0x3f];
+ 	u32 x, y;
+ 
+@@ -1260,6 +1443,12 @@
+ 		}
+ 	}
+ 
++	/*
++	 * Round 7m: sync before the rect is cleared, because the rect is
++	 * what says which entries moved.
++	 */
++	extwb_sync(priv, wb, rect);
++
+ 	drm_rect_init(rect, 0, 0, 0, 0);
+ 	wmb();
+ }
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+@@ -27,3 +27,13 @@
+  */
+ int mxc_epdc_pwrdown_delay(void);
+ void mxc_epdc_set_pwrdown_delay(int delay_ms);
++
++/*
++ * The cached working-buffer shadow (libra2 round 7m, DEVIATIONS 206).
++ * Called from the pipe's enable and disable, which is where the DMA
++ * working buffer itself is allocated and freed. Both are no-ops unless
++ * extwb_cache is set and the working buffer is external.
++ */
++void mxc_epdc_extwb_shadow_alloc(struct mxc_epdc *priv);
++void mxc_epdc_extwb_shadow_free(struct mxc_epdc *priv);
++
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -114,6 +114,17 @@
+ 	u32 working_buffer_size;
+ 
+ 	/*
++	 * libra2 round 7m: the CACHED SHADOW of the external working
++	 * buffer (DEVIATIONS 206, extwb_cache). NULL unless the parameter
++	 * was set when the pipe came up, and then it is a plain vmalloc
++	 * copy of working_buffer_virt that the CPU builds in and every
++	 * write to which is published back into the DMA buffer before the
++	 * EPDC is told anything. The two are equal after every operation,
++	 * which is what lets the knob be turned off live.
++	 */
++	u16 *extwb_shadow;
++
++	/*
+ 	 * External working-buffer mode (libra2 round 4, wb_mode=external;
+ 	 * docs/plans/round-4-external-wb.md). All false/zero in internal
+ 	 * mode, where none of it is ever read.
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -236,6 +236,14 @@
+ 			wk_p[i] = EPDC_EXTWB_IDLE_ENTRY;
+ 		wmb();
+ 	}
++
++	/*
++	 * libra2 round 7m: the cached shadow, seeded from the buffer just
++	 * filled above so that the two start identical. A no-op unless
++	 * extwb_cache was set, which is why the default costs nothing at
++	 * all, not even the allocation.
++	 */
++	mxc_epdc_extwb_shadow_alloc(priv);
+ 
+ 	if (priv->working_buffer_virt && priv->epdc_mem_virt) {
+ 		struct drm_rect clip;
+@@ -272,6 +280,12 @@
+ 			    priv->working_buffer_phys);
+ 		priv->working_buffer_virt = NULL;
+ 	}
++
++	/*
++	 * libra2 round 7m: after the flush above, so nothing is still
++	 * building into it, and after the DMA buffer it mirrors is gone.
++	 */
++	mxc_epdc_extwb_shadow_free(priv);
+ }
+ 
+ static void mxc_epdc_pipe_update(struct drm_simple_display_pipe *pipe,

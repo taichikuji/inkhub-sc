@@ -1,0 +1,205 @@
+drm/mxc-epdc: make the fbdev deferred-io window tunable
+
+fb_defio batches writes into one damage rectangle: the first store to a
+clean page arms a timer, and every store landing before it fires joins
+the same update. drm_fbdev_ttm hardcodes that window at HZ/20 -- 50 ms
+-- (drm_fbdev_ttm.c:216). This exposes it as defio_delay_ms.
+
+The default is 50, which is today's behaviour exactly. Nothing about
+the shipped configuration changes; this patch adds a knob and a way to
+turn it, and that restraint is the point of the patch rather than a gap
+in it.
+
+That is a correction to this round's opening scope, which listed the
+defio trim as "the cheap tail" -- a small guaranteed win. Two findings
+from writing the rest of the round say otherwise:
+
+  - The mxcfb ioctl surface removed defio from KOReader's path
+    altogether. A client issuing SEND_UPDATE is served straight out of
+    info->screen_buffer and never waits on this timer, so trimming it
+    cannot move the golden row by a single millisecond. What remains
+    behind the timer is the ioctl-less clients -- the launcher, fbink
+    -- where 50 ms is the upper bound against a 2,353 ms round trip.
+
+  - Lowering it is not monotonically good. This window is the only
+    thing merging a client's paint burst into ONE update. If it expires
+    mid-paint the frame splits, and each half then costs a full
+    waveform drive -- 402 ms for GC16, and drive time does not scale
+    with area (section 35). Splitting one frame costs far more than
+    waiting 50 ms for it.
+
+We have no measurement of the launcher's paint-burst duration, so any
+lower number picked today would be a guess, and guesses do not go in
+the default. The knob exists so the next field session can sweep it
+against the round 6a-1 trace and pick on evidence.
+
+Implementation notes:
+
+  - The value is in milliseconds and converted with msecs_to_jiffies(),
+    so it means the same thing at any CONFIG_HZ. True resolution is
+    still one jiffy.
+  - It is writable at runtime and takes effect immediately. fb_defio
+    re-reads fbdefio->delay at every arm (fb_defio.c:328), so a
+    param set callback writing fb_helper->fbdefio.delay is live -- no
+    rebuild, no reboot, no re-cabling per step of a sweep. Setting it
+    only at probe would have made the sweep it exists for impractical
+    on a device that must be re-flashed to change a kernel.
+  - Writing it after the helper's fb_deferred_io_init() also sidesteps
+    that function's "zero means default to HZ" rule (fb_defio.c:430),
+    so defio_delay_ms=0 genuinely means no coalescing.
+  - fb_destroy is now wrapped as well. The cached fb_helper pointer the
+    set callback reaches through would otherwise dangle after
+    drm_fbdev_ttm_fb_destroy() runs drm_fb_helper_fini()
+    (drm_fbdev_ttm.c:42-56), and a sysfs write after unbind would land
+    in freed memory. The wrapper clears the pointer and chains, the
+    same shape as the other three overrides.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
+@@ -57,7 +57,9 @@
+ #include <linux/errno.h>
+ #include <linux/fb.h>
+ #include <linux/ioctl.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/uaccess.h>
+@@ -373,17 +375,107 @@
+ }
+ 
+ /*
++ * Deferred-io coalescing window, in milliseconds (libra2 round 6a-2).
++ *
++ * fb_defio batches writes: the first store to a clean page arms a timer
++ * this many ms out, and every store landing before it fires joins the
++ * same damage rectangle. drm_fbdev_ttm hardcodes HZ/20 -- 50 ms --
++ * (drm_fbdev_ttm.c:216), and fb_defio re-reads the field at every arm
++ * (fb_defio.c:328), so writing it here, after the helper has built and
++ * initialised the deferred-io state, takes effect from the next store
++ * onward. Expressed in ms and converted with msecs_to_jiffies() so the
++ * value means the same thing at any CONFIG_HZ; the true resolution is
++ * still one jiffy, so on a HZ=100 kernel this rounds up to 10 ms steps.
++ *
++ * The default is 50, which is today's behaviour exactly. It is NOT
++ * lowered by default, and that is a deliberate correction to this
++ * round's opening scope, which listed "the defio trim" as a cheap win:
++ *
++ *   - The mxcfb ioctl surface took defio out of KOReader's path
++ *     entirely. A client that issues SEND_UPDATE is served straight
++ *     from info->screen_buffer and never waits on this timer, so
++ *     trimming it cannot move the golden row at all.
++ *   - What is left in the defio path is the ioctl-less clients -- the
++ *     launcher, fbink -- where the window is bounded above by 50 ms
++ *     against a 2353 ms measured round trip. Small.
++ *   - And lowering it is not free in one direction: this window is the
++ *     only thing merging a client's paint burst into ONE update. If it
++ *     expires mid-paint the frame splits in two, and each half costs a
++ *     full waveform drive (402 ms for GC16, section 35). Splitting one
++ *     frame is far worse than waiting 50 ms for it.
++ *
++ * We have no measurement of the launcher's paint-burst duration, so
++ * picking a lower number now would be a guess. This ships the knob so
++ * the next field session can sweep it against the trace and choose on
++ * evidence, which is the only way the number should be chosen.
++ */
++static uint defio_delay_ms = 50;
++
++/*
++ * One EPDC per machine, so one fb_helper -- the same single-device
++ * assumption the fb_ops copy above already makes. Held only so a write
++ * to the sysfs knob can reach the live deferred-io state: a sweep that
++ * needed a rebuild and a reboot per step is not a sweep anyone will
++ * actually run on a device that has to be re-cabled to reflash.
++ */
++static struct drm_fb_helper *mxc_epdc_fb_helper;
++
++static void mxcfb_apply_defio_delay(void)
++{
++	struct drm_fb_helper *fb_helper = READ_ONCE(mxc_epdc_fb_helper);
++
++	if (fb_helper)
++		fb_helper->fbdefio.delay = msecs_to_jiffies(defio_delay_ms);
++}
++
++static int defio_delay_ms_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_uint(val, kp);
++
++	if (ret)
++		return ret;
++
++	mxcfb_apply_defio_delay();
++	return 0;
++}
++
++static const struct kernel_param_ops defio_delay_ms_ops = {
++	.set = defio_delay_ms_set,
++	.get = param_get_uint,
++};
++
++module_param_cb(defio_delay_ms, &defio_delay_ms_ops, &defio_delay_ms, 0644);
++MODULE_PARM_DESC(defio_delay_ms,
++		 "fbdev deferred-io coalescing window in ms (default 50 = drm_fbdev_ttm's HZ/20; lower trades frame-merging for latency; 0 = none)");
++
++/*
++ * The cached fb_helper above outlives nothing: drm_fbdev_ttm_fb_destroy()
++ * calls drm_fb_helper_fini() and releases the client (drm_fbdev_ttm.c:42-56),
++ * so on unbind the pointer would dangle and a subsequent write to the
++ * sysfs knob would land in freed memory. Drop it first, then chain.
++ */
++static void mxc_epdc_fb_destroy(struct fb_info *info)
++{
++	struct drm_fb_helper *fb_helper = info->par;
++
++	if (READ_ONCE(mxc_epdc_fb_helper) == fb_helper)
++		WRITE_ONCE(mxc_epdc_fb_helper, NULL);
++
++	mxc_epdc_fb_ops_ttm->fb_destroy(info);
++}
++
++/*
+  * The graft point.
+  *
+  * drm_fbdev_ttm_driver_fbdev_probe() is the shared helper this driver
+  * has always used (it arrived through DRM_FBDEV_TTM_DRIVER_OPS); it is
+  * exported (drm_fbdev_ttm.c:234) and it is still what builds the
+  * fb_info, the vzalloc'd shadow and the deferred-io state. All this
+- * wrapper does is take a copy of the fb_ops it installed, replace
+- * three entries, and point fb_info at the copy. Not one line of shared
+- * DRM code is touched, and every operation not named here -- the
+- * deferred write/read/blit handlers, mmap, destroy -- is the helper's
+- * own function pointer, unchanged.
++ * wrapper does is take a copy of the fb_ops it installed, replace four
++ * entries -- each of which chains to the helper's original -- and point
++ * fb_info at the copy. Not one line of shared DRM code is touched, and
++ * every operation not named here -- the deferred write/read/blit
++ * handlers, mmap -- is the helper's own function pointer, unchanged.
+  */
+ int mxc_epdc_fbdev_probe(struct drm_fb_helper *fb_helper,
+ 			 struct drm_fb_helper_surface_size *sizes)
+@@ -402,11 +494,20 @@
+ 	mxc_epdc_fb_ops.fb_open = mxc_epdc_fb_open;
+ 	mxc_epdc_fb_ops.fb_release = mxc_epdc_fb_release;
+ 	mxc_epdc_fb_ops.fb_ioctl = mxc_epdc_fb_ioctl;
++	mxc_epdc_fb_ops.fb_destroy = mxc_epdc_fb_destroy;
+ 	info->fbops = &mxc_epdc_fb_ops;
+ 
++	/*
++	 * After the helper's fb_deferred_io_init(), which is the point:
++	 * it defaults a zero delay to HZ, and fb_defio re-reads the field
++	 * at every arm, so setting it here is both safe and live.
++	 */
++	WRITE_ONCE(mxc_epdc_fb_helper, fb_helper);
++	mxcfb_apply_defio_delay();
++
+ 	dev_info(fb_helper->dev->dev,
+-		 "mxcfb ioctl surface on %s: SEND_UPDATE (v1/v1-ntx/v2), WAIT_FOR_UPDATE_COMPLETE (v1/v3), PWRDOWN_DELAY\n",
+-		 info->fix.id);
++		 "mxcfb ioctl surface on %s: SEND_UPDATE (v1/v1-ntx/v2), WAIT_FOR_UPDATE_COMPLETE (v1/v3), PWRDOWN_DELAY; defio window %u ms\n",
++		 info->fix.id, defio_delay_ms);
+ 
+ 	return 0;
+ }

@@ -1,0 +1,59 @@
+[package]
+name = "libra2-launcher"
+description = "libra2-linux launcher v2 - Slint on a custom platform, no display server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inkhub-packages = { path = "../inkhub-packages" }
+serde_json.workspace = true
+libra2-ui = { path = "../libra2-ui" }
+# THE ADAPTER, NAMED RATHER THAN REACHED THROUGH libra2-ui. It is already in
+# this crate's graph (libra2-ui depends on it and always has), so this line
+# adds no compilation at all; what it adds is the ability for
+# examples/remarkable-boot-chooser.rs to open the vendored software TCON
+# DIRECTLY, which is the one thing that example must do and the session must
+# not. See that file: a Framebuffer on this board binds the display owner's
+# socket, and a selector may not leave one behind in /run.
+inkhub-platform-linux = { path = "../inkhub-platform-linux" }
+slint.workspace = true
+libc.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+# THE BINARY KEEPS ITS NAME. The image installs `libra2-launcher2` and the
+# panel file, the updater and every 89-series test name it; the package is
+# `libra2-launcher` because it is the launcher's crate.
+[[bin]]
+name = "libra2-launcher2"
+path = "src/main.rs"
+
+[features]
+paper-pure = ["libra2-ui/paper-pure", "inkhub-platform-linux/paper-pure"]
+# OFF BY DEFAULT AND ABSENT FROM THE SHIPPED BINARY. mainline/build-launcher2.sh
+# runs `cargo build --release --locked -p libra2-launcher` and names no
+# feature, so nothing in the image carries this.
+#
+# With it on, LIBRA2_KEY_SCRIPT names a burst of characters the loop feeds into
+# the same queue a tap fills, one step past the hit test. It exists because the
+# dev unit's kernel has CONFIG_INPUT_UINPUT unset, so there is no way at all to
+# synthesise a touch on it, and round 7k's acceptance has to be measured from
+# the panel with a known burst at a known moment. See src/keyscript.rs.
+keyscript = []
+
+# RM2 development owners carry the common vendor bridge (the legacy
+# `paper-pure` feature name) and the explicit swtcon alternative. Only
+# the session and boot chooser need these features; clients stay unchanged.
+remarkable2 = ["libra2-ui/remarkable2", "inkhub-platform-linux/remarkable2", "paper-pure"]
+
+# THE BOOT CHOOSER, which is a second --features remarkable2 target beside the
+# session. It links the vendored crate directly, so it cannot be built without
+# the feature and cargo must not try: `cargo test -p libra2-launcher` with no
+# feature named builds every example it discovers, and this one would be a
+# compile error rather than a skip.
+[[example]]
+name = "remarkable-boot-chooser"
+path = "examples/remarkable-boot-chooser.rs"
+required-features = ["remarkable2"]

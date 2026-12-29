@@ -1,0 +1,10 @@
+installed_version	0.7.0
+installed_build	300
+checked	1788342060
+available	no
+version	0.8.0
+build	201
+size	2201600
+error	
+reason	This device is up to date. (it is on build 300 and the release is build 201)
+phase	idle

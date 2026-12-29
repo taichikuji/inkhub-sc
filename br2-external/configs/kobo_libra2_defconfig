@@ -1,0 +1,283 @@
+# libra2-linux rootfs for the Kobo Libra 2 (N418 "io", i.MX6SLL).
+#
+# Target CPU: Cortex-A9, VFPv3 + NEON, EABI hard-float. Confirmed against the
+# vendor kernel's own config (CONFIG_CPU_V7, CONFIG_VFPv3, CONFIG_NEON in
+# arch/arm/configs/imx_v7_kobo_defconfig).
+BR2_arm=y
+BR2_cortex_a9=y
+BR2_ARM_ENABLE_NEON=y
+BR2_ARM_ENABLE_VFP=y
+BR2_ARM_EABIHF=y
+
+# Kernel headers come from Kobo's own 4.1.15 tree, so the userspace we build
+# cannot use a syscall or uapi struct the stock kernel does not have. build.sh
+# bind-mounts vendor/dl read-only at /vendor-dl inside the container.
+BR2_KERNEL_HEADERS_CUSTOM_TARBALL=y
+BR2_KERNEL_HEADERS_CUSTOM_TARBALL_LOCATION="file:///vendor-dl/kernel.tar.bz2"
+BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_4_1=y
+
+# musl, static only. Round 1 runs on the stock 4.1.15 kernel and has to survive
+# its own installer overwriting the partition it booted from, so every binary
+# is self-contained: the installer stages busybox, dropbear and the image into
+# tmpfs and needs no loader or shared library to do it.
+BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+BR2_STATIC_LIBS=y
+BR2_TOOLCHAIN_BUILDROOT_CXX=y
+
+BR2_SYSTEM_DEFAULT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+BR2_TARGET_GENERIC_HOSTNAME="libra2"
+BR2_TARGET_GENERIC_ISSUE="libra2-linux"
+BR2_TARGET_GENERIC_ROOT_PASSWD="libra2"
+BR2_INIT_BUSYBOX=y
+BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_DEVTMPFS=y
+BR2_TARGET_GENERIC_GETTY_PORT="console"
+BR2_SYSTEM_BIN_SH_BUSYBOX=y
+
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_KOBO_LIBRA2_PATH)/board/kobo/libra2/rootfs-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_KOBO_LIBRA2_PATH)/board/kobo/libra2/post-build.sh"
+
+# Patches for packages that live in Buildroot's own tree rather than in
+# br2-external/package. Buildroot looks for <this dir>/<package>/*.patch and
+# applies them after the package's in-tree series (Config.in:720-739,
+# pkg-generic.mk:233-241), so a fix to an upstream package needs no fork of
+# Buildroot and no copy of the package here.
+#
+# One occupant today: br2-external/patches/wpa_supplicant, which backports
+# upstream hostap e73a8f30 so that wpa_passphrase can read a passphrase from a
+# pipe again. That is the only way /usr/sbin/libra2-wifi ever hands it one.
+# Read that patch's header before removing it; it says what takes it away.
+#
+# The directory has to exist or every build stops with "BR2_GLOBAL_PATCH_DIR
+# contains nonexistent directory", which is the right kind of loud.
+BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_KOBO_LIBRA2_PATH)/patches"
+
+# The lifeline: SSH over USB gadget ethernet.
+BR2_PACKAGE_DROPBEAR=y
+# USB recovery must not wait for DNS on an idle or disconnected Wi-Fi link.
+BR2_PACKAGE_DROPBEAR_DISABLE_REVERSEDNS=y
+
+# Module loading from whatever /lib/modules the stock kernel brought with it.
+# kmod is not an option here: package/kmod/Config.in has
+# "depends on !BR2_STATIC_LIBS", so busybox's own modutils do the job and the
+# fragment turns on depmod, which the default busybox config leaves out.
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_KOBO_LIBRA2_PATH)/board/kobo/libra2/busybox.fragment"
+
+# Filesystem repair for the partitions we live on.
+BR2_PACKAGE_E2FSPROGS=y
+BR2_PACKAGE_E2FSPROGS_E2FSCK=y
+BR2_PACKAGE_DOSFSTOOLS=y
+BR2_PACKAGE_DOSFSTOOLS_FSCK_FAT=y
+
+# Getting files on and off the device once SSH is up.
+BR2_PACKAGE_RSYNC=y
+
+# WiFi (round 2a). The chip is a Realtek RTL8723DS on SDIO and the vendor
+# driver carries its own firmware, so this is the whole of the userspace side:
+# wpa_supplicant to associate, wpa_cli for the "wifi" helper, wpa_passphrase to
+# turn a passphrase into a hashed stanza on the device. DHCP is busybox udhcpc,
+# which is already there.
+#
+# Both driver back ends are built. The vendor driver implements cfg80211 and
+# the stock kernel has CONFIG_CFG80211=y and CONFIG_CFG80211_WEXT=y, so nl80211
+# and wext are both live paths; layout.conf's WIFI_WPA_DRIVER picks the order.
+#
+# Deliberately absent: wpa_supplicant's own D-Bus interface (round 8c brought
+# dbus into the image for BlueZ, and this is still not a reason to expose the
+# supplicant on the bus - nothing asks it anything over D-Bus), the wpa_client
+# shared library (BR2_STATIC_LIBS forbids it), EAP and WPA3/SAE. WPA3 would
+# select openssl, and no network this device has ever joined needs it. That
+# does mean WPA2-PSK and open networks only; see README.
+#
+# ONE PATCH RIDES ON THIS PACKAGE, through BR2_GLOBAL_PATCH_DIR above:
+# br2-external/patches/wpa_supplicant backports upstream hostap e73a8f30 so
+# that wpa_passphrase reads a passphrase from a pipe again. 2.11 calls
+# tcgetattr on stdin first and dies on ENOTTY, and a pipe is the only way
+# /usr/sbin/libra2-wifi ever gives it one.
+BR2_PACKAGE_WPA_SUPPLICANT=y
+BR2_PACKAGE_WPA_SUPPLICANT_NL80211=y
+BR2_PACKAGE_WPA_SUPPLICANT_WEXT=y
+BR2_PACKAGE_WPA_SUPPLICANT_CLI=y
+BR2_PACKAGE_WPA_SUPPLICANT_PASSPHRASE=y
+
+# iw, added for the deaf-radio investigation and kept because a wireless
+# appliance with no way to ask the kernel what its radio is doing is a
+# debugging dead end. Two concrete debts it pays off:
+#
+#   - docs/kernel-boot-experiments.md section 16 records that "zero BSS" greps
+#     that session were silently counting "sh: iw: not found". Evidence was
+#     lost to a missing binary;
+#   - it is the only way to put wlan0 into monitor mode, and monitor mode is
+#     the one interface type that makes mac80211 hold the hardware active
+#     (net/mac80211/iface.c:114-116 counts local->monitors as "active"), which
+#     is what keeps rtw88 out of idle power save so its watchdog actually
+#     samples the CCA counters. /usr/sbin/wifi-listen does exactly that.
+#
+# No new dependency of consequence: libnl is already in the image, selected by
+# wpa_supplicant's nl80211 back end, and Buildroot's iw carries no
+# !BR2_STATIC_LIBS restriction (package/iw/Config.in, buildroot 2025.02.6).
+BR2_PACKAGE_IW=y
+
+# Proof of boot on the e-ink panel.
+BR2_PACKAGE_FBINK=y
+
+# Fetching things over HTTPS (round 8b, the weather cell).
+#
+# curl rather than a fetcher of our own: it is the definition of a thing that
+# already exists, it handles redirects, timeouts and percent-encoding, and the
+# one place this project must not have a bug of its own is the code reading
+# bytes that arrived over a network. /usr/sbin/libra2-weather is the only
+# caller today; having it in the terminal is worth having on its own.
+#
+# THE TLS BACK END IS MBEDTLS, and the choice is forced twice over. This rootfs
+# is BR2_STATIC_LIBS, and package/libcurl/Config.in makes wolfssl
+# "depends on !BR2_STATIC_LIBS"; of the three that are left, openssl and gnutls
+# are both several megabytes on a 256 MiB partition and mbedtls is a few
+# hundred kilobytes. Nothing here needs a cipher mbedtls lacks: the two
+# endpoints are ordinary public HTTPS.
+#
+# ca-certificates is what makes the certificate check mean anything. Without it
+# curl has no trust store, every HTTPS fetch fails, and the only cure anybody
+# reaches for is --insecure - which is a fetcher that will accept a captive
+# portal's certificate for api.open-meteo.com. libcurl.mk points curl at
+# /etc/ssl/certs, which is where this package puts the bundle.
+BR2_PACKAGE_LIBCURL=y
+BR2_PACKAGE_LIBCURL_CURL=y
+BR2_PACKAGE_MBEDTLS=y
+BR2_PACKAGE_LIBCURL_MBEDTLS=y
+BR2_PACKAGE_CA_CERTIFICATES=y
+
+# Checking that a release is ours (round 9c, docs/ota-survey.md section 2.4).
+#
+# minisign rather than anything else, and the reasoning is short. The device
+# has to verify an Ed25519 detached signature over the release manifest before
+# it writes a partition. mbedtls, which is the TLS back end curl uses here, has
+# no Ed25519 at all, so there is no route through the crypto already in this
+# image. Writing one means vendoring a signature implementation, which is the
+# one thing the survey refuses to do: two hundred lines of wrapper around
+# several hundred lines of crypto this project would then own.
+#
+# THE STATIC BUILD IS THE PACKAGED PATH, not a fight we picked.
+# package/minisign/minisign.mk passes -DBUILD_STATIC_EXECUTABLES=1 when
+# BR2_STATIC_LIBS is set, and neither package/minisign/Config.in nor
+# package/libsodium/Config.in carries a static or a libc gate. It selects
+# libsodium with LIBSODIUM_FULL. Cost on a 256 MiB p1: minisign plus the part
+# of libsodium it links, well under a megabyte.
+#
+# Deliberately absent alternatives: signify and openbsd-signify are not
+# Buildroot packages at 2025.02.6 (neither is in the top level
+# package/Config.in), and RAUC and SWUpdate would each drag in a static
+# OpenSSL of several megabytes to check a signature this checks in under one,
+# for a slot model this layout cannot use. docs/ota-survey.md section 6.
+#
+# The PUBLIC keys are not built in here: br2-external/configs/inkhub-keys
+# holds them and scripts/in-container/build-p1-image.sh stages them into
+# /etc/inkhub, so that a key rotation is a commit and a p1 rebuild rather than
+# a full Buildroot run.
+BR2_PACKAGE_MINISIGN=y
+
+# Bluetooth (round 8c, and audio since round 34a). Keyboards and page-turner
+# remotes over classic HID and over HoG, and a speaker or a pair of headphones
+# over A2DP.
+#
+# ROUND 8c SAID "NO AUDIO PROFILE IS BUILT AND NONE EVER WILL BE WHILE THAT
+# STAYS TRUE", and what stayed true was the board: there is still no codec, no
+# speaker and no source of sound on it. What changed is the ruling of
+# 5 September 2026 - audiobooks and podcasts, which Kobo refuses outside its
+# own store - and the reading of the sentence. The SINK is the codec. The
+# audio profile is not for this board's hardware, it is what lets this board
+# offer a speaker something to connect to, and the bench proved the cost of
+# not having it: on 7 September 2026 a UE Wonderboom 2 paired and was dropped
+# a moment later with mgmt reason 3, because bluetoothd had no profile to give
+# it. See docs/plans/round-34-audio.md.
+#
+# Not BR2_PACKAGE_BLUEZ5_UTILS: the in-tree package is gated behind
+# "depends on !BR2_STATIC_LIBS # uses dlfcn" and this rootfs is static, so it
+# cannot be selected at all. br2-external/package/bluez5_static is that package
+# with the stale guard dropped and the option set frozen; the guard is stale
+# rather than merely inconvenient, and docs/bluetooth-static-prototype.md is
+# the proof. About 4.5 MB of static binaries: bluetoothd, bluetoothctl,
+# dbus-daemon, dbus-uuidgen.
+#
+# dbus is named here as well as selected by bluez5_static, because it is a
+# daemon this image now runs and not just a library something links against.
+# It is the only IPC bluetoothd has: BlueZ's whole API is D-Bus, and
+# /usr/sbin/libra2-bt reaches it through bluetoothctl. Nothing else on this
+# system speaks D-Bus, which is why S47libra2-bluetooth starts the bus with
+# bluetoothd and stops it again with bluetoothd, and why the S30dbus that the
+# package would otherwise install at boot is removed in post-build.sh.
+BR2_PACKAGE_BLUEZ5_STATIC=y
+BR2_PACKAGE_DBUS=y
+
+# The encoding half, round 34a. BlueZ negotiates an A2DP transport and never
+# encodes a sample; bluealsa is what turns PCM frames into an SBC stream and
+# puts them on the socket BlueZ hands over. It is also where the sink's volume
+# lives, which is what the Bluetooth page's volume row reads and writes.
+#
+# Not BR2_PACKAGE_BLUEZ_ALSA, for the reason bluez5_static is not
+# BR2_PACKAGE_BLUEZ5_UTILS: the in-tree package carries
+# "depends on !BR2_STATIC_LIBS # bluez5", and that annotation says where the
+# guard came from. It is bluez5_utils's dlfcn guard, inherited, and this tree
+# retired that premise in round 8c. bluez-alsa's own source names dlsym once,
+# inside --enable-test, which is off.
+#
+# THE ALSA PCM PLUGIN IS NOT SHIPPED and could not work if it were: alsa-lib
+# dlopens it by name, and Buildroot's alsa-lib passes --without-libdl under
+# BR2_STATIC_LIBS, which compiles the body of snd_dlopen out. The daemon's
+# D-Bus interface is what this image uses instead, and it is the better door
+# anyway: a client gets a descriptor and writes frames to it.
+#
+# alsa-lib and sbc are named here as well as selected, for the reason dbus is
+# named beside BlueZ: they are what the choice costs. alsa-lib is a build-time
+# demand of bluez-alsa's configure script and nothing on this board opens an
+# ALSA device - there is no CONFIG_SOUND in the kernel fragment at all - while
+# sbc is the encoder and is the one dependency that is really about audio.
+# No fdk-aac: see the package's own Config.in for the licence reasoning.
+BR2_PACKAGE_BLUEZ_ALSA_STATIC=y
+BR2_PACKAGE_ALSA_LIB=y
+BR2_PACKAGE_SBC=y
+
+# Names on the local network (round 28b). Justin's calibre server is at
+# max.local and this image could not resolve that: musl's resolver speaks DNS
+# and nothing else, and nothing announced this device either.
+#
+# avahi rather than anything written here, and rather than the two smaller
+# responders. mdnsd (Poettering's tinysvcmdns descendants and the
+# Apple mDNSResponder posix build) either publish without resolving or resolve
+# without publishing, and this round needs both halves: the device has to be
+# findable as a name AND has to be able to look one up. avahi is the one
+# implementation that does both, it is in Buildroot already, and D-Bus - the
+# thing that usually makes it expensive on a small image - is already here for
+# BlueZ.
+#
+# Not BR2_PACKAGE_AVAHI: the in-tree package is gated behind
+# "depends on !BR2_STATIC_LIBS" and this rootfs is static, so it cannot be
+# selected at all. br2-external/package/avahi_static is that package with the
+# guard dropped and the option set frozen: the daemon, avahi-resolve and
+# avahi-browse, IPv4 only, no autoipd, no dnsconfd, no Bonjour shim and no
+# default service files. That .mk says why each of those is off.
+#
+# libdaemon and expat come in behind it and are named here for the same reason
+# dbus is named beside BlueZ: they are what the choice costs.
+BR2_PACKAGE_AVAHI_STATIC=y
+BR2_PACKAGE_LIBDAEMON=y
+BR2_PACKAGE_EXPAT=y
+
+# What the machine is, in the terminal (round 7i). Not a Buildroot package at
+# this version - 2025.02.6 has no package/fastfetch - so it comes from
+# br2-external/package/fastfetch, pinned to an upstream release tarball by
+# SHA-256 and built with every optional back end off. See that .mk for why the
+# list of OFFs is exhaustive rather than convenient.
+BR2_PACKAGE_FASTFETCH=y
+
+# Power management (round 2b). The daemon that watches the power key, the idle
+# clock and the battery; the "pm", "battery" and S45libra2-power scripts that
+# go with it are overlay files and need no package. Built from source in this
+# repository, static like everything else here.
+BR2_PACKAGE_LIBRA2_ORIENTD=y
+BR2_PACKAGE_LIBRA2_POWERD=y
+
+# A plain uncompressed tar is the only rootfs output Buildroot produces here.
+# mkrootfs.sh turns it into the ext4 image, because the image size lives in
+# layout.conf and has to be changeable without a Buildroot reconfigure.
+BR2_TARGET_ROOTFS_TAR=y
+BR2_TARGET_ROOTFS_TAR_NONE=y

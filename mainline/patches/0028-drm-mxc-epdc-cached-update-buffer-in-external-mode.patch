@@ -1,0 +1,338 @@
+drm/mxc-epdc: hold the update buffer in cached memory in external mode
+
+DEVIATIONS 329's closing finding, taken, and DEFAULT OFF. With
+upd_cached unset the update buffer is the dma_alloc_wc allocation it
+has always been and every byte of the shipped path is what it was.
+
+WHAT THE FINDING SAID. The external working-buffer build reads the
+update buffer 32 bits at a time, one load per four pixels, which is
+530,880 loads for this panel's 1680x1264. DEVIATIONS 271 priced exactly
+that kind of load on this SoC: 95.7 ms for 531,180 of them, 180 ns
+each, and the number did not move between 198 MHz and 996 MHz, which is
+the signature of a read that cannot be cached, cannot be prefetched and
+cannot be overlapped. That is most of what is left of the build after
+patch 0027 makes the working-buffer half cached: 0027 measured the
+cached walk at about 110 ms against 154, and the update buffer is the
+larger part of what remains.
+
+AND THE EPDC NEVER READS THAT BUFFER IN EXTERNAL MODE. The entries
+already carry NP, so there is no update data to fetch, and
+epdc_set_update_area writes literal zeros into EPDC_UPD_ADDR and
+EPDC_UPD_STRIDE whenever wb_external is set (patch 0005, following
+mxc_epdc_v2_fb.c:1858-1863 and :1937-1943). Those two writes are the
+only writers of either register in this driver. So in external mode the
+buffer has exactly two users, the RGB-to-Y4 conversion that writes it
+and the promote walk that reads it, and both of them are the CPU.
+
+A buffer only the CPU touches does not need to be DMA memory. This
+allocates it with vzalloc instead when the parameter is set, and the
+consequence is the whole patch: the conversion's stores and the build's
+loads become cache-line traffic instead of single uncached round trips
+to DRAM. The build's 530,880 word loads become at most 66,360 line
+fills of 32 bytes, seven of every eight loads hitting a line the eighth
+brought in.
+
+THERE IS NO CACHE MAINTENANCE HERE EITHER, for the same reason patch
+0027 has none: no device ever reads this memory, so there is nothing to
+clean and nothing to invalidate. It asks LESS of the argument than
+0027 does rather than more: 0027 keeps a coherent buffer and mirrors
+into it because the EPDC really does scan the working buffer while it
+drives, whereas here the EPDC does not read the update buffer at all,
+so there is no second buffer, no mirror and no region to publish.
+
+WHY IT IS REFUSED IN INTERNAL MODE, LOUDLY. In wb_mode=internal the
+EPDC fetches the update data itself from EPDC_UPD_ADDR, so the buffer
+must be DMA memory and a physical address must be real. The allocator
+therefore answers "cached" only when wb_external is set, says so in
+dmesg when it refuses, and allocates the DMA buffer as it always did.
+epdc_set_update_area carries the assertion in the other direction:
+WARN_ON_ONCE if a cached buffer is ever seen in internal mode, where
+epdc_mem_phys is 0 and the EPDC would be pointed at the bottom of
+physical memory rather than at update data.
+
+WHAT DOES NOT CHANGE. Not one byte in either buffer, not one EPDC
+register value, and not one waveform. The same conversion writes the
+same bytes to the same offsets, the same walk reads them, the same
+entries reach the working buffer, and EPDC_UPD_ADDR was already zero on
+every update this driver has made in external mode. vzalloc rather than
+vmalloc so that even the buffer's initial contents match what
+dma_alloc_wc handed back: DEVIATIONS 271 deleted the EPDC_Y4_WHITE
+memset on the grounds that nothing reads an unwritten update byte, and
+this patch declines to make that argument load-bearing.
+
+vzalloc rather than kmalloc: 2.02 MB on this panel, CPU-only, and no
+physical contiguity is needed or wanted. It is page aligned and the
+panel's pitch is a multiple of four, so both walks' word accesses stay
+aligned exactly as they were. A failed allocation is announced and is
+not fatal: the DMA buffer is allocated instead, which is the shipped
+path.
+
+THE PARAMETER IS 0444, NOT 0644, and that is deliberate rather than
+careless. The buffer is allocated once as the pipe comes up and its
+address does not change afterwards, so a value written later would be
+read by nothing. Worse, the update buffer carries state between
+updates: epdc_submit_merge unions two rects and the build then reads
+bytes an earlier conversion wrote, so two buffers could not be swapped
+mid-stream without a mirror, and a mirror is the 2 MB copy per update
+this patch exists to avoid. So the A/B is a modprobe argument and a
+reload, the way wb_mode's is, and the parameter says so by its mode.
+
+WHAT TO MEASURE, and it is one number. tools/page-turn-probe.sh with
+upd_cached=0 and upd_cached=1, twelve turns each, same book: the
+working-buffer build stage is where this acts, and the prediction is a
+fall of about 80 ms from 154. The convert stage may move either way by
+about 10 ms -- cached stores pay a write-allocate line fill that
+write-combining stores do not, and lose the write-buffer drain -- and
+it is the second number to read off the same capture. With
+extwb_cache=1 as well, the two together are the case DEVIATIONS 329
+made: about 110 ms of cached walk minus the update buffer's share.
+
+NOTHING WAS PHOTOGRAPHED AND NOTHING NEEDS TO BE, which is the one
+place this differs from 0027. A wrong entry in the working buffer shows
+on the glass and nowhere else; here there is no wrong entry available
+to make. The bytes are identical, the addresses are identical, and the
+only thing that differs is the memory attribute of a buffer no device
+reads. What a field session should still confirm is that the panel
+renders at all with the parameter set, because "no device reads it" is
+an argument and the glass is the check on arguments.
+
+PROVEN ON THE BENCH as far as a bench can. The rule that decides which
+allocator runs, and the size arithmetic both the allocation and the
+free use, are fenced between UPD-BUF markers and free of kernel
+headers, so tests/56-mainline-kernel.sh lifts them out of this patch
+text, compiles them natively and runs them over all four settings of
+the two inputs, asserting the safety property directly: a cached update
+buffer is never chosen unless the working buffer is external. The size
+check pins 1680x1264 to 2,123,520 bytes and 530,880 word loads, which
+is the count this patch's case rests on and is within 300 of the
+531,180 DEVIATIONS 271 timed.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -109,6 +109,17 @@
+ 	void *epdc_mem_virt;
+ 	int epdc_mem_width;
+ 	int epdc_mem_height;
++	/*
++	 * libra2 round 7n: true when epdc_mem_virt is plain cached kernel
++	 * memory rather than the dma_alloc_wc allocation it is by default
++	 * (DEVIATIONS 329, upd_cached). It is only ever true in external
++	 * working-buffer mode, where the EPDC is given address 0 for this
++	 * buffer and never reads it, so epdc_mem_phys is 0 alongside it
++	 * and there is no physical address to hand anyone. The allocator
++	 * sets the two together and epdc_set_update_area asserts the
++	 * pairing.
++	 */
++	bool epdc_mem_cached;
+ 	u32 *working_buffer_virt;
+ 	dma_addr_t working_buffer_phys;
+ 	u32 working_buffer_size;
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -183,7 +183,17 @@
+ 	 * zeros here (mxc_epdc_v2_fb.c:1858-1863 for UPD_ADDR,
+ 	 * :1937-1943 for UPD_STRIDE). Coordinates and size still
+ 	 * describe the region the EPDC processes.
++	 *
++	 * Round 7n: and because these two writes are the only writers of
++	 * either register in this driver, external mode is the only place
++	 * a cached update buffer can exist -- it has no physical address
++	 * to give. The allocator refuses to make one in internal mode;
++	 * this is the assertion on the other side of that refusal,
++	 * because what it guards against is the EPDC fetching update data
++	 * from physical address 0.
+ 	 */
++	WARN_ON_ONCE(priv->epdc_mem_cached && !priv->wb_external);
++
+ 	if (priv->wb_external) {
+ 		addr = 0;
+ 		stride = 0;
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -4,6 +4,7 @@
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/dma-mapping.h>
++#include <linux/vmalloc.h>
+ #include <linux/firmware.h>
+ #include <linux/fs.h>
+ #include <linux/of_graph.h>
+@@ -200,8 +201,153 @@
+ 		return ret;
+ 
+ 	return 0;
++}
++
++/*
++ * ---- The update buffer's memory (libra2 round 7n, DEVIATIONS 329) ----
++ *
++ * The update buffer is one byte per pixel of Y4 in the high nibble: the
++ * RGB-to-Y4 conversion writes it inside the ioctl or the damage
++ * callback, and in external working-buffer mode the promote walk reads
++ * it while it builds the entries. It is allocated with dma_alloc_wc,
++ * which on this ARM is Normal Non-cacheable write-combining memory,
++ * because in INTERNAL mode the EPDC fetches the update data out of it
++ * itself.
++ *
++ * IN EXTERNAL MODE IT DOES NOT. The entries already carry NP, so there
++ * is nothing to fetch, and epdc_set_update_area writes literal zeros
++ * into EPDC_UPD_ADDR and EPDC_UPD_STRIDE (patch 0005, following the
++ * vendor at mxc_epdc_v2_fb.c:1858-1863 and :1937-1943). Those are the
++ * only writers of either register in this driver, so in external mode
++ * this buffer has exactly two users and both of them are the CPU.
++ *
++ * WHAT THAT COSTS TODAY. The promote walk reads the buffer 32 bits at a
++ * time, one load per four pixels, 530,880 loads for a full-screen build
++ * on this panel. DEVIATIONS 271 priced that same kind of load at 180 ns
++ * -- 95.7 ms for 531,180 of them, unchanged between 198 MHz and
++ * 996 MHz, because it is waiting for memory rather than spending
++ * cycles. That is the largest single piece of what the build still
++ * costs after patch 0027 makes the working-buffer half cached.
++ *
++ * SO THE BUFFER NEED NOT BE DMA MEMORY. With upd_cached set it is a
++ * plain vzalloc allocation, and the conversion's stores and the walk's
++ * loads become cache-line traffic: at most 66,360 line fills of 32
++ * bytes where there were 530,880 uncached round trips.
++ *
++ * THERE IS NO CACHE MAINTENANCE HERE, and unlike patch 0027 there is
++ * not even a second buffer to keep equal. No device reads this memory
++ * in external mode, so there is nothing to clean before a submit and
++ * nothing to invalidate after one.
++ *
++ * INTERNAL MODE IS REFUSED, LOUDLY, because there the EPDC really does
++ * fetch from EPDC_UPD_ADDR and a cached buffer has no physical address
++ * to give it. epdc_set_update_area carries the assertion on the other
++ * side of that refusal.
++ *
++ * The parameter is 0444 rather than 0644 on purpose. The buffer is
++ * allocated once as the pipe comes up, so a value written afterwards
++ * would be read by nothing, and it carries state between updates --
++ * epdc_submit_merge unions two rects and the build then reads bytes an
++ * earlier conversion wrote -- so there is no honest way to swap buffers
++ * live without a 2 MB mirror per update, which is the cost this exists
++ * to remove. The A/B is a modprobe argument and a reload, the way
++ * wb_mode's is.
++ */
++static bool upd_cached;
++module_param(upd_cached, bool, 0444);
++MODULE_PARM_DESC(upd_cached,
++		 "external-WB: hold the update buffer in cached kernel memory, which the EPDC never reads in that mode (default off; read once as the pipe comes up)");
++
++/* UPD-BUF-BEGIN (bench self-test marker; keep self-contained) */
++#define EPDC_UPD_BUF_DMA	0	/* dma_alloc_wc, the shipped path */
++#define EPDC_UPD_BUF_CACHED	1	/* plain cached kernel memory */
++
++/*
++ * Which memory the update buffer gets, as one function of the two
++ * things that decide it. It is a function rather than an "if" at the
++ * allocation site so that the safety property can be lifted out of this
++ * patch and checked natively over every combination of the two:
++ * EPDC_UPD_BUF_CACHED is never the answer unless the working buffer is
++ * external, which is the only mode in which no device reads this
++ * buffer.
++ */
++static int epdc_upd_buf_kind(int want_cached, int wb_external)
++{
++	if (want_cached && wb_external)
++		return EPDC_UPD_BUF_CACHED;
++
++	return EPDC_UPD_BUF_DMA;
++}
++
++/*
++ * One byte per pixel, and the same expression on the allocate and the
++ * free path, because two expressions is how a free of the wrong length
++ * gets written. 1680x1264 is 2,123,520 bytes, which the promote walk
++ * reads as 530,880 32-bit loads.
++ */
++static unsigned long epdc_upd_buf_size(int width, int height)
++{
++	return (unsigned long)width * (unsigned long)height;
+ }
++/* UPD-BUF-END */
+ 
++static void mxc_epdc_upd_buf_alloc(struct mxc_epdc *priv)
++{
++	unsigned long size = epdc_upd_buf_size(priv->epdc_mem_width,
++					       priv->epdc_mem_height);
++
++	priv->epdc_mem_cached = false;
++	priv->epdc_mem_phys = 0;
++
++	if (upd_cached && !priv->wb_external)
++		dev_warn(priv->drm.dev,
++			 "upd_cached: refused, wb_mode is internal and the EPDC fetches this buffer itself; allocating DMA memory\n");
++
++	if (epdc_upd_buf_kind(upd_cached, priv->wb_external) ==
++	    EPDC_UPD_BUF_CACHED) {
++		priv->epdc_mem_virt = vzalloc(size);
++		if (priv->epdc_mem_virt) {
++			priv->epdc_mem_cached = true;
++			dev_info(priv->drm.dev,
++				 "upd_cached: the %lu byte update buffer is cached kernel memory; the EPDC is given address 0 for it, as it always was in external mode (DEVIATIONS 329)\n",
++				 size);
++			return;
++		}
++
++		dev_warn(priv->drm.dev,
++			 "upd_cached: no memory for a %lu byte cached update buffer; allocating DMA memory instead\n",
++			 size);
++	}
++
++	priv->epdc_mem_virt = dma_alloc_wc(priv->drm.dev, size,
++					   &priv->epdc_mem_phys,
++					   GFP_DMA | GFP_KERNEL);
++}
++
++/*
++ * Freed by whichever allocator made it. epdc_mem_cached is the record
++ * of that choice and is cleared here with the pointer, so a second pipe
++ * enable starts from the parameter again rather than from the last
++ * enable's answer.
++ */
++static void mxc_epdc_upd_buf_free(struct mxc_epdc *priv)
++{
++	if (!priv->epdc_mem_virt)
++		return;
++
++	if (priv->epdc_mem_cached)
++		vfree(priv->epdc_mem_virt);
++	else
++		dma_free_wc(priv->drm.dev,
++			    epdc_upd_buf_size(priv->epdc_mem_width,
++					      priv->epdc_mem_height),
++			    priv->epdc_mem_virt, priv->epdc_mem_phys);
++
++	priv->epdc_mem_virt = NULL;
++	priv->epdc_mem_cached = false;
++	priv->epdc_mem_phys = 0;
++}
++
+ static void mxc_epdc_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 				   struct drm_crtc_state *crtc_state,
+ 				   struct drm_plane_state *plane_state)
+@@ -212,9 +358,7 @@
+ 	dev_info(priv->drm.dev, "Mode: %d x %d\n", m->hdisplay, m->vdisplay);
+ 	priv->epdc_mem_width = m->hdisplay;
+ 	priv->epdc_mem_height = m->vdisplay;
+-	priv->epdc_mem_virt = dma_alloc_wc(priv->drm.dev,
+-					   m->hdisplay * m->vdisplay,
+-					   &priv->epdc_mem_phys, GFP_DMA | GFP_KERNEL);
++	mxc_epdc_upd_buf_alloc(priv);
+ 	priv->working_buffer_size = m->hdisplay * m->vdisplay * 2;
+ 	priv->working_buffer_virt =
+ 		dma_alloc_coherent(priv->drm.dev,
+@@ -268,11 +412,7 @@
+ 	dev_dbg(priv->drm.dev, "pipe disable\n");
+ 	mxc_epdc_flush_updates(priv);
+ 
+-	if (priv->epdc_mem_virt) {
+-		dma_free_wc(priv->drm.dev, priv->epdc_mem_width * priv->epdc_mem_height,
+-			    priv->epdc_mem_virt, priv->epdc_mem_phys);
+-		priv->epdc_mem_virt = NULL;
+-	}
++	mxc_epdc_upd_buf_free(priv);
+ 
+ 	if (priv->working_buffer_virt) {
+ 		dma_free_wc(priv->drm.dev, priv->working_buffer_size,

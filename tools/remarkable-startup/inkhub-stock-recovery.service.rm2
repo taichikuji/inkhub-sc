@@ -1,0 +1,12 @@
+[Unit]
+Description=Recover stock reMarkable interface
+After=inkhub.service
+
+[Service]
+Type=oneshot
+# More to do than on the reMarkable 1, because more is held: the session
+# owns /dev/fb0 and the panel rails, and it left the cores at
+# performance. stock-recovery.sh stops it, puts the panel in its neutral
+# state, gives the governor back, and only then starts xochitl.
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/stock-recovery.sh
+TimeoutStartSec=120

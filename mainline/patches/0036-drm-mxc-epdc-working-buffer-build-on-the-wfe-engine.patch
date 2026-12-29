@@ -1,0 +1,3950 @@
+drm/mxc-epdc: build the working buffer on the PXP's WFE engine, and get AUTO back from HIST_B
+
+Round 19d of docs/plans/round-19d-pxp-phase-b.md, phases B and C of
+docs/display-parity/pxp-survey.md section 4, and it is the largest stage
+this driver still owns: the working-buffer build is 161 ms of a page turn
+on build 317 and the CPU walks 2.1 million pixels for it. Stock hands the
+same job to the PXP's WFE engine and its CPU is idle throughout.
+
+DEFAULT OFF. pxp_wfe is bool, 0644, and ships 0. With it unset not one WFE
+register is written by any update, the two side buffers are not allocated,
+the WFE interrupt is not requested, patch 0005's invariant is exactly what
+it was, and every entry this driver builds is built by the walk that has
+built every entry since round 4.
+
+WHAT IT REPLACES. epdc_extwb_build, the CPU collision compare and the eager
+scrub, in one pass: the engine reads the update buffer and the old working
+buffer, writes the new working buffer and a y4c side buffer, reports which
+LUTs the update collided with (HIST_A) and what kind of content it was
+(HIST_B). That second answer is phase C, and it costs three writes and a
+read inside a pass that was happening anyway, so it rides here: patch 0034
+took AUTO away on the PXP path, and this gives it back.
+
+NOTHING IS DECODED AND NOTHING IS TYPED. The stage muxes, the 5x6 LUT
+tables and the ALU_B instruction words are the engine's microcode, item 133
+recorded that we do not know what they mean, and this patch does not find
+out. mainline/src/pxp-tables/pxp_wfe_v3p_tables.h is round 19b's mechanical
+extraction of every register write the vendor makes for this pass, and it
+arrives here as drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_tables.h, included by
+path and never edited by hand; tests/56-mainline-kernel.sh diffs the two.
+Every offset and every constant this driver writes to the WFE, ALU and
+histogram blocks comes out of that header.
+
+ONE CHARACTER OF THAT COPY IS NOT THE GENERATED FILE, and it is a defect in
+round 19b's extractor rather than a decision here. The vendor's
+pxp_wfe_b_process carries an inline C comment on the line of its
+WFE_B_OFFSET write (pxp_dma_v3.c:3875, the words "TODO check"), and the
+extractor reproduces that source line inside a block comment of its own,
+where the inner comment's terminator closes the outer comment and the file
+stops compiling. The copy in the tree spaces that terminator's two
+characters apart, inside a comment, in the REAGL table that no line of this
+round replays. It is ONE substitution and nothing else differs: the test
+applies the same substitution to the generated file and diffs the result
+against the copy, byte for byte, so the copy cannot drift and the day
+tools/pxp-tables/extract.py escapes an embedded terminator the substitution
+becomes the identity. The generated file itself is not touched, because it
+is not this round's to touch. Every per-update slot is filled from a named field of the
+pass struct through the vendor's own field macros, and those macros arrive
+verbatim too, in pxp_wfe_v3p_regs.h, copied block by block out of the
+vendor's drivers/dma/pxp/regs-pxp_v3.h with that file's copyright and
+provenance, and checked line by line against the volume by the same test.
+
+THE NINETEEN SLOTS AND THE FIELD THAT FILLS EACH, which is what the brief
+asks this header to list:
+
+  seq 0  WFB_FETCH_BUF1_ADDR    epdc_mem_phys biased by the rect
+  seq 1  WFB_FETCH_BUF1_CORD    0, 0
+  seq 2  WFB_FETCH_BUF1_PITCH   epdc_mem_width
+  seq 3  WFB_FETCH_BUF1_SIZE    the rect's width and height, less one
+  seq 4  WFB_FETCH_BUF2_ADDR    working_buffer_phys
+  seq 5  WFB_FETCH_BUF2_CORD    the rect's x1 and y1
+  seq 6  WFB_FETCH_BUF2_PITCH   epdc_mem_width * 2, entries are 16 bit
+  seq 7  WFB_FETCH_BUF2_SIZE    the rect's width and height, less one
+  seq 8  WFE_B_STORE_SIZE_CH0   the rect's width and height, less one
+  seq 9  WFE_B_STORE_SIZE_CH1   the rect's width and height, less one
+  seq 10 WFE_B_STORE_PITCH      epdc_mem_width, and it again times two
+  seq 11 WFE_B_STORE_ADDR_0_CH0 pxp_y4c_phys
+  seq 13 WFE_B_STORE_ADDR_0_CH1 working_buffer_phys biased by x1 and y1
+  seq 15 ALU_B_BUF_SIZE         the rect's width and height
+  seq 16 WFE_B_DIMENSIONS       the rect's width and height
+  seq 17 WFE_B_OFFSET           the rect's x1 and y1
+  seq 18 WFE_B_SW_DATA_REGS     upd_data_list->lut_num
+  seq 19 WFE_B_SW_FLAG_REGS     update_mode == UPDATE_MODE_PARTIAL, and
+                                reagl_en, which is 0 until phase D
+  seq 23 WFE_B_STORE_CTRL_CH1   read, then CH_EN set because
+                                detection_only is 0
+
+and the two guarded constants, seq 21 and seq 22, are the alpha_en pair:
+0 for every update, 1 for the clear pass, exactly as the vendor sets it.
+The three unguarded constants, seq 12, 14 and 20, come from the table with
+their values and are not named here because no field of ours fills them.
+
+FETCH0 CARRIES NO COORDINATE and fetch1 does, and that asymmetry is the
+vendor's rather than a simplification: it biases the update buffer's
+ADDRESS by the rect and leaves left and top at zero
+(mxc_epdc_v2_fb.c:9880, :9909), while the working buffer keeps its base
+address and is reached through left and top (:9899 to :9915). Swapping the
+convention between the two channels would put the engine's two fetches out
+of step by one rect origin.
+
+THE TWO UNNAMED OFFSETS, and what was done about them. The
+pxp_lut_cleanup_multiple_v3p table writes 0x2114 and 0x2124, which
+tools/pxp-tables/README.md flags: they are STG1_8X1_OUT1_0 + 0x4 and
+STG1_8X1_OUT1_1 + 0x4, the register header names neither, and NXP's usual
+base/SET/CLR/TOG quad at +0/+4/+8/+0xc says they are almost certainly the
+SET aliases of the pair below them. NOTHING IS DONE ABOUT THEM: the replay
+writes the raw offsets the table carries, in the vendor's order, on the
+vendor's condition. The inference is recorded and not relied upon, because
+"set these bits" and "replace them with these bits" produce the same
+register contents when the previous value was zero, which it is: the only
+other writer of that pair is the same function's else arm, which writes
+zero.
+
+HIST_B'S PIXEL_OFFSET DISAGREEMENT, resolved by taking the ENABLE value.
+pxp_histogram_enable writes PIXEL_OFFSET(8) and pxp_histogram_disable
+writes PIXEL_OFFSET(4) into the same field; HIST_A uses 24 in both. This
+driver replays the enable, so 8 is what the engine runs with, and it
+replays the disable as the table carries it, so 4 is what is written on the
+way out with CLEAR set and ENABLE clear. That is the vendor's own
+asymmetry, on the vendor's own path, and 8 is the value on the path that
+matters: it is the offset of the update byte's high nibble, which is the
+span the histogram is meant to count and the span everything downstream
+reads (item 133).
+
+THREE THINGS THE TABLES DO NOT CARRY, and they are named rather than
+smuggled in, because the rule for this round is that a missing value is
+reported. All three are written through macros this tree already carries
+and none is a value typed by a person.
+
+  1. The data path mux, pxp_data_path_config_v3p (pxp_dma_v3.c:1909). It
+     is not one of the functions the extractor was pointed at, and it has
+     to run per pass: the legacy conversion next door writes mainline's
+     6ULL LEGACY values into the same two registers. CTRL1's MUX17 and
+     MUX16 are what put HIST_B and HIST_A on the WFE store rather than on
+     the output buffer, so without it neither answer is about this pass's
+     pixels.
+  2. The trigger, pxp_start2's non-handshake V3P arm (:5034-5062), with
+     wfe_a_enable 1 and everything else 0. On V3P the WFE-A pass is
+     carried by CTRL's ENABLE_WFE_B, which is survey section 1.2.
+  3. HW_PXP_IRQ_MASK. 0xffff, all sixteen sources enabled, which the
+     vendor writes at probe and after every interrupt (:1672, :5338) and
+     which patch 0034 already writes before every legacy pass.
+
+And one thing the vendor writes that this patch does NOT: HW_PXP_CTRL2.
+pxp_start2 writes it straight after CTRL with every field zero. Nothing in
+this driver has ever written CTRL2, the block's reset value is zero, so the
+write is provably a no-op here and the register is left without a second
+writer.
+
+CONFIGURE ONCE, AND THE VENDOR DOES NOT. The brief asks for the 205
+constant writes of pxp_wfe_a_configure_v3p at the first pass after probe or
+after a soft reset, on the reading that the configuration latches between
+passes. It does latch and this patch relies on it. What is NOT true is that
+the vendor relies on it: pxp_irq soft resets the whole block after every
+pass and pxp_config configures again on the next one (:1660-1673,
+:1288-1290). So this is a deviation from the sequence the silicon is proven
+on, taken because the brief asks for it, and it is one line to undo:
+clearing wfe_configured at the end of every pass restores the vendor's flow
+exactly. Two consequences were handled rather than left: epdc_pxp_soft_reset
+clears the flag, and the LUT-active bitmap, which the vendor rebuilds from
+zero every pass because of that reset, is kept in the driver and written by
+difference so that it holds exactly EPDC_STATUS_LUTS at every trigger.
+
+THE 8X8 MATRIX IS NOT UPLOADED, and this is the second deviation from the
+brief. The brief asks for pxp_sram_init's upload of active_matrix_data_8x8
+beside the configuration. That call is made by pxp_wfe_b_configure
+(pxp_dma_v3.c:3091), which is the REAGL pass, phase D. Neither
+pxp_wfe_a_configure_v3p nor pxp_wfe_a_configure calls pxp_sram_init at all,
+so stock builds every one of its working buffers on this SoC without it,
+and uploading a matrix the pass does not use would be programming state we
+cannot reason about into an engine we are replaying rather than reading.
+The array is therefore not carried and not copyrighted here; it belongs to
+the round that brings REAGL.
+
+WAITING ON THE WFE INTERRUPT. Interrupt 102, index 1 of the node, which
+patch 0033 read and logged and deliberately did not request. It is
+requested HERE and only on the first pass that actually wants it, so a
+kernel that never sets pxp_wfe never takes a level-triggered line nothing
+can raise. The budget is 200 ms and the shape is patch 0034's exactly: on
+timeout, soft reset first because an un-enabled engine may still have an
+AXI store in flight into the buffer the CPU is about to rebuild, then stand
+the engine down for the boot, log once, and hand the update back to
+epdc_extwb_build so nothing is lost. The waiter wakes on the combined WFE_B
+store interrupt OR on both per-channel stores, because either means both
+stores are done: waking on CH0 alone would return while the working buffer
+was still being written, and waiting only for the combined bit would hang
+every pass for 200 ms if this silicon raises only the per-channel pair. The
+timeout line prints the bits that did arrive, so one capture tells the two
+apart.
+
+THE LAZY SCRUB AND THE NEW INVARIANT. Patch 0005's rule was "an entry names
+an active LUT or LUT 0", kept true by scrubbing a LUT's entries the moment
+it completed. The vendor's rule, which this adopts, is "an entry names an
+active LUT, LUT 0, or a completed LUT not yet scrubbed": the engine is told
+which LUTs are active and which have completed and may be swept, so a stale
+LUT number costs nothing until the number is REUSED. extwb_luts_unscrubbed
+is what stops that: a completed LUT the engine built is not available again
+until a clear pass has swept its entries, exactly as the vendor's own
+chooser blocks it (mxc_epdc_v2_fb.c:2189-2196), and the sweep is
+pxp_wfe_a_process_clear_workingbuffer, the lut_cleanup variant of the same
+tables. Entries the CPU walk wrote are still scrubbed on the spot, and the
+record is per LUT rather than a reading of the parameter, so a knob written
+between a build and its completion cannot leave a LUT scrubbed by neither.
+There is a CPU twin of the clear pass and it exists for exactly one case:
+the engine owes a sweep and cannot give it, because a pass timed out or the
+knob went to 0. Without it that state is a deadlock and then a corruption.
+
+THE THREE REFUSALS, each said once and each a refusal rather than a
+resolution. Internal working-buffer mode, because there the EPDC builds its
+own. Patch 0028's upd_cached, because the engine FETCHES the update buffer
+and 0028's whole argument for making it cached is that no device reads it.
+Patch 0027's extwb_cache, because a cached shadow the CPU publishes into
+the DMA buffer and an engine that writes the DMA buffer itself cannot both
+own the working buffer; it costs nothing to refuse, since 0027 is worth
+about 18 ms of the 161 the engine replaces.
+
+WHAT PATCH 0022 LOSES ON THIS PATH, said rather than discovered. The CPU
+walk reports the box it claimed and the histogram of those pixels; 0022
+uses the first to shrink the rect programmed into EPDC_UPD_CORD and the
+second to ask AUTO a second time. The engine reports COLLISIONS instead,
+which is a different set. So the rect programmed here is the client's own,
+which is what the vendor programs, and the second AUTO question is HIST_B's,
+asked of the same pixels by the block that just wrote them. 0022's drop of
+an update that claimed nothing cannot be recognised and is NOT guessed at:
+the only candidate is HIST_B's pixel count, whose meaning here is unproven,
+so it is printed in the wfe-pass line and the drop can come back in a later
+round if the bench says the number means what it might.
+
+THE EPDC IS PROGRAMMED AS IT ALWAYS WAS: UPD_ADDR 0, USE_FIXED, the working
+buffer is the truth (item 134). The ordering, WFE complete and then
+EPDC_UPD_CTRL, is the vendor's and is structural here rather than
+conventional: mxc_epdc_pxp_wfe is synchronous and returns before
+epdc_submit_work_func reaches epdc_set_update_area, so the write cannot be
+reordered without moving the call.
+
+AUTO FROM HIST_B, with this driver's own two rules kept on top. The
+vendor's ladder is transcribed: 0x1 DU, 0x2 GC4, 0x4 GC8, 0x8 GC16 or GL16
+for a PARTIAL, nothing set GC32 (mxc_epdc_v2_fb.c:3889-3935). Patch 0013's
+stricter rule is kept as policy and its evidence is unchanged: bit 0x1 IS
+"the frame is two-level", measured by the engine over the same span 0013
+measures on the CPU, and both of 0013's knobs keep their standing, so
+force_wv_mode wins outright and auto_du=0 leaves the update AUTO. The 0x8
+rung deliberately returns AUTO rather than a number, so that
+epdc_auto_register_mode answers it and patch 0024's GL16 for AUTO partials
+and round 14's whole-panel GC16 are both unchanged. The 0x2 rung goes
+behind patch 0016's mxcfb_gl16 gate, because wv_modes.mode_gc4 is 3 on this
+container and 3 is GL16 (DEVIATIONS 113), which is the mode that has never
+been photographed through the external working buffer (DEVIATIONS 247): one
+knob, one photograph leg, one retreat, which is patch 0024's own rule.
+
+THE INSTRUMENT. wfe_diff, one shot, armed by writing 1 to that file in the
+DRM device's debugfs directory. The armed update is built BOTH ways, the
+engine into the real working buffer and the CPU walk into a scratch copy of
+the pre-pass one, and one line reports entries compared, entries differing
+in [7:0], entries differing in [15:10], the count differing ONLY in [9:8]
+(the PTS pair the survey says is the engine's own and the CPU builder
+writes as zero), and the microseconds of each path. The first eight
+differing entries are printed with both values and their coordinates,
+because DEVIATIONS 393 showed what a compare without coordinates is worth.
+The CPU leg writes nothing the panel can see, prints none of the trace
+lines the stage table is built from, and its three report fields are saved
+and put back, so an armed update resolves its collisions exactly as an
+unarmed one does.
+
+THE TRACE. build-start and build-end are byte identical and still bracket
+the build, so tools/page-turn-report.py prices the engine's pass into the
+same column it prices the CPU walk into and a before-and-after table lines
+up. Three new kinds are added and the report tool ignores a kind it does
+not know: wfe-pass with the microseconds and both histogram answers,
+wfe-clear for the sweep, and wfe-diff with its per-entry lines.
+
+IT IS A RENDERING PATCH by every reading, so the round 3c held-slot guard
+sits at 0036 and is SPENT here: a different engine writes the entries the
+panel is driven from, the scrub becomes lazy, the collision answer changes
+hands and AUTO is resolved from a register instead of from a walk. The
+guard goes to 0037.
+
+THE GLASS GATE. pxp_wfe stays 0 until the field session in the round's
+acceptance has run: wfe_diff over one KOReader page turn with zero entries
+differing in [7:0] and [15:10], the [9:8] count and the first eight entries
+recorded, the collision leg against the CPU compare on the same frames, the
+AUTO leg against patch 0013's test frames, and a photograph of a GC16 page
+built each way.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_pxp.c b/drivers/gpu/drm/mxc-epdc/epdc_pxp.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_pxp.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.c
+@@ -71,6 +71,46 @@
+ 
+ #include "mxc_epdc.h"
+ #include "epdc_pxp.h"
++#include "pxp_wfe_v3p_regs.h"
++/*
++ * The generated tables, included by path rather than retyped. What they
++ * are and what they deliberately do NOT decode: tools/pxp-tables/README.md.
++ * Every offset and every constant this file writes to the WFE engine, the
++ * ALU and the two histogram blocks comes out of here.
++ */
++#include "pxp_wfe_v3p_tables.h"
++
++/*
++ * THE COPY IN THIS TREE IS THE GENERATED FILE WITH ONE CHARACTER ADDED,
++ * and it is a defect in round 19b's extractor rather than a decision here.
++ * The vendor's pxp_wfe_b_process carries an inline C comment on the line
++ * of its WFE_B_OFFSET write (pxp_dma_v3.c:3875, the words "TODO check"),
++ * and the extractor reproduces that source line inside a block comment of
++ * its own. The inner comment's terminator closes the outer comment there,
++ * and the file stops compiling. One space is inserted between that
++ * terminator's two characters, inside a comment, in the REAGL table that
++ * no line of this round replays. Nothing else differs, and
++ * tests/56-mainline-kernel.sh proves it: it applies the same single
++ * substitution to mainline/src/pxp-tables/pxp_wfe_v3p_tables.h and diffs
++ * the result against the copy beside this file, byte for byte. The real
++ * fix belongs in tools/pxp-tables/extract.py, which should space an
++ * embedded comment terminator apart when it emits an "as written" line,
++ * and the day it does, this copy becomes the generated file unchanged.
++ * DEVIATIONS: round 19d.
++ *
++ * PHASE D'S TABLES ARE CARRIED AND NOT REPLAYED. The generated header is
++ * one file and it holds the REAGL pass's tables too, which no line of this
++ * round writes. They are named here so that they are compiled rather than
++ * warned about and dropped, and so that the round that brings REAGL finds
++ * them where the extractor put them.
++ */
++static const void * const epdc_pxp_tables_carried[] __maybe_unused = {
++	pxp_wfe_b_configure,
++	pxp_wfe_b_configure_reads,
++	pxp_wfe_b_process_slots,
++	pxp_lut_status_set_v3p_reads,
++	pxp_lut_status_clr_v3p_reads,
++};
+ 
+ /*
+  * The compatible the SoC dtsi gives this block. The board dts may name the
+@@ -133,6 +173,39 @@
+ 	struct mutex lock;
+ 	struct dentry *dbg_regs;
+ 	struct dentry *dbg_diff;
++
++	/*
++	 * libra2 round 19d phase B. Interrupt 102, the line the WFE store
++	 * completes on, is requested on the FIRST WFE pass and not at
++	 * probe: patch 0033 deliberately left it alone because nothing
++	 * could raise it, and a kernel that never sets pxp_wfe still never
++	 * requests it.
++	 */
++	bool wfe_irq_taken;
++	/*
++	 * The 205 constant writes of pxp_wfe_a_configure_v3p, done once.
++	 * Cleared by the soft reset, which is the only thing on this SoC
++	 * that can take them away again: see the paragraph above
++	 * epdc_pxp_wfe_configure for why once rather than per pass, and
++	 * for what the vendor does instead.
++	 */
++	bool wfe_configured;
++	/*
++	 * The LUT-active bitmap as it currently stands in the engine's
++	 * STG1_8X1_OUT0_0/_1 pair. The vendor rebuilds that pair from zero
++	 * every pass because its interrupt handler soft resets the block;
++	 * this driver does not reset, so it remembers what it wrote and
++	 * writes only the difference, through the same two table slots.
++	 */
++	u64 wfe_lut_active;
++	/* Completed by the WFE store interrupt. */
++	struct completion wfe_done;
++	/* HW_PXP_IRQ bits seen since the current pass was triggered. */
++	u32 wfe_irq_seen;
++	/* HW_PXP_IRQ as the last WFE interrupt found it, for the dump. */
++	u32 wfe_last_irq;
++	bool wfe_diff_armed;
++	struct dentry *dbg_wfe_diff;
+ };
+ 
+ static inline u32 epdc_pxp_read(struct epdc_pxp *pxp, u32 reg)
+@@ -172,6 +245,60 @@
+ }
+ 
+ /*
++ * The three HW_PXP_IRQ bits a V3P working-buffer build can raise. On this
++ * SoC the vendor's "WFE-A" pass runs on the WFE_B block (survey section
++ * 1.2), so its stores are the WFE_B ones: the two per-channel stores and
++ * the combined one the vendor calls "the last completion INT" when it
++ * masks the line down to a single bit for a handshake pass
++ * (pxp_dma_v3.c:4850).
++ */
++#define EPDC_PXP_WFE_IRQS	(BM_PXP_IRQ_WFE_B_STORE_IRQ | \
++				 BM_PXP_IRQ_WFE_B_CH0_STORE_IRQ | \
++				 BM_PXP_IRQ_WFE_B_CH1_STORE_IRQ)
++
++/*
++ * The WFE store line, interrupt 102, which nothing before this patch could
++ * raise. It is a line of its own on this SoC and the legacy handler above
++ * never sees these bits: IRQ0 in HW_PXP_STAT is the legacy pass and these
++ * are in HW_PXP_IRQ.
++ *
++ * THE WAITER IS WOKEN ON THE COMBINED STORE, OR ON BOTH CHANNELS, and that
++ * is not belt and braces, it is the one thing here that had to be safe
++ * without a datasheet. Waking on CH0 alone would return while the working
++ * buffer store was still in flight, because CH0 is the y4c side buffer and
++ * CH1 is the working buffer; waking only on the combined bit would hang
++ * every pass for 200 ms if this silicon raises the per-channel bits and
++ * not the combined one. Either condition means both stores are done, so
++ * both are accepted, and the timeout path prints the bits that DID arrive
++ * so a bench can tell the two apart in one line.
++ *
++ * Anything else on the line is IRQ_NONE, for patch 0033's reason: the line
++ * is not shared, so an interrupt with none of these bits set is a hardware
++ * surprise this driver does not understand, and the core's spurious
++ * machinery is a better owner of it than a silent acknowledgement.
++ */
++static irqreturn_t epdc_pxp_wfe_irq(int irq, void *data)
++{
++	struct epdc_pxp *pxp = data;
++	u32 status = epdc_pxp_read(pxp, HW_PXP_IRQ);
++	u32 mine = status & EPDC_PXP_WFE_IRQS;
++
++	if (!mine)
++		return IRQ_NONE;
++
++	pxp->wfe_last_irq = status;
++	pxp->wfe_irq_seen |= mine;
++	epdc_pxp_write(pxp, HW_PXP_IRQ_CLR, mine);
++
++	if ((pxp->wfe_irq_seen & BM_PXP_IRQ_WFE_B_STORE_IRQ) ||
++	    ((pxp->wfe_irq_seen & BM_PXP_IRQ_WFE_B_CH0_STORE_IRQ) &&
++	     (pxp->wfe_irq_seen & BM_PXP_IRQ_WFE_B_CH1_STORE_IRQ)))
++		complete(&pxp->wfe_done);
++
++	return IRQ_HANDLED;
++}
++
++/*
+  * imx-pxp's probe-time reset, register for register (imx-pxp.c:1750-1768):
+  * drop SFTRST and CLKGATE, raise SFTRST, wait for the block to gate its own
+  * clock, then drop both again. The only difference is the poll: this driver
+@@ -195,6 +322,14 @@
+ 	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR, BM_PXP_CTRL_SFTRST);
+ 	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR, BM_PXP_CTRL_CLKGATE);
+ 
++	/*
++	 * libra2 round 19d: a reset takes the WFE configuration and the
++	 * engine's LUT bitmaps with it, so the next pass configures again.
++	 * This is the "or after any soft reset" half of "configure once".
++	 */
++	pxp->wfe_configured = false;
++	pxp->wfe_lut_active = 0;
++
+ 	return 0;
+ }
+ 
+@@ -302,6 +437,30 @@
+ DEFINE_DEBUGFS_ATTRIBUTE(epdc_pxp_diff_fops, epdc_pxp_diff_get,
+ 			 epdc_pxp_diff_set, "%llu\n");
+ 
++/*
++ * The working-buffer compare's arming file (libra2 round 19d phase B), the
++ * same one-shot as pxp_diff above and for the same reason: an armed update
++ * costs a whole second build and a 4.25 MB scratch buffer, so it is worth
++ * exactly one write.
++ */
++static int epdc_pxp_wfe_diff_get(void *data, u64 *val)
++{
++	struct epdc_pxp *pxp = data;
++
++	*val = READ_ONCE(pxp->wfe_diff_armed);
++	return 0;
++}
++
++static int epdc_pxp_wfe_diff_set(void *data, u64 val)
++{
++	struct epdc_pxp *pxp = data;
++
++	WRITE_ONCE(pxp->wfe_diff_armed, !!val);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(epdc_pxp_wfe_diff_fops, epdc_pxp_wfe_diff_get,
++			 epdc_pxp_wfe_diff_set, "%llu\n");
++
+ void mxc_epdc_pxp_probe(struct mxc_epdc *priv)
+ {
+ 	struct device *dev = priv->drm.dev;
+@@ -334,6 +493,7 @@
+ 		goto out_put;
+ 
+ 	init_completion(&pxp->done);
++	init_completion(&pxp->wfe_done);
+ 	mutex_init(&pxp->lock);
+ 
+ 	pxp->base = of_iomap(np, 0);
+@@ -403,6 +563,10 @@
+ 						   priv->drm.debugfs_root,
+ 						   pxp,
+ 						   &epdc_pxp_diff_fops);
++	pxp->dbg_wfe_diff = debugfs_create_file_unsafe("wfe_diff", 0644,
++						       priv->drm.debugfs_root,
++						       pxp,
++						       &epdc_pxp_wfe_diff_fops);
+ 
+ 	pxp->healthy = true;
+ 	priv->pxp = pxp;
+@@ -437,8 +601,17 @@
+ 	pxp->dbg_regs = NULL;
+ 	debugfs_remove(pxp->dbg_diff);
+ 	pxp->dbg_diff = NULL;
++	debugfs_remove(pxp->dbg_wfe_diff);
++	pxp->dbg_wfe_diff = NULL;
+ 
+ 	free_irq(pxp->irq_legacy, pxp);
++	/*
++	 * libra2 round 19d: only if a WFE pass ever asked for it. A boot
++	 * that never set pxp_wfe never took this line and must not hand it
++	 * back.
++	 */
++	if (pxp->wfe_irq_taken)
++		free_irq(pxp->irq_wfe, pxp);
+ 	clk_disable_unprepare(pxp->clk);
+ 	clk_put(pxp->clk);
+ 	iounmap(pxp->base);
+@@ -851,5 +1024,601 @@
+ 
+ 	mutex_unlock(&pxp->lock);
+ 
++	return ret;
++}
++
++/*
++ * ---- Phase B: the working-buffer build on the WFE engine ----
++ *
++ * WHAT MOVES. epdc_extwb_build, the CPU walk that has produced every
++ * working-buffer entry this panel has shown since round 4. It is 161 ms of
++ * a page turn on build 317 and the CPU touches 2.1 million pixels for it;
++ * the vendor hands the same job to this engine and the CPU is idle for it
++ * (docs/display-parity/pxp-survey.md section 4 phase B).
++ *
++ * THIS IS A REPLAY AND NOT A DECODE, and that is the whole design. The
++ * stage muxes, the 5x6 LUT tables and the ALU_B instruction words below
++ * are the engine's microcode: we know the bit patterns the vendor writes
++ * and we do not know what they mean. Item 133 recorded that gap, round 19b
++ * extracted the patterns mechanically into
++ * mainline/src/pxp-tables/pxp_wfe_v3p_tables.h, and this file writes them
++ * in the vendor's own order without an opinion about any of them. Nothing
++ * here was typed by a person: every offset and every constant comes from
++ * that generated header, and every per-update slot is filled from a named
++ * field of the pass struct through the vendor's own field macros, copied
++ * verbatim into pxp_wfe_v3p_regs.h.
++ *
++ * THE THREE THINGS THE TABLES DO NOT CARRY, said out loud because the rule
++ * for this round is that a missing value is reported rather than invented:
++ *
++ *   1. The data path mux. pxp_data_path_config_v3p (pxp_dma_v3.c:1909) is
++ *      not one of the functions the extractor was pointed at, and it has
++ *      to run: the legacy conversion pass next door writes the 6ULL
++ *      LEGACY values into the same two registers, and standard mode needs
++ *      MUX14 = 1, MUX9 = 1, everything else 0, with CTRL1's MUX17 and
++ *      MUX16 both 1 so that HIST_B and HIST_A take their input from the
++ *      WFE store rather than from the output buffer. Written below
++ *      through the same BF_PXP_DATA_PATH_* macros patch 0034 already
++ *      uses, with the vendor's own arguments.
++ *   2. The trigger. HW_PXP_CTRL is written whole by pxp_start2
++ *      (:5034-5062) rather than by either table, with ENABLE_WFE_B
++ *      carrying the V3P WFE-A pass. Written below with the vendor's
++ *      arguments through epdc_pxp.h's macros.
++ *   3. HW_PXP_IRQ_MASK. The vendor writes 0xffff at probe and after every
++ *      interrupt (:1672, :5338); patch 0034 writes the same word before
++ *      every legacy pass. All sixteen sources enabled, which is what the
++ *      vendor runs with outside its handshake path.
++ *
++ * And one thing the tables carry that this file does NOT write:
++ * HW_PXP_CTRL2. pxp_start2 writes it immediately after CTRL with every
++ * field zero, including V3P's ENABLE_WFE_B(0). Nothing in this driver ever
++ * writes CTRL2, and the block's reset value is zero, so the write is
++ * provably a no-op here and the register is left alone rather than given a
++ * second writer.
++ *
++ * CONFIGURE ONCE, AND THE VENDOR DOES NOT. The brief for this round asks
++ * for the 205 constant writes at the first pass after probe or after a
++ * soft reset, on the reading that the configuration latches between
++ * passes. It does latch, and this file relies on it. What is NOT true is
++ * that the vendor relies on it: pxp_irq soft resets the whole block after
++ * every pass and pxp_config calls pxp_wfe_a_configure_v3p again on the
++ * next one (:1660-1673, :1288-1290). So this is a deviation from the
++ * silicon's proven sequence, taken because the brief asks for it, and it
++ * is one line to undo: clearing wfe_configured at the end of every pass
++ * restores the vendor's flow exactly. DEVIATIONS: round 19d.
++ *
++ * SYNCHRONOUS, WITH A 200 MS BUDGET, exactly patch 0034's shape and for
++ * the same reason: an update that has already lost 200 ms to a silent
++ * engine should go back to the CPU and finish rather than wait out the
++ * vendor's 2 seconds and then do the work anyway. A timeout stands the
++ * engine down for the rest of the boot.
++ */
++
++/* The one-pass budget. See patch 0034 for why it is not the vendor's 2 s. */
++#define EPDC_PXP_WFE_TIMEOUT_MS		200
++
++/*
++ * Replay one table of constant writes, in the vendor's own order, which is
++ * the contract: the extractor preserves the sequence precisely so that a
++ * replay can put the slots back where the vendor puts them.
++ */
++static void epdc_pxp_write_table(struct epdc_pxp *pxp,
++				 const struct epdc_pxp_write *t, size_t n)
++{
++	size_t i;
++
++	for (i = 0; i < n; i++)
++		epdc_pxp_write(pxp, t[i].off, t[i].val);
++}
++
++/*
++ * pxp_wfe_a_configure_v3p (pxp_dma_v3.c:2333), the 205 constant writes: the
++ * WFB fetch control, the five WFB_ARRAY pixel masks that ARE item 133's
++ * entry format, the two store channels' masks and shifts, seven ALU_B
++ * words and the three stages of mux and LUT tables.
++ *
++ * Its tail call, pxp_lut_cleanup_multiple(lut_sels, 1) at :2765, is NOT
++ * here: it is per-update and is replayed at its own point in the sequence
++ * below, because a configuration done once cannot carry a value that
++ * changes every pass.
++ */
++static void epdc_pxp_wfe_configure(struct epdc_pxp *pxp)
++{
++	epdc_pxp_write_table(pxp, pxp_wfe_a_configure_v3p,
++			     ARRAY_SIZE(pxp_wfe_a_configure_v3p));
++}
++
++/*
++ * pxp_lut_status_set_v3p / pxp_lut_status_clr_v3p (:4107, :4150): one bit
++ * of the engine's 64-bit LUT-active bitmap, read-modify-written through
++ * the STG1_8X1_OUT0 pair.
++ *
++ * THE MINUS 32 IS THE VENDOR'S AND IS NOT IN THE TABLES. Both functions
++ * assign "lut = lut - 32" before the high-word write (:4113 and :4157);
++ * the extractor carries writes and reads, not the assignments between
++ * them, so the shift is spelled here rather than being taken from the
++ * table's expression text as written. It is the only place in this file
++ * where the table's text is not sufficient on its own, and it is recorded
++ * in the round's DEVIATIONS item.
++ */
++static void epdc_pxp_wfe_lut_bit(struct epdc_pxp *pxp, unsigned int lut,
++				 bool set)
++{
++	const struct epdc_pxp_slot *s = set ? pxp_lut_status_set_v3p_slots
++					    : pxp_lut_status_clr_v3p_slots;
++	u32 off = (lut < 32) ? s[0].off : s[1].off;
++	u32 bit = 1u << ((lut < 32) ? lut : lut - 32);
++	u32 v = epdc_pxp_read(pxp, off);
++
++	epdc_pxp_write(pxp, off, set ? (v | bit) : (v & ~bit));
++}
++
++/*
++ * Bring the engine's LUT-active bitmap to exactly "want".
++ *
++ * The vendor gets there in two calls, pxp_luts_deactivate(lut_sels) and
++ * then pxp_luts_activate(lut_status) (:1271 and :1280), and it can afford
++ * to because its own interrupt handler soft reset the pair to zero at the
++ * end of the previous pass, so the second call alone decides the answer.
++ * This driver does not reset between passes, so a bit set for a LUT that
++ * has since completed would linger. Writing the DIFFERENCE against what we
++ * last wrote reaches the vendor's post-reset result exactly, through the
++ * same two table slots and no others.
++ */
++static void epdc_pxp_wfe_luts(struct epdc_pxp *pxp, u64 want)
++{
++	u64 add = want & ~pxp->wfe_lut_active;
++	u64 drop = pxp->wfe_lut_active & ~want;
++	unsigned int i;
++
++	for (i = 0; i < 64; i++) {
++		if (drop & (1ULL << i))
++			epdc_pxp_wfe_lut_bit(pxp, i, false);
++		if (add & (1ULL << i))
++			epdc_pxp_wfe_lut_bit(pxp, i, true);
++	}
++
++	pxp->wfe_lut_active = want;
++}
++
++/*
++ * pxp_lut_cleanup_multiple_v3p (:4060). Writes nothing at all unless the
++ * pass is the full-screen clear, which is the vendor's own guard
++ * ("if (proc_data->lut_cleanup == 1)"), and the two offsets it writes with
++ * set are the ones tools/pxp-tables/README.md flags as unnamed: 0x2114 and
++ * 0x2124 are OUT1_0 + 0x4 and OUT1_1 + 0x4, which the register header does
++ * not name and which the stride says are almost certainly the SET aliases
++ * of the pair below them. The tables carry the raw offsets either way and
++ * this replay writes the raw offsets, so the inference is recorded and not
++ * relied upon.
++ */
++static void epdc_pxp_wfe_lut_cleanup(struct epdc_pxp *pxp, u64 lut,
++				     bool set, bool lut_cleanup)
++{
++	const struct epdc_pxp_slot *s = pxp_lut_cleanup_multiple_v3p_slots;
++
++	if (!lut_cleanup)
++		return;
++
++	if (set) {
++		epdc_pxp_write(pxp, s[0].off, (u32)lut);
++		epdc_pxp_write(pxp, s[1].off, (u32)(lut >> 32));
++	} else {
++		epdc_pxp_wfe_luts(pxp, pxp->wfe_lut_active & ~lut);
++		epdc_pxp_write(pxp, s[2].off, 0);
++		epdc_pxp_write(pxp, s[3].off, 0);
++	}
++}
++
++/* pxp_histogram_enable (:4184): HIST_B, the AUTO histogram. */
++static void epdc_pxp_hist_b_enable(struct epdc_pxp *pxp, u32 w, u32 h)
++{
++	epdc_pxp_write(pxp, pxp_histogram_enable_slots[0].off,
++		       BF_PXP_HIST_B_BUF_SIZE_HEIGHT(h) |
++		       BF_PXP_HIST_B_BUF_SIZE_WIDTH(w));
++	epdc_pxp_write_table(pxp, pxp_histogram_enable,
++			     ARRAY_SIZE(pxp_histogram_enable));
++}
++
++/* pxp_collision_detection_enable (:4234): HIST_A, the collision report. */
++static void epdc_pxp_hist_a_enable(struct epdc_pxp *pxp, u32 w, u32 h)
++{
++	epdc_pxp_write(pxp, pxp_collision_detection_enable_slots[0].off,
++		       BF_PXP_HIST_A_BUF_SIZE_HEIGHT(h) |
++		       BF_PXP_HIST_A_BUF_SIZE_WIDTH(w));
++	epdc_pxp_write_table(pxp, pxp_collision_detection_enable,
++			     ARRAY_SIZE(pxp_collision_detection_enable));
++}
++
++/*
++ * pxp_wfe_a_process_v3p (:2928): three constants, two guarded constants
++ * and nineteen per-update slots, in the vendor's sequence. Each line names
++ * the seq number the generated table gives it, so the two can be read side
++ * by side; the offsets are the table's and the values are this pass's.
++ *
++ * THE NINETEEN SLOTS AND WHAT FILLS THEM:
++ *   seq 0  WFB_FETCH_BUF1_ADDR    p->upd_paddr, the update buffer
++ *   seq 1  WFB_FETCH_BUF1_CORD    0, 0: fetch0 is biased by address
++ *   seq 2  WFB_FETCH_BUF1_PITCH   p->upd_stride
++ *   seq 3  WFB_FETCH_BUF1_SIZE    p->width, p->height
++ *   seq 4  WFB_FETCH_BUF2_ADDR    p->wb_paddr, the working buffer
++ *   seq 5  WFB_FETCH_BUF2_CORD    p->left, p->top
++ *   seq 6  WFB_FETCH_BUF2_PITCH   p->wb_stride * 2, entries are 16 bit
++ *   seq 7  WFB_FETCH_BUF2_SIZE    p->width, p->height
++ *   seq 8  WFE_B_STORE_SIZE_CH0   p->width, p->height
++ *   seq 9  WFE_B_STORE_SIZE_CH1   p->width, p->height
++ *   seq 10 WFE_B_STORE_PITCH      p->y4c_stride, p->wb_stride * 2
++ *   seq 11 WFE_B_STORE_ADDR_0_CH0 p->y4c_paddr
++ *   seq 13 WFE_B_STORE_ADDR_0_CH1 p->wb_paddr biased by left and top
++ *   seq 15 ALU_B_BUF_SIZE         p->width, p->height
++ *   seq 16 WFE_B_DIMENSIONS       p->width, p->height
++ *   seq 17 WFE_B_OFFSET           p->left, p->top
++ *   seq 18 WFE_B_SW_DATA_REGS     p->lut
++ *   seq 19 WFE_B_SW_FLAG_REGS     p->partial_update, p->reagl_en
++ *   seq 23 WFE_B_STORE_CTRL_CH1   the CH1 enable, from p->detection_only
++ * and the two guarded ones, seq 21 and seq 22, are the alpha_en pair.
++ *
++ * FETCH0 CARRIES NO COORDINATE, and that is the vendor's arrangement
++ * rather than a simplification: it biases the update buffer's ADDRESS by
++ * the rect and leaves left and top at zero (:9880 and :9909), while the
++ * working buffer keeps its base address and is reached through left and
++ * top. Both are reproduced exactly, because the two channels are the two
++ * halves of one contract and swapping the convention between them would
++ * put the engine's two fetches out of step by one rect origin.
++ */
++static void epdc_pxp_wfe_process(struct epdc_pxp *pxp,
++				 const struct epdc_pxp_wfe_pass *p)
++{
++	const struct epdc_pxp_slot *s = pxp_wfe_a_process_v3p_slots;
++	const struct epdc_pxp_write *w = pxp_wfe_a_process_v3p;
++	u32 v;
++
++	/*
++	 * The shape of the two tables is part of the contract: a
++	 * regenerated header whose sequence changed must fail the build
++	 * rather than be replayed against the wrong offsets.
++	 */
++	BUILD_BUG_ON(ARRAY_SIZE(pxp_wfe_a_process_v3p_slots) !=
++		     PXP_WFE_A_PROCESS_V3P_N_SLOTS +
++		     PXP_WFE_A_PROCESS_V3P_N_CONST_GUARDED);
++	BUILD_BUG_ON(ARRAY_SIZE(pxp_wfe_a_process_v3p) !=
++		     PXP_WFE_A_PROCESS_V3P_N_CONST);
++
++	/* Fetch */
++	epdc_pxp_write(pxp, s[0].off, p->upd_paddr);			/* seq 0 */
++	epdc_pxp_write(pxp, s[1].off,					/* seq 1 */
++		       BF_PXP_WFB_FETCH_BUF1_CORD_YCORD(0) |
++		       BF_PXP_WFB_FETCH_BUF1_CORD_XCORD(0));
++	epdc_pxp_write(pxp, s[2].off, p->upd_stride);			/* seq 2 */
++	epdc_pxp_write(pxp, s[3].off,					/* seq 3 */
++		       BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT(p->height - 1) |
++		       BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH(p->width - 1));
++	epdc_pxp_write(pxp, s[4].off, p->wb_paddr);			/* seq 4 */
++	epdc_pxp_write(pxp, s[5].off,					/* seq 5 */
++		       BF_PXP_WFB_FETCH_BUF2_CORD_YCORD(p->top) |
++		       BF_PXP_WFB_FETCH_BUF2_CORD_XCORD(p->left));
++	epdc_pxp_write(pxp, s[6].off, p->wb_stride * 2);		/* seq 6 */
++	epdc_pxp_write(pxp, s[7].off,					/* seq 7 */
++		       BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT(p->height - 1) |
++		       BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH(p->width - 1));
++
++	/* Store */
++	epdc_pxp_write(pxp, s[8].off,					/* seq 8 */
++		       BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH(p->width - 1) |
++		       BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT(p->height - 1));
++	epdc_pxp_write(pxp, s[9].off,					/* seq 9 */
++		       BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH(p->width - 1) |
++		       BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT(p->height - 1));
++	epdc_pxp_write(pxp, s[10].off,					/* seq 10 */
++		       BF_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH(p->y4c_stride) |
++		       BF_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH(p->wb_stride * 2));
++	epdc_pxp_write(pxp, s[11].off,					/* seq 11 */
++		       BF_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0(p->y4c_paddr));
++	epdc_pxp_write(pxp, w[0].off, w[0].val);			/* seq 12 */
++	epdc_pxp_write(pxp, s[12].off,					/* seq 13 */
++		       BF_PXP_WFE_B_STORE_ADDR_0_CH1_OUT_BASE_ADDR0(
++			       p->wb_paddr +
++			       ((dma_addr_t)p->left +
++				(dma_addr_t)p->top * p->wb_stride) * 2));
++	epdc_pxp_write(pxp, w[1].off, w[1].val);			/* seq 14 */
++
++	/* ALU */
++	epdc_pxp_write(pxp, s[13].off,					/* seq 15 */
++		       BF_PXP_ALU_B_BUF_SIZE_BUF_WIDTH(p->width) |
++		       BF_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT(p->height));
++
++	/* WFE */
++	epdc_pxp_write(pxp, s[14].off,					/* seq 16 */
++		       BF_PXP_WFE_B_DIMENSIONS_WIDTH(p->width) |
++		       BF_PXP_WFE_B_DIMENSIONS_HEIGHT(p->height));
++	epdc_pxp_write(pxp, s[15].off,					/* seq 17 */
++		       BF_PXP_WFE_B_OFFSET_X_OFFSET(p->left) |
++		       BF_PXP_WFE_B_OFFSET_Y_OFFSET(p->top));
++	epdc_pxp_write(pxp, s[16].off,					/* seq 18 */
++		       (p->lut & 0x000000FF) | 0x00000F00);
++	epdc_pxp_write(pxp, s[17].off,					/* seq 19 */
++		       ((u32)p->partial_update | ((u32)p->reagl_en << 1)));
++	epdc_pxp_write(pxp, w[2].off, w[2].val);			/* seq 20 */
++
++	if (p->alpha_en)
++		epdc_pxp_write(pxp, s[18].off,				/* seq 21 */
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS(0));
++	else
++		epdc_pxp_write(pxp, s[19].off,				/* seq 22 */
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL(2) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS(0) |
++			       BF_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS(0));
++
++	/* disable CH1 when only doing detection */
++	v = epdc_pxp_read(pxp, pxp_wfe_a_process_v3p_reads[0].off);
++	if (p->detection_only)
++		v &= ~BF_PXP_WFE_B_STORE_CTRL_CH1_CH_EN(1);
++	else
++		v |= BF_PXP_WFE_B_STORE_CTRL_CH1_CH_EN(1);
++	epdc_pxp_write(pxp, s[20].off, v);				/* seq 23 */
++}
++
++/*
++ * pxp_data_path_config_v3p (:1909). Not in the tables, and it has to run
++ * per pass because the legacy conversion next door writes mainline's 6ULL
++ * LEGACY values into the same two registers. MUX17 and MUX16 are what put
++ * HIST_B and HIST_A on the WFE store rather than on the output buffer,
++ * which is the whole of how the collision and the histogram see this
++ * pass's pixels. The comments are the vendor's own.
++ */
++static void epdc_pxp_wfe_data_path(struct epdc_pxp *pxp)
++{
++	epdc_pxp_write(pxp, HW_PXP_DATA_PATH_CTRL0,
++		       BF_PXP_DATA_PATH_CTRL0_MUX15_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX14_SEL(1) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX13_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX12_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX11_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX10_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX9_SEL(1) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX8_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX7_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX6_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX5_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX4_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX3_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX2_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX1_SEL(0) |
++		       BF_PXP_DATA_PATH_CTRL0_MUX0_SEL(0));
++
++	/*
++	 * MUX17: HIST_B as histogram: 0: output buffer, 1: wfe_store
++	 * MUX16: HIST_A as collision: 0: output buffer, 1: wfe_store
++	 */
++	epdc_pxp_write(pxp, HW_PXP_DATA_PATH_CTRL1,
++		       BF_PXP_DATA_PATH_CTRL1_MUX17_SEL(1) |
++		       BF_PXP_DATA_PATH_CTRL1_MUX16_SEL(1));
++}
++
++/*
++ * The trigger, pxp_start2's non-handshake V3P arm (:5034-5062), with
++ * wfe_a_enable 1, wfe_b_enable 0 and dither_enable 0. On V3P the WFE-A
++ * pass is carried by ENABLE_WFE_B, which is the survey's section 1.2
++ * finding and the reason every register above says WFE_B.
++ */
++static void epdc_pxp_wfe_start(struct epdc_pxp *pxp)
++{
++	epdc_pxp_write(pxp, HW_PXP_IRQ_MASK, 0xffff);
++
++	epdc_pxp_write(pxp, HW_PXP_CTRL,
++		       BF_PXP_CTRL_ENABLE(1) |
++		       BF_PXP_CTRL_IRQ_ENABLE(0) |
++		       BF_PXP_CTRL_NEXT_IRQ_ENABLE(0) |
++		       BF_PXP_CTRL_LUT_DMA_IRQ_ENABLE(0) |
++		       BF_PXP_CTRL_ENABLE_LCD0_HANDSHAKE(0) |
++		       BF_PXP_CTRL_ROTATE0(0) |
++		       BF_PXP_CTRL_HFLIP0(0) |
++		       BF_PXP_CTRL_VFLIP0(0) |
++		       BF_PXP_CTRL_ROTATE1(0) |
++		       BF_PXP_CTRL_HFLIP1(0) |
++		       BF_PXP_CTRL_VFLIP1(0) |
++		       BF_PXP_CTRL_ENABLE_PS_AS_OUT(0) |
++		       BF_PXP_CTRL_ENABLE_DITHER(0) |
++		       BF_PXP_CTRL_BLOCK_SIZE(0) |
++		       BF_PXP_CTRL_ENABLE_CSC2(0) |
++		       BF_PXP_CTRL_ENABLE_LUT(0) |
++		       BF_PXP_CTRL_ENABLE_ROTATE0(0) |
++		       BF_PXP_CTRL_ENABLE_ROTATE1(0) |
++		       BF_PXP_CTRL_EN_REPEAT(0) |
++		       BF_PXP_CTRL_ENABLE_WFE_B(1));
++}
++
++/*
++ * pxp_collision_status_report (:4275) and pxp_histogram_status_report
++ * (:4210), read through the offsets the generated read tables carry.
++ *
++ * The vendor reads ACTIVE_AREA_X and ACTIVE_AREA_Y twice each, once for
++ * the low half and once for the high half; one read of each is enough and
++ * the table's two entries carry the same offset, which is why there are
++ * seven reads there and four here.
++ */
++static void epdc_pxp_wfe_report(struct epdc_pxp *pxp,
++				struct epdc_pxp_wfe_result *res)
++{
++	const struct epdc_pxp_read *c = pxp_collision_status_report_reads;
++	const struct epdc_pxp_read *h = pxp_histogram_status_report_reads;
++	u32 x, y;
++
++	res->hist_status = (epdc_pxp_read(pxp, h[0].off) &
++			    BM_PXP_HIST_B_CTRL_STATUS) >>
++			   BP_PXP_HIST_B_CTRL_STATUS;
++	res->hist_pixels = epdc_pxp_read(pxp, h[1].off);
++
++	res->coll_pixels = epdc_pxp_read(pxp, c[0].off);
++	if (!res->coll_pixels)
++		return;
++
++	x = epdc_pxp_read(pxp, c[1].off);
++	y = epdc_pxp_read(pxp, c[3].off);
++	res->coll_min_x = x & 0xffff;
++	res->coll_max_x = (x >> 16) & 0xffff;
++	res->coll_min_y = y & 0xffff;
++	res->coll_max_y = (y >> 16) & 0xffff;
++	res->victim_luts = (u64)epdc_pxp_read(pxp, c[5].off) |
++			   ((u64)epdc_pxp_read(pxp, c[6].off) << 32);
++}
++
++bool mxc_epdc_pxp_wfe_diff_take(struct mxc_epdc *priv)
++{
++	struct epdc_pxp *pxp = priv->pxp;
++
++	if (!pxp || !READ_ONCE(pxp->wfe_diff_armed))
++		return false;
++
++	WRITE_ONCE(pxp->wfe_diff_armed, false);
++	return true;
++}
++
++bool mxc_epdc_pxp_wfe_ready(struct mxc_epdc *priv)
++{
++	struct epdc_pxp *pxp = priv->pxp;
++	int ret;
++
++	if (!mxc_epdc_pxp_ready(priv))
++		return false;
++
++	if (pxp->wfe_irq_taken)
++		return true;
++
++	if (pxp->irq_wfe <= 0) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_wfe: refused, the PXP node gave no WFE interrupt (%d) and this pass has no other completion; building on the CPU\n",
++			      pxp->irq_wfe);
++		return false;
++	}
++
++	ret = request_irq(pxp->irq_wfe, epdc_pxp_wfe_irq, 0,
++			  "mxc-epdc-pxp-wfe", pxp);
++	if (ret) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_wfe: refused, cannot take the WFE interrupt %d (%d); building on the CPU\n",
++			      pxp->irq_wfe, ret);
++		return false;
++	}
++
++	pxp->wfe_irq_taken = true;
++	dev_info(priv->drm.dev,
++		 "pxp_wfe: took the WFE store interrupt %d; the working-buffer build moves to the engine\n",
++		 pxp->irq_wfe);
++
++	return true;
++}
++
++int mxc_epdc_pxp_wfe(struct mxc_epdc *priv, const struct epdc_pxp_wfe_pass *p,
++		     struct epdc_pxp_wfe_result *res)
++{
++	struct epdc_pxp *pxp = priv->pxp;
++	ktime_t t0, t1;
++	int ret = 0;
++
++	memset(res, 0, sizeof(*res));
++
++	if (!pxp || !pxp->healthy)
++		return -ENODEV;
++
++	if (!p->width || !p->height)
++		return -EINVAL;
++
++	/*
++	 * One engine and two callers: the legacy conversion holds this
++	 * same mutex, so a conversion and a build can never be programmed
++	 * into one register file at once.
++	 */
++	mutex_lock(&pxp->lock);
++
++	t0 = ktime_get();
++
++	/*
++	 * pxp_config's standard-mode WFE_A arm (:1269-1291), in its order.
++	 * The LUT bitmap first, then the two histogram blocks, and neither
++	 * histogram on a clear pass, which is the vendor's own
++	 * "if (proc_data->lut_cleanup == 0)".
++	 */
++	epdc_pxp_wfe_luts(pxp, p->lut_cleanup
++			       ? (pxp->wfe_lut_active & ~p->lut_sels)
++			       : p->lut_status);
++	if (!p->lut_cleanup) {
++		epdc_pxp_hist_b_enable(pxp, p->width, p->height);
++		epdc_pxp_hist_a_enable(pxp, p->width, p->height);
++	}
++
++	if (!pxp->wfe_configured) {
++		epdc_pxp_wfe_configure(pxp);
++		pxp->wfe_configured = true;
++	}
++	epdc_pxp_wfe_lut_cleanup(pxp, p->lut_sels, true, p->lut_cleanup);
++
++	epdc_pxp_wfe_process(pxp, p);
++	epdc_pxp_wfe_data_path(pxp);
++
++	reinit_completion(&pxp->wfe_done);
++	pxp->wfe_irq_seen = 0;
++	/* a stale store bit would complete this pass before it began */
++	epdc_pxp_write(pxp, HW_PXP_IRQ_CLR, EPDC_PXP_WFE_IRQS);
++
++	epdc_pxp_wfe_start(pxp);
++
++	if (!wait_for_completion_timeout(&pxp->wfe_done,
++					 msecs_to_jiffies(EPDC_PXP_WFE_TIMEOUT_MS))) {
++		/*
++		 * SOFT RESET FIRST, for patch 0034's reason and one more
++		 * of this pass's own: the caller is about to build the
++		 * same rect on the CPU, into the same entries of the same
++		 * working buffer, and an engine that is merely un-enabled
++		 * may still have an AXI store in flight into it. The reset
++		 * is the one write that certainly stops it and its own
++		 * poll is bounded at 100 us.
++		 */
++		epdc_pxp_soft_reset(pxp);
++		pxp->healthy = false;
++		dev_warn(priv->drm.dev,
++			 "pxp_wfe: no completion in %d ms for %ux%u at %u,%u (irq 0x%08x seen 0x%08x); the PXP is stood down for this boot and the CPU builds from here\n",
++			 EPDC_PXP_WFE_TIMEOUT_MS, p->width, p->height,
++			 p->left, p->top,
++			 epdc_pxp_read(pxp, HW_PXP_IRQ), pxp->wfe_irq_seen);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	epdc_pxp_wfe_report(pxp, res);
++
++out:
++	/*
++	 * The vendor clears both histogram blocks at the same call site as
++	 * the two status reports (:1654-1660), because leaving them enabled
++	 * with their counters uncleared would carry this pass's answer into
++	 * the next one.
++	 */
++	if (!p->lut_cleanup) {
++		epdc_pxp_write_table(pxp, pxp_collision_detection_disable,
++				     ARRAY_SIZE(pxp_collision_detection_disable));
++		epdc_pxp_write_table(pxp, pxp_histogram_disable,
++				     ARRAY_SIZE(pxp_histogram_disable));
++	}
++	epdc_pxp_wfe_lut_cleanup(pxp, 0, false, p->lut_cleanup);
++
++	/* leave the block idle rather than enabled between passes */
++	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR, BM_PXP_CTRL_ENABLE);
++
++	t1 = ktime_get();
++	res->us = ktime_to_us(ktime_sub(t1, t0));
++
++	mutex_unlock(&pxp->lock);
++
+ 	return ret;
+ }
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_pxp.h b/drivers/gpu/drm/mxc-epdc/epdc_pxp.h
+--- a/drivers/gpu/drm/mxc-epdc/epdc_pxp.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.h
+@@ -956,4 +956,76 @@
+  */
+ bool mxc_epdc_pxp_diff_take(struct mxc_epdc *priv);
+ 
++
++/*
++ * ---- Phase B: the working-buffer build on the WFE engine (round 19d) ----
++ *
++ * One pass of the vendor's standard-mode contract, replayed from the
++ * generated tables. Everything the engine needs per update is in the
++ * struct below and every field of it is named after the vendor's own
++ * (pxp_wfe_a_process, mxc_epdc_v2_fb.c:9787, and the layer parameters it
++ * fills in). Nothing here decodes what the engine does with any of it.
++ */
++struct epdc_pxp_wfe_pass {
++	/* fetch0: the update buffer, one byte per pixel, Y4 in the high
++	 * nibble. Biased to the rect's first pixel, so left and top are 0,
++	 * exactly as the vendor biases it (:9909). */
++	dma_addr_t upd_paddr;
++	unsigned int upd_stride;	/* bytes */
++	/* fetch1 and store1: the working buffer, 16-bit entries, at the
++	 * panel's own stride and addressed through left/top rather than
++	 * through the address (:9899 to :9915). */
++	dma_addr_t wb_paddr;
++	unsigned int wb_stride;		/* entries */
++	/* store0: the y4c side buffer the engine writes whether anything
++	 * reads it or not (:9905). */
++	dma_addr_t y4c_paddr;
++	unsigned int y4c_stride;	/* bytes */
++	/* the update's rect, in panel coordinates */
++	unsigned int left, top, width, height;
++	u32 lut;			/* the LUT this update owns */
++	u64 lut_sels;			/* completed LUTs, scrubbed lazily */
++	u64 lut_status;			/* EPDC_STATUS_LUTS, LUTS2 << 32 */
++	bool partial_update;
++	bool alpha_en;
++	bool detection_only;
++	bool reagl_en;
++	bool lut_cleanup;		/* the full-screen clear pass */
++};
++
++/* What the engine reports back: HIST_A's collision and HIST_B's histogram. */
++struct epdc_pxp_wfe_result {
++	u32 hist_status;		/* HIST_B_CTRL's STATUS field */
++	u32 hist_pixels;		/* HIST_B_TOTAL_PIXEL */
++	u32 coll_pixels;		/* HIST_A_TOTAL_PIXEL */
++	/* the collided pixels' box, RELATIVE to the pass's own rect */
++	u32 coll_min_x, coll_max_x, coll_min_y, coll_max_y;
++	u64 victim_luts;		/* HIST_A_RAW_STAT0, STAT1 << 32 */
++	u64 us;				/* the pass, wall clock */
++};
++
++/*
++ * True when the WFE pass can be asked for: the block came up, it has not
++ * been stood down, and this driver either holds interrupt 102 already or
++ * can take it. Takes the interrupt on its first true answer, which is why
++ * it is not const and why a kernel that never sets pxp_wfe never requests
++ * that line at all.
++ */
++bool mxc_epdc_pxp_wfe_ready(struct mxc_epdc *priv);
++
++/*
++ * Run one WFE pass, synchronously, with a 200 ms budget. Returns 0 when
++ * the engine completed and *res is filled in, a negative error when it did
++ * not, in which case the caller must build this update on the CPU: a
++ * timeout also stands the engine down for the rest of the boot.
++ */
++int mxc_epdc_pxp_wfe(struct mxc_epdc *priv, const struct epdc_pxp_wfe_pass *p,
++		     struct epdc_pxp_wfe_result *res);
++
++/*
++ * Take the one-shot working-buffer compare if it is armed, disarming it.
++ * Armed by writing 1 to wfe_diff in the DRM device's debugfs directory.
++ */
++bool mxc_epdc_pxp_wfe_diff_take(struct mxc_epdc *priv);
++
+ #endif /* __EPDC_PXP_H__ */
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_update.c b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -1332,11 +1332,19 @@
+  * walk was not reading anyway, which is the whole difference between
+  * this and the reverted patch 0017 (DEVIATIONS 271).
+  */
++/*
++ * Round 19d: scratch is NULL for every build that ships. When it is not,
++ * the build is the CPU half of the wfe_diff compare: it writes the caller's
++ * own copy of the pre-pass working buffer instead of the real one, it
++ * publishes nothing into the cached shadow, and it prints none of the three
++ * trace lines, because an armed update that traced twice would not be the
++ * update the stage table is built from.
++ */
+ static void epdc_extwb_build(struct mxc_epdc *priv, struct drm_rect *rect,
+ 			     u32 lut_num, u32 update_mode,
+-			     struct extwb_build *out)
++			     struct extwb_build *out, u16 *scratch)
+ {
+-	u16 *wb = extwb_working(priv);
++	u16 *wb = scratch ? scratch : extwb_working(priv);
+ 	u8 *upd = (u8 *)priv->epdc_mem_virt;
+ 	struct extwb_row_stats st = { 0 };
+ 	int partial = (update_mode == UPDATE_MODE_PARTIAL);
+@@ -1350,7 +1358,7 @@
+ 
+ 	/* Round 6a-1 trace: the rect logged is the rect BUILT -- the
+ 	 * partial-vs-full-screen answer reads straight off this line. */
+-	if (update_trace)
++	if (!scratch && update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: build-start t=%llu lut=%u rect=%d,%d %dx%d\n",
+ 			 ktime_get_ns(), lut_num, rect->x1, rect->y1,
+@@ -1425,7 +1433,8 @@
+ 	 * build-start/build-end pair on purpose: the copy is part of what
+ 	 * a build costs and the stage table has to say so.
+ 	 */
+-	extwb_sync(priv, wb, &out->box);
++	if (!scratch)
++		extwb_sync(priv, wb, &out->box);
+ 
+ 	/* entries must be in DRAM before EPDC_UPD_CTRL is written */
+ 	wmb();
+@@ -1434,7 +1443,7 @@
+ 		"extwb build: lut %u, %d claimed, collisions 0x%llx\n",
+ 		lut_num, st.claimed, priv->extwb_colliding_luts);
+ 
+-	if (update_trace)
++	if (!scratch && update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: build-end t=%llu lut=%u claimed=%d collisions=0x%llx\n",
+ 			 ktime_get_ns(), lut_num, st.claimed,
+@@ -1445,7 +1454,7 @@
+ 	 * line the way 0013's levels line is, so the five stage lines the
+ 	 * 0010 instrument contract names stay byte-identical.
+ 	 */
+-	if (update_trace)
++	if (!scratch && update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: box t=%llu lut=%u rect=%d,%d %dx%d levels=0x%04x\n",
+ 			 ktime_get_ns(), lut_num, out->box.x1, out->box.y1,
+@@ -1495,6 +1504,158 @@
+ }
+ 
+ /*
++ * ---- Phase B: the working-buffer build on the WFE engine (round 19d) ----
++ *
++ * DEFAULT OFF. With pxp_wfe unset not one WFE register is written by any
++ * update, the CPU walk above runs exactly as it has since round 4, patch
++ * 0005's invariant is untouched and the two side buffers below are not
++ * even allocated.
++ *
++ * WHAT IT REPLACES. epdc_extwb_build, and with it the CPU collision
++ * compare and the eager scrub. The engine reads the update buffer and the
++ * old working buffer, writes the new working buffer and a y4c side buffer,
++ * and answers two questions in the same pass: HIST_A says which LUTs this
++ * update collided with and where, HIST_B says what kind of content it was.
++ * That second answer is phase C of the survey and it is what gives AUTO
++ * back after patch 0034 took it away.
++ *
++ * THE INVARIANT CHANGES, and it is the one thing here that is not simply
++ * "the same entries, computed elsewhere". Patch 0005's rule was "an entry
++ * names an active LUT or LUT 0", kept true by scrubbing a LUT's entries the
++ * moment it completed. The vendor's rule is weaker: "an entry names an
++ * active LUT, LUT 0, or a completed LUT not yet scrubbed". Its engine is
++ * told which LUTs are active (the STG1_8X1_OUT0 bitmap, from
++ * EPDC_STATUS_LUTS) and which have completed and may be swept (lut_sels),
++ * so a stale LUT number in an entry costs nothing until the number is
++ * REUSED. That is what extwb_luts_unscrubbed exists to prevent: a completed
++ * LUT is not available again until a clear pass has swept its entries, in
++ * exactly the way the vendor's own chooser blocks it
++ * (mxc_epdc_v2_fb.c:2189-2196).
++ *
++ * The knob is live at 0644 so the A/B is a write and a page turn, and it
++ * is safe in both directions: turning it off puts the next update on the
++ * CPU walk with the entries the engine left, which the walk reads exactly
++ * as it reads its own, and every LUT the engine built is remembered in
++ * extwb_luts_engine_built so its entries are swept rather than eagerly
++ * scrubbed whichever way the knob is pointing when it completes.
++ */
++static bool pxp_wfe;
++module_param(pxp_wfe, bool, 0644);
++MODULE_PARM_DESC(pxp_wfe,
++		 "external-WB: build the working buffer on the PXP's WFE engine instead of the CPU (default off; needs the glass leg of round 19d)");
++
++/*
++ * The engine's two side buffers, allocated beside the working buffer and
++ * only when the parameter asked for them as the pipe came up.
++ *
++ * ONE BYTE PER PIXEL EACH. y4c is store CH0, at the panel's own stride,
++ * and its last row ends at height * width, so the panel's pixel count is
++ * the whole of what it needs; the vendor allocates twice that and uses the
++ * same stride (mxc_epdc_v2_fb.c:8638, :9903). black is the clear pass's
++ * fetch0 and is never written by anyone, which is the point of it: it is
++ * the zeros the allocator left, exactly as the vendor's is.
++ *
++ * dma_alloc_wc, not cached, for the reason patch 0034 gives for the update
++ * buffer: the only reader and the only writer of either is the engine, so
++ * there is nothing for a cache to hold and nothing to maintain.
++ */
++void mxc_epdc_pxp_wfe_bufs_alloc(struct mxc_epdc *priv)
++{
++	unsigned long size;
++
++	if (!pxp_wfe || !priv->wb_external || !priv->pxp)
++		return;
++
++	size = (unsigned long)priv->epdc_mem_width * priv->epdc_mem_height;
++
++	priv->pxp_y4c_virt = dma_alloc_wc(priv->drm.dev, size,
++					  &priv->pxp_y4c_phys,
++					  GFP_DMA | GFP_KERNEL);
++	priv->pxp_black_virt = dma_alloc_wc(priv->drm.dev, size,
++					    &priv->pxp_black_phys,
++					    GFP_DMA | GFP_KERNEL);
++	if (!priv->pxp_y4c_virt || !priv->pxp_black_virt) {
++		dev_warn(priv->drm.dev,
++			 "pxp_wfe: no memory for the %lu byte y4c and black buffers; the working buffer stays on the CPU\n",
++			 size);
++		mxc_epdc_pxp_wfe_bufs_free(priv);
++		return;
++	}
++
++	priv->pxp_side_size = size;
++	dev_info(priv->drm.dev,
++		 "pxp_wfe: %lu byte y4c and black buffers allocated; the working-buffer build moves to the WFE engine (NOT photographed on this panel)\n",
++		 size);
++}
++
++void mxc_epdc_pxp_wfe_bufs_free(struct mxc_epdc *priv)
++{
++	unsigned long size = priv->pxp_side_size;
++
++	if (!size)
++		size = (unsigned long)priv->epdc_mem_width *
++		       priv->epdc_mem_height;
++
++	if (priv->pxp_y4c_virt)
++		dma_free_wc(priv->drm.dev, size, priv->pxp_y4c_virt,
++			    priv->pxp_y4c_phys);
++	if (priv->pxp_black_virt)
++		dma_free_wc(priv->drm.dev, size, priv->pxp_black_virt,
++			    priv->pxp_black_phys);
++
++	priv->pxp_y4c_virt = NULL;
++	priv->pxp_y4c_phys = 0;
++	priv->pxp_black_virt = NULL;
++	priv->pxp_black_phys = 0;
++	priv->pxp_side_size = 0;
++}
++
++/*
++ * The clear pass's CPU twin, and it exists for one case only: the engine
++ * owes a sweep and cannot give it, because a pass timed out and stood the
++ * block down for the boot, or because pxp_wfe was written to 0 while LUTs
++ * were still waiting to be swept.
++ *
++ * Without it that state is a deadlock and then a corruption: the unswept
++ * LUTs are never released, the chooser runs out of numbers, and reusing
++ * one anyway would hand its stale entries to a new update. So the sweep is
++ * done here instead, over the whole panel, clearing the LUT field of every
++ * entry naming one of the pending LUTs and leaving CP and NP alone, which
++ * is exactly what epdc_extwb_scrub_lut does for one rect.
++ *
++ * It is O(panel) and it runs at most once per stand-down, which is why it
++ * is a fallback and not a design.
++ */
++static void epdc_extwb_scrub_all(struct mxc_epdc *priv, u64 pending)
++{
++	u16 *wb = extwb_working(priv);
++	struct drm_rect all;
++	u32 x, y;
++
++	if (!wb || !pending)
++		return;
++
++	for (y = 0; y < (u32)priv->epdc_mem_height; y++) {
++		u32 row = y * priv->epdc_mem_width;
++
++		for (x = 0; x < (u32)priv->epdc_mem_width; x++) {
++			u16 old = wb[row + x];
++
++			if (pending & (1ULL << ((old >> 10) & 0x3f)))
++				wb[row + x] = old & 0x03ff;
++		}
++	}
++
++	drm_rect_init(&all, 0, 0, priv->epdc_mem_width, priv->epdc_mem_height);
++	extwb_sync(priv, wb, &all);
++	wmb();
++
++	dev_warn(priv->drm.dev,
++		 "pxp_wfe: the engine could not sweep LUTs 0x%llx, so the CPU swept the whole working buffer instead\n",
++		 pending);
++}
++
++/*
+  * Waveform-mode pin (libra2 grayscale experiment, round 3e).
+  * -1 = keep today's behaviour bit-for-bit: updates carrying
+  * WAVEFORM_MODE_AUTO set the AUTOWV bit below and the EPDC hardware
+@@ -1677,9 +1838,19 @@
+ 	 * status, mxc_epdc_v2_fb.c:2140-2147, :2190-2207). Available
+ 	 * means: any LUT beyond the reserved LUT 0 idle.
+ 	 */
++	/*
++	 * libra2 round 19d: a LUT that has completed but whose entries no
++	 * clear pass has swept yet is not available either, because its
++	 * entries still name it and handing the number to a new update
++	 * would make those pixels the new update's property. The set is
++	 * empty unless the WFE engine built something, so with pxp_wfe
++	 * unset this is the same expression it has always been.
++	 */
+ 	if (priv->wb_external)
+-		return (epdc_read(priv, EPDC_STATUS_LUTS) != 0xFFFFFFFE) ||
+-		       (epdc_read(priv, EPDC_STATUS_LUTS2) != 0xFFFFFFFF);
++		return ((epdc_read(priv, EPDC_STATUS_LUTS) |
++			 (u32)priv->extwb_luts_unscrubbed) != 0xFFFFFFFE) ||
++		       ((epdc_read(priv, EPDC_STATUS_LUTS2) |
++			 (u32)(priv->extwb_luts_unscrubbed >> 32)) != 0xFFFFFFFF);
+ 
+ 	luts_available =
+ 	    (epdc_read(priv, EPDC_STATUS_NEXTLUT) &
+@@ -1741,6 +1912,13 @@
+ 		used_luts |= 0x1;
+ 
+ 	/*
++	 * libra2 round 19d: and so is every LUT the lazy scrub still owes a
++	 * sweep, for the reason epdc_any_luts_available gives. Zero unless
++	 * the WFE engine built something.
++	 */
++	used_luts |= priv->extwb_luts_unscrubbed;
++
++	/*
+ 	 * Selecting a LUT to minimize incidence of TCE Underrun Error
+ 	 * --------------------------------------------------------
+ 	 * We want to find the lowest order LUT that is of greater
+@@ -1781,6 +1959,417 @@
+ 				    u32 levels);
+ 
+ /*
++ * Round 19d phase C: AUTO resolved from HIST_B, which is the block the
++ * vendor answers the same question from.
++ *
++ * THE VENDOR'S LADDER, transcribed (mxc_epdc_v2_fb.c:3889-3935): status
++ * bit 0x1 is DU, 0x2 is GC4, 0x4 is GC8, 0x8 is GC16 (GL16 when the update
++ * is PARTIAL, on the AUTO_NTX_MODES path stock builds), and nothing set is
++ * GC32. What is kept on top of it is this driver's own two rules and
++ * neither is loosened here.
++ *
++ * PATCH 0013'S RULE, kept as policy. The DU rung fires only when the frame
++ * really is two-level, and that is exactly what bit 0x1 asserts: it is the
++ * engine's own histogram of the update byte's high nibble, which is the
++ * measurement patch 0013 makes on the CPU when the CPU is the one writing
++ * those bytes. So 0013's evidence is unchanged and only its source moves.
++ * Both of its knobs keep their standing: force_wv_mode is the operator pin
++ * and wins outright, and auto_du = 0 leaves the update AUTO so that the
++ * sixteen-level answer below resolves it.
++ *
++ * PATCH 0024 AND ROUND 14 ANSWER THE 0x8 RUNG, and that is why this
++ * function returns AUTO for it rather than a number. epdc_auto_register_mode
++ * is already "GL16 if PARTIAL, GC16 if FULL, and GC16 for a whole-panel
++ * page change through deferred-io", which IS the vendor's rung plus the
++ * ghosting rule round 14 measured on the glass. Answering it here would
++ * quietly delete round 14.
++ *
++ * THE 0x2 RUNG GOES THROUGH PATCH 0016'S GATE. wv_modes.mode_gc4 is 3 on
++ * this container, and 3 is GL16: DEVIATIONS 113 established that calling
++ * it gc4 is a mislabel in this driver's hardcoded table, and register mode
++ * 3 is the mode that has never been photographed rendering correctly
++ * through the external working buffer (DEVIATIONS 247). So this rung takes
++ * exactly the risk mxcfb_gl16 exists to name, and it is put behind that one
++ * gate rather than a second one, for patch 0024's reason: one knob, one
++ * photograph leg, one retreat.
++ */
++static u32 epdc_hist_b_waveform(struct mxc_epdc *priv, u32 waveform_mode,
++				u32 hist_status);
++
++/*
++ * Round 19d: is this update the engine's to build? Every false is the
++ * caller's cue to run the CPU walk, and every reason for one is said out
++ * loud once.
++ *
++ *  1. pxp_wfe. Off by default, live at 0644.
++ *  2. The working buffer is external. Internal mode has the EPDC building
++ *     its own and this round has never been near it.
++ *  3. The update buffer is NOT patch 0028's cached one. The engine FETCHES
++ *     that buffer, and 0028's whole argument for making it cached is that
++ *     no device reads it. The two are mutually exclusive by construction,
++ *     exactly as they are for patch 0034's conversion, and asking for both
++ *     is refused rather than resolved.
++ *  4. Patch 0027's cached working-buffer shadow is NOT on. 0027 keeps a
++ *     cached copy beside the DMA buffer and publishes the changed rows
++ *     into it after every CPU operation; the engine writes the DMA buffer
++ *     itself, over the AXI bus, with no CPU operation to publish. The two
++ *     cannot both own the working buffer, so the pair is refused. It costs
++ *     nothing to refuse: 0027 is worth about 18 ms of the 161 the engine
++ *     replaces.
++ *  5. The two side buffers exist, which they only do when the parameter
++ *     was already set as the pipe came up.
++ *  6. The block is up, has not been stood down, and its WFE interrupt can
++ *     be taken.
++ */
++static bool epdc_wfe_usable(struct mxc_epdc *priv)
++{
++	if (!pxp_wfe)
++		return false;
++
++	if (!priv->wb_external) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_wfe: refused, the working buffer is internal and the EPDC builds it itself there; building on the CPU\n");
++		return false;
++	}
++
++	if (priv->epdc_mem_cached) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_wfe: refused, upd_cached put the update buffer in cached kernel memory with no physical address for the engine to fetch; building on the CPU\n");
++		return false;
++	}
++
++	if (extwb_cache) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_wfe: refused, extwb_cache and the engine cannot both write the working buffer; building on the CPU\n");
++		return false;
++	}
++
++	if (!priv->pxp_y4c_virt || !priv->pxp_black_virt) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_wfe: refused, the y4c and black side buffers were not allocated as the pipe came up; building on the CPU\n");
++		return false;
++	}
++
++	return mxc_epdc_pxp_wfe_ready(priv);
++}
++
++/*
++ * The full-screen clear pass, pxp_wfe_a_process_clear_workingbuffer
++ * (mxc_epdc_v2_fb.c:9318) as pxp_clear_wb_work_func calls it (:9462): the
++ * black buffer in, the whole panel, lut 0, alpha_en 1, lut_cleanup 1, and
++ * the completed LUTs in lut_sels so the engine knows which entries it may
++ * sweep. Nothing else in this driver reads the y4c buffer it also writes.
++ */
++static bool epdc_extwb_clear_on_wfe(struct mxc_epdc *priv, u64 pending)
++{
++	struct epdc_pxp_wfe_pass pass = { 0 };
++	struct epdc_pxp_wfe_result res;
++
++	if (!epdc_wfe_usable(priv))
++		return false;
++
++	pass.upd_paddr = priv->pxp_black_phys;
++	pass.upd_stride = priv->epdc_mem_width;
++	pass.wb_paddr = priv->working_buffer_phys;
++	pass.wb_stride = priv->epdc_mem_width;
++	pass.y4c_paddr = priv->pxp_y4c_phys;
++	pass.y4c_stride = priv->epdc_mem_width;
++	pass.left = 0;
++	pass.top = 0;
++	pass.width = priv->epdc_mem_width;
++	pass.height = priv->epdc_mem_height;
++	pass.lut = 0;
++	pass.lut_sels = pending;
++	pass.lut_status = 0;
++	pass.partial_update = false;
++	pass.alpha_en = true;
++	pass.detection_only = false;
++	pass.reagl_en = false;
++	pass.lut_cleanup = true;
++
++	if (mxc_epdc_pxp_wfe(priv, &pass, &res))
++		return false;
++
++	wmb();
++
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: wfe-clear t=%llu luts=0x%llx us=%llu\n",
++			 ktime_get_ns(), pending, res.us);
++
++	return true;
++}
++
++/*
++ * Release the LUTs the lazy scrub is holding, so the chooser can have
++ * their numbers back. The engine's clear pass first, and the CPU sweep
++ * when it cannot run, which is the only thing standing between a stood
++ * down engine and a driver that has run out of LUT numbers for good.
++ *
++ * Runs under queue_mutex, from the one place that can find itself short of
++ * a LUT, which is the same place the vendor runs it from.
++ */
++static void epdc_extwb_release_luts(struct mxc_epdc *priv)
++{
++	u64 pending = priv->extwb_luts_unscrubbed;
++
++	if (!pending)
++		return;
++
++	if (!epdc_extwb_clear_on_wfe(priv, pending))
++		epdc_extwb_scrub_all(priv, pending);
++
++	priv->extwb_luts_unscrubbed = 0;
++}
++
++/*
++ * The wfe_diff instrument, and it is the whole acceptance leg for this
++ * round: DEVIATIONS 393 showed what a compare without coordinates is
++ * worth.
++ *
++ * The engine has already built the real working buffer; scratch holds the
++ * PRE-PASS copy of it, and the CPU walk is run over that copy so the two
++ * answers start from the same entries. What is compared is the entry
++ * format item 133 pinned: [7:0] is CP and NP, the two nibbles everything
++ * downstream reads; [15:10] is the LUT number that owns the pixel; [9:8]
++ * is the PTS pair, which the survey says is the engine's own and which the
++ * CPU builder writes as zero, so a difference there is expected and is
++ * counted separately rather than called a disagreement.
++ *
++ * The first eight differing entries are printed with BOTH values and their
++ * coordinates, because "1,376 entries differ" is a number you cannot act
++ * on and "entry 812,455 at 391,644 is 0x00f0 against 0x1cf0" is.
++ */
++static void epdc_wfe_diff_report(struct mxc_epdc *priv,
++				 const struct drm_rect *rect,
++				 const u16 *engine, const u16 *cpu,
++				 u64 engine_us, u64 cpu_us)
++{
++	u32 pitch = priv->epdc_mem_width;
++	u32 compared = 0, low = 0, lut = 0, pts_only = 0, shown = 0;
++	u32 x, y;
++
++	for (y = rect->y1; y < (u32)rect->y2; y++) {
++		for (x = rect->x1; x < (u32)rect->x2; x++) {
++			u32 i = y * pitch + x;
++			u16 a = engine[i];
++			u16 b = cpu[i];
++			bool d_low = (a & 0x00ff) != (b & 0x00ff);
++			bool d_lut = (a & 0xfc00) != (b & 0xfc00);
++
++			compared++;
++			if (d_low)
++				low++;
++			if (d_lut)
++				lut++;
++			if (!d_low && !d_lut && a != b)
++				pts_only++;
++			if (a == b || shown >= 8)
++				continue;
++			shown++;
++			dev_info(priv->drm.dev,
++				 "epdc-trace: wfe-diff-entry t=%llu i=%u at=%u,%u engine=0x%04x cpu=0x%04x\n",
++				 ktime_get_ns(), i, x, y, a, b);
++		}
++	}
++
++	dev_info(priv->drm.dev,
++		 "epdc-trace: wfe-diff t=%llu rect=%d,%d %dx%d compared=%u low=%u lut=%u pts_only=%u engine_us=%llu cpu_us=%llu\n",
++		 ktime_get_ns(), rect->x1, rect->y1,
++		 drm_rect_width(rect), drm_rect_height(rect),
++		 compared, low, lut, pts_only, engine_us, cpu_us);
++}
++
++/*
++ * Build one update's entries on the WFE engine. Returns true when the
++ * engine did it, false when the caller must run the CPU walk over the same
++ * rect, which is every refusal and every failure: no update is ever lost.
++ *
++ * WHAT PATCH 0022 LOSES HERE, said rather than discovered. The CPU walk
++ * reports the box it actually claimed and the histogram of those pixels,
++ * and 0022 uses the first to shrink the rect programmed into EPDC_UPD_CORD
++ * and the second to ask the AUTO question a second time. The engine reports
++ * neither: it reports COLLISIONS, which is a different set. So on this path
++ * the rect programmed is the client's own, exactly as the vendor programs
++ * it, and the second AUTO question is HIST_B's, which is the same question
++ * asked of the same pixels by the block that just wrote them. The empty
++ * update 0022 drops cannot be recognised either, and the reason it is not
++ * guessed at is that the only candidate number is HIST_B's pixel count,
++ * whose meaning here is unproven: it is printed in the wfe-pass line so a
++ * bench can decide whether it is the claim count, and if it is, the drop
++ * comes back in a later round.
++ *
++ * COLLISIONS ARE TAKEN ONLY FOR A PARTIAL UPDATE, which is the CPU walk's
++ * own rule rather than a new one: extwb_promote declines a pixel only when
++ * partial is set, so a FULL update has never collided in this driver and
++ * must not start doing so because a different engine counted the same
++ * entries. HIST_A's raw numbers are in the wfe-pass line either way.
++ */
++static bool epdc_extwb_build_on_wfe(struct mxc_epdc *priv,
++				    struct drm_rect *rect, u32 lut_num,
++				    u32 update_mode, u32 *waveform_mode)
++{
++	struct epdc_pxp_wfe_pass pass = { 0 };
++	struct epdc_pxp_wfe_result res;
++	u32 w = drm_rect_width(rect);
++	u32 h = drm_rect_height(rect);
++	u16 *scratch = NULL;
++	int claimed;
++
++	if (!epdc_wfe_usable(priv) || !w || !h)
++		return false;
++
++	/*
++	 * The pre-pass copy, taken before the engine writes a byte. It is
++	 * the whole working buffer rather than the rect's rows because the
++	 * CPU walk indexes it at the panel's own pitch, and this costs one
++	 * allocation on an update somebody armed by hand.
++	 */
++	if (mxc_epdc_pxp_wfe_diff_take(priv)) {
++		scratch = vmalloc(priv->working_buffer_size);
++		if (scratch)
++			memcpy(scratch, priv->working_buffer_virt,
++			       priv->working_buffer_size);
++		else
++			dev_warn(priv->drm.dev,
++				 "wfe_diff: no memory for a %u byte scratch buffer; the compare is skipped and stays disarmed\n",
++				 priv->working_buffer_size);
++	}
++
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: build-start t=%llu lut=%u rect=%d,%d %dx%d\n",
++			 ktime_get_ns(), lut_num, rect->x1, rect->y1, w, h);
++
++	/* fetch0: the update buffer, biased to the rect, left and top 0 */
++	pass.upd_paddr = priv->epdc_mem_phys +
++			 (dma_addr_t)rect->y1 * priv->epdc_mem_width +
++			 (dma_addr_t)rect->x1;
++	pass.upd_stride = priv->epdc_mem_width;
++	/* fetch1 and store1: the working buffer, reached through left/top */
++	pass.wb_paddr = priv->working_buffer_phys;
++	pass.wb_stride = priv->epdc_mem_width;
++	/* store0: the y4c side buffer nothing here reads */
++	pass.y4c_paddr = priv->pxp_y4c_phys;
++	pass.y4c_stride = priv->epdc_mem_width;
++	pass.left = rect->x1;
++	pass.top = rect->y1;
++	pass.width = w;
++	pass.height = h;
++	pass.lut = lut_num;
++	/* the completed LUTs this pass may sweep, the vendor's lut_sels */
++	pass.lut_sels = priv->extwb_luts_unscrubbed;
++	/* raw, exactly as the vendor reads it (mxc_epdc_v2_fb.c:9848) */
++	pass.lut_status = (u64)epdc_read(priv, EPDC_STATUS_LUTS) |
++			  ((u64)epdc_read(priv, EPDC_STATUS_LUTS2) << 32);
++	pass.partial_update = (update_mode == UPDATE_MODE_PARTIAL);
++	pass.alpha_en = false;
++	pass.detection_only = false;
++	pass.reagl_en = false;
++	pass.lut_cleanup = false;
++
++	if (mxc_epdc_pxp_wfe(priv, &pass, &res)) {
++		/*
++		 * The pair is closed even though nothing was built, so a
++		 * capture of the failing turn still parses; the CPU walk
++		 * the caller runs next opens a pair of its own.
++		 */
++		if (update_trace)
++			dev_info(priv->drm.dev,
++				 "epdc-trace: build-end t=%llu lut=%u claimed=%d collisions=0x%llx\n",
++				 ktime_get_ns(), lut_num, 0, 0ULL);
++		vfree(scratch);
++		return false;
++	}
++
++	/*
++	 * HIST_A's report, in this driver's own terms. The victim mask goes
++	 * straight into the field the resubmission lists already read
++	 * (item 135); LUT 0 is masked out for the same reason the CPU walk
++	 * masks it out of active_luts, because it is reserved and never
++	 * assigned. The collision box comes back RELATIVE to the pass's
++	 * rect, so the rect's origin is added, which is what the vendor
++	 * does with the same four numbers (mxc_epdc_v2_fb.c:6932-6935).
++	 */
++	priv->extwb_colliding_luts = 0;
++	drm_rect_init(&priv->extwb_coll_rect, 0, 0, 0, 0);
++	if (pass.partial_update && res.coll_pixels) {
++		priv->extwb_colliding_luts = res.victim_luts & ~1ULL;
++		drm_rect_init(&priv->extwb_coll_rect,
++			      rect->x1 + res.coll_min_x,
++			      rect->y1 + res.coll_min_y,
++			      res.coll_max_x - res.coll_min_x + 1,
++			      res.coll_max_y - res.coll_min_y + 1);
++	}
++
++	claimed = (int)((u32)w * h) -
++		  (int)(pass.partial_update ? res.coll_pixels : 0);
++	if (claimed < 0)
++		claimed = 0;
++
++	/*
++	 * This LUT's entries were written by the engine, so they are swept
++	 * rather than eagerly scrubbed when it completes, whichever way
++	 * pxp_wfe is pointing by then.
++	 */
++	priv->extwb_luts_engine_built |= 1ULL << (lut_num & 0x3f);
++
++	/* phase C: AUTO comes back, from HIST_B */
++	*waveform_mode = epdc_hist_b_waveform(priv, *waveform_mode,
++					      res.hist_status);
++
++	/* entries must be in DRAM before EPDC_UPD_CTRL is written */
++	wmb();
++
++	if (update_trace) {
++		dev_info(priv->drm.dev,
++			 "epdc-trace: build-end t=%llu lut=%u claimed=%d collisions=0x%llx\n",
++			 ktime_get_ns(), lut_num, claimed,
++			 priv->extwb_colliding_luts);
++		dev_info(priv->drm.dev,
++			 "epdc-trace: wfe-pass t=%llu lut=%u us=%llu hist=0x%x hist_px=%u coll_px=%u victims=0x%llx wv=%u\n",
++			 ktime_get_ns(), lut_num, res.us, res.hist_status,
++			 res.hist_pixels, res.coll_pixels, res.victim_luts,
++			 *waveform_mode);
++	}
++
++	if (scratch) {
++		struct drm_rect saved_coll, saved_lut_rect;
++		struct extwb_build cpu_build;
++		u64 saved_luts, cpu_us;
++		ktime_t t0, t1;
++
++		saved_luts = priv->extwb_colliding_luts;
++		saved_coll = priv->extwb_coll_rect;
++		saved_lut_rect = priv->extwb_lut_rect[lut_num & 0x3f];
++
++		t0 = ktime_get();
++		epdc_extwb_build(priv, rect, lut_num, update_mode,
++				 &cpu_build, scratch);
++		t1 = ktime_get();
++		cpu_us = ktime_to_us(ktime_sub(t1, t0));
++
++		/*
++		 * The CPU walk reports through the same three fields the
++		 * engine just filled in, so they are put back: an armed
++		 * update that resolved its collisions differently from an
++		 * unarmed one would be measuring something other than the
++		 * thing that ships.
++		 */
++		priv->extwb_colliding_luts = saved_luts;
++		priv->extwb_coll_rect = saved_coll;
++		priv->extwb_lut_rect[lut_num & 0x3f] = saved_lut_rect;
++
++		epdc_wfe_diff_report(priv, rect,
++				     (const u16 *)priv->working_buffer_virt,
++				     scratch, res.us, cpu_us);
++		vfree(scratch);
++	}
++
++	return true;
++}
++
++/*
+  * Round 7k: retire an update that claimed no pixels, without ever
+  * writing EPDC_UPD_CTRL for it.
+  *
+@@ -2040,6 +2629,17 @@
+ 	 * then we must wait for the resource to become free.
+ 	 * The IST will signal this event.
+ 	 */
++	/*
++	 * libra2 round 19d: LUTs the lazy scrub is holding are released
++	 * before anything waits on the hardware, because they are not busy,
++	 * they are merely unswept. The vendor's chooser does exactly this
++	 * and in the same place (mxc_epdc_v2_fb.c:2189-2196). A no-op when
++	 * the set is empty, which it always is unless the WFE engine built
++	 * something.
++	 */
++	if (!epdc_any_luts_available(priv))
++		epdc_extwb_release_luts(priv);
++
+ 	if (!epdc_any_luts_available(priv)) {
+ 		dev_dbg(priv->drm.dev, "no luts available!\n");
+ 
+@@ -2078,19 +2678,40 @@
+ 	waveform_mode = upd_data_list->update_desc->upd_data.waveform_mode;
+ 
+ 	/*
+-	 * External working buffer: build the region's entries on the CPU
+-	 * before the EPDC is told anything -- the vendor sequence, where
+-	 * the WFE-A pass completes before the EPDC submission
++	 * External working buffer: build the region's entries before the
++	 * EPDC is told anything -- the vendor sequence, where the WFE-A
++	 * pass completes before the EPDC submission
+ 	 * (mxc_epdc_v2_fb.c:5045-5071). Any collisions found are held in
+ 	 * priv->extwb_colliding_luts for the IRQ path.
+-	 */
+-	if (priv->wb_external) {
++	 *
++	 * Round 19d: on the WFE engine when pxp_wfe asked for it and the
++	 * engine can serve it, and on the CPU otherwise, which is every
++	 * refusal, every failure and the shipped default. The ordering is
++	 * the same either way and is structural rather than conventional:
++	 * both builds are synchronous and both return before the update
++	 * area and EPDC_UPD_CTRL are written below.
++	 */
++	if (priv->wb_external &&
++	    epdc_extwb_build_on_wfe(priv, &adj_update_region,
++				    upd_data_list->lut_num,
++				    upd_data_list->update_desc->upd_data.update_mode,
++				    &waveform_mode)) {
++		/*
++		 * Round 19d: the engine built it, and patch 0022's two
++		 * answers stand down with the CPU walk that produced them.
++		 * The rect programmed below is the client's own, which is
++		 * what the vendor programs, and the second AUTO question
++		 * was asked by HIST_B inside the pass rather than by a
++		 * histogram of a claimed box that does not exist here.
++		 * The reasoning is in full above epdc_extwb_build_on_wfe.
++		 */
++	} else if (priv->wb_external) {
+ 		struct extwb_build build;
+ 
+ 		epdc_extwb_build(priv, &adj_update_region,
+ 				 upd_data_list->lut_num,
+ 				 upd_data_list->update_desc->upd_data.update_mode,
+-				 &build);
++				 &build, NULL);
+ 
+ 		/*
+ 		 * Round 7k change 1: a build that claimed no pixels owns
+@@ -2428,6 +3049,56 @@
+  * there -- the operator pin wins, and auto_du=0 restores "AUTO always
+  * means GC16" for this path as well.
+  */
++/*
++ * Round 19d phase C. The declaration above epdc_extwb_build_on_wfe carries
++ * the argument; this is where the rule lives, beside the two knobs it
++ * honours.
++ */
++static u32 epdc_hist_b_waveform(struct mxc_epdc *priv, u32 waveform_mode,
++				u32 hist_status)
++{
++	if (waveform_mode != WAVEFORM_MODE_AUTO || force_wv_mode >= 0)
++		return waveform_mode;
++
++	if (hist_status & 0x1) {
++		if (!auto_du)
++			return waveform_mode;
++		dev_dbg(priv->drm.dev,
++			"hist_b: two-level (0x%x), AUTO -> DU\n", hist_status);
++		return 1;	/* DU: exact here, and half the drive */
++	}
++
++	if (hist_status & 0x2) {
++		if (!mxcfb_gl16)
++			return priv->wv_modes.mode_gc16;
++		dev_dbg(priv->drm.dev, "hist_b: four-level (0x%x), AUTO -> %d\n",
++			hist_status, priv->wv_modes.mode_gc4);
++		return priv->wv_modes.mode_gc4;
++	}
++
++	if (hist_status & 0x4) {
++		dev_dbg(priv->drm.dev, "hist_b: eight-level (0x%x), AUTO -> %d\n",
++			hist_status, priv->wv_modes.mode_gc8);
++		return priv->wv_modes.mode_gc8;
++	}
++
++	if (hist_status & 0x8) {
++		/*
++		 * The sixteen-level rung, and it stays AUTO on purpose:
++		 * epdc_auto_register_mode is already the vendor's own
++		 * "GL16 if PARTIAL, GC16 if FULL" plus round 14's
++		 * whole-panel page change, and answering it here would
++		 * delete round 14 without saying so.
++		 */
++		return waveform_mode;
++	}
++
++	dev_dbg(priv->drm.dev, "hist_b: no level bit (0x%x), AUTO -> %d\n",
++		hist_status, priv->wv_modes.mode_gc32);
++
++	return priv->wv_modes.mode_gc32;
++}
++
+ static u32 epdc_extwb_auto_waveform(struct mxc_epdc *priv, u32 waveform_mode,
+ 				    u32 levels)
+ {
+@@ -3193,8 +3864,24 @@
+ 		 * tagging along (see epdc_extwb_scrub_lut above). Under
+ 		 * queue_mutex, so serialised against the builder.
+ 		 */
+-		if (priv->wb_external)
+-			epdc_extwb_scrub_lut(priv, i);
++		if (priv->wb_external) {
++			/*
++			 * Round 19d: entries the WFE engine wrote are swept
++			 * lazily, by the next pass's lut_sels or by the
++			 * clear pass when the numbers run out, which is the
++			 * vendor's contract and the weakened invariant
++			 * epdc_extwb_build_on_wfe's header states. Entries
++			 * the CPU walk wrote are still scrubbed here and
++			 * now, so patch 0005's invariant holds unchanged
++			 * for every update this driver builds itself.
++			 */
++			if (priv->extwb_luts_engine_built & (1ULL << i)) {
++				priv->extwb_luts_engine_built &= ~(1ULL << i);
++				priv->extwb_luts_unscrubbed |= 1ULL << i;
++			} else {
++				epdc_extwb_scrub_lut(priv, i);
++			}
++		}
+ 
+ 		priv->luts_complete_wb |= 1ULL << i;
+ 
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_update.h b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+@@ -53,3 +53,12 @@
+ void mxc_epdc_extwb_shadow_alloc(struct mxc_epdc *priv);
+ void mxc_epdc_extwb_shadow_free(struct mxc_epdc *priv);
+ 
++/*
++ * libra2 round 19d: the WFE pass's two side buffers, allocated beside the
++ * working buffer and only when pxp_wfe asked for them. Both are no-ops
++ * with the parameter unset, so the shipped default costs not even the
++ * allocation.
++ */
++void mxc_epdc_pxp_wfe_bufs_alloc(struct mxc_epdc *priv);
++void mxc_epdc_pxp_wfe_bufs_free(struct mxc_epdc *priv);
++
+diff -urN a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -196,6 +196,52 @@
+ 	struct drm_rect extwb_lut_rect[64];
+ 
+ 	/*
++	 * libra2 round 19d: the two side buffers the WFE pass needs, both
++	 * one byte per pixel and allocated beside the working buffer when
++	 * pxp_wfe is set as the pipe comes up. NULL otherwise, and the
++	 * refusal that reads them says so.
++	 *
++	 * y4c is the engine's store CH0. Nothing in this driver reads it,
++	 * and it exists because the channel has to land somewhere: the
++	 * vendor gives it a buffer of its own for the same reason
++	 * (phys_addr_y4c, mxc_epdc_v2_fb.c:8638).
++	 *
++	 * black is the clear pass's fetch0. It is never written by anyone,
++	 * so it is the zeros dma_alloc_wc left, which is exactly what the
++	 * vendor's phys_addr_black holds when pxp_wfe_a_process_clear_
++	 * workingbuffer reads it (:8647, :9386).
++	 */
++	void *pxp_y4c_virt;
++	dma_addr_t pxp_y4c_phys;
++	void *pxp_black_virt;
++	dma_addr_t pxp_black_phys;
++	unsigned long pxp_side_size;
++
++	/*
++	 * libra2 round 19d: completed LUTs whose working-buffer entries
++	 * have NOT been scrubbed yet, which is the vendor's luts_complete
++	 * (mxc_epdc_v2_fb.c:386, :6635). Empty unless the WFE engine is
++	 * building, because the CPU builder scrubs eagerly at completion
++	 * and never lets an entry outlive its LUT.
++	 *
++	 * A LUT in here is NOT available for reuse, and that is the whole
++	 * of what makes the lazy scrub safe: its entries still name it, so
++	 * handing the number to a new update would make those pixels the
++	 * new update's property. epdc_choose_next_lut treats this set as
++	 * used and the full-screen clear pass is what empties it, exactly
++	 * as the vendor's own chooser does (:2189-2196).
++	 */
++	u64 extwb_luts_unscrubbed;
++	/*
++	 * libra2 round 19d: LUTs whose entries the WFE engine wrote. When
++	 * one of them completes its entries are swept lazily rather than
++	 * scrubbed on the spot, and the record is per LUT rather than a
++	 * reading of the parameter, so that a knob written between the
++	 * build and the completion cannot leave a LUT scrubbed by neither.
++	 */
++	u64 extwb_luts_engine_built;
++
++	/*
+ 	 * mxcfb ioctl compatibility (libra2 round 6a-2, epdc_ioctl.c).
+ 	 * All three are read and written only under the fbdev node's
+ 	 * info->lock, which fb_chrdev.c holds across fb_open, fb_release
+diff -urN a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -428,6 +428,15 @@
+ 	 */
+ 	mxc_epdc_extwb_shadow_alloc(priv);
+ 
++	/*
++	 * libra2 round 19d: the WFE engine's y4c store and the clear
++	 * pass's black fetch, beside the working buffer they belong to. A
++	 * no-op unless pxp_wfe was set, and a failure to allocate is a
++	 * warning and a refusal of the engine, never a failure to bring
++	 * the panel up.
++	 */
++	mxc_epdc_pxp_wfe_bufs_alloc(priv);
++
+ 	if (priv->working_buffer_virt && priv->epdc_mem_virt) {
+ 		struct drm_rect clip;
+ 		struct drm_gem_dma_object *gem;
+@@ -469,6 +478,9 @@
+ 	 * building into it, and after the DMA buffer it mirrors is gone.
+ 	 */
+ 	mxc_epdc_extwb_shadow_free(priv);
++
++	/* libra2 round 19d, after the flush above for the same reason */
++	mxc_epdc_pxp_wfe_bufs_free(priv);
+ }
+ 
+ static void mxc_epdc_pipe_update(struct drm_simple_display_pipe *pipe,
+diff -urN a/drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_regs.h b/drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_regs.h
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_regs.h
+@@ -0,0 +1,198 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Freescale PXP Register Definitions
++ *
++ * Copyright 2014-2015 Freescale Semiconductor, Inc. All Rights Reserved.
++ *
++ * This file is created by xml file. Don't Edit it.
++ *
++ * Xml Revision: 1.77
++ * Template revision: 1.3
++ */
++/*
++ * libra2 round 19d: THE FIELD MACROS THE WFE TABLES DO NOT CARRY.
++ *
++ * mainline/src/pxp-tables/pxp_wfe_v3p_tables.h is offsets and compiled
++ * constants. The nineteen per-update slots of pxp_wfe_a_process_v3p, the
++ * two HIST_A and HIST_B enable slots and the two status reads are carried
++ * there as SOURCE TEXT, and that text is written in the vendor's own
++ * BF_PXP_* / BM_PXP_* / BP_PXP_* field macros. Filling a slot therefore
++ * needs those macros, and this project's rule is that no register value is
++ * ever typed by a person.
++ *
++ * So this file is a COPY, not a transcription. Every line between the
++ * WFE-REGS markers below is lifted verbatim, block by block, out of
++ * drivers/dma/pxp/regs-pxp_v3.h in the vendor GPL drop: the file's own
++ * copyright, provenance and "created by xml file" lines are above because
++ * the text is that file's. Nothing was evaluated, reordered inside a
++ * block, corrected or renamed. tests/56-mainline-kernel.sh checks every
++ * line here against the file in the build volume, so a line that stops
++ * matching the vendor's is a test failure rather than a silent drift.
++ *
++ * WHY COPY RATHER THAN INCLUDE, which is the same answer epdc_pxp.h gives
++ * for imx-pxp.h: the vendor tree is not this kernel. It is a separate
++ * 4.1 source drop that lives in a docker volume and is never compiled
++ * here, and no Makefile in this tree could put it on an include path.
++ *
++ * WHY A SUBSET. regs-pxp_v3.h is 26,947 lines and covers every block of
++ * the PXP. What is here is exactly the fields the replay reads or writes
++ * and not one more: a wider copy would be carrying register definitions
++ * that no line of this driver can be checked against.
++ *
++ * WHAT IS NOT HERE. Everything the legacy path needs is already in
++ * epdc_pxp.h, copied from mainline's imx-pxp.h by patch 0033, and nothing
++ * below redefines any of it. HW_PXP_* offsets are absent on purpose too:
++ * every offset this driver writes or reads comes from the generated
++ * tables, which is what makes the replay checkable against the extractor.
++ */
++#ifndef __PXP_WFE_V3P_REGS_H
++#define __PXP_WFE_V3P_REGS_H
++
++/* WFE-REGS-BEGIN (verbatim from the vendor's drivers/dma/pxp/regs-pxp_v3.h) */
++#define BP_PXP_WFB_FETCH_BUF1_CORD_YCORD      16
++#define BM_PXP_WFB_FETCH_BUF1_CORD_YCORD 0x3FFF0000
++#define BF_PXP_WFB_FETCH_BUF1_CORD_YCORD(v)  \
++        (((v) << 16) & BM_PXP_WFB_FETCH_BUF1_CORD_YCORD)
++#define BP_PXP_WFB_FETCH_BUF1_CORD_XCORD      0
++#define BM_PXP_WFB_FETCH_BUF1_CORD_XCORD 0x00003FFF
++#define BF_PXP_WFB_FETCH_BUF1_CORD_XCORD(v)  \
++        (((v) << 0) & BM_PXP_WFB_FETCH_BUF1_CORD_XCORD)
++#define BP_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT      16
++#define BM_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT 0xFFFF0000
++#define BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT(v) \
++        (((v) << 16) & BM_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT)
++#define BP_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH      0
++#define BM_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH 0x0000FFFF
++#define BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH)
++#define BP_PXP_WFB_FETCH_BUF2_CORD_YCORD      16
++#define BM_PXP_WFB_FETCH_BUF2_CORD_YCORD 0x3FFF0000
++#define BF_PXP_WFB_FETCH_BUF2_CORD_YCORD(v)  \
++        (((v) << 16) & BM_PXP_WFB_FETCH_BUF2_CORD_YCORD)
++#define BP_PXP_WFB_FETCH_BUF2_CORD_XCORD      0
++#define BM_PXP_WFB_FETCH_BUF2_CORD_XCORD 0x00003FFF
++#define BF_PXP_WFB_FETCH_BUF2_CORD_XCORD(v)  \
++        (((v) << 0) & BM_PXP_WFB_FETCH_BUF2_CORD_XCORD)
++#define BP_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT      16
++#define BM_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT 0xFFFF0000
++#define BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT(v) \
++        (((v) << 16) & BM_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT)
++#define BP_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH      0
++#define BM_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH 0x0000FFFF
++#define BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH)
++#define BP_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH      0
++#define BM_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH 0x0000FFFF
++#define BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH)
++#define BP_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT      16
++#define BM_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT 0xFFFF0000
++#define BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT(v) \
++        (((v) << 16) & BM_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT)
++#define BP_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH      0
++#define BM_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH 0x0000FFFF
++#define BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH)
++#define BP_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT      16
++#define BM_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT 0xFFFF0000
++#define BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT(v) \
++        (((v) << 16) & BM_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT)
++#define BP_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH      0
++#define BM_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH 0x0000FFFF
++#define BF_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH(v)  \
++        (((v) << 0) & BM_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH)
++#define BP_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH      16
++#define BM_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH 0xFFFF0000
++#define BF_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH(v) \
++        (((v) << 16) & BM_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH)
++#define BP_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0      0
++#define BM_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0 0xFFFFFFFF
++#define BF_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0(v)   (v)
++#define BP_PXP_WFE_B_STORE_ADDR_0_CH1_OUT_BASE_ADDR0      0
++#define BM_PXP_WFE_B_STORE_ADDR_0_CH1_OUT_BASE_ADDR0 0xFFFFFFFF
++#define BF_PXP_WFE_B_STORE_ADDR_0_CH1_OUT_BASE_ADDR0(v)   (v)
++#define BP_PXP_ALU_B_BUF_SIZE_BUF_WIDTH      0
++#define BM_PXP_ALU_B_BUF_SIZE_BUF_WIDTH 0x00000FFF
++#define BF_PXP_ALU_B_BUF_SIZE_BUF_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_ALU_B_BUF_SIZE_BUF_WIDTH)
++#define BP_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT      16
++#define BM_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT 0x0FFF0000
++#define BF_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT(v)  \
++        (((v) << 16) & BM_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT)
++#define BP_PXP_WFE_B_DIMENSIONS_WIDTH      0
++#define BM_PXP_WFE_B_DIMENSIONS_WIDTH 0x00000FFF
++#define BF_PXP_WFE_B_DIMENSIONS_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_WFE_B_DIMENSIONS_WIDTH)
++#define BP_PXP_WFE_B_DIMENSIONS_HEIGHT      16
++#define BM_PXP_WFE_B_DIMENSIONS_HEIGHT 0x0FFF0000
++#define BF_PXP_WFE_B_DIMENSIONS_HEIGHT(v)  \
++        (((v) << 16) & BM_PXP_WFE_B_DIMENSIONS_HEIGHT)
++#define BP_PXP_WFE_B_OFFSET_X_OFFSET      0
++#define BM_PXP_WFE_B_OFFSET_X_OFFSET 0x00000FFF
++#define BF_PXP_WFE_B_OFFSET_X_OFFSET(v)  \
++        (((v) << 0) & BM_PXP_WFE_B_OFFSET_X_OFFSET)
++#define BP_PXP_WFE_B_OFFSET_Y_OFFSET      16
++#define BM_PXP_WFE_B_OFFSET_Y_OFFSET 0x0FFF0000
++#define BF_PXP_WFE_B_OFFSET_Y_OFFSET(v)  \
++        (((v) << 16) & BM_PXP_WFE_B_OFFSET_Y_OFFSET)
++#define BM_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y 0x02000000
++#define BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y(v)  \
++        (((v) << 25) & BM_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y)
++#define BP_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y      20
++#define BM_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y 0x00300000
++#define BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y(v)  \
++        (((v) << 20) & BM_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y)
++#define BM_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X 0x01000000
++#define BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X(v)  \
++        (((v) << 24) & BM_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X)
++#define BP_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X      16
++#define BM_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X 0x00030000
++#define BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X(v)  \
++        (((v) << 16) & BM_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X)
++#define BP_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL      28
++#define BM_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL 0x30000000
++#define BF_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL(v)  \
++        (((v) << 28) & BM_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL)
++#define BP_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS      8
++#define BM_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS 0x00001F00
++#define BF_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS(v)  \
++        (((v) << 8) & BM_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS)
++#define BP_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS      0
++#define BM_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS 0x0000001F
++#define BF_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS(v)  \
++        (((v) << 0) & BM_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS)
++#define BM_PXP_WFE_B_STORE_CTRL_CH1_CH_EN 0x00000001
++#define BF_PXP_WFE_B_STORE_CTRL_CH1_CH_EN(v)  \
++        (((v) << 0) & BM_PXP_WFE_B_STORE_CTRL_CH1_CH_EN)
++#define BP_PXP_HIST_A_BUF_SIZE_HEIGHT      16
++#define BM_PXP_HIST_A_BUF_SIZE_HEIGHT 0x0FFF0000
++#define BF_PXP_HIST_A_BUF_SIZE_HEIGHT(v)  \
++        (((v) << 16) & BM_PXP_HIST_A_BUF_SIZE_HEIGHT)
++#define BP_PXP_HIST_A_BUF_SIZE_WIDTH      0
++#define BM_PXP_HIST_A_BUF_SIZE_WIDTH 0x00000FFF
++#define BF_PXP_HIST_A_BUF_SIZE_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_HIST_A_BUF_SIZE_WIDTH)
++#define BP_PXP_HIST_B_BUF_SIZE_HEIGHT      16
++#define BM_PXP_HIST_B_BUF_SIZE_HEIGHT 0x0FFF0000
++#define BF_PXP_HIST_B_BUF_SIZE_HEIGHT(v)  \
++        (((v) << 16) & BM_PXP_HIST_B_BUF_SIZE_HEIGHT)
++#define BP_PXP_HIST_B_BUF_SIZE_WIDTH      0
++#define BM_PXP_HIST_B_BUF_SIZE_WIDTH 0x00000FFF
++#define BF_PXP_HIST_B_BUF_SIZE_WIDTH(v)  \
++        (((v) << 0) & BM_PXP_HIST_B_BUF_SIZE_WIDTH)
++#define BP_PXP_HIST_B_CTRL_STATUS      8
++#define BM_PXP_HIST_B_CTRL_STATUS 0x00001F00
++#define BF_PXP_HIST_B_CTRL_STATUS(v)  \
++        (((v) << 8) & BM_PXP_HIST_B_CTRL_STATUS)
++#define BM_PXP_IRQ_WFE_B_STORE_IRQ 0x00008000
++#define BF_PXP_IRQ_WFE_B_STORE_IRQ(v)  \
++        (((v) << 15) & BM_PXP_IRQ_WFE_B_STORE_IRQ)
++#define BM_PXP_IRQ_WFE_B_CH0_STORE_IRQ 0x00000400
++#define BF_PXP_IRQ_WFE_B_CH0_STORE_IRQ(v)  \
++        (((v) << 10) & BM_PXP_IRQ_WFE_B_CH0_STORE_IRQ)
++#define BM_PXP_IRQ_WFE_B_CH1_STORE_IRQ 0x00000800
++#define BF_PXP_IRQ_WFE_B_CH1_STORE_IRQ(v)  \
++        (((v) << 11) & BM_PXP_IRQ_WFE_B_CH1_STORE_IRQ)
++/* WFE-REGS-END */
++
++#endif /* __PXP_WFE_V3P_REGS_H */
+diff -urN a/drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_tables.h b/drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_tables.h
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_tables.h
+@@ -0,0 +1,1629 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (C) 2010-2016 Freescale Semiconductor, Inc.
++ *
++ * Copyright 2017 NXP
++ *
++ * Based on STMP378X PxP driver
++ * Copyright 2008-2009 Embedded Alley Solutions, Inc All Rights Reserved.
++ *
++ * PXP WFE register tables for the i.MX6SLL, which the vendor driver treats as
++ * PXP_V3P. GENERATED FILE, DO NOT EDIT. Every value below is the vendor's own
++ * expression compiled against the vendor's own register header; nothing here
++ * was typed or evaluated by hand.
++ *
++ * Generated by tools/pxp-tables/extract.py from
++ *   drivers/dma/pxp/pxp_dma_v3.c  md5 72c7ae1eb1e279473f98e725d3ef0408
++ *   drivers/dma/pxp/regs-pxp_v3.h  md5 ddf3289e24b31878cc51b8fc1443428d
++ *
++ * The vendor sources are GPL-2.0, so these tables are too. What they are and
++ * what they deliberately do NOT decode: tools/pxp-tables/README.md.
++ *
++ * To regenerate: ./tools/pxp-tables/regen.sh
++ */
++
++#ifndef __PXP_WFE_V3P_TABLES_H
++#define __PXP_WFE_V3P_TABLES_H
++
++/*
++ * Conditional compilation, as this tool resolved it:
++ *   CONFIG_REAGLD_ALGO_CHECK: not defined, not a Kconfig symbol: the string
++ *     appears nowhere in the vendor tree except the #ifdef itself, so it can
++ *     never be defined
++ *   NIGHT_MODE: defined, #define in pxp_dma_v3.c
++ *
++ * Write accessors found in the extracted functions: __raw_writel
++ * Read accessors found: __raw_readl
++ * Register bases the vendor writes through: pxp->base, pxp_reg_base. Both
++ *   name the same mapping of the PXP block.
++ */
++
++/* One unconditional register write with a compile-time constant value. */
++struct epdc_pxp_write {
++	u16 off;
++	u32 val;
++};
++
++/* One register write whose value the driver has to supply per update. */
++struct epdc_pxp_slot {
++	u16 off;
++	const char *expr;
++};
++
++/* One register read the vendor makes, in source order. */
++struct epdc_pxp_read {
++	u16 off;
++	const char *expr;
++};
++
++/* ---------------------------------------------------------
++ * pxp_wfe_a_configure_v3p (drivers/dma/pxp/pxp_dma_v3.c:2333)
++ *
++ * brief: the V3P working-buffer build, static configuration
++ *
++ * 205 writes: 205 constant, 0 constant but guarded, 0 per-update. 0 reads.
++ * Also calls pxp_lut_cleanup_multiple() at :2766 when pxp->devdata &&
++ *   pxp->devdata->pxp_lut_cleanup_multiple, which writes registers of its
++ *   own.
++ */
++
++static const struct epdc_pxp_write pxp_wfe_a_configure_v3p[] = {
++	{ 0x1100, 0x00100101 },	/* seq 0, :2339 HW_PXP_WFB_FETCH_CTRL */
++	{ 0x1170, 0x10000003 },	/* seq 1, :2356 HW_PXP_WFB_ARRAY_PIXEL0_MASK */
++	{ 0x1180, 0x10000407 },	/* seq 2, :2366 HW_PXP_WFB_ARRAY_PIXEL1_MASK */
++	{ 0x1190, 0x10000809 },	/* seq 3, :2376 HW_PXP_WFB_ARRAY_PIXEL2_MASK */
++	{ 0x11a0, 0x10000a0f },	/* seq 4, :2386 HW_PXP_WFB_ARRAY_PIXEL3_MASK */
++	{ 0x11b0, 0x00000407 },	/* seq 5, :2396 HW_PXP_WFB_ARRAY_PIXEL4_MASK */
++	{ 0x1310, 0x00000000 },	/* seq 6, :2406 HW_PXP_WFB_ARRAY_REG0 */
++	{ 0x1320, 0x00000000 },	/* seq 7, :2407 HW_PXP_WFB_ARRAY_REG1 */
++	{ 0x1330, 0x00000001 },	/* seq 8, :2408 HW_PXP_WFB_ARRAY_REG2 */
++	{ 0x1340, 0x01000601 },	/* seq 9, :2411 HW_PXP_WFE_B_STORE_CTRL_CH0 */
++	{ 0x1350, 0x00000601 },	/* seq 10, :2427 HW_PXP_WFE_B_STORE_CTRL_CH1 */
++	{ 0x13b0, 0x00000000 },	/* seq 11, :2440 HW_PXP_WFE_B_STORE_SHIFT_CTRL_CH0 */
++	{ 0x13c0, 0x00000004 },	/* seq 12, :2448 HW_PXP_WFE_B_STORE_SHIFT_CTRL_CH1 */
++	{ 0x1430, 0x00000000 },	/* seq 13, :2454 HW_PXP_WFE_B_STORE_FILL_DATA_CH0 */
++	{ 0x1460, 0x00000000 },	/* seq 14, :2457 HW_PXP_WFE_B_STORE_D_MASK0_H_CH0 */
++	{ 0x1470, 0x0000000f },	/* seq 15, :2460 HW_PXP_WFE_B_STORE_D_MASK0_L_CH0 */
++	{ 0x1480, 0x00000000 },	/* seq 16, :2463 HW_PXP_WFE_B_STORE_D_MASK1_H_CH0 */
++	{ 0x1490, 0x00000f00 },	/* seq 17, :2466 HW_PXP_WFE_B_STORE_D_MASK1_L_CH0 */
++	{ 0x14a0, 0x00000000 },	/* seq 18, :2469 HW_PXP_WFE_B_STORE_D_MASK2_H_CH0 */
++	{ 0x14b0, 0x00000000 },	/* seq 19, :2472 HW_PXP_WFE_B_STORE_D_MASK2_L_CH0 */
++	{ 0x14c0, 0x00000000 },	/* seq 20, :2475 HW_PXP_WFE_B_STORE_D_MASK3_H_CH0 */
++	{ 0x14d0, 0x3f000000 },	/* seq 21, :2478 HW_PXP_WFE_B_STORE_D_MASK3_L_CH0 */
++	{ 0x14e0, 0x0000000f },	/* seq 22, :2481 HW_PXP_WFE_B_STORE_D_MASK4_H_CH0 */
++	{ 0x14f0, 0x00000000 },	/* seq 23, :2484 HW_PXP_WFE_B_STORE_D_MASK4_L_CH0 */
++	{ 0x1500, 0x00000000 },	/* seq 24, :2487 HW_PXP_WFE_B_STORE_D_MASK5_H_CH0 */
++	{ 0x1510, 0x00000000 },	/* seq 25, :2488 HW_PXP_WFE_B_STORE_D_MASK5_L_CH0 */
++	{ 0x1520, 0x00000000 },	/* seq 26, :2489 HW_PXP_WFE_B_STORE_D_MASK6_H_CH0 */
++	{ 0x1530, 0x00000000 },	/* seq 27, :2490 HW_PXP_WFE_B_STORE_D_MASK6_L_CH0 */
++	{ 0x1540, 0x00000000 },	/* seq 28, :2491 HW_PXP_WFE_B_STORE_D_MASK7_H_CH0 */
++	{ 0x1550, 0x00000000 },	/* seq 29, :2492 HW_PXP_WFE_B_STORE_D_MASK7_L_CH0 */
++	{ 0x1560, 0x92989ca0 },	/* seq 30, :2494 HW_PXP_WFE_B_STORE_D_SHIFT_L_CH0 */
++	{ 0x1570, 0x0000001c },	/* seq 31, :2505 HW_PXP_WFE_B_STORE_D_SHIFT_H_CH0 */
++	{ 0x1580, 0x66660141 },	/* seq 32, :2515 HW_PXP_WFE_B_STORE_F_SHIFT_L_CH0 */
++	{ 0x1590, 0x00000000 },	/* seq 33, :2526 HW_PXP_WFE_B_STORE_F_SHIFT_H_CH0 */
++	{ 0x15a0, 0x08040201 },	/* seq 34, :2537 HW_PXP_WFE_B_STORE_F_MASK_L_CH0 */
++	{ 0x15b0, 0x00000000 },	/* seq 35, :2544 HW_PXP_WFE_B_STORE_F_MASK_H_CH0 */
++	{ 0x28c0, 0x00000000 },	/* seq 36, :2553 HW_PXP_ALU_B_INST_ENTRY */
++	{ 0x28d0, 0x00000000 },	/* seq 37, :2556 HW_PXP_ALU_B_PARAM */
++	{ 0x28e0, 0x00000000 },	/* seq 38, :2560 HW_PXP_ALU_B_CONFIG */
++	{ 0x28f0, 0x00000000 },	/* seq 39, :2563 HW_PXP_ALU_B_LUT_CONFIG */
++	{ 0x2900, 0x00000000 },	/* seq 40, :2567 HW_PXP_ALU_B_LUT_DATA0 */
++	{ 0x2910, 0x00000000 },	/* seq 41, :2570 HW_PXP_ALU_B_LUT_DATA1 */
++	{ 0x28a0, 0x00001001 },	/* seq 42, :2573 HW_PXP_ALU_B_CTRL */
++	{ 0x1d50, 0x00000000 },	/* seq 43, :2580 HW_PXP_WFE_B_STAGE1_MUX0 */
++	{ 0x1d60, 0x00000000 },	/* seq 44, :2581 HW_PXP_WFE_B_STAGE1_MUX1 */
++	{ 0x1d70, 0x00000000 },	/* seq 45, :2582 HW_PXP_WFE_B_STAGE1_MUX2 */
++	{ 0x1d80, 0x03000000 },	/* seq 46, :2583 HW_PXP_WFE_B_STAGE1_MUX3 */
++	{ 0x1d90, 0x00000003 },	/* seq 47, :2584 HW_PXP_WFE_B_STAGE1_MUX4 */
++	{ 0x1da0, 0x04000000 },	/* seq 48, :2585 HW_PXP_WFE_B_STAGE1_MUX5 */
++	{ 0x1db0, 0x04090401 },	/* seq 49, :2586 HW_PXP_WFE_B_STAGE1_MUX6 */
++	{ 0x1dc0, 0x000b0b0a },	/* seq 50, :2587 HW_PXP_WFE_B_STAGE1_MUX7 */
++	{ 0x1dd0, 0x00000000 },	/* seq 51, :2588 HW_PXP_WFE_B_STAGE1_MUX8 */
++	{ 0x1de0, 0x1901290c },	/* seq 52, :2590 HW_PXP_WFE_B_STAGE2_MUX0 */
++	{ 0x1df0, 0x01290c02 },	/* seq 53, :2591 HW_PXP_WFE_B_STAGE2_MUX1 */
++	{ 0x1e00, 0x290c0219 },	/* seq 54, :2592 HW_PXP_WFE_B_STAGE2_MUX2 */
++	{ 0x1e10, 0x00021901 },	/* seq 55, :2593 HW_PXP_WFE_B_STAGE2_MUX3 */
++	{ 0x1e20, 0x00000000 },	/* seq 56, :2594 HW_PXP_WFE_B_STAGE2_MUX4 */
++	{ 0x1e30, 0x1901290c },	/* seq 57, :2595 HW_PXP_WFE_B_STAGE2_MUX5 */
++	{ 0x1e40, 0x01290c02 },	/* seq 58, :2596 HW_PXP_WFE_B_STAGE2_MUX6 */
++	{ 0x1e50, 0x1b0c0219 },	/* seq 59, :2597 HW_PXP_WFE_B_STAGE2_MUX7 */
++	{ 0x1e60, 0x0c022a0f },	/* seq 60, :2598 HW_PXP_WFE_B_STAGE2_MUX8 */
++	{ 0x1e70, 0x022a121c },	/* seq 61, :2599 HW_PXP_WFE_B_STAGE2_MUX9 */
++	{ 0x1e80, 0x00000000 },	/* seq 62, :2600 HW_PXP_WFE_B_STAGE2_MUX10 */
++	{ 0x1e90, 0x00000000 },	/* seq 63, :2601 HW_PXP_WFE_B_STAGE2_MUX11 */
++	{ 0x1ea0, 0x00000000 },	/* seq 64, :2602 HW_PXP_WFE_B_STAGE2_MUX12 */
++	{ 0x1eb0, 0x2a123a1d },	/* seq 65, :2604 HW_PXP_WFE_B_STAGE3_MUX0 */
++	{ 0x1ec0, 0x00000013 },	/* seq 66, :2605 HW_PXP_WFE_B_STAGE3_MUX1 */
++	{ 0x1ed0, 0x2a123a1d },	/* seq 67, :2606 HW_PXP_WFE_B_STAGE3_MUX2 */
++	{ 0x1ee0, 0x00000013 },	/* seq 68, :2607 HW_PXP_WFE_B_STAGE3_MUX3 */
++	{ 0x1ef0, 0x3b202c1d },	/* seq 69, :2608 HW_PXP_WFE_B_STAGE3_MUX4 */
++	{ 0x1f00, 0x00000013 },	/* seq 70, :2609 HW_PXP_WFE_B_STAGE3_MUX5 */
++	{ 0x1f10, 0x3b232d1d },	/* seq 71, :2610 HW_PXP_WFE_B_STAGE3_MUX6 */
++	{ 0x1f20, 0x00000013 },	/* seq 72, :2611 HW_PXP_WFE_B_STAGE3_MUX7 */
++	{ 0x1f30, 0x07060504 },	/* seq 73, :2612 HW_PXP_WFE_B_STAGE3_MUX8 */
++	{ 0x1f40, 0x00000008 },	/* seq 74, :2613 HW_PXP_WFE_B_STAGE3_MUX9 */
++	{ 0x1f50, 0x03020100 },	/* seq 75, :2614 HW_PXP_WFE_B_STAGE3_MUX10 */
++	{ 0x1f60, 0x00000000 },	/* seq 76, :2616 HW_PXP_WFE_B_STG1_5X8_OUT0_0 */
++	{ 0x1f70, 0x00000000 },	/* seq 77, :2617 HW_PXP_WFE_B_STG1_5X8_OUT0_1 */
++	{ 0x1f80, 0x00000000 },	/* seq 78, :2618 HW_PXP_WFE_B_STG1_5X8_OUT0_2 */
++	{ 0x1f90, 0x00000000 },	/* seq 79, :2619 HW_PXP_WFE_B_STG1_5X8_OUT0_3 */
++	{ 0x1fa0, 0x00000000 },	/* seq 80, :2620 HW_PXP_WFE_B_STG1_5X8_OUT0_4 */
++	{ 0x1fb0, 0x00000000 },	/* seq 81, :2621 HW_PXP_WFE_B_STG1_5X8_OUT0_5 */
++	{ 0x1fc0, 0x00000000 },	/* seq 82, :2622 HW_PXP_WFE_B_STG1_5X8_OUT0_6 */
++	{ 0x1fd0, 0x00000000 },	/* seq 83, :2623 HW_PXP_WFE_B_STG1_5X8_OUT0_7 */
++	{ 0x1fe0, 0x00000000 },	/* seq 84, :2625 HW_PXP_WFE_B_STG1_5X8_OUT1_0 */
++	{ 0x1ff0, 0x00000000 },	/* seq 85, :2626 HW_PXP_WFE_B_STG1_5X8_OUT1_1 */
++	{ 0x2000, 0x00000000 },	/* seq 86, :2627 HW_PXP_WFE_B_STG1_5X8_OUT1_2 */
++	{ 0x2010, 0x00000000 },	/* seq 87, :2628 HW_PXP_WFE_B_STG1_5X8_OUT1_3 */
++	{ 0x2020, 0x00000000 },	/* seq 88, :2629 HW_PXP_WFE_B_STG1_5X8_OUT1_4 */
++	{ 0x2030, 0x00000000 },	/* seq 89, :2630 HW_PXP_WFE_B_STG1_5X8_OUT1_5 */
++	{ 0x2040, 0x00000000 },	/* seq 90, :2631 HW_PXP_WFE_B_STG1_5X8_OUT1_6 */
++	{ 0x2050, 0x00000000 },	/* seq 91, :2632 HW_PXP_WFE_B_STG1_5X8_OUT1_7 */
++	{ 0x2060, 0x00000000 },	/* seq 92, :2634 HW_PXP_WFE_B_STAGE1_5X8_MASKS_0 */
++	{ 0x2070, 0x00000000 },	/* seq 93, :2636 HW_PXP_WFE_B_STG1_5X1_OUT0 */
++	{ 0x2080, 0x00000000 },	/* seq 94, :2637 HW_PXP_WFE_B_STG1_5X1_MASKS */
++	{ 0x20b0, 0xffffffff },	/* seq 95, :2639 HW_PXP_WFE_B_STG1_8X1_OUT0_2 */
++	{ 0x20c0, 0xffffffff },	/* seq 96, :2640 HW_PXP_WFE_B_STG1_8X1_OUT0_3 */
++	{ 0x20d0, 0xffffffff },	/* seq 97, :2641 HW_PXP_WFE_B_STG1_8X1_OUT0_4 */
++	{ 0x20e0, 0xffffffff },	/* seq 98, :2642 HW_PXP_WFE_B_STG1_8X1_OUT0_5 */
++	{ 0x20f0, 0xffffffff },	/* seq 99, :2643 HW_PXP_WFE_B_STG1_8X1_OUT0_6 */
++	{ 0x2100, 0xffffffff },	/* seq 100, :2644 HW_PXP_WFE_B_STG1_8X1_OUT0_7 */
++	{ 0x2110, 0x00000000 },	/* seq 101, :2646 HW_PXP_WFE_B_STG1_8X1_OUT1_0 */
++	{ 0x2120, 0x00000000 },	/* seq 102, :2647 HW_PXP_WFE_B_STG1_8X1_OUT1_1 */
++	{ 0x2130, 0x00000000 },	/* seq 103, :2648 HW_PXP_WFE_B_STG1_8X1_OUT1_2 */
++	{ 0x2140, 0x00000000 },	/* seq 104, :2649 HW_PXP_WFE_B_STG1_8X1_OUT1_3 */
++	{ 0x2150, 0x00000000 },	/* seq 105, :2650 HW_PXP_WFE_B_STG1_8X1_OUT1_4 */
++	{ 0x2160, 0x00000000 },	/* seq 106, :2651 HW_PXP_WFE_B_STG1_8X1_OUT1_5 */
++	{ 0x2170, 0x00000000 },	/* seq 107, :2652 HW_PXP_WFE_B_STG1_8X1_OUT1_6 */
++	{ 0x2180, 0x00000000 },	/* seq 108, :2653 HW_PXP_WFE_B_STG1_8X1_OUT1_7 */
++	{ 0x2190, 0x00000000 },	/* seq 109, :2655 HW_PXP_WFE_B_STG1_8X1_OUT2_0 */
++	{ 0x21a0, 0x00000000 },	/* seq 110, :2656 HW_PXP_WFE_B_STG1_8X1_OUT2_1 */
++	{ 0x21b0, 0x00000000 },	/* seq 111, :2657 HW_PXP_WFE_B_STG1_8X1_OUT2_2 */
++	{ 0x21c0, 0x00000000 },	/* seq 112, :2658 HW_PXP_WFE_B_STG1_8X1_OUT2_3 */
++	{ 0x21d0, 0x00000000 },	/* seq 113, :2659 HW_PXP_WFE_B_STG1_8X1_OUT2_4 */
++	{ 0x21e0, 0x00000000 },	/* seq 114, :2660 HW_PXP_WFE_B_STG1_8X1_OUT2_5 */
++	{ 0x21f0, 0x00000000 },	/* seq 115, :2661 HW_PXP_WFE_B_STG1_8X1_OUT2_6 */
++	{ 0x2200, 0x00000000 },	/* seq 116, :2662 HW_PXP_WFE_B_STG1_8X1_OUT2_7 */
++	{ 0x2210, 0x00000000 },	/* seq 117, :2664 HW_PXP_WFE_B_STG1_8X1_OUT3_0 */
++	{ 0x2220, 0x00000000 },	/* seq 118, :2665 HW_PXP_WFE_B_STG1_8X1_OUT3_1 */
++	{ 0x2230, 0x00000000 },	/* seq 119, :2666 HW_PXP_WFE_B_STG1_8X1_OUT3_2 */
++	{ 0x2240, 0x00000000 },	/* seq 120, :2667 HW_PXP_WFE_B_STG1_8X1_OUT3_3 */
++	{ 0x2250, 0x00000000 },	/* seq 121, :2668 HW_PXP_WFE_B_STG1_8X1_OUT3_4 */
++	{ 0x2260, 0x00000000 },	/* seq 122, :2669 HW_PXP_WFE_B_STG1_8X1_OUT3_5 */
++	{ 0x2270, 0x00000000 },	/* seq 123, :2670 HW_PXP_WFE_B_STG1_8X1_OUT3_6 */
++	{ 0x2280, 0x00000000 },	/* seq 124, :2671 HW_PXP_WFE_B_STG1_8X1_OUT3_7 */
++	{ 0x2290, 0x00000000 },	/* seq 125, :2673 HW_PXP_WFE_B_STG1_8X1_OUT4_0 */
++	{ 0x22a0, 0x00000000 },	/* seq 126, :2674 HW_PXP_WFE_B_STG1_8X1_OUT4_1 */
++	{ 0x22b0, 0x00000000 },	/* seq 127, :2675 HW_PXP_WFE_B_STG1_8X1_OUT4_2 */
++	{ 0x22c0, 0x00000000 },	/* seq 128, :2676 HW_PXP_WFE_B_STG1_8X1_OUT4_3 */
++	{ 0x22d0, 0x00000000 },	/* seq 129, :2677 HW_PXP_WFE_B_STG1_8X1_OUT4_4 */
++	{ 0x22e0, 0x00000000 },	/* seq 130, :2678 HW_PXP_WFE_B_STG1_8X1_OUT4_5 */
++	{ 0x22f0, 0x00000000 },	/* seq 131, :2679 HW_PXP_WFE_B_STG1_8X1_OUT4_6 */
++	{ 0x2300, 0x00000000 },	/* seq 132, :2680 HW_PXP_WFE_B_STG1_8X1_OUT4_7 */
++	{ 0x2540, 0x00000700 },	/* seq 133, :2682 HW_PXP_WFE_B_STG2_5X1_OUT0 */
++	{ 0x2550, 0x00007000 },	/* seq 134, :2683 HW_PXP_WFE_B_STG2_5X1_OUT1 */
++	{ 0x2560, 0x0000a000 },	/* seq 135, :2684 HW_PXP_WFE_B_STG2_5X1_OUT2 */
++	{ 0x2570, 0x0000a000 },	/* seq 136, :2685 HW_PXP_WFE_B_STG2_5X1_OUT3 */
++	{ 0x2580, 0x1f1f1f1f },	/* seq 137, :2686 HW_PXP_WFE_B_STG2_5X1_MASKS */
++	{ 0x2520, 0x001f1f1f },	/* seq 138, :2688 HW_PXP_WFE_B_STAGE2_5X6_MASKS_0 */
++	{ 0x2530, 0x3f232120 },	/* seq 139, :2689 HW_PXP_WFE_B_STAGE2_5X6_ADDR_0 */
++	{ 0x2310, 0x04040404 },	/* seq 140, :2691 HW_PXP_WFE_B_STG2_5X6_OUT0_0 */
++	{ 0x2320, 0x04040404 },	/* seq 141, :2692 HW_PXP_WFE_B_STG2_5X6_OUT0_1 */
++	{ 0x2330, 0x04050505 },	/* seq 142, :2693 HW_PXP_WFE_B_STG2_5X6_OUT0_2 */
++	{ 0x2340, 0x04040404 },	/* seq 143, :2694 HW_PXP_WFE_B_STG2_5X6_OUT0_3 */
++	{ 0x2350, 0x04040404 },	/* seq 144, :2695 HW_PXP_WFE_B_STG2_5X6_OUT0_4 */
++	{ 0x2360, 0x04040404 },	/* seq 145, :2696 HW_PXP_WFE_B_STG2_5X6_OUT0_5 */
++	{ 0x2370, 0x04040404 },	/* seq 146, :2697 HW_PXP_WFE_B_STG2_5X6_OUT0_6 */
++	{ 0x2380, 0x04040404 },	/* seq 147, :2698 HW_PXP_WFE_B_STG2_5X6_OUT0_7 */
++	{ 0x2390, 0x05050505 },	/* seq 148, :2700 HW_PXP_WFE_B_STG2_5X6_OUT1_0 */
++	{ 0x23a0, 0x05050505 },	/* seq 149, :2701 HW_PXP_WFE_B_STG2_5X6_OUT1_1 */
++	{ 0x23b0, 0x05080808 },	/* seq 150, :2702 HW_PXP_WFE_B_STG2_5X6_OUT1_2 */
++	{ 0x23c0, 0x05050505 },	/* seq 151, :2703 HW_PXP_WFE_B_STG2_5X6_OUT1_3 */
++	{ 0x23d0, 0x05050505 },	/* seq 152, :2704 HW_PXP_WFE_B_STG2_5X6_OUT1_4 */
++	{ 0x23e0, 0x05050505 },	/* seq 153, :2705 HW_PXP_WFE_B_STG2_5X6_OUT1_5 */
++	{ 0x23f0, 0x05050505 },	/* seq 154, :2706 HW_PXP_WFE_B_STG2_5X6_OUT1_6 */
++	{ 0x2400, 0x05050505 },	/* seq 155, :2707 HW_PXP_WFE_B_STG2_5X6_OUT1_7 */
++	{ 0x2410, 0x07070707 },	/* seq 156, :2709 HW_PXP_WFE_B_STG2_5X6_OUT2_0 */
++	{ 0x2420, 0x07070707 },	/* seq 157, :2710 HW_PXP_WFE_B_STG2_5X6_OUT2_1 */
++	{ 0x2430, 0x070c0c0c },	/* seq 158, :2711 HW_PXP_WFE_B_STG2_5X6_OUT2_2 */
++	{ 0x2440, 0x07070707 },	/* seq 159, :2712 HW_PXP_WFE_B_STG2_5X6_OUT2_3 */
++	{ 0x2450, 0x0f0f0f0f },	/* seq 160, :2713 HW_PXP_WFE_B_STG2_5X6_OUT2_4 */
++	{ 0x2460, 0x0f0f0f0f },	/* seq 161, :2714 HW_PXP_WFE_B_STG2_5X6_OUT2_5 */
++	{ 0x2470, 0x0f0f0f0f },	/* seq 162, :2715 HW_PXP_WFE_B_STG2_5X6_OUT2_6 */
++	{ 0x2480, 0x0f0f0f0f },	/* seq 163, :2716 HW_PXP_WFE_B_STG2_5X6_OUT2_7 */
++	{ 0x2490, 0x00000000 },	/* seq 164, :2718 HW_PXP_WFE_B_STG2_5X6_OUT3_0 */
++	{ 0x24a0, 0x00000000 },	/* seq 165, :2719 HW_PXP_WFE_B_STG2_5X6_OUT3_1 */
++	{ 0x24b0, 0x00000000 },	/* seq 166, :2720 HW_PXP_WFE_B_STG2_5X6_OUT3_2 */
++	{ 0x24c0, 0x00000000 },	/* seq 167, :2721 HW_PXP_WFE_B_STG2_5X6_OUT3_3 */
++	{ 0x24e0, 0x00000000 },	/* seq 168, :2722 HW_PXP_WFE_B_STG2_5X6_OUT3_4 */
++	{ 0x24f0, 0x00000000 },	/* seq 169, :2723 HW_PXP_WFE_B_STG2_5X6_OUT3_5 */
++	{ 0x2500, 0x00000000 },	/* seq 170, :2724 HW_PXP_WFE_B_STG2_5X6_OUT3_6 */
++	{ 0x2510, 0x00000000 },	/* seq 171, :2725 HW_PXP_WFE_B_STG2_5X6_OUT3_7 */
++	{ 0x2790, 0x1f1f1f1f },	/* seq 172, :2727 HW_PXP_WFE_B_STG3_F8X1_MASKS */
++	{ 0x2590, 0x00000700 },	/* seq 173, :2729 HW_PXP_WFE_B_STG3_F8X1_OUT0_0 */
++	{ 0x25a0, 0x00000000 },	/* seq 174, :2730 HW_PXP_WFE_B_STG3_F8X1_OUT0_1 */
++	{ 0x25b0, 0x00000000 },	/* seq 175, :2731 HW_PXP_WFE_B_STG3_F8X1_OUT0_2 */
++	{ 0x25c0, 0x00000000 },	/* seq 176, :2732 HW_PXP_WFE_B_STG3_F8X1_OUT0_3 */
++	{ 0x25d0, 0x00000000 },	/* seq 177, :2733 HW_PXP_WFE_B_STG3_F8X1_OUT0_4 */
++	{ 0x25e0, 0x00000000 },	/* seq 178, :2734 HW_PXP_WFE_B_STG3_F8X1_OUT0_5 */
++	{ 0x25f0, 0x00000000 },	/* seq 179, :2735 HW_PXP_WFE_B_STG3_F8X1_OUT0_6 */
++	{ 0x2600, 0x00000000 },	/* seq 180, :2736 HW_PXP_WFE_B_STG3_F8X1_OUT0_7 */
++	{ 0x2610, 0x00007000 },	/* seq 181, :2738 HW_PXP_WFE_B_STG3_F8X1_OUT1_0 */
++	{ 0x2620, 0x00000000 },	/* seq 182, :2739 HW_PXP_WFE_B_STG3_F8X1_OUT1_1 */
++	{ 0x2630, 0x00000000 },	/* seq 183, :2740 HW_PXP_WFE_B_STG3_F8X1_OUT1_2 */
++	{ 0x2640, 0x00000000 },	/* seq 184, :2741 HW_PXP_WFE_B_STG3_F8X1_OUT1_3 */
++	{ 0x2650, 0x00000000 },	/* seq 185, :2742 HW_PXP_WFE_B_STG3_F8X1_OUT1_4 */
++	{ 0x2660, 0x00000000 },	/* seq 186, :2743 HW_PXP_WFE_B_STG3_F8X1_OUT1_5 */
++	{ 0x2670, 0x00000000 },	/* seq 187, :2744 HW_PXP_WFE_B_STG3_F8X1_OUT1_6 */
++	{ 0x2680, 0x00000000 },	/* seq 188, :2745 HW_PXP_WFE_B_STG3_F8X1_OUT1_7 */
++	{ 0x2690, 0x0000a000 },	/* seq 189, :2747 HW_PXP_WFE_B_STG3_F8X1_OUT2_0 */
++	{ 0x26a0, 0x00000000 },	/* seq 190, :2748 HW_PXP_WFE_B_STG3_F8X1_OUT2_1 */
++	{ 0x26b0, 0x00000000 },	/* seq 191, :2749 HW_PXP_WFE_B_STG3_F8X1_OUT2_2 */
++	{ 0x26c0, 0x00000000 },	/* seq 192, :2750 HW_PXP_WFE_B_STG3_F8X1_OUT2_3 */
++	{ 0x26d0, 0x00000000 },	/* seq 193, :2751 HW_PXP_WFE_B_STG3_F8X1_OUT2_4 */
++	{ 0x26e0, 0x00000000 },	/* seq 194, :2752 HW_PXP_WFE_B_STG3_F8X1_OUT2_5 */
++	{ 0x26f0, 0x00000000 },	/* seq 195, :2753 HW_PXP_WFE_B_STG3_F8X1_OUT2_6 */
++	{ 0x2700, 0x00000000 },	/* seq 196, :2754 HW_PXP_WFE_B_STG3_F8X1_OUT2_7 */
++	{ 0x2710, 0x0000a000 },	/* seq 197, :2756 HW_PXP_WFE_B_STG3_F8X1_OUT3_0 */
++	{ 0x2720, 0x00000000 },	/* seq 198, :2757 HW_PXP_WFE_B_STG3_F8X1_OUT3_1 */
++	{ 0x2730, 0x00000000 },	/* seq 199, :2758 HW_PXP_WFE_B_STG3_F8X1_OUT3_2 */
++	{ 0x2740, 0x00000000 },	/* seq 200, :2759 HW_PXP_WFE_B_STG3_F8X1_OUT3_3 */
++	{ 0x2750, 0x00000000 },	/* seq 201, :2760 HW_PXP_WFE_B_STG3_F8X1_OUT3_4 */
++	{ 0x2760, 0x00000000 },	/* seq 202, :2761 HW_PXP_WFE_B_STG3_F8X1_OUT3_5 */
++	{ 0x2770, 0x00000000 },	/* seq 203, :2762 HW_PXP_WFE_B_STG3_F8X1_OUT3_6 */
++	{ 0x2780, 0x00000000 },	/* seq 204, :2763 HW_PXP_WFE_B_STG3_F8X1_OUT3_7 */
++};
++
++/* ---------------------------------------------------------
++ * pxp_wfe_a_process_v3p (drivers/dma/pxp/pxp_dma_v3.c:2928)
++ *
++ * brief: the V3P working-buffer build, per-update programming
++ *
++ * 24 writes: 3 constant, 2 constant but guarded, 19 per-update. 1 read.
++ */
++
++static const struct epdc_pxp_write pxp_wfe_a_process_v3p[] = {
++	{ 0x1420, 0x00000000 },	/* seq 12, :2990 HW_PXP_WFE_B_STORE_ADDR_1_CH0 */
++	{ 0x1450, 0x00000000 },	/* seq 14, :2998 HW_PXP_WFE_B_STORE_ADDR_1_CH1 */
++	{ 0x1d00, 0x00000005 },	/* seq 20, :3021 HW_PXP_WFE_B_CTRL */
++};
++
++static const struct epdc_pxp_slot pxp_wfe_a_process_v3p_slots[] = {
++	/*
++	 * seq 0, :2950 HW_PXP_WFB_FETCH_BUF1_ADDR
++	 * depends on: fetch_ch0, paddr
++	 * as written:
++	 *   __raw_writel(fetch_ch0->paddr, pxp->base + HW_PXP_WFB_FETCH_BUF1_ADDR);
++	 */
++	{ 0x1110, "fetch_ch0->paddr" },
++	/*
++	 * seq 1, :2952 HW_PXP_WFB_FETCH_BUF1_CORD
++	 * depends on: fetch_ch0, top, left
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFB_FETCH_BUF1_CORD_YCORD(fetch_ch0->top) |
++	 *           BF_PXP_WFB_FETCH_BUF1_CORD_XCORD(fetch_ch0->left),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF1_CORD);
++	 */
++	{ 0x1270,
++		"BF_PXP_WFB_FETCH_BUF1_CORD_YCORD(fetch_ch0->top) | "
++		"BF_PXP_WFB_FETCH_BUF1_CORD_XCORD(fetch_ch0->left)"
++	},
++	/*
++	 * seq 2, :2956 HW_PXP_WFB_FETCH_BUF1_PITCH
++	 * depends on: fetch_ch0, stride
++	 * as written:
++	 *   __raw_writel(fetch_ch0->stride, pxp->base + HW_PXP_WFB_FETCH_BUF1_PITCH);
++	 */
++	{ 0x1120, "fetch_ch0->stride" },
++	/*
++	 * seq 3, :2958 HW_PXP_WFB_FETCH_BUF1_SIZE
++	 * depends on: fetch_ch0, height, width
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT(fetch_ch0->height - 1) |
++	 *           BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH(fetch_ch0->width - 1),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF1_SIZE);
++	 */
++	{ 0x1130,
++		"BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT(fetch_ch0->height - "
++		"1) | BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH(fetch_ch0->width "
++		"- 1)"
++	},
++	/*
++	 * seq 4, :2962 HW_PXP_WFB_FETCH_BUF2_ADDR
++	 * depends on: fetch_ch1, paddr
++	 * as written:
++	 *   __raw_writel(fetch_ch1->paddr, pxp->base + HW_PXP_WFB_FETCH_BUF2_ADDR);
++	 */
++	{ 0x1140, "fetch_ch1->paddr" },
++	/*
++	 * seq 5, :2964 HW_PXP_WFB_FETCH_BUF2_CORD
++	 * depends on: fetch_ch1, top, left
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFB_FETCH_BUF2_CORD_YCORD(fetch_ch1->top) |
++	 *           BF_PXP_WFB_FETCH_BUF2_CORD_XCORD(fetch_ch1->left),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF2_CORD);
++	 */
++	{ 0x1280,
++		"BF_PXP_WFB_FETCH_BUF2_CORD_YCORD(fetch_ch1->top) | "
++		"BF_PXP_WFB_FETCH_BUF2_CORD_XCORD(fetch_ch1->left)"
++	},
++	/*
++	 * seq 6, :2968 HW_PXP_WFB_FETCH_BUF2_PITCH
++	 * depends on: fetch_ch1, stride
++	 * as written:
++	 *   __raw_writel(fetch_ch1->stride * 2, pxp->base + HW_PXP_WFB_FETCH_BUF2_PITCH);
++	 */
++	{ 0x1150, "fetch_ch1->stride * 2" },
++	/*
++	 * seq 7, :2970 HW_PXP_WFB_FETCH_BUF2_SIZE
++	 * depends on: fetch_ch1, height, width
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT(fetch_ch1->height - 1) |
++	 *           BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH(fetch_ch1->width - 1),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF2_SIZE);
++	 */
++	{ 0x1160,
++		"BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT(fetch_ch1->height - "
++		"1) | BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH(fetch_ch1->width "
++		"- 1)"
++	},
++	/*
++	 * seq 8, :2975 HW_PXP_WFE_B_STORE_SIZE_CH0
++	 * depends on: store_ch0, width, height
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH(store_ch0->width - 1) |
++	 *           BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT(store_ch0->height - 1),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_SIZE_CH0);
++	 */
++	{ 0x1380,
++		"BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH(store_ch0->width - 1) "
++		"| BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT(store_ch0->height "
++		"- 1)"
++	},
++	/*
++	 * seq 9, :2980 HW_PXP_WFE_B_STORE_SIZE_CH1
++	 * depends on: store_ch1, width, height
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH(store_ch1->width - 1) |
++	 *           BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT(store_ch1->height - 1),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_SIZE_CH1);
++	 */
++	{ 0x1390,
++		"BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH(store_ch1->width - 1) "
++		"| BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT(store_ch1->height "
++		"- 1)"
++	},
++	/*
++	 * seq 10, :2984 HW_PXP_WFE_B_STORE_PITCH
++	 * depends on: store_ch0, stride, store_ch1
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH(store_ch0->stride) |
++	 *           BF_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH(store_ch1->stride * 2),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_PITCH);
++	 */
++	{ 0x13a0,
++		"BF_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH(store_ch0->stride) | "
++		"BF_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH(store_ch1->stride * "
++		"2)"
++	},
++	/*
++	 * seq 11, :2988 HW_PXP_WFE_B_STORE_ADDR_0_CH0
++	 * depends on: store_ch0, paddr
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0(store_ch0->paddr),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_ADDR_0_CH0);
++	 */
++	{ 0x1410,
++		"BF_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0(store_ch0->paddr)"
++	},
++	/*
++	 * seq 13, :2993 HW_PXP_WFE_B_STORE_ADDR_0_CH1
++	 * depends on: store_ch1, paddr, left, top, stride
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFE_B_STORE_ADDR_0_CH1_OUT_BASE_ADDR0(
++	 *           store_ch1->paddr + (store_ch1->left + store_ch1->top *
++	 *           store_ch1->stride) * 2),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_ADDR_0_CH1);
++	 */
++	{ 0x1440,
++		"BF_PXP_WFE_B_STORE_ADDR_0_CH1_OUT_BASE_ADDR0( "
++		"store_ch1->paddr + (store_ch1->left + store_ch1->top * "
++		"store_ch1->stride) * 2)"
++	},
++	/*
++	 * seq 15, :3002 HW_PXP_ALU_B_BUF_SIZE
++	 * depends on: fetch_ch0, width, height
++	 * as written:
++	 *   __raw_writel(BF_PXP_ALU_B_BUF_SIZE_BUF_WIDTH(fetch_ch0->width) |
++	 *           BF_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT(fetch_ch0->height),
++	 *           pxp->base + HW_PXP_ALU_B_BUF_SIZE);
++	 */
++	{ 0x28b0,
++		"BF_PXP_ALU_B_BUF_SIZE_BUF_WIDTH(fetch_ch0->width) | "
++		"BF_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT(fetch_ch0->height)"
++	},
++	/*
++	 * seq 16, :3007 HW_PXP_WFE_B_DIMENSIONS
++	 * depends on: fetch_ch0, width, height
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFE_B_DIMENSIONS_WIDTH(fetch_ch0->width) |
++	 *           BF_PXP_WFE_B_DIMENSIONS_HEIGHT(fetch_ch0->height),
++	 *           pxp->base + HW_PXP_WFE_B_DIMENSIONS);
++	 */
++	{ 0x1d10,
++		"BF_PXP_WFE_B_DIMENSIONS_WIDTH(fetch_ch0->width) | "
++		"BF_PXP_WFE_B_DIMENSIONS_HEIGHT(fetch_ch0->height)"
++	},
++	/*
++	 * seq 17, :3012 HW_PXP_WFE_B_OFFSET
++	 * depends on: fetch_ch1, left, top
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFE_B_OFFSET_X_OFFSET(fetch_ch1->left) |
++	 *           BF_PXP_WFE_B_OFFSET_Y_OFFSET(fetch_ch1->top),
++	 *           pxp->base + HW_PXP_WFE_B_OFFSET);
++	 */
++	{ 0x1d20,
++		"BF_PXP_WFE_B_OFFSET_X_OFFSET(fetch_ch1->left) | "
++		"BF_PXP_WFE_B_OFFSET_Y_OFFSET(fetch_ch1->top)"
++	},
++	/*
++	 * seq 18, :3016 HW_PXP_WFE_B_SW_DATA_REGS
++	 * depends on: proc_data, lut
++	 * as written:
++	 *   __raw_writel((proc_data->lut & 0x000000FF) | 0x00000F00,
++	 *                   pxp->base + HW_PXP_WFE_B_SW_DATA_REGS);
++	 */
++	{ 0x1d30, "(proc_data->lut & 0x000000FF) | 0x00000F00" },
++	/*
++	 * seq 19, :3018 HW_PXP_WFE_B_SW_FLAG_REGS
++	 * depends on: proc_data, partial_update, reagl_en
++	 * as written:
++	 *   __raw_writel((proc_data->partial_update | (proc_data->reagl_en << 1)),
++	 *                   pxp->base + HW_PXP_WFE_B_SW_FLAG_REGS);
++	 */
++	{ 0x1d40, "(proc_data->partial_update | (proc_data->reagl_en << 1))" },
++	/*
++	 * seq 21, :3027 HW_PXP_WFB_ARRAY_FLAG0_MASK
++	 * written only when: proc_data->alpha_en
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS(0),
++	 *           pxp->base + HW_PXP_WFB_ARRAY_FLAG0_MASK);
++	 */
++	{ 0x11f0,
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS(0)"
++	},
++	/*
++	 * seq 22, :3036 HW_PXP_WFB_ARRAY_FLAG0_MASK
++	 * written only when: !(proc_data->alpha_en)
++	 * the expression is constant and compiles to 0x20000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL(2) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS(0) |
++	 *           BF_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS(0),
++	 *           pxp->base + HW_PXP_WFB_ARRAY_FLAG0_MASK);
++	 */
++	{ 0x11f0,
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_Y(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_Y(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_SIGN_X(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_OFFSET_X(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_BUF_SEL(2) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_H_OFS(0) | "
++		"BF_PXP_WFB_ARRAY_FLAG0_MASK_L_OFS(0)"
++	},
++	/*
++	 * seq 23, :3053 HW_PXP_WFE_B_STORE_CTRL_CH1
++	 * depends on: v
++	 * as written:
++	 *   __raw_writel(v, pxp->base + HW_PXP_WFE_B_STORE_CTRL_CH1);
++	 */
++	{ 0x1350, "v" },
++};
++
++static const struct epdc_pxp_read pxp_wfe_a_process_v3p_reads[] = {
++	/* seq 0, :3047 HW_PXP_WFE_B_STORE_CTRL_CH1 */
++	{ 0x1350,
++		"v = __raw_readl(pxp->base + HW_PXP_WFE_B_STORE_CTRL_CH1);"
++	},
++};
++
++/* ---------------------------------------------------------
++ * pxp_lut_cleanup_multiple_v3p (drivers/dma/pxp/pxp_dma_v3.c:4060)
++ *
++ * brief: the lazy LUT scrub written through the WFE_B stage registers
++ *
++ * 4 writes: 0 constant, 2 constant but guarded, 2 per-update. 0 reads.
++ * Also calls pxp_luts_deactivate() at :4070 when proc_data->lut_cleanup == 1
++ *   && !(set), which writes registers of its own.
++ */
++
++static const struct epdc_pxp_slot pxp_lut_cleanup_multiple_v3p_slots[] = {
++	/*
++	 * seq 0, :4067 HW_PXP_WFE_B_STG1_8X1_OUT1_0
++	 * offset is HW_PXP_WFE_B_STG1_8X1_OUT1_0 + 0x4
++	 * written only when: proc_data->lut_cleanup == 1 && set
++	 * depends on: lut
++	 * as written:
++	 *   __raw_writel((u32)lut, pxp->base + HW_PXP_WFE_B_STG1_8X1_OUT1_0 + 0x4);
++	 */
++	{ 0x2114, "(u32)lut" },
++	/*
++	 * seq 1, :4068 HW_PXP_WFE_B_STG1_8X1_OUT1_1
++	 * offset is HW_PXP_WFE_B_STG1_8X1_OUT1_1 + 0x4
++	 * written only when: proc_data->lut_cleanup == 1 && set
++	 * depends on: lut
++	 * as written:
++	 *   __raw_writel((u32)(lut>>32), pxp->base + HW_PXP_WFE_B_STG1_8X1_OUT1_1 + 0x4);
++	 */
++	{ 0x2124, "(u32)(lut>>32)" },
++	/*
++	 * seq 2, :4071 HW_PXP_WFE_B_STG1_8X1_OUT1_0
++	 * written only when: proc_data->lut_cleanup == 1 && !(set)
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(0, pxp->base + HW_PXP_WFE_B_STG1_8X1_OUT1_0);
++	 */
++	{ 0x2110, "0" },
++	/*
++	 * seq 3, :4072 HW_PXP_WFE_B_STG1_8X1_OUT1_1
++	 * written only when: proc_data->lut_cleanup == 1 && !(set)
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(0, pxp->base + HW_PXP_WFE_B_STG1_8X1_OUT1_1);
++	 */
++	{ 0x2120, "0" },
++};
++
++/* ---------------------------------------------------------
++ * pxp_wfe_b_configure (drivers/dma/pxp/pxp_dma_v3.c:3061)
++ *
++ * brief: REAGL and REAGL-D, static configuration
++ *
++ * 182 writes: 182 constant, 0 constant but guarded, 0 per-update. 4 reads.
++ * Also calls pxp_sram_init() at :3091, which writes registers of its own.
++ */
++
++static const struct epdc_pxp_write pxp_wfe_b_configure[] = {
++	{ 0x1100, 0x00542123 },	/* seq 0, :3072 HW_PXP_WFB_FETCH_CTRL */
++	{ 0x1170, 0x10000007 },	/* seq 1, :3093 HW_PXP_WFB_ARRAY_PIXEL0_MASK */
++	{ 0x1180, 0x10000a0f },	/* seq 2, :3103 HW_PXP_WFB_ARRAY_PIXEL1_MASK */
++	{ 0x1190, 0x00000207 },	/* seq 3, :3113 HW_PXP_WFB_ARRAY_PIXEL2_MASK */
++	{ 0x11a0, 0x00000007 },	/* seq 4, :3174 HW_PXP_WFB_ARRAY_PIXEL3_MASK */
++	{ 0x11b0, 0x01010007 },	/* seq 5, :3184 HW_PXP_WFB_ARRAY_PIXEL4_MASK */
++	{ 0x11c0, 0x00010007 },	/* seq 6, :3194 HW_PXP_WFB_ARRAY_PIXEL5_MASK */
++	{ 0x11d0, 0x02100007 },	/* seq 7, :3204 HW_PXP_WFB_ARRAY_PIXEL6_MASK */
++	{ 0x11e0, 0x00100007 },	/* seq 8, :3214 HW_PXP_WFB_ARRAY_PIXEL7_MASK */
++	{ 0x11f0, 0x10000808 },	/* seq 9, :3225 HW_PXP_WFB_ARRAY_FLAG0_MASK */
++	{ 0x1200, 0x10000909 },	/* seq 10, :3235 HW_PXP_WFB_ARRAY_FLAG1_MASK */
++	{ 0x1210, 0x11010808 },	/* seq 11, :3245 HW_PXP_WFB_ARRAY_FLAG2_MASK */
++	{ 0x1220, 0x11010909 },	/* seq 12, :3255 HW_PXP_WFB_ARRAY_FLAG3_MASK */
++	{ 0x1230, 0x10010808 },	/* seq 13, :3265 HW_PXP_WFB_ARRAY_FLAG4_MASK */
++	{ 0x1240, 0x10010909 },	/* seq 14, :3275 HW_PXP_WFB_ARRAY_FLAG5_MASK */
++	{ 0x1250, 0x12100808 },	/* seq 15, :3285 HW_PXP_WFB_ARRAY_FLAG6_MASK */
++	{ 0x1260, 0x12100909 },	/* seq 16, :3295 HW_PXP_WFB_ARRAY_FLAG7_MASK */
++	{ 0x1290, 0x10100808 },	/* seq 17, :3305 HW_PXP_WFB_ARRAY_FLAG8_MASK */
++	{ 0x12a0, 0x10100909 },	/* seq 18, :3315 HW_PXP_WFB_ARRAY_FLAG9_MASK */
++	{ 0x1310, 0x00000000 },	/* seq 19, :3326 HW_PXP_WFB_ARRAY_REG0 */
++	{ 0x1320, 0x00000000 },	/* seq 20, :3327 HW_PXP_WFB_ARRAY_REG1 */
++	{ 0x1330, 0x000002aa },	/* seq 21, :3328 HW_PXP_WFB_ARRAY_REG2 */
++	{ 0x1340, 0x01000601 },	/* seq 22, :3336 HW_PXP_WFE_B_STORE_CTRL_CH0 */
++	{ 0x1350, 0x00000400 },	/* seq 23, :3352 HW_PXP_WFE_B_STORE_CTRL_CH1 */
++	{ 0x13b0, 0x00000004 },	/* seq 24, :3365 HW_PXP_WFE_B_STORE_SHIFT_CTRL_CH0 */
++	{ 0x13c0, 0x00000004 },	/* seq 25, :3372 HW_PXP_WFE_B_STORE_SHIFT_CTRL_CH1 */
++	{ 0x1420, 0x00000000 },	/* seq 26, :3379 HW_PXP_WFE_B_STORE_ADDR_1_CH0 */
++	{ 0x1440, 0x00000000 },	/* seq 27, :3382 HW_PXP_WFE_B_STORE_ADDR_0_CH1 */
++	{ 0x1450, 0x00000000 },	/* seq 28, :3385 HW_PXP_WFE_B_STORE_ADDR_1_CH1 */
++	{ 0x1430, 0x00000000 },	/* seq 29, :3388 HW_PXP_WFE_B_STORE_FILL_DATA_CH0 */
++	{ 0x1460, 0x00000000 },	/* seq 30, :3391 HW_PXP_WFE_B_STORE_D_MASK0_H_CH0 */
++	{ 0x1470, 0x000000ff },	/* seq 31, :3394 HW_PXP_WFE_B_STORE_D_MASK0_L_CH0 */
++	{ 0x1480, 0x00000000 },	/* seq 32, :3397 HW_PXP_WFE_B_STORE_D_MASK1_H_CH0 */
++	{ 0x1490, 0x00003f00 },	/* seq 33, :3400 HW_PXP_WFE_B_STORE_D_MASK1_L_CH0 */
++	{ 0x14a0, 0x00000000 },	/* seq 34, :3403 HW_PXP_WFE_B_STORE_D_MASK2_H_CH0 */
++	{ 0x14b0, 0x00000000 },	/* seq 35, :3406 HW_PXP_WFE_B_STORE_D_MASK2_L_CH0 */
++	{ 0x1570, 0x00000000 },	/* seq 36, :3409 HW_PXP_WFE_B_STORE_D_SHIFT_H_CH0 */
++	{ 0x1560, 0x00068200 },	/* seq 37, :3420 HW_PXP_WFE_B_STORE_D_SHIFT_L_CH0 */
++	{ 0x1580, 0x00004448 },	/* seq 38, :3431 HW_PXP_WFE_B_STORE_F_SHIFT_L_CH0 */
++	{ 0x15a0, 0x00000003 },	/* seq 39, :3442 HW_PXP_WFE_B_STORE_F_MASK_L_CH0 */
++	{ 0x15b0, 0x00000000 },	/* seq 40, :3449 HW_PXP_WFE_B_STORE_F_MASK_H_CH0 */
++	{ 0x28c0, 0x00000000 },	/* seq 41, :3457 HW_PXP_ALU_B_INST_ENTRY */
++	{ 0x28d0, 0x00000000 },	/* seq 42, :3460 HW_PXP_ALU_B_PARAM */
++	{ 0x28e0, 0x00000000 },	/* seq 43, :3464 HW_PXP_ALU_B_CONFIG */
++	{ 0x28f0, 0x00000000 },	/* seq 44, :3467 HW_PXP_ALU_B_LUT_CONFIG */
++	{ 0x2900, 0x00000000 },	/* seq 45, :3471 HW_PXP_ALU_B_LUT_DATA0 */
++	{ 0x2910, 0x00000000 },	/* seq 46, :3474 HW_PXP_ALU_B_LUT_DATA1 */
++	{ 0x28a0, 0x00001001 },	/* seq 47, :3477 HW_PXP_ALU_B_CTRL */
++	{ 0x1d30, 0x00000402 },	/* seq 48, :3485 HW_PXP_WFE_B_SW_DATA_REGS */
++	{ 0x1d50, 0x02040608 },	/* seq 49, :3487 HW_PXP_WFE_B_STAGE1_MUX0 */
++	{ 0x1d60, 0x05070900 },	/* seq 50, :3488 HW_PXP_WFE_B_STAGE1_MUX1 */
++	{ 0x1d70, 0x00000103 },	/* seq 51, :3489 HW_PXP_WFE_B_STAGE1_MUX2 */
++	{ 0x1d80, 0x03000000 },	/* seq 52, :3490 HW_PXP_WFE_B_STAGE1_MUX3 */
++	{ 0x1d90, 0x07060504 },	/* seq 53, :3491 HW_PXP_WFE_B_STAGE1_MUX4 */
++	{ 0x1da0, 0x03000000 },	/* seq 54, :3492 HW_PXP_WFE_B_STAGE1_MUX5 */
++	{ 0x1db0, 0x050a040a },	/* seq 55, :3493 HW_PXP_WFE_B_STAGE1_MUX6 */
++	{ 0x1dc0, 0x070a060a },	/* seq 56, :3494 HW_PXP_WFE_B_STAGE1_MUX7 */
++	{ 0x1dd0, 0x0000000a },	/* seq 57, :3495 HW_PXP_WFE_B_STAGE1_MUX8 */
++	{ 0x1de0, 0x00000000 },	/* seq 58, :3497 HW_PXP_WFE_B_STAGE2_MUX0 */
++	{ 0x1df0, 0x00000000 },	/* seq 59, :3498 HW_PXP_WFE_B_STAGE2_MUX1 */
++	{ 0x1e00, 0x00000000 },	/* seq 60, :3499 HW_PXP_WFE_B_STAGE2_MUX2 */
++	{ 0x1e10, 0x00000000 },	/* seq 61, :3500 HW_PXP_WFE_B_STAGE2_MUX3 */
++	{ 0x1e20, 0x00000000 },	/* seq 62, :3501 HW_PXP_WFE_B_STAGE2_MUX4 */
++	{ 0x1e30, 0x0d101316 },	/* seq 63, :3502 HW_PXP_WFE_B_STAGE2_MUX5 */
++	{ 0x1e40, 0x0304050a },	/* seq 64, :3503 HW_PXP_WFE_B_STAGE2_MUX6 */
++	{ 0x1e50, 0x00000102 },	/* seq 65, :3504 HW_PXP_WFE_B_STAGE2_MUX7 */
++	{ 0x1e60, 0x00000000 },	/* seq 66, :3505 HW_PXP_WFE_B_STAGE2_MUX8 */
++	{ 0x1e70, 0x00000000 },	/* seq 67, :3506 HW_PXP_WFE_B_STAGE2_MUX9 */
++	{ 0x1e80, 0x01000000 },	/* seq 68, :3507 HW_PXP_WFE_B_STAGE2_MUX10 */
++	{ 0x1e90, 0x020c010b },	/* seq 69, :3508 HW_PXP_WFE_B_STAGE2_MUX11 */
++	{ 0x1ea0, 0x0000000e },	/* seq 70, :3509 HW_PXP_WFE_B_STAGE2_MUX12 */
++	{ 0x1eb0, 0x09000c01 },	/* seq 71, :3511 HW_PXP_WFE_B_STAGE3_MUX0 */
++	{ 0x1ec0, 0x002b2a0f },	/* seq 72, :3512 HW_PXP_WFE_B_STAGE3_MUX1 */
++	{ 0x1ed0, 0x09000c01 },	/* seq 73, :3513 HW_PXP_WFE_B_STAGE3_MUX2 */
++	{ 0x1ee0, 0x002b2a0f },	/* seq 74, :3514 HW_PXP_WFE_B_STAGE3_MUX3 */
++	{ 0x1ef0, 0x00000000 },	/* seq 75, :3515 HW_PXP_WFE_B_STAGE3_MUX4 */
++	{ 0x1f00, 0x00000000 },	/* seq 76, :3516 HW_PXP_WFE_B_STAGE3_MUX5 */
++	{ 0x1f10, 0x00000000 },	/* seq 77, :3517 HW_PXP_WFE_B_STAGE3_MUX6 */
++	{ 0x1f20, 0x00000000 },	/* seq 78, :3518 HW_PXP_WFE_B_STAGE3_MUX7 */
++	{ 0x1f30, 0x07060504 },	/* seq 79, :3519 HW_PXP_WFE_B_STAGE3_MUX8 */
++	{ 0x1f40, 0x00000008 },	/* seq 80, :3520 HW_PXP_WFE_B_STAGE3_MUX9 */
++	{ 0x1f50, 0x00001211 },	/* seq 81, :3521 HW_PXP_WFE_B_STAGE3_MUX10 */
++	{ 0x1f60, 0x02010100 },	/* seq 82, :3523 HW_PXP_WFE_B_STG1_5X8_OUT0_0 */
++	{ 0x1f70, 0x03020201 },	/* seq 83, :3524 HW_PXP_WFE_B_STG1_5X8_OUT0_1 */
++	{ 0x1f80, 0x03020201 },	/* seq 84, :3525 HW_PXP_WFE_B_STG1_5X8_OUT0_2 */
++	{ 0x1f90, 0x04030302 },	/* seq 85, :3526 HW_PXP_WFE_B_STG1_5X8_OUT0_3 */
++	{ 0x1fa0, 0x00000000 },	/* seq 86, :3527 HW_PXP_WFE_B_STG1_5X8_OUT0_4 */
++	{ 0x1fb0, 0x00000000 },	/* seq 87, :3528 HW_PXP_WFE_B_STG1_5X8_OUT0_5 */
++	{ 0x1fc0, 0x00000000 },	/* seq 88, :3529 HW_PXP_WFE_B_STG1_5X8_OUT0_6 */
++	{ 0x1fd0, 0x00000000 },	/* seq 89, :3530 HW_PXP_WFE_B_STG1_5X8_OUT0_7 */
++	{ 0x1fe0, 0x02010100 },	/* seq 90, :3532 HW_PXP_WFE_B_STG1_5X8_OUT1_0 */
++	{ 0x1ff0, 0x03020201 },	/* seq 91, :3533 HW_PXP_WFE_B_STG1_5X8_OUT1_1 */
++	{ 0x2000, 0x03020201 },	/* seq 92, :3534 HW_PXP_WFE_B_STG1_5X8_OUT1_2 */
++	{ 0x2010, 0x04030302 },	/* seq 93, :3535 HW_PXP_WFE_B_STG1_5X8_OUT1_3 */
++	{ 0x2020, 0x00000000 },	/* seq 94, :3536 HW_PXP_WFE_B_STG1_5X8_OUT1_4 */
++	{ 0x2030, 0x00000000 },	/* seq 95, :3537 HW_PXP_WFE_B_STG1_5X8_OUT1_5 */
++	{ 0x2040, 0x00000000 },	/* seq 96, :3538 HW_PXP_WFE_B_STG1_5X8_OUT1_6 */
++	{ 0x2050, 0x00000000 },	/* seq 97, :3539 HW_PXP_WFE_B_STG1_5X8_OUT1_7 */
++	{ 0x2060, 0x00000f0f },	/* seq 98, :3541 HW_PXP_WFE_B_STAGE1_5X8_MASKS_0 */
++	{ 0x2070, 0x00000000 },	/* seq 99, :3543 HW_PXP_WFE_B_STG1_5X1_OUT0 */
++	{ 0x2080, 0x0000000f },	/* seq 100, :3544 HW_PXP_WFE_B_STG1_5X1_MASKS */
++	{ 0x2090, 0x0000fffe },	/* seq 101, :3546 HW_PXP_WFE_B_STG1_8X1_OUT0_0 */
++	{ 0x20a0, 0x00000000 },	/* seq 102, :3547 HW_PXP_WFE_B_STG1_8X1_OUT0_1 */
++	{ 0x20b0, 0x00000000 },	/* seq 103, :3548 HW_PXP_WFE_B_STG1_8X1_OUT0_2 */
++	{ 0x20c0, 0x00000000 },	/* seq 104, :3549 HW_PXP_WFE_B_STG1_8X1_OUT0_3 */
++	{ 0x20d0, 0x00000000 },	/* seq 105, :3550 HW_PXP_WFE_B_STG1_8X1_OUT0_4 */
++	{ 0x20e0, 0x00000000 },	/* seq 106, :3551 HW_PXP_WFE_B_STG1_8X1_OUT0_5 */
++	{ 0x20f0, 0x00000000 },	/* seq 107, :3552 HW_PXP_WFE_B_STG1_8X1_OUT0_6 */
++	{ 0x2100, 0x00000000 },	/* seq 108, :3553 HW_PXP_WFE_B_STG1_8X1_OUT0_7 */
++	{ 0x2110, 0x0000fffe },	/* seq 109, :3555 HW_PXP_WFE_B_STG1_8X1_OUT1_0 */
++	{ 0x2120, 0x00000000 },	/* seq 110, :3556 HW_PXP_WFE_B_STG1_8X1_OUT1_1 */
++	{ 0x2130, 0x00000000 },	/* seq 111, :3557 HW_PXP_WFE_B_STG1_8X1_OUT1_2 */
++	{ 0x2140, 0x00000000 },	/* seq 112, :3558 HW_PXP_WFE_B_STG1_8X1_OUT1_3 */
++	{ 0x2150, 0x00000000 },	/* seq 113, :3559 HW_PXP_WFE_B_STG1_8X1_OUT1_4 */
++	{ 0x2160, 0x00000000 },	/* seq 114, :3560 HW_PXP_WFE_B_STG1_8X1_OUT1_5 */
++	{ 0x2170, 0x00000000 },	/* seq 115, :3561 HW_PXP_WFE_B_STG1_8X1_OUT1_6 */
++	{ 0x2180, 0x00000000 },	/* seq 116, :3562 HW_PXP_WFE_B_STG1_8X1_OUT1_7 */
++	{ 0x2190, 0x0000fffe },	/* seq 117, :3564 HW_PXP_WFE_B_STG1_8X1_OUT2_0 */
++	{ 0x21a0, 0x00000000 },	/* seq 118, :3565 HW_PXP_WFE_B_STG1_8X1_OUT2_1 */
++	{ 0x21b0, 0x00000000 },	/* seq 119, :3566 HW_PXP_WFE_B_STG1_8X1_OUT2_2 */
++	{ 0x21c0, 0x00000000 },	/* seq 120, :3567 HW_PXP_WFE_B_STG1_8X1_OUT2_3 */
++	{ 0x21d0, 0x00000000 },	/* seq 121, :3568 HW_PXP_WFE_B_STG1_8X1_OUT2_4 */
++	{ 0x21e0, 0x00000000 },	/* seq 122, :3569 HW_PXP_WFE_B_STG1_8X1_OUT2_5 */
++	{ 0x21f0, 0x00000000 },	/* seq 123, :3570 HW_PXP_WFE_B_STG1_8X1_OUT2_6 */
++	{ 0x2200, 0x00000000 },	/* seq 124, :3571 HW_PXP_WFE_B_STG1_8X1_OUT2_7 */
++	{ 0x2210, 0x0000fffe },	/* seq 125, :3573 HW_PXP_WFE_B_STG1_8X1_OUT3_0 */
++	{ 0x2220, 0x00000000 },	/* seq 126, :3574 HW_PXP_WFE_B_STG1_8X1_OUT3_1 */
++	{ 0x2230, 0x00000000 },	/* seq 127, :3575 HW_PXP_WFE_B_STG1_8X1_OUT3_2 */
++	{ 0x2240, 0x00000000 },	/* seq 128, :3576 HW_PXP_WFE_B_STG1_8X1_OUT3_3 */
++	{ 0x2250, 0x00000000 },	/* seq 129, :3577 HW_PXP_WFE_B_STG1_8X1_OUT3_4 */
++	{ 0x2260, 0x00000000 },	/* seq 130, :3578 HW_PXP_WFE_B_STG1_8X1_OUT3_5 */
++	{ 0x2270, 0x00000000 },	/* seq 131, :3579 HW_PXP_WFE_B_STG1_8X1_OUT3_6 */
++	{ 0x2280, 0x00000000 },	/* seq 132, :3580 HW_PXP_WFE_B_STG1_8X1_OUT3_7 */
++	{ 0x2290, 0x0000fffe },	/* seq 133, :3582 HW_PXP_WFE_B_STG1_8X1_OUT4_0 */
++	{ 0x22a0, 0x00000000 },	/* seq 134, :3583 HW_PXP_WFE_B_STG1_8X1_OUT4_1 */
++	{ 0x22b0, 0x00000000 },	/* seq 135, :3584 HW_PXP_WFE_B_STG1_8X1_OUT4_2 */
++	{ 0x22c0, 0x00000000 },	/* seq 136, :3585 HW_PXP_WFE_B_STG1_8X1_OUT4_3 */
++	{ 0x22d0, 0x00000000 },	/* seq 137, :3586 HW_PXP_WFE_B_STG1_8X1_OUT4_4 */
++	{ 0x22e0, 0x00000000 },	/* seq 138, :3587 HW_PXP_WFE_B_STG1_8X1_OUT4_5 */
++	{ 0x22f0, 0x00000000 },	/* seq 139, :3588 HW_PXP_WFE_B_STG1_8X1_OUT4_6 */
++	{ 0x2300, 0x00000000 },	/* seq 140, :3589 HW_PXP_WFE_B_STG1_8X1_OUT4_7 */
++	{ 0x2520, 0x00000000 },	/* seq 141, :3591 HW_PXP_WFE_B_STAGE2_5X6_MASKS_0 */
++	{ 0x2530, 0x3f3f3f3f },	/* seq 142, :3592 HW_PXP_WFE_B_STAGE2_5X6_ADDR_0 */
++	{ 0x2310, 0x00000000 },	/* seq 143, :3594 HW_PXP_WFE_B_STG2_5X6_OUT0_0 */
++	{ 0x2320, 0x00000000 },	/* seq 144, :3595 HW_PXP_WFE_B_STG2_5X6_OUT0_1 */
++	{ 0x2330, 0x00000000 },	/* seq 145, :3596 HW_PXP_WFE_B_STG2_5X6_OUT0_2 */
++	{ 0x2340, 0x00000000 },	/* seq 146, :3597 HW_PXP_WFE_B_STG2_5X6_OUT0_3 */
++	{ 0x2350, 0x00000000 },	/* seq 147, :3598 HW_PXP_WFE_B_STG2_5X6_OUT0_4 */
++	{ 0x2360, 0x00000000 },	/* seq 148, :3599 HW_PXP_WFE_B_STG2_5X6_OUT0_5 */
++	{ 0x2370, 0x00000000 },	/* seq 149, :3600 HW_PXP_WFE_B_STG2_5X6_OUT0_6 */
++	{ 0x2380, 0x00000000 },	/* seq 150, :3601 HW_PXP_WFE_B_STG2_5X6_OUT0_7 */
++	{ 0x2390, 0x00000000 },	/* seq 151, :3603 HW_PXP_WFE_B_STG2_5X6_OUT1_0 */
++	{ 0x23a0, 0x00000000 },	/* seq 152, :3604 HW_PXP_WFE_B_STG2_5X6_OUT1_1 */
++	{ 0x23b0, 0x00000000 },	/* seq 153, :3605 HW_PXP_WFE_B_STG2_5X6_OUT1_2 */
++	{ 0x23c0, 0x00000000 },	/* seq 154, :3606 HW_PXP_WFE_B_STG2_5X6_OUT1_3 */
++	{ 0x23d0, 0x00000000 },	/* seq 155, :3607 HW_PXP_WFE_B_STG2_5X6_OUT1_4 */
++	{ 0x23e0, 0x00000000 },	/* seq 156, :3608 HW_PXP_WFE_B_STG2_5X6_OUT1_5 */
++	{ 0x23f0, 0x00000000 },	/* seq 157, :3609 HW_PXP_WFE_B_STG2_5X6_OUT1_6 */
++	{ 0x2400, 0x00000000 },	/* seq 158, :3610 HW_PXP_WFE_B_STG2_5X6_OUT1_7 */
++	{ 0x2540, 0x00008000 },	/* seq 159, :3612 HW_PXP_WFE_B_STG2_5X1_OUT0 */
++	{ 0x2550, 0x0000fffe },	/* seq 160, :3613 HW_PXP_WFE_B_STG2_5X1_OUT1 */
++	{ 0x2560, 0x00000000 },	/* seq 161, :3614 HW_PXP_WFE_B_STG2_5X1_OUT2 */
++	{ 0x2570, 0x00000000 },	/* seq 162, :3615 HW_PXP_WFE_B_STG2_5X1_OUT3 */
++	{ 0x2580, 0x00000f0f },	/* seq 163, :3616 HW_PXP_WFE_B_STG2_5X1_MASKS */
++	{ 0x2790, 0x00007f7f },	/* seq 164, :3618 HW_PXP_WFE_B_STG3_F8X1_MASKS */
++	{ 0x2590, 0x00000000 },	/* seq 165, :3620 HW_PXP_WFE_B_STG3_F8X1_OUT0_0 */
++	{ 0x25a0, 0x00c000c0 },	/* seq 166, :3621 HW_PXP_WFE_B_STG3_F8X1_OUT0_1 */
++	{ 0x25b0, 0x0000aaaa },	/* seq 167, :3622 HW_PXP_WFE_B_STG3_F8X1_OUT0_2 */
++	{ 0x25c0, 0x00000000 },	/* seq 168, :3623 HW_PXP_WFE_B_STG3_F8X1_OUT0_3 */
++	{ 0x25d0, 0x00000000 },	/* seq 169, :3624 HW_PXP_WFE_B_STG3_F8X1_OUT0_4 */
++	{ 0x25e0, 0x00000000 },	/* seq 170, :3625 HW_PXP_WFE_B_STG3_F8X1_OUT0_5 */
++	{ 0x25f0, 0x00000000 },	/* seq 171, :3626 HW_PXP_WFE_B_STG3_F8X1_OUT0_6 */
++	{ 0x2600, 0x00000000 },	/* seq 172, :3627 HW_PXP_WFE_B_STG3_F8X1_OUT0_7 */
++	{ 0x2610, 0x00000000 },	/* seq 173, :3629 HW_PXP_WFE_B_STG3_F8X1_OUT1_0 */
++	{ 0x2620, 0xff00ff00 },	/* seq 174, :3630 HW_PXP_WFE_B_STG3_F8X1_OUT1_1 */
++	{ 0x2630, 0xffff0000 },	/* seq 175, :3631 HW_PXP_WFE_B_STG3_F8X1_OUT1_2 */
++	{ 0x2640, 0x00000000 },	/* seq 176, :3632 HW_PXP_WFE_B_STG3_F8X1_OUT1_3 */
++	{ 0x2650, 0x00000000 },	/* seq 177, :3633 HW_PXP_WFE_B_STG3_F8X1_OUT1_4 */
++	{ 0x2660, 0x00000000 },	/* seq 178, :3634 HW_PXP_WFE_B_STG3_F8X1_OUT1_5 */
++	{ 0x2670, 0x00000000 },	/* seq 179, :3635 HW_PXP_WFE_B_STG3_F8X1_OUT1_6 */
++	{ 0x2680, 0x00000000 },	/* seq 180, :3636 HW_PXP_WFE_B_STG3_F8X1_OUT1_7 */
++	{ 0x1d00, 0x00000005 },	/* seq 181, :3638 HW_PXP_WFE_B_CTRL */
++};
++
++static const struct epdc_pxp_read pxp_wfe_b_configure_reads[] = {
++	/* seq 0, :3066 HW_PXP_WFE_B_STG1_8X1_OUT0_0 */
++	{ 0x2090,
++		"save_lut_active0 = __raw_readl(pxp->base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_0);"
++	},
++	/* seq 1, :3067 HW_PXP_WFE_B_STG1_8X1_OUT0_1 */
++	{ 0x20a0,
++		"save_lut_active1 = __raw_readl(pxp->base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_1);"
++	},
++	/* seq 2, :3068 HW_PXP_WFE_B_STG1_8X1_OUT1_0 */
++	{ 0x2110,
++		"save_lut_clean0 = __raw_readl(pxp->base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT1_0);"
++	},
++	/* seq 3, :3069 HW_PXP_WFE_B_STG1_8X1_OUT1_1 */
++	{ 0x2120,
++		"save_lut_clean1 = __raw_readl(pxp->base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT1_1);"
++	},
++};
++
++/* ---------------------------------------------------------
++ * pxp_wfe_b_process (drivers/dma/pxp/pxp_dma_v3.c:3663)
++ *
++ * brief: REAGL and REAGL-D, per-update programming
++ *
++ * 31 writes: 0 constant, 14 constant but guarded, 17 per-update. 0 reads.
++ */
++
++static const struct epdc_pxp_slot pxp_wfe_b_process_slots[] = {
++	/*
++	 * seq 0, :3679 HW_PXP_WFB_FETCH_BUF1_ADDR
++	 * depends on: fetch_ch0, paddr
++	 * as written:
++	 *   __raw_writel(fetch_ch0->paddr, pxp->base + HW_PXP_WFB_FETCH_BUF1_ADDR);
++	 */
++	{ 0x1110, "fetch_ch0->paddr" },
++	/*
++	 * seq 1, :3681 HW_PXP_WFB_FETCH_BUF1_CORD
++	 * depends on: fetch_ch0, top, left
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFB_FETCH_BUF1_CORD_YCORD(fetch_ch0->top) |
++	 *           BF_PXP_WFB_FETCH_BUF1_CORD_XCORD(fetch_ch0->left),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF1_CORD);
++	 */
++	{ 0x1270,
++		"BF_PXP_WFB_FETCH_BUF1_CORD_YCORD(fetch_ch0->top) | "
++		"BF_PXP_WFB_FETCH_BUF1_CORD_XCORD(fetch_ch0->left)"
++	},
++	/*
++	 * seq 2, :3686 HW_PXP_WFB_FETCH_BUF1_PITCH
++	 * depends on: fetch_ch0, stride
++	 * as written:
++	 *   __raw_writel(fetch_ch0->stride,
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF1_PITCH);
++	 */
++	{ 0x1120, "fetch_ch0->stride" },
++	/*
++	 * seq 3, :3689 HW_PXP_WFB_FETCH_BUF1_SIZE
++	 * depends on: fetch_ch0, height, width
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT(fetch_ch0->height-1) |
++	 *           BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH(fetch_ch0->width-1),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF1_SIZE);
++	 */
++	{ 0x1130,
++		"BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_HEIGHT(fetch_ch0->height-1) "
++		"| BF_PXP_WFB_FETCH_BUF1_SIZE_BUF_WIDTH(fetch_ch0->width-1)"
++	},
++	/*
++	 * seq 4, :3694 HW_PXP_WFB_FETCH_BUF2_ADDR
++	 * depends on: fetch_ch1, paddr
++	 * as written:
++	 *   __raw_writel(fetch_ch1->paddr, pxp->base + HW_PXP_WFB_FETCH_BUF2_ADDR);
++	 */
++	{ 0x1140, "fetch_ch1->paddr" },
++	/*
++	 * seq 5, :3696 HW_PXP_WFB_FETCH_BUF2_PITCH
++	 * depends on: fetch_ch1, stride
++	 * as written:
++	 *   __raw_writel(fetch_ch1->stride * 2,
++	 *                   pxp->base + HW_PXP_WFB_FETCH_BUF2_PITCH);
++	 */
++	{ 0x1150, "fetch_ch1->stride * 2" },
++	/*
++	 * seq 6, :3699 HW_PXP_WFB_FETCH_BUF2_CORD
++	 * depends on: fetch_ch1, top, left
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFB_FETCH_BUF2_CORD_YCORD(fetch_ch1->top) |
++	 *           BF_PXP_WFB_FETCH_BUF2_CORD_XCORD(fetch_ch1->left),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF2_CORD);
++	 */
++	{ 0x1280,
++		"BF_PXP_WFB_FETCH_BUF2_CORD_YCORD(fetch_ch1->top) | "
++		"BF_PXP_WFB_FETCH_BUF2_CORD_XCORD(fetch_ch1->left)"
++	},
++	/*
++	 * seq 7, :3704 HW_PXP_WFB_FETCH_BUF2_SIZE
++	 * depends on: fetch_ch1, height, width
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT(fetch_ch1->height-1) |
++	 *           BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH(fetch_ch1->width-1),
++	 *           pxp->base + HW_PXP_WFB_FETCH_BUF2_SIZE);
++	 */
++	{ 0x1160,
++		"BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_HEIGHT(fetch_ch1->height-1) "
++		"| BF_PXP_WFB_FETCH_BUF2_SIZE_BUF_WIDTH(fetch_ch1->width-1)"
++	},
++	/*
++	 * seq 8, :3710 HW_PXP_WFB_FETCH_CTRL
++	 * written only when: !proc_data->lut_update
++	 * the expression is constant and compiles to 0x00542123
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_EN(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_HSK_MODE(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_HSK_MODE(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0),
++	 *           pxp->base + HW_PXP_WFB_FETCH_CTRL);
++	 */
++	{ 0x1100,
++		"BF_PXP_WFB_FETCH_CTRL_BF1_EN(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_HSK_MODE(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_HSK_MODE(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0)"
++	},
++	/*
++	 * seq 9, :3729 HW_PXP_WFB_FETCH_CTRL
++	 * written only when: !(!proc_data->lut_update)
++	 * the expression is constant and compiles to 0x00542121
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_EN(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_HSK_MODE(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_HSK_MODE(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) |
++	 *           BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0),
++	 *           pxp->base + HW_PXP_WFB_FETCH_CTRL);
++	 */
++	{ 0x1100,
++		"BF_PXP_WFB_FETCH_CTRL_BF1_EN(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_HSK_MODE(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_HSK_MODE(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) | "
++		"BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0)"
++	},
++	/*
++	 * seq 10, :3755 HW_PXP_WFE_B_SW_DATA_REGS
++	 * depends on: proc_data, reagl_asv, comp_mask, reagl_sft
++	 * as written:
++	 *   __raw_writel( ((5 - (proc_data->reagl_asv >> 2)) << 24)
++	 *           | ((comp_mask & 0x000000FF) << 16)
++	 *           | (4 << 8)
++	 *           | (5 - proc_data->reagl_sft),
++	 *           pxp->base + HW_PXP_WFE_B_SW_DATA_REGS);
++	 */
++	{ 0x1d30,
++		"((5 - (proc_data->reagl_asv >> 2)) << 24) | ((comp_mask & "
++		"0x000000FF) << 16) | (4 << 8) | (5 - proc_data->reagl_sft)"
++	},
++	/*
++	 * seq 11, :3773 HW_PXP_WFE_B_STORE_SIZE_CH0
++	 * depends on: store_ch0, width, height
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH(store_ch0->width-1)|
++	 *           BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT(store_ch0->height-1),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_SIZE_CH0);
++	 */
++	{ 0x1380,
++		"BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_WIDTH(store_ch0->width-1)| "
++		"BF_PXP_WFE_B_STORE_SIZE_CH0_OUT_HEIGHT(store_ch0->height-1)"
++	},
++	/*
++	 * seq 12, :3778 HW_PXP_WFE_B_STORE_SIZE_CH1
++	 * depends on: store_ch1, width, height
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH(store_ch1->width-1)|
++	 *           BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT(store_ch1->height-1),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_SIZE_CH1);
++	 */
++	{ 0x1390,
++		"BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_WIDTH(store_ch1->width-1)| "
++		"BF_PXP_WFE_B_STORE_SIZE_CH1_OUT_HEIGHT(store_ch1->height-1)"
++	},
++	/*
++	 * seq 13, :3783 HW_PXP_WFE_B_STORE_PITCH
++	 * depends on: store_ch0, stride, store_ch1
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH(store_ch0->stride * 2)|
++	 *           BF_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH(store_ch1->stride * 2),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_PITCH);
++	 */
++	{ 0x13a0,
++		"BF_PXP_WFE_B_STORE_PITCH_CH0_OUT_PITCH(store_ch0->stride * "
++		"2)| "
++		"BF_PXP_WFE_B_STORE_PITCH_CH1_OUT_PITCH(store_ch1->stride * "
++		"2)"
++	},
++	/*
++	 * seq 14, :3788 HW_PXP_WFE_B_STORE_ADDR_0_CH0
++	 * depends on: store_ch0, paddr, left, top, stride
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0(store_ch0->paddr
++	 *                   + (store_ch0->left + store_ch0->top * store_ch0->stride) * 2),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_ADDR_0_CH0);
++	 */
++	{ 0x1410,
++		"BF_PXP_WFE_B_STORE_ADDR_0_CH0_OUT_BASE_ADDR0(store_ch0->paddr "
++		"+ (store_ch0->left + store_ch0->top * store_ch0->stride) * "
++		"2)"
++	},
++	/*
++	 * seq 15, :3794 HW_PXP_WFE_B_STORE_D_MASK1_H_CH0
++	 * written only when: proc_data->lut_update
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK1_H_CH0_D_MASK1_H_CH0(0x0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK1_H_CH0);
++	 */
++	{ 0x1480, "BF_PXP_WFE_B_STORE_D_MASK1_H_CH0_D_MASK1_H_CH0(0x0)" },
++	/*
++	 * seq 16, :3798 HW_PXP_WFE_B_STORE_D_MASK1_L_CH0
++	 * written only when: proc_data->lut_update
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK1_L_CH0_D_MASK1_L_CH0(0x0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK1_L_CH0);
++	 */
++	{ 0x1490, "BF_PXP_WFE_B_STORE_D_MASK1_L_CH0_D_MASK1_L_CH0(0x0)" },
++	/*
++	 * seq 17, :3802 HW_PXP_WFE_B_STORE_D_MASK2_H_CH0
++	 * written only when: proc_data->lut_update
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK2_H_CH0_D_MASK2_H_CH0(0x0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK2_H_CH0);
++	 */
++	{ 0x14a0, "BF_PXP_WFE_B_STORE_D_MASK2_H_CH0_D_MASK2_H_CH0(0x0)" },
++	/*
++	 * seq 18, :3806 HW_PXP_WFE_B_STORE_D_MASK2_L_CH0
++	 * written only when: proc_data->lut_update
++	 * the expression is constant and compiles to 0x003f0000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK2_L_CH0_D_MASK2_L_CH0(0x3f0000),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK2_L_CH0);
++	 */
++	{ 0x14b0, "BF_PXP_WFE_B_STORE_D_MASK2_L_CH0_D_MASK2_L_CH0(0x3f0000)" },
++	/*
++	 * seq 19, :3810 HW_PXP_WFE_B_STORE_F_MASK_L_CH0
++	 * written only when: proc_data->lut_update
++	 * the expression is constant and compiles to 0x00000030
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK0(0x30)|
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK1(0)|
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK2(0)|
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK3(0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_F_MASK_L_CH0);
++	 */
++	{ 0x15a0,
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK0(0x30)| "
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK1(0)| "
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK2(0)| "
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK3(0)"
++	},
++	/*
++	 * seq 20, :3817 HW_PXP_WFE_B_STORE_F_SHIFT_L_CH0
++	 * written only when: proc_data->lut_update
++	 * the expression is constant and compiles to 0x00000044
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH0(4)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG0(1)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH1(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG1(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH2(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG2(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH3(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG3(0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_F_SHIFT_L_CH0);
++	 */
++	{ 0x1580,
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH0(4)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG0(1)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH1(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG1(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH2(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG2(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH3(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG3(0)"
++	},
++	/*
++	 * seq 21, :3828 HW_PXP_WFE_B_STORE_D_MASK1_H_CH0
++	 * written only when: !(proc_data->lut_update)
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK1_H_CH0_D_MASK1_H_CH0(0x0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK1_H_CH0);
++	 */
++	{ 0x1480, "BF_PXP_WFE_B_STORE_D_MASK1_H_CH0_D_MASK1_H_CH0(0x0)" },
++	/*
++	 * seq 22, :3832 HW_PXP_WFE_B_STORE_D_MASK1_L_CH0
++	 * written only when: !(proc_data->lut_update)
++	 * the expression is constant and compiles to 0x00003f00
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK1_L_CH0_D_MASK1_L_CH0(0x3f00),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK1_L_CH0);
++	 */
++	{ 0x1490, "BF_PXP_WFE_B_STORE_D_MASK1_L_CH0_D_MASK1_L_CH0(0x3f00)" },
++	/*
++	 * seq 23, :3836 HW_PXP_WFE_B_STORE_D_MASK2_H_CH0
++	 * written only when: !(proc_data->lut_update)
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK2_H_CH0_D_MASK2_H_CH0(0x0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK2_H_CH0);
++	 */
++	{ 0x14a0, "BF_PXP_WFE_B_STORE_D_MASK2_H_CH0_D_MASK2_H_CH0(0x0)" },
++	/*
++	 * seq 24, :3840 HW_PXP_WFE_B_STORE_D_MASK2_L_CH0
++	 * written only when: !(proc_data->lut_update)
++	 * the expression is constant and compiles to 0x00000000
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_D_MASK2_L_CH0_D_MASK2_L_CH0(0x0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_D_MASK2_L_CH0);
++	 */
++	{ 0x14b0, "BF_PXP_WFE_B_STORE_D_MASK2_L_CH0_D_MASK2_L_CH0(0x0)" },
++	/*
++	 * seq 25, :3844 HW_PXP_WFE_B_STORE_F_MASK_L_CH0
++	 * written only when: !(proc_data->lut_update)
++	 * the expression is constant and compiles to 0x00000003
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK0(3)|
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK1(0)|
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK2(0)|
++	 *           BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK3(0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_F_MASK_L_CH0);
++	 */
++	{ 0x15a0,
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK0(3)| "
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK1(0)| "
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK2(0)| "
++		"BF_PXP_WFE_B_STORE_F_MASK_L_CH0_F_MASK3(0)"
++	},
++	/*
++	 * seq 26, :3851 HW_PXP_WFE_B_STORE_F_SHIFT_L_CH0
++	 * written only when: !(proc_data->lut_update)
++	 * the expression is constant and compiles to 0x00000048
++	 * depends on: nothing
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH0(8)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG0(1)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH1(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG1(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH2(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG2(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH3(0)|
++	 *           BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG3(0),
++	 *           pxp->base + HW_PXP_WFE_B_STORE_F_SHIFT_L_CH0);
++	 */
++	{ 0x1580,
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH0(8)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG0(1)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH1(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG1(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH2(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG2(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_WIDTH3(0)| "
++		"BF_PXP_WFE_B_STORE_F_SHIFT_L_CH0_F_SHIFT_FLAG3(0)"
++	},
++	/*
++	 * seq 27, :3864 HW_PXP_ALU_B_BUF_SIZE
++	 * depends on: fetch_ch0, width, height
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_ALU_B_BUF_SIZE_BUF_WIDTH(fetch_ch0->width) |
++	 *           BF_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT(fetch_ch0->height),
++	 *           pxp->base + HW_PXP_ALU_B_BUF_SIZE);
++	 */
++	{ 0x28b0,
++		"BF_PXP_ALU_B_BUF_SIZE_BUF_WIDTH(fetch_ch0->width) | "
++		"BF_PXP_ALU_B_BUF_SIZE_BUF_HEIGHT(fetch_ch0->height)"
++	},
++	/*
++	 * seq 28, :3870 HW_PXP_WFE_B_DIMENSIONS
++	 * depends on: fetch_ch0, width, height
++	 * as written:
++	 *   __raw_writel(
++	 *           BF_PXP_WFE_B_DIMENSIONS_WIDTH(fetch_ch0->width) |
++	 *           BF_PXP_WFE_B_DIMENSIONS_HEIGHT(fetch_ch0->height),
++	 *           pxp->base + HW_PXP_WFE_B_DIMENSIONS);
++	 */
++	{ 0x1d10,
++		"BF_PXP_WFE_B_DIMENSIONS_WIDTH(fetch_ch0->width) | "
++		"BF_PXP_WFE_B_DIMENSIONS_HEIGHT(fetch_ch0->height)"
++	},
++	/*
++	 * seq 29, :3875 HW_PXP_WFE_B_OFFSET
++	 * depends on: fetch_ch0, left, top
++	 * as written:
++	 *   __raw_writel(   /*TODO check* /
++	 *           BF_PXP_WFE_B_OFFSET_X_OFFSET(fetch_ch0->left) |
++	 *           BF_PXP_WFE_B_OFFSET_Y_OFFSET(fetch_ch0->top),
++	 *           pxp->base + HW_PXP_WFE_B_OFFSET);
++	 */
++	{ 0x1d20,
++		"BF_PXP_WFE_B_OFFSET_X_OFFSET(fetch_ch0->left) | "
++		"BF_PXP_WFE_B_OFFSET_Y_OFFSET(fetch_ch0->top)"
++	},
++	/*
++	 * seq 30, :3880 HW_PXP_WFE_B_SW_FLAG_REGS
++	 * depends on: proc_data, reagl_d_en
++	 * as written:
++	 *   __raw_writel(proc_data->reagl_d_en, pxp->base + HW_PXP_WFE_B_SW_FLAG_REGS);
++	 */
++	{ 0x1d40, "proc_data->reagl_d_en" },
++};
++
++/* ---------------------------------------------------------
++ * pxp_histogram_enable (drivers/dma/pxp/pxp_dma_v3.c:4184)
++ *
++ * brief: HIST_B, the AUTO histogram, enabled per update
++ *
++ * 3 writes: 2 constant, 0 constant but guarded, 1 per-update. 0 reads.
++ */
++
++static const struct epdc_pxp_write pxp_histogram_enable[] = {
++	{ 0x2a90, 0x00011001 },	/* seq 1, :4193 HW_PXP_HIST_B_MASK */
++	{ 0x2a80, 0x03080001 },	/* seq 2, :4202 HW_PXP_HIST_B_CTRL */
++};
++
++static const struct epdc_pxp_slot pxp_histogram_enable_slots[] = {
++	/*
++	 * seq 0, :4188 HW_PXP_HIST_B_BUF_SIZE
++	 * depends on: height, width
++	 * as written:
++	 *   __raw_writel(
++	 *                   BF_PXP_HIST_B_BUF_SIZE_HEIGHT(height)|
++	 *                   BF_PXP_HIST_B_BUF_SIZE_WIDTH(width),
++	 *                   pxp->base + HW_PXP_HIST_B_BUF_SIZE);
++	 */
++	{ 0x2aa0,
++		"BF_PXP_HIST_B_BUF_SIZE_HEIGHT(height)| "
++		"BF_PXP_HIST_B_BUF_SIZE_WIDTH(width)"
++	},
++};
++
++/* ---------------------------------------------------------
++ * pxp_histogram_status_report (drivers/dma/pxp/pxp_dma_v3.c:4210)
++ *
++ * brief: HIST_B, the AUTO histogram status read in the IRQ handler
++ *
++ * 0 writes: 0 constant, 0 constant but guarded, 0 per-update. 2 reads.
++ */
++
++static const struct epdc_pxp_read pxp_histogram_status_report_reads[] = {
++	/* seq 0, :4214 HW_PXP_HIST_B_CTRL */
++	{ 0x2a80,
++		"*hist_status = (__raw_readl(pxp->base + HW_PXP_HIST_B_CTRL) "
++		"& BM_PXP_HIST_B_CTRL_STATUS) >> BP_PXP_HIST_B_CTRL_STATUS;"
++	},
++	/* seq 1, :4216 HW_PXP_HIST_B_TOTAL_PIXEL */
++	{ 0x2ab0,
++		"*pixel_nums = __raw_readl(pxp->base + "
++		"HW_PXP_HIST_B_TOTAL_PIXEL);"
++	},
++};
++
++/* ---------------------------------------------------------
++ * pxp_collision_detection_enable (drivers/dma/pxp/pxp_dma_v3.c:4234)
++ *
++ * brief: HIST_A, collision detection, enabled per update
++ *
++ * 3 writes: 2 constant, 0 constant but guarded, 1 per-update. 0 reads.
++ */
++
++static const struct epdc_pxp_write pxp_collision_detection_enable[] = {
++	{ 0x2a10, 0x00011041 },	/* seq 1, :4243 HW_PXP_HIST_A_MASK */
++	{ 0x2a00, 0x06180001 },	/* seq 2, :4252 HW_PXP_HIST_A_CTRL */
++};
++
++static const struct epdc_pxp_slot pxp_collision_detection_enable_slots[] = {
++	/*
++	 * seq 0, :4238 HW_PXP_HIST_A_BUF_SIZE
++	 * depends on: height, width
++	 * as written:
++	 *   __raw_writel(
++	 *                   BF_PXP_HIST_A_BUF_SIZE_HEIGHT(height)|
++	 *                   BF_PXP_HIST_A_BUF_SIZE_WIDTH(width),
++	 *                   pxp_reg_base + HW_PXP_HIST_A_BUF_SIZE);
++	 */
++	{ 0x2a20,
++		"BF_PXP_HIST_A_BUF_SIZE_HEIGHT(height)| "
++		"BF_PXP_HIST_A_BUF_SIZE_WIDTH(width)"
++	},
++};
++
++/* ---------------------------------------------------------
++ * pxp_collision_status_report (drivers/dma/pxp/pxp_dma_v3.c:4275)
++ *
++ * brief: HIST_A, the collision report read in the IRQ handler
++ *
++ * 0 writes: 0 constant, 0 constant but guarded, 0 per-update. 7 reads.
++ */
++
++static const struct epdc_pxp_read pxp_collision_status_report_reads[] = {
++	/* seq 0, :4282 HW_PXP_HIST_A_TOTAL_PIXEL */
++	{ 0x2a30,
++		"info->pixel_cnt = count = __raw_readl(pxp->base + "
++		"HW_PXP_HIST_A_TOTAL_PIXEL);"
++	},
++	/* seq 1, :4287 HW_PXP_HIST_A_ACTIVE_AREA_X */
++	{ 0x2a40,
++		"info->rect_min_x = __raw_readl(pxp->base + "
++		"HW_PXP_HIST_A_ACTIVE_AREA_X) & 0xffff;"
++	},
++	/* seq 2, :4289 HW_PXP_HIST_A_ACTIVE_AREA_X */
++	{ 0x2a40,
++		"info->rect_max_x = (__raw_readl(pxp->base + "
++		"HW_PXP_HIST_A_ACTIVE_AREA_X) >> 16) & 0xffff;"
++	},
++	/* seq 3, :4291 HW_PXP_HIST_A_ACTIVE_AREA_Y */
++	{ 0x2a50,
++		"info->rect_min_y = __raw_readl(pxp->base + "
++		"HW_PXP_HIST_A_ACTIVE_AREA_Y) & 0xffff;"
++	},
++	/* seq 4, :4293 HW_PXP_HIST_A_ACTIVE_AREA_Y */
++	{ 0x2a50,
++		"info->rect_max_y = (__raw_readl(pxp->base + "
++		"HW_PXP_HIST_A_ACTIVE_AREA_Y) >> 16) & 0xffff;"
++	},
++	/* seq 5, :4296 HW_PXP_HIST_A_RAW_STAT0 */
++	{ 0x2a60,
++		"info->victim_luts[0] = __raw_readl(pxp->base + "
++		"HW_PXP_HIST_A_RAW_STAT0);"
++	},
++	/* seq 6, :4298 HW_PXP_HIST_A_RAW_STAT1 */
++	{ 0x2a70,
++		"info->victim_luts[1] = __raw_readl(pxp->base + "
++		"HW_PXP_HIST_A_RAW_STAT1);"
++	},
++};
++
++/* ---------------------------------------------------------
++ * pxp_histogram_disable (drivers/dma/pxp/pxp_dma_v3.c:4221)
++ *
++ * addition: called from the same IRQ handler site as the status report
++ *   (pxp_dma_v3.c:1660), so replaying the status read without it leaves
++ *   HIST_B enabled and uncleared
++ *
++ * 1 write: 1 constant, 0 constant but guarded, 0 per-update. 0 reads.
++ */
++
++static const struct epdc_pxp_write pxp_histogram_disable[] = {
++	{ 0x2a80, 0x03040010 },	/* seq 0, :4223 HW_PXP_HIST_B_CTRL */
++};
++
++/* ---------------------------------------------------------
++ * pxp_collision_detection_disable (drivers/dma/pxp/pxp_dma_v3.c:4260)
++ *
++ * addition: called from the same IRQ handler site as the status report
++ *   (pxp_dma_v3.c:1659), same reason
++ *
++ * 1 write: 1 constant, 0 constant but guarded, 0 per-update. 0 reads.
++ */
++
++static const struct epdc_pxp_write pxp_collision_detection_disable[] = {
++	{ 0x2a00, 0x06180010 },	/* seq 0, :4262 HW_PXP_HIST_A_CTRL */
++};
++
++/* ---------------------------------------------------------
++ * pxp_lut_status_set_v3p (drivers/dma/pxp/pxp_dma_v3.c:4107)
++ *
++ * addition: pxp_luts_activate loops over this, and the survey's phase B names
++ *   the 64-bit LUT bitmaps as part of the table set
++ *
++ * 2 writes: 0 constant, 0 constant but guarded, 2 per-update. 2 reads.
++ */
++
++static const struct epdc_pxp_slot pxp_lut_status_set_v3p_slots[] = {
++	/*
++	 * seq 0, :4110 HW_PXP_WFE_B_STG1_8X1_OUT0_0
++	 * written only when: lut<32
++	 * depends on: pxp_reg_base, lut
++	 * as written:
++	 *   __raw_writel(
++	 *                   __raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_0) | (1 << lut),
++	 *                   pxp->base + HW_PXP_WFE_B_STG1_8X1_OUT0_0);
++	 */
++	{ 0x2090,
++		"__raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_0) | "
++		"(1 << lut)"
++	},
++	/*
++	 * seq 1, :4115 HW_PXP_WFE_B_STG1_8X1_OUT0_1
++	 * written only when: !(lut<32)
++	 * depends on: pxp_reg_base, lut
++	 * as written:
++	 *   __raw_writel(
++	 *                   __raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_1) | (1 << lut),
++	 *                   pxp->base + HW_PXP_WFE_B_STG1_8X1_OUT0_1);
++	 */
++	{ 0x20a0,
++		"__raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_1) | "
++		"(1 << lut)"
++	},
++};
++
++static const struct epdc_pxp_read pxp_lut_status_set_v3p_reads[] = {
++	/*
++	 * seq 0, :4111 HW_PXP_WFE_B_STG1_8X1_OUT0_0, read only when lut<32,
++	 * inside the value expression of a write above
++	 */
++	{ 0x2090,
++		"__raw_writel( __raw_readl(pxp_reg_base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_0) | (1 << lut), pxp->base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_0);"
++	},
++	/*
++	 * seq 1, :4116 HW_PXP_WFE_B_STG1_8X1_OUT0_1, read only when
++	 * !(lut<32), inside the value expression of a write above
++	 */
++	{ 0x20a0,
++		"__raw_writel( __raw_readl(pxp_reg_base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_1) | (1 << lut), pxp->base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_1);"
++	},
++};
++
++/* ---------------------------------------------------------
++ * pxp_lut_status_clr_v3p (drivers/dma/pxp/pxp_dma_v3.c:4150)
++ *
++ * addition: pxp_luts_deactivate loops over this, same reason
++ *
++ * 2 writes: 0 constant, 0 constant but guarded, 2 per-update. 2 reads.
++ */
++
++static const struct epdc_pxp_slot pxp_lut_status_clr_v3p_slots[] = {
++	/*
++	 * seq 0, :4153 HW_PXP_WFE_B_STG1_8X1_OUT0_0
++	 * written only when: lut<32
++	 * depends on: pxp_reg_base, lut
++	 * as written:
++	 *   __raw_writel(
++	 *                   __raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_0) & (~(1 << lut)),
++	 *                   pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_0);
++	 */
++	{ 0x2090,
++		"__raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_0) & "
++		"(~(1 << lut))"
++	},
++	/*
++	 * seq 1, :4159 HW_PXP_WFE_B_STG1_8X1_OUT0_1
++	 * written only when: !(lut<32)
++	 * depends on: pxp_reg_base, lut
++	 * as written:
++	 *   __raw_writel(
++	 *                   __raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_1) & (~(1 << lut)),
++	 *                   pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_1);
++	 */
++	{ 0x20a0,
++		"__raw_readl(pxp_reg_base + HW_PXP_WFE_B_STG1_8X1_OUT0_1) & "
++		"(~(1 << lut))"
++	},
++};
++
++static const struct epdc_pxp_read pxp_lut_status_clr_v3p_reads[] = {
++	/*
++	 * seq 0, :4154 HW_PXP_WFE_B_STG1_8X1_OUT0_0, read only when lut<32,
++	 * inside the value expression of a write above
++	 */
++	{ 0x2090,
++		"__raw_writel( __raw_readl(pxp_reg_base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_0) & (~(1 << lut)), pxp_reg_base "
++		"+ HW_PXP_WFE_B_STG1_8X1_OUT0_0);"
++	},
++	/*
++	 * seq 1, :4160 HW_PXP_WFE_B_STG1_8X1_OUT0_1, read only when
++	 * !(lut<32), inside the value expression of a write above
++	 */
++	{ 0x20a0,
++		"__raw_writel( __raw_readl(pxp_reg_base + "
++		"HW_PXP_WFE_B_STG1_8X1_OUT0_1) & (~(1 << lut)), pxp_reg_base "
++		"+ HW_PXP_WFE_B_STG1_8X1_OUT0_1);"
++	},
++};
++
++/* Per-function counts. seq numbers in the comments above are the index of
++ * the write in the function's own source order, so a replay can put the
++ * slots back where the vendor puts them.
++ */
++#define PXP_WFE_A_CONFIGURE_V3P_N_WRITES		205
++#define PXP_WFE_A_CONFIGURE_V3P_N_CONST		205
++#define PXP_WFE_A_CONFIGURE_V3P_N_CONST_GUARDED	0
++#define PXP_WFE_A_CONFIGURE_V3P_N_SLOTS		0
++#define PXP_WFE_A_CONFIGURE_V3P_N_READS		0
++#define PXP_WFE_A_PROCESS_V3P_N_WRITES		24
++#define PXP_WFE_A_PROCESS_V3P_N_CONST		3
++#define PXP_WFE_A_PROCESS_V3P_N_CONST_GUARDED	2
++#define PXP_WFE_A_PROCESS_V3P_N_SLOTS		19
++#define PXP_WFE_A_PROCESS_V3P_N_READS		1
++#define PXP_LUT_CLEANUP_MULTIPLE_V3P_N_WRITES		4
++#define PXP_LUT_CLEANUP_MULTIPLE_V3P_N_CONST		0
++#define PXP_LUT_CLEANUP_MULTIPLE_V3P_N_CONST_GUARDED	2
++#define PXP_LUT_CLEANUP_MULTIPLE_V3P_N_SLOTS		2
++#define PXP_LUT_CLEANUP_MULTIPLE_V3P_N_READS		0
++#define PXP_WFE_B_CONFIGURE_N_WRITES		182
++#define PXP_WFE_B_CONFIGURE_N_CONST		182
++#define PXP_WFE_B_CONFIGURE_N_CONST_GUARDED	0
++#define PXP_WFE_B_CONFIGURE_N_SLOTS		0
++#define PXP_WFE_B_CONFIGURE_N_READS		4
++#define PXP_WFE_B_PROCESS_N_WRITES		31
++#define PXP_WFE_B_PROCESS_N_CONST		0
++#define PXP_WFE_B_PROCESS_N_CONST_GUARDED	14
++#define PXP_WFE_B_PROCESS_N_SLOTS		17
++#define PXP_WFE_B_PROCESS_N_READS		0
++#define PXP_HISTOGRAM_ENABLE_N_WRITES		3
++#define PXP_HISTOGRAM_ENABLE_N_CONST		2
++#define PXP_HISTOGRAM_ENABLE_N_CONST_GUARDED	0
++#define PXP_HISTOGRAM_ENABLE_N_SLOTS		1
++#define PXP_HISTOGRAM_ENABLE_N_READS		0
++#define PXP_HISTOGRAM_STATUS_REPORT_N_WRITES		0
++#define PXP_HISTOGRAM_STATUS_REPORT_N_CONST		0
++#define PXP_HISTOGRAM_STATUS_REPORT_N_CONST_GUARDED	0
++#define PXP_HISTOGRAM_STATUS_REPORT_N_SLOTS		0
++#define PXP_HISTOGRAM_STATUS_REPORT_N_READS		2
++#define PXP_COLLISION_DETECTION_ENABLE_N_WRITES		3
++#define PXP_COLLISION_DETECTION_ENABLE_N_CONST		2
++#define PXP_COLLISION_DETECTION_ENABLE_N_CONST_GUARDED	0
++#define PXP_COLLISION_DETECTION_ENABLE_N_SLOTS		1
++#define PXP_COLLISION_DETECTION_ENABLE_N_READS		0
++#define PXP_COLLISION_STATUS_REPORT_N_WRITES		0
++#define PXP_COLLISION_STATUS_REPORT_N_CONST		0
++#define PXP_COLLISION_STATUS_REPORT_N_CONST_GUARDED	0
++#define PXP_COLLISION_STATUS_REPORT_N_SLOTS		0
++#define PXP_COLLISION_STATUS_REPORT_N_READS		7
++#define PXP_HISTOGRAM_DISABLE_N_WRITES		1
++#define PXP_HISTOGRAM_DISABLE_N_CONST		1
++#define PXP_HISTOGRAM_DISABLE_N_CONST_GUARDED	0
++#define PXP_HISTOGRAM_DISABLE_N_SLOTS		0
++#define PXP_HISTOGRAM_DISABLE_N_READS		0
++#define PXP_COLLISION_DETECTION_DISABLE_N_WRITES		1
++#define PXP_COLLISION_DETECTION_DISABLE_N_CONST		1
++#define PXP_COLLISION_DETECTION_DISABLE_N_CONST_GUARDED	0
++#define PXP_COLLISION_DETECTION_DISABLE_N_SLOTS		0
++#define PXP_COLLISION_DETECTION_DISABLE_N_READS		0
++#define PXP_LUT_STATUS_SET_V3P_N_WRITES		2
++#define PXP_LUT_STATUS_SET_V3P_N_CONST		0
++#define PXP_LUT_STATUS_SET_V3P_N_CONST_GUARDED	0
++#define PXP_LUT_STATUS_SET_V3P_N_SLOTS		2
++#define PXP_LUT_STATUS_SET_V3P_N_READS		2
++#define PXP_LUT_STATUS_CLR_V3P_N_WRITES		2
++#define PXP_LUT_STATUS_CLR_V3P_N_CONST		0
++#define PXP_LUT_STATUS_CLR_V3P_N_CONST_GUARDED	0
++#define PXP_LUT_STATUS_CLR_V3P_N_SLOTS		2
++#define PXP_LUT_STATUS_CLR_V3P_N_READS		2
++
++#endif /* __PXP_WFE_V3P_TABLES_H */

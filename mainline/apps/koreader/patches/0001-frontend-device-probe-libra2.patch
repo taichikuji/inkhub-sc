@@ -1,0 +1,44 @@
+Route KOReader's platform probe to the kobo backend on libra2-linux.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree; upstream file
+frontend/device.lua. The round 5c-2 wiring decision
+(docs/koreader-port.md section 2, DEVIATIONS round 5c-2).
+
+Why a patch is mandatory and not a preference: probeDevice() detects
+a Kobo by stat'ing the stock userland's marker files -
+/bin/kobo_config.sh, /usr/bin/hwdetect.sh or /usr/bin/hwdetect
+(frontend/device.lua:15, v2026.07.1) - none of which exist on the
+libra2-linux rootfs. With no platform matched the probe falls through
+to SDL and error()s out ("Could not find hardware abstraction",
+:50). Rather than plant a fake /bin/kobo_config.sh in OUR rootfs (a
+stock-Kobo fingerprint on a system that is not stock Kobo), the app
+wrapper exports LIBRA2_PLATFORM and this patch routes that
+environment to the kobo device module. The kobo module itself then
+needs no probe help: its codename comes from the PRODUCT env var
+first (frontend/device/kobo/device.lua:1160, getCodeName), which the
+wrapper sets to "io" (the Libra 2, dispatch at :1807), and its
+missing-/mnt/onboard/.kobo/version fallbacks are all tolerant
+(:1201-1204 sets firmware_rev="none"; :1224-1226 returns product id
+"000", which the "io" dispatch arm never reads).
+
+The guard is environment-gated on purpose: outside our wrapper the
+file behaves byte-for-byte like upstream.
+
+--- a/frontend/device.lua
++++ b/frontend/device.lua
+@@ -7,6 +7,14 @@
+         return require("device/android/device")
+     end
+ 
++    -- libra2-linux (mainline Kobo Libra 2): none of the stock marker
++    -- files below exist there, so the app wrapper exports LIBRA2_PLATFORM
++    -- and we route to the kobo device (which takes its codename from the
++    -- PRODUCT env var, kobo/device.lua getCodeName).
++    if os.getenv("LIBRA2_PLATFORM") then
++        return require("device/kobo/device")
++    end
++
+     local kindle_test_stat = lfs.attributes("/proc/usid")
+     if kindle_test_stat then
+         return require("device/kindle/device")

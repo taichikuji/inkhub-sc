@@ -1,0 +1,137 @@
+#!/bin/sh
+#
+# ntx-header - build one NTX raw-slot header sector, on the device.
+#
+# This is the shell port of "tools/ntx-bin-header.py wrap", and it exists
+# because the finisher payload has no python in it and the sector it has to
+# write is the one the loader checks on every boot. tests/82 proves the two
+# byte for byte against the device tree the release actually flies, so this is
+# a port with a proof rather than a second implementation with a hope.
+#
+# THE FORMAT, from _load_ntx_bin_header() in the vendor U-Boot
+# (board/freescale/common/ntx_comm.c:578-598), the same source
+# tools/ntx-bin-header.py quotes:
+#
+#   offset 496  magic          ff f5 af ff   (gszNtxBinMagicA, ntx_comm.c:93,
+#                                             checked at :588-589)
+#   offset 500  swap pattern   78 56 34 12   (never read by the loader; every
+#                                             known-good example has it, and
+#                                             ntx_header_update() in
+#                                             f_fastboot.c:1017-1064 stamps it)
+#   offset 504  payload size   u32, little endian, bytes (read at :591)
+#
+# Every other byte of the sector is zero in both header sectors captured off
+# the device, and is written as zero here.
+#
+# HOW THE BYTES ARE PLACED, and why it looks roundabout. The sector is created
+# as 512 zero bytes and then only the NON-ZERO bytes are poked into it, one at
+# a time. A shell cannot carry a NUL through a variable, and printf writing a
+# NUL byte is exactly the thing that differs between shells, so the zeros are
+# never written by printf at all: they are already there.
+#
+# Usage:
+#   ntx-header BYTES OUT      write the 512-byte header sector for a payload
+#                             of BYTES bytes to OUT
+#
+# Exit status: 0 the sector was written, 2 on any refusal. There is no partial
+# success: a header sector that is wrong in one byte is a device that stops at
+# "WARN: Cannot load the DT" on every boot afterwards.
+#
+# POSIX sh, busybox ash and macOS /bin/sh clean. No bashisms.
+
+set -u
+
+PROG=ntx-header
+
+# The layout, named rather than repeated inside the code below.
+SECTOR_BYTES=512
+MAGIC_OFFSET=496
+SWAP_OFFSET=500
+SIZE_OFFSET=504
+U32_MAX=4294967295
+
+die() {
+	printf '%s: error: %s\n' "${PROG}" "$*" >&2
+	exit 2
+}
+
+case "${1:-}" in
+-h | --help)
+	sed -n '2,40p' "$0"
+	exit 0
+	;;
+esac
+
+[ $# -eq 2 ] || die "usage: ${PROG} BYTES OUT"
+
+size="$1"
+out="$2"
+
+case "${size}" in
+'' | *[!0-9]*) die "'${size}' is not a whole number of bytes" ;;
+esac
+[ "${size}" -gt 0 ] ||
+	die "the payload is empty, and a zero size word would make the loader
+load nothing at all rather than fail loudly"
+[ "${size}" -le "${U32_MAX}" ] ||
+	die "${size} bytes does not fit the u32 size word"
+
+# The same refusal tools/ntx-bin-header.py makes: this writes plain files. The
+# caller is the one that puts the sector on the card, with dd, at a sector
+# number it derived from layout.conf, and keeping the two apart means this
+# script can be run on a bench against a temporary file and compared with the
+# tool.
+if [ -b "${out}" ] || [ -c "${out}" ]; then
+	die "refusing to write to the device node ${out}: this builds a plain
+file, and the caller is what puts it on the card"
+fi
+
+# 512 zero bytes. Everything below only ever overwrites a byte that has to be
+# non-zero, so the padding is never written by hand.
+dd if=/dev/zero of="${out}" bs="${SECTOR_BYTES}" count=1 2>/dev/null ||
+	die "could not create ${out}"
+
+# poke OFFSET VALUE - one byte, by its decimal value, at that offset. A zero
+# value is already there, so it is skipped rather than written.
+poke() {
+	[ "$2" -ne 0 ] || return 0
+	# The format string IS the byte: an octal escape built from the value.
+	# shellcheck disable=SC2059  # the escape is the point, not an accident
+	printf "\\$(printf '%03o' "$2")" |
+		dd of="${out}" bs=1 seek="$1" count=1 conv=notrunc 2>/dev/null ||
+		die "could not write byte $1 of ${out}"
+}
+
+# poke_word OFFSET VALUE - a u32, little endian, low byte first.
+poke_word() {
+	poke_offset="$1"
+	poke_value="$2"
+	poke_i=0
+	while [ "${poke_i}" -lt 4 ]; do
+		poke $((poke_offset + poke_i)) \
+			$(((poke_value >> (poke_i * 8)) & 255))
+		poke_i=$((poke_i + 1))
+	done
+}
+
+# The two fixed fields, byte by byte in the order they appear on the card, so
+# that this reads as the layout in the header above rather than as two magic
+# numbers whose byte order somebody has to take on trust.
+poke $((MAGIC_OFFSET + 0)) $((0xff))
+poke $((MAGIC_OFFSET + 1)) $((0xf5))
+poke $((MAGIC_OFFSET + 2)) $((0xaf))
+poke $((MAGIC_OFFSET + 3)) $((0xff))
+poke $((SWAP_OFFSET + 0)) $((0x78))
+poke $((SWAP_OFFSET + 1)) $((0x56))
+poke $((SWAP_OFFSET + 2)) $((0x34))
+poke $((SWAP_OFFSET + 3)) $((0x12))
+
+# And the one field that is a number rather than a pattern, little endian.
+poke_word "${SIZE_OFFSET}" "${size}"
+
+wrote="$(wc -c <"${out}" | tr -d ' ')"
+[ "${wrote}" = "${SECTOR_BYTES}" ] ||
+	die "${out} came out ${wrote} bytes and a header sector is exactly ${SECTOR_BYTES}"
+
+printf '%s: %s: header sector for a %s byte payload\n' "${PROG}" "${out}" "${size}" >&2
+exit 0

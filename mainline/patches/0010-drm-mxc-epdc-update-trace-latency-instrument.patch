@@ -1,0 +1,259 @@
+Add update_trace: one line per update stage, monotonic-stamped, for
+the round 6a-1 latency decomposition.
+
+Round 6a-1's instrument, not a fix (docs/plans/round-6-snappiness-ui.md
+deliverable 1, the measurement harness). Every UI reaction on the
+device today costs 2-5 seconds, and the round's rule is measure before
+touching: this parameter, when armed, logs ONE compact line -- prefix
+"epdc-trace:", timestamp ktime_get_ns() -- at each stage of the update
+pipeline, so a field session decomposes tap-to-glass into
+userspace / flush-wait / queue+build / drive with no guessing.
+
+The stages and their placements, each verified by reading the
+post-series tree:
+
+  damage          mxc_epdc_send_single_update entry, with the damage
+                  rect. This is where fb damage reaches the driver:
+                  mxc_epdc_pipe_update iterates
+                  drm_atomic_for_each_plane_damage into it
+                  (mxc_epdc_drv.c), and the fbdev path arrives through
+                  the same commit. Logged before the RGB->Y4
+                  conversion so damage->submit includes it.
+  build-start/    epdc_extwb_build, with the rect actually built
+  build-end       (wb_mode=external only -- internal mode has no CPU
+                  build stage and simply emits no build lines). The
+                  rect doubles as the round's partial-vs-full-screen
+                  audit: if every line reads 1680x1264, damage rects
+                  are not flowing.
+  submit          epdc_submit_update, immediately before the
+                  EPDC_UPD_CTRL write and AFTER both waveform-mode
+                  resolutions (the 0003 force_wv_mode pin and the 0005
+                  external AUTO->GC16 fallback), so the logged wv is
+                  the number the register receives.
+  drive-complete  mxc_epdc_irq_handler, on the LUT-complete bits
+                  (IRQ1/IRQ2 & their masks): the TCE has driven the
+                  update's last frame. Logged in the hardirq (printk
+                  is deferred-safe there) rather than the interrupt
+                  workqueue, so the timestamp is the completion, not
+                  completion plus scheduling latency.
+
+The clock story, the reason these lines correlate with input: the
+input core stamps every event with ktime_get() -- CLOCK_MONOTONIC --
+and converts (input_set_timestamp, drivers/input/input.c); an evdev
+client DEFAULTS to the CLOCK_REALTIME conversion (the kzalloc'd
+client's clk_type 0 = INPUT_CLK_REAL, drivers/input/evdev.c) but flips
+to the monotonic original with EVIOCSCLOCKID(CLOCK_MONOTONIC). The
+round's userspace tool (libra2-input stamp) issues exactly that ioctl,
+so tap timestamps and these trace lines share one clock, ns for ns.
+
+The deferred-io finding this patch announces (the round's mandatory
+source citation): every legacy-fb mmap draw -- fbink, the launcher,
+KOReader today -- faults into fb_deferred_io_mkwrite, which schedules
+the flush fbdefio->delay jiffies out
+(drivers/video/fbdev/core/fb_defio.c:328), and our fbdev client sets
+that delay to HZ/20 = 50 ms (drm_fbdev_ttm.c:216,
+fb_helper->fbdefio.delay). The flush then runs
+drm_fb_helper_deferred_io -> damage worker -> the atomic commit that
+lands in the damage trace point above. So a flat ~50 ms sits on every
+userspace draw before the driver hears about it; arming the trace
+prints the constant (jiffies_to_msecs(HZ / 20)) at probe and at every
+runtime arm, so the field log carries the number next to the deltas
+that contain it.
+
+Instrument contract, the 0002/0003/0004/0008 way: update_trace
+defaults to false, and with it false not one new log line appears and
+NO register access or write differs -- every new site is a gated
+dev_info and nothing else; the default path is bit-identical. One
+deliberate difference from the probe-time knobs: the parameter is
+0644 and runtime-writable through
+/sys/module/mxc_epdc_drm/parameters/update_trace, because the field
+session arms it over SSH inside a running boot whose module the
+display init loaded -- a probe-time-only knob would force an rmmod of
+the display stack just to measure it. The setter only toggles the
+bool and prints the announce; it touches no driver state.
+
+No ARM compiler on this bench: plain kernel C throughout, the compile
+proof is the next Mac build (the standing 0005 arrangement); the
+modinfo assert in tests/56 fails against today's stale out/mainline
+and names the rebuild, per the item-99 contract.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -9,6 +9,8 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+@@ -49,6 +51,64 @@
+ 				/* Mask of the LUTs the update collides with */
+ };
+ 
++/*
++ * Round 6a-1 latency instrument (docs/plans/round-6-snappiness-ui.md
++ * deliverable 1): when true, log ONE compact line per update at each
++ * pipeline stage, every timestamp from ktime_get_ns() -- the same
++ * CLOCK_MONOTONIC the input core stamps evdev events with
++ * (input_set_timestamp stores ktime_get(), drivers/input/input.c), so
++ * a userspace reader that has issued EVIOCSCLOCKID(CLOCK_MONOTONIC)
++ * correlates tap time against these lines on one clock. One greppable
++ * prefix: "epdc-trace:". The stages, in pipeline order:
++ *
++ *   damage          mxc_epdc_send_single_update entry, with the rect:
++ *                   where fb damage reaches this driver. On the fbdev
++ *                   path the tap->damage delta INCLUDES the
++ *                   deferred-io flush wait: an mmap write faults,
++ *                   fb_deferred_io_mkwrite schedules the flush
++ *                   fbdefio->delay jiffies out (fb_defio.c:328), and
++ *                   drm_fbdev_ttm sets that delay to HZ/20 = 50 ms
++ *                   (drm_fbdev_ttm.c:216).
++ *   build-start/    epdc_extwb_build (wb_mode=external only), with the
++ *   build-end       rect it actually built: the CPU entry-build cost,
++ *                   and the answer to "are partial rects flowing or is
++ *                   every update 1680x1264".
++ *   submit          epdc_submit_update, after every waveform-mode
++ *                   resolution (the force_wv_mode pin, the external
++ *                   AUTO->GC16 fallback): the wv logged is the value
++ *                   EPDC_UPD_CTRL gets.
++ *   drive-complete  mxc_epdc_irq_handler at the LUT-complete IRQ: the
++ *                   panel finished driving that update's frames.
++ *
++ * Instrument contract, the 0002/0003/0004/0008 way: default off means
++ * not one new log line, and NO register read or write differs with the
++ * value either way -- every site only ever adds a dev_info. The
++ * parameter is runtime-writable (0644, unlike the probe-time knobs)
++ * because the field runner arms it over SSH inside a session whose
++ * module the display init already loaded; arming from either route
++ * announces the deferred-io delay constant the damage stage sits
++ * behind.
++ */
++static bool update_trace;
++
++static int update_trace_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	if (ret == 0 && update_trace)
++		pr_info("mxc_epdc: epdc-trace armed; fbdev deferred-io flush delay = %u ms (fbdefio.delay = HZ/20, drm_fbdev_ttm.c)\n",
++			jiffies_to_msecs(HZ / 20));
++	return ret;
++}
++
++static const struct kernel_param_ops update_trace_ops = {
++	.set = update_trace_set,
++	.get = param_get_bool,
++};
++module_param_cb(update_trace, &update_trace_ops, &update_trace, 0644);
++MODULE_PARM_DESC(update_trace,
++		 "Log one epdc-trace line per update stage (damage/build/submit/drive-complete) with CLOCK_MONOTONIC ns timestamps (default off)");
++
+ /********************************************************
+  * Start Low-Level EPDC Functions
+  ********************************************************/
+@@ -249,6 +309,18 @@
+ 	if (!(ints_fired || luts1_ints_fired || luts2_ints_fired))
+ 		return IRQ_HANDLED;
+ 
++	/*
++	 * Round 6a-1 trace, drive-complete: a set bit in IRQ1/IRQ2 is a
++	 * LUT whose last frame the TCE has driven -- the moment the
++	 * update is DONE on glass. Logged here in the hardirq (printk is
++	 * deferred-safe) rather than the workqueue pass so the timestamp
++	 * is the completion, not the completion plus scheduling.
++	 */
++	if (update_trace && (luts1_ints_fired || luts2_ints_fired))
++		dev_info(priv->drm.dev,
++			 "epdc-trace: drive-complete t=%llu luts1=0x%x luts2=0x%x\n",
++			 ktime_get_ns(), luts1_ints_fired, luts2_ints_fired);
++
+ 	if (epdc_read(priv, EPDC_IRQ) & EPDC_IRQ_TCE_UNDERRUN_IRQ) {
+ 		dev_err(priv->drm.dev,
+ 			"TCE underrun! Will continue to update panel\n");
+@@ -494,6 +566,14 @@
+ 	u32 x, y;
+ 	int claimed = 0;
+ 
++	/* Round 6a-1 trace: the rect logged is the rect BUILT -- the
++	 * partial-vs-full-screen answer reads straight off this line. */
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: build-start t=%llu lut=%u rect=%d,%d %dx%d\n",
++			 ktime_get_ns(), lut_num, rect->x1, rect->y1,
++			 drm_rect_width(rect), drm_rect_height(rect));
++
+ 	active_luts = (u64)epdc_read(priv, EPDC_STATUS_LUTS) |
+ 		      ((u64)epdc_read(priv, EPDC_STATUS_LUTS2) << 32);
+ 
+@@ -547,6 +627,12 @@
+ 	dev_dbg(priv->drm.dev,
+ 		"extwb build: lut %u, %d claimed, collisions 0x%llx\n",
+ 		lut_num, claimed, priv->extwb_colliding_luts);
++
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: build-end t=%llu lut=%u claimed=%d collisions=0x%llx\n",
++			 ktime_get_ns(), lut_num, claimed,
++			 priv->extwb_colliding_luts);
+ }
+ 
+ /*
+@@ -683,6 +769,17 @@
+ 	if (priv->wb_external)
+ 		reg_val |= EPDC_UPD_CTRL_USE_FIXED;
+ 
++	/*
++	 * Round 6a-1 trace, submit: after every mode resolution above, so
++	 * wv is the number the WAVEFORM_MODE field gets (257 = AUTO would
++	 * mean the AUTOWV bit -- reachable only in internal mode with no
++	 * pin). mode is the raw UPDATE_MODE_* bit.
++	 */
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: submit t=%llu lut=%u wv=%u mode=0x%x\n",
++			 ktime_get_ns(), lut_num, waveform_mode, update_mode);
++
+ 	epdc_write(priv, EPDC_UPD_CTRL, reg_val);
+ }
+ 
+@@ -1151,6 +1248,20 @@
+ 	struct update_desc_list *upd_desc;
+ 
+ 	/*
++	 * Round 6a-1 trace, damage: the entry point where fb damage --
++	 * fbdev deferred-io flushes and native DRM damage clips alike --
++	 * reaches this driver (mxc_epdc_pipe_update iterates the damage
++	 * clips into here; pipe_enable sends the one full-screen clip).
++	 * Logged BEFORE the RGB->Y4 conversion below, so damage->submit
++	 * includes the conversion cost.
++	 */
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: damage t=%llu rect=%d,%d %dx%d\n",
++			 ktime_get_ns(), clip->x1, clip->y1,
++			 drm_rect_width(clip), drm_rect_height(clip));
++
++	/*
+ 	 * External mode always converts with the Y4-in-the-high-nibble
+ 	 * quantizer: the intermediate buffer plays the vendor's Y4
+ 	 * update-buffer role (the WFE-A reads the byte's high nibble,
+@@ -1551,6 +1662,17 @@
+ 	if (log_hist)
+ 		dev_info(priv->drm.dev,
+ 			 "log_hist: EPDC_STATUS histogram will be logged at each WB completion\n");
++	/*
++	 * Round 6a-1: announce the trace once per probe when armed at
++	 * modprobe time, with the one number the damage stage sits
++	 * behind -- the fbdev deferred-io flush delay (HZ/20,
++	 * drm_fbdev_ttm.c:216; scheduled at fb_defio.c:328). Runtime
++	 * arming gets the same line from the param setter.
++	 */
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "update_trace: epdc-trace armed; fbdev deferred-io flush delay = %u ms (fbdefio.delay = HZ/20, drm_fbdev_ttm.c)\n",
++			 jiffies_to_msecs(HZ / 20));
+ 
+ 	/*
+ 	 * Initialize lists for pending updates,

@@ -1,0 +1,68 @@
+import { AppHeader } from "app-header.slint";
+import { IcMineFlag } from "icons.slint";
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { ActionButton, LightSheet } from "chrome.slint";
+export struct MineCell { x: length, y: length, size: length, open: bool, flag: bool, mine: bool, wrong: bool, digit: string }
+export component MinesweeperWindow inherits Window {
+    in property <length> surface-w: 1264px;
+    in property <length> surface-h: 1680px;
+    in property <string> back-label: "My Apps";
+    in property <[MineCell]> cells;
+    in property <string> status;
+    in property <string> elapsed: "00:00";
+    in property <string> mines: "10 mines left";
+    in property <int> level: 0;
+    in property <bool> flag-mode: false;
+    in property <bool> new-open: false;
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0;
+    in-out property <float> warmth: 0;
+    in property <bool> warmth-available: false;
+    callback back(); callback light-pressed(); callback light-dismissed(); callback light-changed();
+    callback choose(int); callback new-game(); callback flag-toggle(); callback confirm(); callback cancel();
+    title: "Minesweeper"; width: root.surface-w; height: root.surface-h;
+    background: Theme.paper; default-font-family: Theme.face-serif;
+    AppHeader { x: 0; y: 0; width: root.surface-w; heading: "Minesweeper"; back-label: root.back-label; action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); } action => { root.light-pressed(); } }
+    HorizontalLayout {
+        x: 64px; y: 246px; width: root.surface-w - 128px; height: 96px; spacing: 16px;
+        ActionButton { label: "Small"; border-width: root.level == 0 ? 6px : 2px; pressed => { root.choose(0); } }
+        ActionButton { label: "Medium"; border-width: root.level == 1 ? 6px : 2px; pressed => { root.choose(1); } }
+        ActionButton { label: "Large"; border-width: root.level == 2 ? 6px : 2px; pressed => { root.choose(2); } }
+        ActionButton { label: "New game"; pressed => { root.new-game(); } }
+        ActionButton { label: root.flag-mode ? "Flag: on" : "Flag: off"; pressed => { root.flag-toggle(); } }
+    }
+    Text { x: 64px; y: 344px; width: 300px; height: 48px; text: root.mines; font-family: Theme.face-sans; font-size: 32px; color: Theme.ink; vertical-alignment: center; overflow: elide; }
+    Text { x: 364px; y: 344px; width: root.surface-w - 728px; height: 48px; text: root.status; font-family: Theme.face-serif; font-size: 32px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    Text { x: root.surface-w - 364px; y: 344px; width: 300px; height: 48px; text: root.elapsed; font-family: Theme.face-sans; font-size: 32px; color: Theme.ink; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+    for c in root.cells: Rectangle {
+        x: c.x; y: c.y; width: c.size; height: c.size; background: Theme.paper;
+        border-width: 1px; border-color: Theme.ink;
+        if !c.open && !c.mine: Rectangle { x: 5px; y: 5px; width: parent.width - 10px; height: parent.height - 10px; border-width: 2px; border-color: Theme.ink; background: c.flag && !c.wrong ? Theme.ink : Theme.paper; }
+        if c.flag && !c.wrong: IcMineFlag { x: parent.width * 0.2; y: parent.height * 0.2; size: parent.width * 0.6; tone: c.mine ? Theme.ink : Theme.paper; pen: 2px; }
+        Text { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+            text: c.wrong ? "X" : c.flag ? "" : c.mine ? "*" : c.digit;
+            color: c.flag && !c.wrong ? Theme.paper : Theme.ink;
+            font-family: Theme.face-sans; font-size: min(48px, c.size * 0.62);
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    }
+    Text { x: 64px; y: root.surface-h - 64px; width: root.surface-w - 128px; height: 52px;
+        text: "Tap to reveal. Hold to flag. Tap a satisfied number to clear its neighbours.";
+        font-family: Theme.face-sans; font-size: 27px; color: Theme.ink; vertical-alignment: center; overflow: elide; }
+    if root.new-open: Rectangle {
+        width: root.surface-w; height: root.surface-h; background: Appearance.dark ? #000000a0 : #ffffffa0;
+        TouchArea {}
+        Rectangle { x: 160px; y: (root.surface-h - 340px) / 2; width: root.surface-w - 320px; height: 340px; background: Theme.paper; border-width: 2px; border-color: Theme.ink;
+            Text { x: 40px; y: 32px; width: parent.width - 80px; height: 140px; text: "Start a new game? Your current board will be replaced."; font-family: Theme.face-serif; font-size: 38px; color: Theme.ink; wrap: word-wrap; overflow: elide; }
+            HorizontalLayout { x: 40px; y: 220px; width: parent.width - 80px; height: 80px; spacing: 40px;
+                ActionButton { label: "Keep playing"; pressed => { root.cancel(); } }
+                ActionButton { label: "New game"; pressed => { root.confirm(); } }
+            }
+        }
+    }
+    if root.has-frontlight && root.light-open: LightSheet { x: 0; y: 0; brightness <=> root.brightness; warmth <=> root.warmth;
+        warmth-available: root.warmth-available; surface-w: root.surface-w; surface-h: root.surface-h; anchor: root.surface-w - 114px; card-y: 120px; show-natural-auto: false;
+        dismissed => { root.light-dismissed(); } light-changed => { root.light-changed(); } }
+}

@@ -1,0 +1,56 @@
+config BR2_PACKAGE_BLUEZ_ALSA_STATIC
+	bool "bluez-alsa (static)"
+	depends on BR2_USE_WCHAR # libglib2
+	depends on BR2_TOOLCHAIN_HAS_THREADS # dbus, libglib2
+	depends on BR2_USE_MMU # dbus
+	depends on BR2_TOOLCHAIN_GCC_AT_LEAST_4_9 # C11 stdatomic.h
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_BLUEZ5_STATIC
+	select BR2_PACKAGE_DBUS
+	select BR2_PACKAGE_LIBGLIB2
+	select BR2_PACKAGE_SBC
+	help
+	  BlueALSA 4.3.1: the bluealsa daemon and bluealsa-cli, with
+	  SBC and nothing else. It is what turns PCM frames into an
+	  A2DP stream, which BlueZ does not do: bluetoothd negotiates
+	  the transport and hands over a socket, and this is what
+	  writes to it.
+
+	  Round 34a. Audiobooks and podcasts through a Bluetooth
+	  speaker or a pair of headphones; the board itself has no
+	  codec and no speaker, and the sink is the codec.
+
+	  The ALSA PCM plugin half of this project is NOT installed and
+	  could not work if it were: alsa-lib loads it with dlopen, and
+	  this rootfs has no dynamic loader. What is used instead is
+	  the daemon's own D-Bus interface, org.bluealsa, which hands a
+	  client a descriptor to write frames to. That is also where
+	  the sink's volume lives.
+
+	  No AAC. The Fraunhofer FDK AAC licence grants no patent
+	  licence and forbids a distribution fee; Debian holds it
+	  non-free and the FSF calls it GPL-incompatible, and this
+	  image is static and ships BlueZ under the GPL. SBC at the
+	  default "high" quality is 198 kbps mono and 345 kbps stereo,
+	  which is well above what an audiobook is distributed at.
+
+	  This is Buildroot's package/bluez-alsa without its
+	  "depends on !BR2_STATIC_LIBS # bluez5" line. Read that
+	  annotation: the guard is not this package's, it is inherited
+	  from bluez5_utils, and br2-external/package/bluez5_static is
+	  that package built static and running on the bench. bluez-alsa
+	  itself names dlsym exactly once, inside --enable-test, which
+	  is off here.
+
+	  The name differs from the in-tree package on purpose.
+	  Buildroot includes every package/*/*.mk unconditionally, so
+	  two packages called bluez-alsa would give duplicate make
+	  targets. That is the same lesson
+	  br2-external/package/bluez5_static records.
+
+	  https://github.com/Arkq/bluez-alsa
+
+comment "bluez-alsa (static) needs a toolchain w/ wchar, threads, gcc >= 4.9"
+	depends on BR2_USE_MMU
+	depends on !BR2_USE_WCHAR || !BR2_TOOLCHAIN_HAS_THREADS \
+		|| !BR2_TOOLCHAIN_GCC_AT_LEAST_4_9

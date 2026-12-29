@@ -1,0 +1,31 @@
+[package]
+name = "libra2-listen"
+description = "Listen: local audiobooks and podcasts over Bluetooth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libra2-ui = { path = "../libra2-ui" }
+slint.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+roxmltree = "0.21.1"
+url = "2"
+zbus = "5.19"
+
+[build-dependencies]
+slint-build.workspace = true
+
+[features]
+harness = []
+
+[[bin]]
+name = "listen-preview"
+path = "src/preview.rs"
+required-features = ["harness"]
+
+[[bin]]
+name = "listen-podcast-probe"
+path = "src/podcast_probe.rs"
+required-features = ["harness"]

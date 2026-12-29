@@ -1,0 +1,244 @@
+power: supply: bd71828: report CAPACITY from the monitored battery
+
+Round 8e. The owner's report: KOReader shows 0% battery on this OS
+0.7.0 build 183. It is not a KOReader fault. Nothing on this device
+publishes a state of charge at all, and every consumer that asks for
+one has been working around it separately.
+
+WHAT THE DEVICE ACTUALLY EXPOSES, read on the dev unit on
+2026-09-02, kernel 7.1.10 with this series:
+
+    /sys/class/power_supply/bd71828_bat
+        charge_behaviour  current_avg  current_max  current_now
+        health  present  status  technology  temp  type  voltage_now
+
+No capacity. No capacity_level. No charge_now or charge_full. No
+energy_*. And no voltage_max_design or voltage_min_design either,
+which is the tell: this tree's own DTS declares both of those on the
+simple-battery node, the power supply core exposes them for free from
+psy->battery_info whenever it has one, and they are missing. So
+psy->battery_info is NULL, and the OCV curve sitting in the device
+tree three lines away has never been read by anything in the kernel.
+
+WHY IT IS NULL, which is the whole bug.
+
+power_supply_get_battery_info() looks for monitored-battery on the
+supply's own firmware node and then, failing that, on its parent's
+(power_supply_core.c:586-591). Our DTS writes monitored-battery on
+the PMIC node, pmic@4b, which is correct and is where the Clara 2E
+writes it too. But this driver binds to an MFD CELL, and
+drivers/mfd/rohm-bd71828.c gives .of_compatible only to the LED cell
+(bd71828_mfd_cells, "rohm,bd71828-leds"). The power cell gets none,
+so mfd_add_devices attaches no of_node to the platform device:
+
+    # ls /sys/.../2-004b/bd71828-power.4.auto/
+    driver  driver_override  modalias  power  power_supply  subsystem
+    uevent  wakeup
+
+    - no of_node, measured on the dev unit.
+
+bd71828_power_probe then sets bat_cfg.fwnode = dev_fwnode(&pdev->dev),
+which is that missing node, so it is NULL; the core's fallback reads
+the same device's parent, which is the same platform device again by
+the time it is asked, so it is NULL too. The PMIC node one level up,
+where monitored-battery lives, is never consulted. The property is
+right there in /proc/device-tree and the kernel walks past it:
+
+    # ls /proc/device-tree/soc/bus@2100000/i2c@21a8000/pmic@4b/
+    ... monitored-battery ... rohm,charger-sense-resistor-micro-ohms ...
+
+The driver ALREADY reads that node: bd7182x_get_rsens() takes
+rohm,charger-sense-resistor-micro-ohms from dev_fwnode(pwr->dev->parent)
+(:1064-1066). So the fix is to use the same node for the battery
+config, and the diff below does exactly that, as a fallback rather
+than a replacement so a future cell that does carry its own node
+still wins.
+
+WHAT THIS LETS THE DRIVER DO, and what it deliberately does not.
+
+With psy->battery_info populated the core has already parsed the
+ocv-capacity-table-0 into it, and power_supply_batinfo_ocv2cap()
+turns a voltage and a temperature into a percentage using it. That
+is the whole of the new getter. There is no coulomb counting here
+and none is invented: the mainline driver reads VBAT, the ADC
+current and the pack temperature, and that is genuinely all this
+chip offers it. The vendor's own bd71827-power did coulomb-count
+(backups/recon/dmesg.txt:145-150 prints CC_CCNTD, soc, clamp_soc
+and dcap/fcap), and porting that is a round of its own; this patch
+does the thing that is correct today and needs nothing measured.
+
+CAPACITY IS ABSENT, NOT ZERO, WHERE THERE IS NO CURVE. If a board
+has no monitored-battery the getter returns -ENODATA and the
+attribute reads as an error rather than as a plausible 0%. That is
+the rule this project applies to the launcher's own gauge
+(mainline/src/libra2-launcher2/src/sysfs.rs, "Nothing here invents a
+value") and it belongs in the kernel for the same reason: a battery
+that reports 0% is a battery that is about to be shut down by
+somebody's low-battery policy.
+
+psy IS THE ARGUMENT, NOT pwr->bat. power_supply_register() calls
+device_add(), device_add() sends a uevent, and power_supply_uevent()
+queries every property in the desc - all of it before
+devm_power_supply_register() has returned and while pwr->bat is
+still NULL. Reading pwr->bat->battery_info in the getter would be a
+NULL dereference on every probe. The core sets psy->battery_info
+before device_add() (power_supply_core.c:1618-1621), so the psy the
+getter is handed is the one to read.
+
+THE bd71815 TEMPERATURE ASSIGNMENT is the second hunk and it is a
+plain bug, not a cleanup: bd71815_get_temp() computes t = 200 - t,
+range-checks it, and returns 0 without ever writing *temp. Every
+caller therefore gets whatever was on the stack. It is already wrong
+for POWER_SUPPLY_PROP_TEMP; this patch adds a second caller, so
+leaving it would mean building the capacity path on undefined
+behaviour. The one-line assignment is all this fixes. The UNIT
+question is left alone on purpose: bd71828_get_temp is documented as
+tenths of a degree and this one computes whole degrees, which is a
+discrepancy that wants a BD71815 on a bench to settle, and there is
+not one here.
+
+WHAT AGREES WITH WHAT, AFTER THIS. Three consumers on this image
+want a percentage and until now derived it, or failed to, in three
+different places:
+
+  - libra2-launcher2 reads the driver's capacity when there is one
+    and otherwise interpolates /proc/device-tree/battery/ocv-capacity
+    -table-0 itself (sysfs.rs, ocv_capacity). With this patch the
+    driver has one, so the fallback stops firing and the launcher
+    reports the driver's own number verbatim.
+  - KOReader reads battery_sysfs .. "/capacity" and its tolerant
+    reader turns a missing file into 0 (frontend/device/generic/
+    powerd.lua:177-186). That is the reported 0%, exactly.
+  - fastfetch was given a shell command printing status and volts
+    instead of a percentage, because there was no percentage to
+    print (etc/fastfetch/config.jsonc:27-31).
+
+All three then read one file. Where the launcher's fallback still
+runs - a kernel without this patch - the two arithmetics differ by
+at most ONE point across the pack's whole range: the kernel's
+fixp_linear_interpolate truncates and the launcher rounds. Swept at
+250 uV steps from 3.600 V to 4.210 V against this device's own
+table, the maximum disagreement is 1 point.
+
+MEASURED, on the dev unit, 2026-09-02, before the patch (the device
+is on the cable and the pack is Full):
+
+    voltage_now 4188000, status Full, current_now -333, temp 323
+    kernel mapping   99%
+    launcher mapping 100%
+    KOReader          0%   (no capacity file to read)
+
+DEFAULT-PATH BIT IDENTITY: kept. On any board whose power cell does
+carry its own fwnode, bat_cfg.fwnode is unchanged. On any board with
+no monitored-battery, battery_info stays NULL and the new property
+returns -ENODATA, so the sysfs surface is what it was apart from a
+capacity attribute that errors on read.
+
+Sources: drivers/power/supply/bd71828-power.c and
+drivers/power/supply/power_supply_core.c at the pinned tree
+(mainline/sources.lock); drivers/mfd/rohm-bd71828.c bd71828_mfd_cells;
+include/linux/power_supply.h; this tree's
+mainline/dts/imx6sll-kobo-libra2.dts battery node; the dev unit's
+own /proc/device-tree and /sys/class/power_supply.
+
+--- a/drivers/power/supply/bd71828-power.c
++++ b/drivers/power/supply/bd71828-power.c
+@@ -230,6 +230,8 @@
+ 		return -ENODATA;
+ 	}
+ 
++	*temp = t;
++
+ 	return 0;
+ }
+ 
+@@ -526,6 +528,50 @@
+ 	}
+ }
+ 
++/*
++ * State of charge, from the pack's own open-circuit-voltage curve.
++ *
++ * This chip has no fuel gauge register to read: it measures VBAT, the
++ * charge current and the pack temperature, and that is all. The curve
++ * that turns those into a percentage is a property of the BATTERY, not
++ * of the PMIC, so it comes from the monitored-battery node the core has
++ * already parsed into psy->battery_info. Where there is no such node
++ * there is no percentage, and the property is absent rather than
++ * invented.
++ *
++ * psy is the argument rather than pwr->bat because the class queries
++ * every property during registration, while pwr->bat is still NULL.
++ */
++static int bd71828_get_capacity(struct bd71828_power *pwr,
++				struct power_supply *psy, int *capacity)
++{
++	int vbat, temp, ret;
++
++	if (!psy->battery_info)
++		return -ENODATA;
++
++	ret = bd71828_get_vbat(pwr, &vbat);
++	if (ret)
++		return ret;
++
++	ret = pwr->get_temp(pwr, &temp);
++	if (ret)
++		return ret;
++
++	/*
++	 * POWER_SUPPLY_PROP_TEMP is tenths of a degree; ocv-capacity-celsius,
++	 * which is what power_supply_find_ocv2cap_table() matches against, is
++	 * whole degrees.
++	 */
++	ret = power_supply_batinfo_ocv2cap(psy->battery_info, vbat, temp / 10);
++	if (ret < 0)
++		return ret;
++
++	*capacity = ret;
++
++	return 0;
++}
++
+ static int bd71828_battery_get_property(struct power_supply *psy,
+ 					enum power_supply_property psp,
+ 					union power_supply_propval *val)
+@@ -560,6 +606,11 @@
+ 		ret = bd71828_get_vbat(pwr, &tmp);
+ 		val->intval = tmp;
+ 		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		ret = bd71828_get_capacity(pwr, psy, &tmp);
++		if (!ret)
++			val->intval = tmp;
++		break;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+ 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+ 		break;
+@@ -641,6 +692,7 @@
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_CURRENT_AVG,
+@@ -1154,7 +1206,18 @@
+ 	bd71828_init_hardware(pwr);
+ 
+ 	bat_cfg.drv_data	= pwr;
++	/*
++	 * The MFD cell this driver binds to carries no firmware node of its
++	 * own: rohm-bd71828.c gives .of_compatible only to the LED cell, so
++	 * the platform device has no of_node and monitored-battery, which is
++	 * written on the PMIC node, is out of reach of both the cell's own
++	 * fwnode and the fallback inside power_supply_get_battery_info().
++	 * Fall back to the parent explicitly, which is where this driver
++	 * already reads rohm,charger-sense-resistor-micro-ohms from.
++	 */
+ 	bat_cfg.fwnode		= dev_fwnode(&pdev->dev);
++	if (!bat_cfg.fwnode && pdev->dev.parent)
++		bat_cfg.fwnode	= dev_fwnode(pdev->dev.parent);
+ 
+ 	ac_cfg.supplied_to	= bd71828_ac_supplied_to;
+ 	ac_cfg.num_supplicants	= ARRAY_SIZE(bd71828_ac_supplied_to);

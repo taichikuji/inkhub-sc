@@ -1,0 +1,78 @@
+import { AppHeader } from "app-header.slint";
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { ActionButton, LightSheet } from "chrome.slint";
+import "../fonts/NotoSansSymbols2-Regular.ttf";
+export struct PlayingCard { x:length, y:length, w:length, h:length, rank:string, suit:string, back:bool, empty:bool, selected:bool }
+component CardFace inherits Rectangle {
+    in property <PlayingCard> card;
+    x:card.x; y:card.y; width:card.w; height:card.h;
+    background: Theme.paper; border-color: Theme.ink; border-width: card.selected ? 6px : 2px; border-radius: 8px;
+    if card.back: Rectangle { x:10px; y:10px; width:parent.width - 20px; height:parent.height - 20px; background:Theme.ink; border-radius:4px; }
+    if !card.back: Text { x:10px; y:4px; width:card.empty && card.suit == "" ? parent.width - 20px : 64px; height:54px;
+        text:card.rank; font-family:Theme.face-serif; font-size:36px; color:Theme.ink;
+        overflow:elide; vertical-alignment:center; }
+    if !card.back: Text { x:78px; y:4px; width:parent.width - 88px; height:54px;
+        text:card.suit; font-family:"Noto Sans Symbols 2"; font-size:36px; color:Theme.ink; overflow:elide; vertical-alignment:center; }
+    if !card.back && !card.empty: Text { x:10px; y:66px; width:parent.width - 20px; height:parent.height - 72px;
+        text:card.suit; font-family:"Noto Sans Symbols 2"; font-size:64px; color:Theme.ink; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
+}
+export component SolitaireWindow inherits Window {
+    in property <length> surface-w:1264px;
+    in property <length> surface-h:1680px;
+    in property <string> back-label:"My Apps";
+    in property <[PlayingCard]> top-cards;
+    in property <[PlayingCard]> table-cards;
+    in property <length> table-y:670px;
+    in property <length> table-height:800px;
+    in property <length> scroll-y:0px;
+    in property <length> scroll-height:0px;
+    in property <string> status:"Tap a card, then its destination.";
+    in property <string> totals;
+    in property <int> draw-count:1;
+    in property <bool> can-undo:false;
+    in property <bool> new-open:false;
+    in property <string> new-label:"Start a new game?";
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open:false;
+    in-out property <float> brightness:0;
+    in-out property <float> warmth:0;
+    in property <bool> warmth-available:false;
+    callback back(); callback light-pressed(); callback light-dismissed(); callback light-changed();
+    callback new-game(); callback draw-setting(); callback undo(); callback confirm(); callback cancel();
+    title:"Solitaire"; width:root.surface-w; height:root.surface-h;
+    background:Theme.paper; default-font-family:Theme.face-serif;
+    // Explicit literals make all four dynamic suit glyphs part of the embedded atlas.
+    Text { x:-1000px; width:900px; height:80px; text:"♠ ♡ ♢ ♣"; font-family:"Noto Sans Symbols 2"; font-size:36px; overflow:elide; }
+    Text { x:-1000px; width:900px; height:90px; text:"♠ ♡ ♢ ♣"; font-family:"Noto Sans Symbols 2"; font-size:64px; overflow:elide; }
+    AppHeader { x:0; y:0; width:root.surface-w; heading:"Solitaire"; back-label:root.back-label; action-label:root.has-frontlight ? "Light" : "";
+        back=>{root.back();} action=>{root.light-pressed();} }
+    HorizontalLayout { x:64px; y:246px; width:root.surface-w - 128px; height:96px; spacing:24px;
+        ActionButton { label:root.draw-count == 1 ? "Draw one" : "Draw three"; pressed=>{root.draw-setting();} }
+        ActionButton { label:"Undo"; opacity:root.can-undo ? 1 : 0.4; pressed=>{if root.can-undo {root.undo();}} }
+        ActionButton { label:"New game"; pressed=>{root.new-game();} }
+    }
+    Text { x:64px; y:350px; width:root.surface-w - 128px; height:48px; text:root.status; font-size:30px; font-family:Theme.face-serif; color:Theme.ink; overflow:elide; vertical-alignment:center; }
+    for c in root.top-cards: CardFace { card:c; }
+    Rectangle { x:0; y:root.table-y; width:root.surface-w; height:root.table-height; clip:true;
+        for c in root.table-cards: CardFace { card:c; }
+    }
+    if root.scroll-height > 0px: Rectangle { x:root.surface-w - 32px; y:root.table-y; width:4px; height:root.table-height; background:#ccc;
+        Rectangle { x:-3px; y:root.scroll-y; width:10px; height:root.scroll-height; background:Theme.ink; }
+    }
+    Text { x:64px; y:root.surface-h - 74px; width:root.surface-w - 128px; height:54px; text:root.totals; font-family:Theme.face-sans; font-size:27px; color:Theme.ink; overflow:elide; vertical-alignment:center; }
+    if root.new-open: Rectangle {
+        width:root.surface-w; height:root.surface-h; background:Appearance.dark ? #000000a0 : #ffffffa0; TouchArea {}
+        Rectangle { x:160px; y:(root.surface-h - 340px)/2; width:root.surface-w - 320px; height:340px; background:Theme.paper; border-color:Theme.ink; border-width:2px;
+            Text { x:40px; y:32px; width:parent.width - 80px; height:140px; text:root.new-label + " Your current hand will be replaced."; font-family:Theme.face-serif; font-size:38px; color:Theme.ink; wrap:word-wrap; overflow:elide; }
+            HorizontalLayout { x:40px; y:220px; width:parent.width - 80px; height:96px; spacing:40px;
+                ActionButton { label:"Keep playing"; pressed=>{root.cancel();} }
+                ActionButton { label:"New game"; pressed=>{root.confirm();} }
+            }
+        }
+    }
+    if root.has-frontlight && root.light-open: LightSheet { x:0; y:0; brightness<=>root.brightness; warmth<=>root.warmth;
+        warmth-available:root.warmth-available; surface-w:root.surface-w; surface-h:root.surface-h;
+        anchor:root.surface-w - 114px; card-y:120px; show-natural-auto:false;
+        dismissed=>{root.light-dismissed();} light-changed=>{root.light-changed();} }
+}

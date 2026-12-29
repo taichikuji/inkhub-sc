@@ -1,0 +1,71 @@
+regulator: fp9931: balance supply ownership on runtime failures
+
+Keep failed rail disables powered, unwind failed resume, and undo the
+high-voltage enable GPIO on PGOOD timeout. Cache register writes while VIN
+is absent and restore them on the next successful runtime resume.
+
+--- a/drivers/regulator/fp9931.c
++++ b/drivers/regulator/fp9931.c
+@@ -33,5 +33,6 @@
+ 	struct completion pgood_completion;
+ 	int pgood_irq;
++	bool vin_enabled;
+ };
+ 
+ static const unsigned int VPOSNEG_table[] = {
+@@ -155,5 +155,12 @@
+ 	if (data->vin_reg) {
+ 		ret = regulator_disable(data->vin_reg);
++		if (ret) {
++			if (data->en_ts_gpio)
++				gpiod_set_value_cansleep(data->en_ts_gpio, 1);
++			return ret;
++		}
++		data->vin_enabled = false;
++		regcache_cache_only(data->regmap, true);
+ 		regcache_mark_dirty(data->regmap);
+ 	}
+ 
+@@ -168,5 +175,8 @@
+ 	struct fp9931_data *data = dev_get_drvdata(dev);
+ 
+-	if (data->vin_reg)
++	if (data->vin_reg && !data->vin_enabled) {
+ 		ret = regulator_enable(data->vin_reg);
++		if (!ret)
++			data->vin_enabled = true;
++	}
+ 
+@@ -182,6 +188,15 @@
+ 	}
+ 
++	regcache_cache_only(data->regmap, false);
+ 	ret = regcache_sync(data->regmap);
++	if (ret) {
++		regcache_cache_only(data->regmap, true);
++		regcache_mark_dirty(data->regmap);
++		if (data->en_ts_gpio)
++			gpiod_set_value_cansleep(data->en_ts_gpio, 0);
++		if (data->vin_reg && !regulator_disable(data->vin_reg))
++			data->vin_enabled = false;
++	}
+ 
+ 	return ret;
+ }
+@@ -236,7 +252,8 @@
+ 	int ret;
+ 
+ 	ret = regulator_disable_regmap(rdev);
+-	pm_runtime_put_autosuspend(data->dev);
++	if (!ret)
++		pm_runtime_put_autosuspend(data->dev);
+ 
+ 	return ret;
+ }
+@@ -340,5 +357,6 @@
+ 	dev_dbg(data->dev, "turned on");
+ 	if (gpiod_get_value_cansleep(data->pgood_gpio) != 1) {
++		gpiod_set_value_cansleep(data->en_gpio, 0);
+ 		pm_runtime_put_autosuspend(data->dev);
+ 		return -ETIMEDOUT;
+ 	}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>InkHub · Wi-Fi Share</title>
+<link rel="stylesheet" href="__ASSETS_PREFIX__index.css?v=20260909c">
+<script src="__ASSETS_PREFIX__index.js?v=20260913a" defer></script>
+</head>
+<body>
+<header><a class="wordmark" href="/" aria-label="InkHub library">InkHub<span class="mark">↗</span></a><span class="connection"><i></i> Wi-Fi Share</span></header>
+<main>
+<section class="intro"><p class="eyebrow">YOUR BOOKS. YOUR DEVICE.</p><h1>A little closer<br>to your next read.</h1><p class="lede">Send books to your InkHub, or bring a copy back.<br>No cable, account or cloud needed.</p></section>
+<nav class="share-folders" id="share-folders" aria-label="Shared folders" hidden><a href="/Books/">Books</a><a href="/Notes/">Notes</a></nav>
+<section class="dropzone" id="dropzone" aria-labelledby="upload-title">
+<div class="upload-icon" aria-hidden="true">↑</div><div><h2 id="upload-title">Drop your files here.</h2><p>Books, documents and audio. Added to the folder below.</p></div>
+<button class="primary" id="choose">Choose files <span aria-hidden="true">↗</span></button><input id="file-input" type="file" multiple hidden>
+</section>
+<section id="transfers" hidden aria-labelledby="transfer-title"><div class="section-heading"><h2 id="transfer-title">Your transfers</h2><button id="clear-transfers" class="quiet">Clear finished</button></div><ul id="transfer-list"></ul></section>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section class="library" aria-labelledby="library-title">
+<div class="section-heading"><div><p class="eyebrow">ON YOUR INKHUB</p><h2 id="library-title">Your library</h2></div><button id="new-folder">New folder <span aria-hidden="true">+</span></button></div>
+<div class="list-toolbar"><nav id="breadcrumbs" aria-label="Folder location"></nav><label class="search"><span class="sr-only">Find a file in this folder</span><input id="filter" type="search" placeholder="Find in this folder" autocomplete="off"></label></div>
+<div id="empty" hidden><h3>Room for your next favourite.</h3><p>Add a book above to get started.</p></div>
+<table><thead><tr><th scope="col"><button id="sort-name" class="sort">Name ↓</button></th><th scope="col" class="size">Size</th><th scope="col" class="date">Added</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody id="file-list"></tbody></table>
+<p class="list-count" id="count"></p>
+</section>
+<details class="help"><summary>Prefer using Finder or File Explorer?</summary><p>Use this address to connect as a network drive:</p><div class="address"><code id="share-address"></code><button id="copy-address">Copy address</button></div><p>On a Mac, open Finder, choose <strong>Go → Connect to Server</strong>, paste the address, then connect as Guest. On Windows, use <strong>Add a network location</strong>.</p></details>
+</main>
+<footer><span>Made for the way you read.</span><span>Keep Wi-Fi Share open on your InkHub while transferring.</span></footer>
+<dialog id="prompt"><form method="dialog"><p class="eyebrow">YOUR LIBRARY</p><h2 id="prompt-title"></h2><p id="prompt-detail"></p><label id="prompt-label">Name<input id="prompt-value" autocomplete="off" maxlength="200"></label><p id="prompt-error" class="error" role="alert"></p><div class="dialog-actions"><button value="cancel">Cancel</button><button id="prompt-confirm" class="primary" value="confirm">Save</button></div></form></dialog>
+<noscript><p class="no-script">Enable JavaScript to upload and organise files. <a href="?noscript">Browse files without JavaScript</a>.</p></noscript>
+<template id="index-data">__INDEX_DATA__</template>
+</body></html>

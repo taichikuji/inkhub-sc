@@ -1,0 +1,23 @@
+[package]
+name = "libra2-notes"
+description = "libra2-linux Notes, and the Read view that sets Markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libra2-ui = { path = "../libra2-ui" }
+slint.workspace = true
+libc.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+# The Read view's advance tables are measured at build time, so the rasteriser
+# is a BUILD dependency and never reaches the device.
+fontdue.workspace = true
+
+# THE BINARY KEEPS ITS NAME, because the app's manifest, its image and the
+# launcher's Add apps page all name it.
+[[bin]]
+name = "libra2-notes"
+path = "src/main.rs"

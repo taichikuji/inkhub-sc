@@ -1,0 +1,129 @@
+--- a/crengine/src/lvimg/lvsvgimagesource.cpp
++++ b/crengine/src/lvimg/lvsvgimagesource.cpp
+@@ -233,6 +233,57 @@
+ } // namespace
+ 
+ 
++// The reader may register its bounded SVG renderer. Standalone C++ clients
++// retain the existing backend. Resource requests stay inside this document.
++#include <ldomnode.h>
++#include <ldomdocument.h>
++#include <lvcontainer.h>
++#include <lvcontaineriteminfo.h>
++#include <vector>
++#include <limits>
++
++typedef size_t (*InkSvgResource)(void*, const char*, int, unsigned char*, size_t);
++typedef int (*InkSvgRenderer)(const unsigned char*, size_t, const char*, void*,
++                            InkSvgResource, int*, int*, unsigned char*, size_t);
++static InkSvgRenderer ink_svg_renderer = NULL;
++extern "C" void inkhub_set_svg_renderer(InkSvgRenderer renderer) {
++    ink_svg_renderer = renderer;
++}
++static size_t ink_svg_resource(void* context, const char* name, int font_index,
++                               unsigned char* out, size_t capacity) {
++    ldomNode* node = static_cast<ldomNode*>(context);
++    if (!node) return 0;
++    LVContainerRef container = node->getDocument()->getContainer();
++    if (container.isNull()) return 0;
++    lString32 path;
++    if (name) {
++        path = Utf8ToUnicode(lString8(name));
++        // Defence in depth: the Rust resolver canonicalizes book-relative paths.
++        if (path.empty() || path[0] == '/' || path.pos(U"..") >= 0
++            || path.pos(U":") >= 0 || path.pos(U"\\") >= 0) return 0;
++    } else {
++        if (font_index < 0 || font_index >= 16 || container->GetObjectCount() > 4096) return 0;
++        int found = 0;
++        for (int i=0; i<container->GetObjectCount(); ++i) {
++            const LVContainerItemInfo* item = container->GetObjectInfo(i);
++            if (!item || item->IsContainer()) continue;
++            lString32 candidate(item->GetName());
++            lString32 lower(candidate); lower.lowercase();
++            if (!lower.endsWith(U".ttf") && !lower.endsWith(U".otf")) continue;
++            if (found++ == font_index) { path = candidate; break; }
++        }
++        if (path.empty()) return 0;
++    }
++    LVStreamRef stream = container->OpenStream(path.c_str(), LVOM_READ);
++    if (stream.isNull()) return 0;
++    lvsize_t size = stream->GetSize();
++    if (!size || size > 8*1024*1024) return 0;
++    if (!out) return size;
++    if (capacity < size) return 0;
++    lvsize_t got=0;
++    return stream->Read(out,size,&got)==LVERR_OK && got==size ? size : 0;
++}
++
+ LVSvgImageSource::LVSvgImageSource(ldomNode* node, LVStreamRef stream)
+         : LVNodeImageSource(node, stream) {
+ }
+@@ -259,7 +310,7 @@
+     if (_stream.isNull())
+         return false;
+     lvsize_t sz = _stream->GetSize();
+-    // if ( sz<32 || sz>0x80000 ) return false; // do not impose (yet) a max size for svg
++    if (sz < 8 || sz > 2*1024*1024) return false;
+     lUInt8* buf = new lUInt8[sz + 1];
+     lvsize_t bytesRead = 0;
+     bool res = true;
+@@ -275,6 +326,26 @@
+ }
+ 
+ int LVSvgImageSource::DecodeFromBuffer(unsigned char* buf, int buf_size, LVImageDecoderCallback* callback) {
++    if (ink_svg_renderer) {
++        int width=0, height=0;
++        const lChar32* source_name = _stream->GetName();
++        lString8 name = source_name ? UnicodeToUtf8(lString32(source_name)) : lString8();
++        if (!ink_svg_renderer(buf, buf_size, name.c_str(), _node, ink_svg_resource,
++                              &width, &height, NULL, 0)) return false;
++        if (width < 1 || height < 1 || (long long)width*height > 4000000) return false;
++        _width=width; _height=height;
++        if (!callback) return true;
++        std::vector<lUInt32> pixels((size_t)width*height);
++        if (!ink_svg_renderer(buf, buf_size, name.c_str(), _node, ink_svg_resource,
++                              &width, &height, (unsigned char*)pixels.data(), pixels.size()*4)) return false;
++        callback->OnStartDecode(this);
++        for (int y=0; y<height; ++y)
++            if (!callback->OnLineDecoded(this,y,pixels.data()+(size_t)y*width)) {
++                callback->OnEndDecode(this,true); return false;
++            }
++        callback->OnEndDecode(this,false);
++        return true;
++    }
+     NSVGimage* image = NULL;
+     NSVGrasterizer* rast = NULL;
+     unsigned char* img = NULL;
+--- a/crengine/src/lvtinydom/ldomdocument.cpp
++++ b/crengine/src/lvtinydom/ldomdocument.cpp
+@@ -2099,12 +2099,15 @@
+     return ref;
+ }
+ 
++// Preserve document ownership for image resource resolution.
++LVImageSourceRef LVCreateStreamImageSource(ldomNode* node, LVStreamRef stream);
++
+ /// returns object image source
+ LVImageSourceRef ldomDocument::getObjectImageSource(lString32 refName) {
+     LVStreamRef stream = getObjectImageStream(refName);
+     if (stream.isNull())
+         return LVImageSourceRef();
+-    return LVCreateStreamImageSource(stream);
++    return LVCreateStreamImageSource(getRootNode(), stream);
+ }
+ 
+ void ldomDocument::resetNodeNumberingProps() {
+--- a/crengine/src/lvtinydom/lvtinydom_private.h
++++ b/crengine/src/lvtinydom/lvtinydom_private.h
+@@ -26,9 +26,9 @@
+ /// change in case of incompatible changes in swap/cache file format to avoid using incompatible swap file
+ // Publisher alignment, numeral features and column layout changed in 0011-0014.
+ // Discard earlier resolved styles as well as their pagination.
+-#define CACHE_FILE_FORMAT_VERSION "3.12.86"
++#define CACHE_FILE_FORMAT_VERSION "3.12.87"
+ 
+ /// increment following value to force re-formatting of old book after load
+-#define FORMATTING_VERSION_ID 0x0034
++#define FORMATTING_VERSION_ID 0x0035
+ 
+ #define COMPRESS_NODE_DATA         true

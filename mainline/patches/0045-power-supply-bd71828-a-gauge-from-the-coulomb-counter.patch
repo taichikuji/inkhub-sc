@@ -1,0 +1,2733 @@
+power: supply: bd71828: a gauge from the coulomb counter
+
+Round 85. The Kobo Libra 2's battery percentage is not trustworthy.
+Patch 0023 gave the driver a CAPACITY by looking the terminal voltage up
+in the pack's OCV table, and the terminal voltage moves with the load:
+25 percent became 50 the moment the cable went in on 15 September 2026
+(3.826 V at +399 mA read 51), and every page turn, frontlight step and
+Wi-Fi scan moved it the other way. The reMarkable 1's bq27441 is the
+reference behaviour: 98 percent at switch off, 98 percent at power on
+eight hours later, no jumps.
+
+WHAT IS RAW AND WHAT IS DERIVED. The chip owns three facts this driver
+never read before: CCNTD, a 28-bit coulomb counter at 0xb5..0xb8 that
+climbs on charge and falls on discharge whether or not a driver is
+running; FULL_CCNTD at 0xbd..0xc0, its snapshot of that counter when the
+charger reached DONE; and BATCAP_MON_LIMIT at 0xcc and 0xcd, a 12-bit
+register ROHM's own driver uses as a store for the learned capacity in
+units of 65,536 counts. Everything else in this patch is derived from
+those and from what the driver already read (VBAT, the DS-ADC current,
+the pack temperature, the charger state): a full pin, a learned
+charge_full, a displayed percentage that moves one point a tick, and two
+guards at the bottom that keep the percentage honest when the learned
+capacity is wrong. The whole of that lives in a new header,
+bd71828-gauge.h, with no regmap and no dev_* in it, so that the host
+harness under tests/gauge can drive the same file against a simulated
+pack; tests/56b-bd71828-gauge.sh runs it.
+
+THE COUNT UNIT, AND THE BENCH. counts per uAh = rsens_uOhm x 2,359,296
+/ 1e9, so 70.779 per uAh at the 30 mOhm this board's device tree
+declares: 65,536 counts are 3.33 As there, which is the BD71815
+datasheet's own worked example (1350 mAh = 486 units of 65,536 counts at
+10 mOhm). Calibrated on the bench on 15 September 2026: 439,792 counts
+in 61 s at 368 mA of charge, 70,527 per mAh, 0.35 percent from the
+constant. ROHM's RFC driver carries a __CC_to_UAH macro a factor of
+1,000 from this; the datasheet and the bench agree with each other and
+are what the gauge uses. The probe line says it: "gauge: coulomb counter
+0x%07x (%lld uAh), %u counts per mAh at %u uOhm".
+
+27 VERSUS 30 mOHM. Stock's kernel declared 27,000 uOhm for the same
+resistor (backups/recon/dmesg.txt:122) and our tree says 30,000. The
+percentage does not care: the full pin and the learned charge_full are
+both in counts, so the ratio cancels, and the harness proves the display
+at driver 27 and driver 30 agrees within a point at every tick of a
+discharge. charge_now, charge_full and time_to_empty in uAh are 10
+percent low if 27 is the truth, until the first counted cycle names the
+resistor (the bench protocol's criterion 3).
+
+THE PIN, AND WHY K_FULL. At every Full edge the counter is written to
+K_FULL, 0x0C000000 = 201,326,592 counts = 2,844 mAh at 30 mOhm, less
+whatever FULL_CCNTD says was drawn since DONE, and the snapshot is
+cleared. K_FULL leaves 948 mAh of headroom below the 28-bit ceiling and
+puts every reachable value inside a window, [K_FULL - 1.3 x C_MAX,
+K_FULL + 0.3 x C_DESIGN] = [21,902,132, 233,177,088], that the gauge
+never lets the counter leave: a value outside it, or one that moved more
+than 1.2 A-equivalent since the last tick, is re-initialised from the
+voltage, so the register cannot wrap. At probe the snapshot is consumed
+too, so a full charge seen by another kernel, or by this one before a
+reboot, lands. Every counter write zeroes the low 16 bits, because ROHM
+writes bits 27:16 only and a chip that ignores the low half must still
+read back what was written; one quantum is 65,536 counts, 926 uAh,
+0.06 percent of the pack. A read-back within one quantum is accepted
+and said once; a larger difference, twice, marks the counter untrusted
+and the percentage comes from the table until a Full pin lands.
+
+BATCAP_MON_LIMIT AS ROHM'S OWN STORE. ROHM's driver writes 9/10 of the
+design capacity there and compares it with the counter for its
+BAT_CC_MON1 interrupt; on the BD71815 the same threshold (CC_BATCAP1_TH)
+also drives the charge LED when CHGDONE_LED_EN is set. Here it holds the
+learned charge_full in units of 65,536 counts, and it is the primary
+store: the value survives a warm reboot on the chip, and the card's copy
+(powerd's gauge.state, restored by S45libra2-power through the writable
+charge_full) is the backup for a pack disconnect or a PMIC reset. The
+comparator's interrupt is masked, because the MFD gives the power cell
+thirteen interrupts and none of BAT_CC_MON1..3, and the LED path is a
+BD71815 thing. Stock's leftover in the register (9/10 of 1906 units)
+reads as 1,588 mAh-equivalent, inside the pack's range, and is taken as
+PROVISIONAL: a figure a card restore may replace, which a figure learned
+this boot may not. The BD71815's reset default is 0x007E, out of range;
+an out-of-range value is cleared and the gauge starts unlearned.
+
+THE BD71828 DATASHEET WAS NOT READ. The two copies fetched for this round
+were 321-byte failed downloads, so the CC block is the BD71815's plus
+ROHM's RFC mapping of it onto the BD71828's registers. If
+BATCAP_MON_LIMIT is not a plain retained 12-bit R/W register, the
+read-back after every write says so, the register is marked not usable
+on this chip once in the log, and the card becomes the only store;
+nothing else breaks. If the low 16 bits of the counter are not
+writable, the write tolerance keeps the gauge trusted and one line says
+which. If a power-button reset resets the PMIC, PON reads set, the
+counter is re-initialised from OCV_PWRON (the chip's own sample from
+its power on, fresh only then) and the card restore lands.
+
+THE SIGN FIX. bd71828_get_current_ds_adc() set dir = 1 once, outside its
+loop over ibat and ibat_avg, so a discharging ibat made the average read
+negative whatever its own direction bit said. dir is set inside the loop
+now. The published sign is the chip's: negative discharging, positive
+charging.
+
+THE WRITE POLICY, STATED ONCE. Never CCNTRST, which is why the bit has no
+name in this file. CCNTENB is cleared only inside the counter write, for
+one I2C round trip, and set again whatever the write returned. CCCALIB
+once at probe after the first read, as ROHM does, never on resume.
+FULL_CC_CLR after every consumption of the snapshot, and the snapshot is
+read back: one that does not clear is said once. The REX bits are never
+written. BATCAP_MON_LIMIT is written only with a learned or restored
+charge_full, or with 0 on a forget. OCV_PWRON is read only. The VBAT
+alarm limit (0x00D4, 3.392 V) is written on every probe, not only after
+a power-on reset as before, because the gauge's vbat-low latch listens
+to that interrupt and a register nobody has written is a latch that
+never fires; the latch is confirmed on the next low-load tick against
+the IR-corrected voltage before it takes effect, and released by
+charging, not by the load coming off.
+
+THE BOTTOM. powerd warns at 5 and switches off at 2 on CAPACITY alone,
+so the two guards below 20 percent by the table matter more than
+anything above them. Below 20 percent, at low load off the cable, the
+counter may not read more than the table plus a margin, and that margin
+shrinks from 30 per mille to nothing under 5 percent, so 5 and 2 are
+read where the table puts them and not where an over-estimated
+charge_full puts them; between refreshes the counted charge carries the
+term, so a burst or the charger cannot move it. The mirror: a counter
+that says empty five points or more under a steep-region table reading
+follows the table, and a minute of that forgets the figure and
+re-initialises. The empty anchor, from which the discharge learns, is
+taken at 50 per mille by the table and not 30: a charge_full a few
+points under the pack puts the counter under the table by that much,
+the floor needs five points to engage, and at 30 the display reached
+powerd's off at 2 before the anchor on seeds of 0.95 to 0.97 times the
+pack, so nothing ever learned; at 50 a 0.96 seed anchors first and
+0.95 still stalls, which the record says. The harness asserts capacity
+reaches 5 with the true OCV in 3.660 to 3.700 V and 2 in 3.607 to
+3.660 V on the design seed, on a seed 1.3 times the pack and on the
+second cycle of a 0.96 seed (the first reads 2 at most a point early),
+and never reads 2 above 3.660 V on a seed 0.87 times it.
+
+THE SUSPEND HOOKS. Patch 0032's suspend and resume return at their first
+statement when the device may wake the system, which probe makes the
+default; the gauge's bookkeeping (a suspending flag set, the work
+cancelled, the counter and the boottime stamped; the flag cleared and
+the resume flagged) therefore sits BEFORE that test in both, and
+tests/56b asserts the order. The flag is there because the DCIN and
+charge-done interrupt threads keep running after the cancel (nothing is
+masked on a wake source) and each kicks the work: while it is set the
+kick queues nothing and the work function returns at once, so no poll
+runs on an I2C adapter that is going down. The first tick after a
+resume logs "gauge: resumed after N s, counter moved M uAh, rest N s"
+(VBAT_REX_AVG is trusted as a rest anchor only within 150 mV of the
+IR-corrected VBAT: on the bench it read 3.19 V against a 4.2 V pack and
+its one-shot "rest disagreed by -98 points" re-initialised a correct
+counter at the cable pull, 16 September 2026; what that register holds
+on this chip is still to be learned from the datasheet)
+(the first tick after a resume waits two seconds: the RTC driver, a
+sibling of this device under the PMIC, injects the sleep time into the
+boot clock in its own resume callback, and a tick queued at once read
+the boot clock before that and reported a 59 s sleep as 0 s on the
+bench, 16 September 2026)
+(the movement signed like charge_counter, a drain negative; the only
+evidence on the bench that the snap and the rest credit ran) and snaps
+the display to the counter's truth, so a night's drain appears at once
+and not a point a tick; a rest anchor found at the same tick slews in
+after it.
+
+WHAT USERSPACE SEES. CAPACITY is the slewed integer: one point a tick in
+the status's direction, a snap at probe, at resume and at Full. New:
+CAPACITY_LEVEL (Critical at 2, at an OCV under 3.620 V, or on the
+latch), CHARGE_NOW, CHARGE_FULL (writable: a value in 750,000 to
+1,950,000 uAh while unlearned or provisional, 0 to forget, -EINVAL and
+a line in the log otherwise), CHARGE_FULL_DESIGN, CHARGE_COUNTER
+(relative to K_FULL, positive above it) and TIME_TO_EMPTY_AVG (-ENODATA
+while charging or under 5 mA). The duplicate HEALTH in the property
+list is dropped. Nothing else this driver published changes.
+
+DEFAULT-PATH BIT IDENTITY: not kept, deliberately, in two places only:
+the sign of ibat_avg when ibat is discharging, which was a bug, and the
+VBAT alarm limit, which is now written on every probe. The BD71815 and
+BD72720 tables leave cc_cnt at 0 and the gauge is skipped there; their
+new properties read as -ENODATA.
+
+MEASURED: the kernel builds on the Max; tests/56b runs the harness (249
+assertions) and dry-runs 0023, 0032 and this patch in order against the
+pinned file. What only the bench can answer is docs/plans/round-85-
+coulomb-gauge.md section 12: one point at most on a cable event or a
+load step, a monotonic discharge and charge with the low-battery
+thresholds where the pack is, a reboot and a sleep without a jump, and
+a first boot that degrades to the table and re-anchors at Full and at
+empty.
+
+THE RESISTANCE, THE BAND, THE HOLD AND THE FALL (16 September, after
+the bench). At a counted 41 percent under the load script's 250 to
+280 mA the ceiling engaged ("ceiling engaged, counter 406 and table 200
+per mille") and the display fell from 41 to 27 in 65 seconds. Four
+things did it: any current inside 300 mA counted as "low load" and
+refreshed the voltage term every tick of the discharge; the IR
+correction used the device tree's fixed 130 mOhm while the R samples
+the gauge took from the cable steps (82 to 300 mOhm that day) were read
+by nothing, and a pack that measures 120 to 130 mOhm at a step carries
+200 to 215 under four hours at 270 mA, so the corrected voltage was 40
+mV short in a region where the table is 2 mV a point; the trigger took
+one tick's instantaneous reading with a 30 per mille margin and no
+persistence, and a one-second sag to 3.718 V at 252 mA put the table at
+exactly 20; and once latched the display slewed a point a tick towards
+the table plus 30 with a release a fixed R under a steady load never
+gives. So now: the estimate the IR correction uses is the median of the
+last eight step samples inside 60 to 500 mOhm, the device tree's figure
+one more sample until the ring is full, said when it moves 10 mOhm from
+the last figure said, persisted nowhere yet. The table is read at the
+corrected voltage and at that voltage plus and minus an allowance of
+100 mOhm (or half the spread of the samples when wider) times the
+current the pack remembers (the largest of the instantaneous current
+and the 25 s and 600 s averages, because the slow polarisation of a
+long load outlives it by minutes): the ceiling engages only when the
+counter reads above the HIGH reading plus the margin, the floor only
+when the LOW reading is five points above an empty counter, each after
+60 s of low-load ticks that agree (a burst in between neither counts nor
+resets), and each releases only at the far edge, so an R error inside
+the allowance engages neither and a band that has just widened after a
+burst flaps nothing. Rest is inside 60 mA, where the whole allowance is
+under 6 mV; low load stays inside 300 mA and is where the guards, the
+vbat-low confirmation (against the high reading at the instantaneous
+current) and the empty anchor (at the centre of the band: at its high
+edge the 0.96 seed stalled again) consult the table at all. And while
+discharging the display falls a point when the counter has counted one
+since the last fall, or after a minute, never a point a tick: a guard's
+catch-up is the honest climb's own pace, and the only things that move
+it faster are logged (a resume snaps to the counted drain, a
+re-initialisation now snaps to the table in either direction, the
+vbat-low latch reads 0). Harness scenario (v) is the bench event (a
+pack at 280 mOhm below 45 percent, an honest counter, a cable cycle at
+47 percent, the 270 mA discharge through 40: no ceiling, the display
+within 4 of the pack, never 2 points down in 65 s); (w) is a 300 mOhm
+pack from a pin to 2 percent at 270 mA on the design seed with the
+protocol's five cable cycles at 60 (no ceiling above a true 20, within
+3 points of the table after 15 minutes of rest at 5 and at 2, the
+anchor and the learn, no re-initialisation); (x) is twenty cable cycles
+and a run of fed steps at 900, 20 and 480 mOhm (the estimate at the
+pack, refused outliers, never outside the band).
+
+THE FALL AND THE ALLOWANCE, AGAIN (16 September, evening, after the
+review). Two defects the review's adversarial harness proved. First,
+the fall of a point a minute let an over-seeded pack die at a false 10
+to 20 percent: the design figure of 1,500 mAh on an aged 900 to 1,070
+mAh pack is a learned figure 40 to 67 percent over, under 230 to 270
+mA the ceiling engages at a true 14 to 16 percent with the counter 20
+to 35 points over, and a display losing a point a minute against a pack
+losing half a point a minute never closed the gap (22 at a true 5 and
+15 at 2 on the 1,000 mAh pack, the chip's 3.392 V alarm before the
+warn). Now a ceiling that has engaged, which means its case has held
+for 60 s of low-load ticks at the high edge of the band, is followed by
+the display at a point per 5 s (BD71828_GAUGE_GUARD_FALL_MS), the
+poll's own pace and the old rate, and the engage line says so
+("display N follows it at a point per 5 s"); without a ceiling the
+display falls a point per counted point or per minute
+(BD71828_GAUGE_FALL_MS) as before. A false engagement, the bench's
+case, is prevented by the band and the hold and not by slowing the
+fall: scenario (v) stays green. Second, the estimate could range 60 to
+500 mOhm while the allowance was 100 or half the spread, and eight
+samples at 350 mOhm on a 130 mOhm pack, an honest counter and 270 mA
+fired the floor at a true 5 percent, re-initialised the counter at 17
+and forgot the learned figure. Now the allowance is the largest of 100
+mOhm, the estimate's distance from the device tree's figure and half
+the spread of the samples, so a wrong estimate widens the band by at
+least its own error and the low edge sits on the truth; the median is
+held within a factor of two of the device tree's figure (65 to 260
+mOhm at 130) unless the ring holds eight samples within 20 percent of
+each other, and the bound is said when it holds; and the floor's
+forget, the one act that throws a learned figure away, needs 60 s of
+ticks at rest inside 60 mA (BD71828_GAUGE_REST_UA) on which the table,
+read at rest with the band all but closed, still says five points
+above the counter: a tick under load neither counts nor resets, and
+under load the floor only follows the table's low reading. What the
+wider allowance costs: on a pack whose eight agreeing samples say 300
+mOhm the band at 270 mA is 46 mV instead of 27, so the warn at 5 comes
+at a true 1 to 2 percent under that load and the off at 2 at the
+table's floor; at rest the band closes as before. Harness scenario (y)
+is the review's case (the 900, 1,000 and 1,070 mAh packs on the design
+seed at 200, 230 and 270 mA: the ceiling engages between a true 8 and
+20, the display reads 5 and 2 within 3 points of the table at rest and
+before the alarm, never more than a point a tick); (z) is the attack
+(eight samples at 350 and at 480 on a 130 mOhm pack, an honest counter,
+270 and 295 mA: no floor, no re-initialisation, the warn and the off on
+the pack) and the bound (three samples at 400 held at 260 and said,
+eight agreeing believed, eight alternating 300 and 400 held); (f)'s
+under-seed now shows the floor engaging under 100 mA, forgetting
+nothing in three minutes more of load, and forgetting after 60 s at
+rest.
+
+And a third time, after the second review: the allowance's distance
+term is signed per edge of the band. An estimate above the board's
+figure can only have read the open-circuit voltage too high, so its
+distance widens the low edge alone; one below it can only have read
+too low, so its distance widens the high edge alone. Eight honest
+agreeing samples at 350 mOhm on an aged 1,000 mAh pack on the design
+seed at 270 mA had widened the high edge by 220 mOhm too: the ceiling
+engaged at a true 8 with the counter at 39 and the off at 2 never came
+before the chip's alarm (16 of the review's 24 runs at 300 to 400 mOhm
+and 150 to 270 mA); signed, the ceiling engages at a true 14 to 17 and
+the warn and the off land on the table in all 24. And the guards' holds
+count ticks of the poll, never a sleep: the resume tick counts for
+nothing itself, and a hold built before the sleep carries through it
+while the case still holds at the wake, so a guard engages no sooner
+than 60 s of low-load ticks, none of them the resume tick. An honest
+counter on a 280 mOhm pack the
+gauge took for 130, woken under 280 mA after a 30-minute sleep, had
+engaged the ceiling on the resume tick because the hold counted the
+1,800 s of sleep, and the display fell 18 to 13 in a minute against a
+pack at 17. Harness scenario (y) gains the 1,000 and 1,200 mAh packs
+agreeing at 300, 350 and 400 mOhm at 150 to 270 mA; (aa) is the resume
+under 280 mA (nothing engages on the resume tick nor in the 59 s after,
+the display within 2 of the pack); (ab) the mirror, an over-seeded
+counter woken at rest, where the snap puts the display on the counted
+drain and the ceiling engages once the ticks after the wake complete
+the hold.
+
+And a fourth time, after the third review, which slept the device a
+minute at a time with 55 s awake at 150 mA between, from a true 12 to
+2 on the design figure over a 1,000 mAh pack (the counter 30 over): a
+hold reset at every wake never reached 60 s, no ceiling ever engaged,
+and the display read 33 at a true 5 and 31 at 2 (five-minute sleeps
+with 30 s awake did the same over four hours). The reset is gone: the
+resume tick still adds nothing, and a hold built before the sleep
+carries through it while the case holds at the wake, so the ceiling
+engages in the first cycle or two and the display reads 7 at a true 5
+and 2 at 2. Harness scenario (ac) is that pattern; (ab)'s ceiling now
+engages once the ticks after the wake complete the hold carried from
+before the sleep.
+
+Sources: drivers/power/supply/bd71828-power.c at the pinned tree with
+0023 and 0032 applied; include/linux/mfd/rohm-bd71828.h; the BD71815
+datasheet (CC_CTRL, CC_BATCAP1_TH, CCNTD); ROHM's RFC v3 bd71828 gauge
+driver (__write_cc, get_uah_from_full, is_relaxed, the BATCAP write);
+drivers/mfd/rohm-bd71828.c (the power cell's interrupt list, the
+volatile range 0x65..0xd2); the bench calibration of 15 September 2026
+and stock's dmesg (RSENS 27000000, dcap 1906, the counter kept at
+120,586,896 across a power off).
+--- /dev/null
++++ b/drivers/power/supply/bd71828-gauge.h
+@@ -0,0 +1,1654 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * bd71828-gauge.h: a state of charge from the BD71828's coulomb counter.
++ *
++ * libra2 round 85. Header only, on purpose: bd71828-power.o is already the
++ * object the Makefile builds under the module name bd71828-power, so a
++ * second .c would need an -objs list that clashes with it, and a header
++ * needs no Makefile hunk. bd71828-power.c includes this once; the host
++ * harness under tests/gauge includes the same file with a shim in place of
++ * the kernel headers and drives it with a simulated pack, so every rule
++ * below is testable without the device.
++ *
++ * WHAT IS RAW AND WHAT IS DERIVED. The chip owns three facts: the 28-bit
++ * counter CCNTD (0xb5..0xb8), which climbs on charge and falls on discharge
++ * whether or not any driver is running; the snapshot FULL_CCNTD (0xbd..0xc0)
++ * it takes of that counter when the charger reaches DONE; and its 12-bit
++ * BATCAP_MON_LIMIT (0xcc, 0xcd), which ROHM's own driver uses as a store for
++ * the learned capacity in units of 65,536 counts. Everything else here is
++ * derived: a full pin, a learned charge_full, a displayed percentage that
++ * moves one point per tick, and the two guards at the bottom that keep the
++ * percentage honest when the learned capacity is wrong.
++ *
++ * THE COUNT UNIT. counts per uAh = rsens_uOhm x 2,359,296 / 1e9, so 70.779
++ * per uAh at the 30 mOhm this board declares (65,536 counts = 3.33 As, the
++ * BD71815 datasheet's own example), and 63.701 at 27 mOhm. Calibrated on the
++ * bench on 15 September 2026: 439,792 counts in 61 s at 368 mA of charge,
++ * which is 70,527 per mAh, 0.35 percent from the constant. ROHM's RFC driver
++ * carries a macro a factor of 1,000 from this; the datasheet and the bench
++ * agree with each other and are what this file uses.
++ *
++ * 27 VERSUS 30 mOHM. Stock's kernel declared 27,000 uOhm for the same sense
++ * resistor and our device tree says 30,000. The percentage does not care: a
++ * full pin and a learned c_full are both in counts, so the ratio is immune.
++ * charge_now, charge_full and time_to_empty in uAh are 10 percent low if 27
++ * is the truth, until the first counted cycle names the resistor.
++ *
++ * THE PIN. At every Full edge the counter is written to K_FULL, 0x0C000000,
++ * less whatever the chip's snapshot says was drawn since DONE. K_FULL leaves
++ * 948 mAh of headroom below the 28-bit ceiling and puts every reachable
++ * counter value inside a window this file never lets the counter leave, so
++ * the register cannot wrap. Every write zeroes the low 16 bits, because ROHM
++ * writes bits 27:16 only and a chip that ignores the low half must still read
++ * back what was written: one write quantum is 65,536 counts, 926 uAh at
++ * 30 mOhm, 0.06 percent of the pack.
++ *
++ * THE REGISTER POLICY, stated once: never CCNTRST; CCNTENB is cleared only
++ * around a counter write, for one I2C round trip; CCCALIB once at probe after
++ * the first read; FULL_CC_CLR after every consumption of the snapshot; the
++ * REX bits are never written; BATCAP_MON_LIMIT is written only with a learned
++ * or restored c_full, or with 0 on a forget; OCV_PWRON is read only.
++ */
++#ifndef BD71828_GAUGE_H
++#define BD71828_GAUGE_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/string.h>
++#include <linux/stdarg.h>
++#else
++#include "kernel-shim.h"
++#endif
++
++#define BD71828_GAUGE_K_FULL		0x0C000000u
++#define BD71828_GAUGE_CC_MASK		0x0FFFFFFFu
++#define BD71828_GAUGE_WRITE_MASK	0x0FFF0000u
++#define BD71828_GAUGE_QUANTUM		65536u
++#define BD71828_GAUGE_LOG_LEN		640
++
++/*
++ * THE RESISTANCE. The pack's internal resistance is learned from steps of
++ * 100 mA or more inside a second (a cable event, a burst): the estimate is
++ * the median of the last eight samples inside 60 to 500 mOhm, with the
++ * device tree's figure as one more sample until the ring is full, so a
++ * single bad sample cannot move it far and nothing can take it outside
++ * the band. The median may not stray further than a factor of two from
++ * the device tree's figure (65 to 260 mOhm at 130) unless the ring holds
++ * eight samples within 20 percent of each other: the steps on the device
++ * read V and I an instant apart, and a run of cable-in relaxations reads
++ * 280 to 300 on a 130 mOhm pack, so a few such samples may not carry the
++ * correction with them. It is used in every IR correction. On top of it
++ * sits an allowance: the largest of 100 mOhm, the estimate's distance
++ * from the device tree's figure, and half the spread of the samples,
++ * the distance signed per edge of the band. The bench of 16 September
++ * 2026 showed a pack whose ohmic resistance measured 120 to 130 mOhm at
++ * a step and 200 to 215 under four hours at 270 mA (slow polarisation),
++ * and a fixed 130 read a counted 41 percent as 20 to 29 by the table and
++ * engaged the ceiling; the review's harness then fed eight samples at
++ * 350 to a 130 mOhm pack under 270 mA and the old allowance of 100 let
++ * the floor fire at a true 5 percent. The allowance covers however far
++ * the estimate has been taken from the figure the board declares, so a
++ * wrong estimate widens the band by its own error and cannot engage
++ * either guard; but it widens only the edge that error endangers. An
++ * estimate above the board's figure can only have read the open-circuit
++ * voltage too high, so its distance widens the low edge alone (the
++ * floor's); an estimate below the figure can only have read it too low,
++ * so its distance widens the high edge alone (the ceiling's, and the
++ * vbat-low confirmation's). The second review fed eight honest agreeing
++ * samples at 350 to an aged 1,000 mAh pack on the design seed at 270
++ * mA: with the distance on both edges the high edge sat 59 mV over the
++ * estimate, the ceiling engaged at a true 8 with the counter at 39, and
++ * the off at 2 never came before the chip's alarm; signed, the high
++ * edge keeps its 100 mOhm, the ceiling engages at a true 14 and the off
++ * at 2 comes with the table at 0 to 1. The allowance, times the current
++ * the pack remembers, is the width of the band the table's reading is
++ * taken with (see THE GUARDS below).
++ */
++#define BD71828_GAUGE_R_SAMPLES		8
++#define BD71828_GAUGE_R_MIN_UOHM	60000
++#define BD71828_GAUGE_R_MAX_UOHM	500000
++#define BD71828_GAUGE_R_UNC_UOHM	100000
++#define BD71828_GAUGE_R_BOUND_FACTOR	2
++#define BD71828_GAUGE_R_AGREE_PCT	20
++
++/*
++ * Low load is a current inside 300 mA: the guards, the empty anchor and
++ * the vbat-low confirmation consult the table only there, off the cable,
++ * and above it the counted charge carries every reading. Under load the
++ * table is read with the allowance (THE BAND, in the tick); at rest,
++ * inside 60 mA, a 100 mOhm allowance is under 6 mV, a point or two at
++ * the steepest rows. A guard engages after 60 s of low-load ticks that
++ * agree, never on one tick: the bench fired on a one-second sag with the
++ * current still catching up. The hold counts ticks of the poll and never
++ * a sleep: a resume tick counts for nothing itself, and a hold that was
++ * building before the sleep carries through it while the case still
++ * holds at the wake (a tick on which the case does not hold resets it,
++ * as ever), so a guard engages no sooner than 60 s of low-load ticks,
++ * none of them the resume tick under the wake current. The second
++ * review woke an honest counter on a 280 mOhm pack the gauge took for
++ * 130 under 280 mA after a 30-minute sleep, and the hold, which had
++ * counted the 1,800 s of sleep as elapsed time, engaged the ceiling on
++ * that one tick: the display fell 18 to 13 in a minute against a pack
++ * at 17. The third review then slept the device a minute at a time
++ * with 55 s awake at 150 mA between, from a true 12 to 2 on a counter
++ * 30 over, and a hold reset at every wake never reached 60 s: no
++ * ceiling ever engaged and the display read 31 at a true 2, so the
++ * hold carries. The floor's forget, the one act here that
++ * throws a learned figure away, needs 60 s of ticks at rest on which the
++ * table, read at rest, still says five points above the counter; under
++ * load the floor only follows the table's low reading and forgets
++ * nothing.
++ */
++#define BD71828_GAUGE_LOW_LOAD_UA	300000
++#define BD71828_GAUGE_REST_UA		60000
++#define BD71828_GAUGE_GUARD_HOLD_S	60
++
++/*
++ * THE FALL. While discharging the display falls a point when the counter
++ * has counted a point since the last fall (the honest rate), or after a
++ * minute (the mirror of the honest climb), never a point a tick. The one
++ * faster fall is a ceiling that has engaged, which means its case has
++ * held for 60 s of low-load ticks at the high edge of the band: then the
++ * display may slew to the ceiling at a point per 5 s, the poll's own
++ * pace, and the engage line says so. Without that a learned figure 40 to
++ * 65 percent over the pack (the design figure on an aged 900 to 1,070
++ * mAh pack) under 230 to 270 mA left the display 20 to 35 points over
++ * the pack at the engagement, losing a point a minute against a pack
++ * losing half a point a minute, and the chip's 3.392 V alarm came
++ * before the display reached 5: the review's harness showed 22 at a
++ * true 5 and 15 at 2 on the 1,000 mAh pack. A false engagement is
++ * prevented by the band and the hold, not by slowing the fall. The
++ * other exceptions are logged: a resume snaps to the counted drain, a
++ * re-initialisation snaps to the table, the vbat-low latch reads 0.
++ */
++#define BD71828_GAUGE_FALL_MS		60000
++#define BD71828_GAUGE_GUARD_FALL_MS	5000
++
++/* Per mille of design capacity the pack may be learned within. */
++#define BD71828_GAUGE_C_MIN_PM		500
++#define BD71828_GAUGE_C_MAX_PM		1300
++
++/* The window is [K_FULL - 1.3 x C_MAX, K_FULL + 0.3 x C_DESIGN]. */
++#define BD71828_GAUGE_WIN_LO_PM		1300
++#define BD71828_GAUGE_WIN_HI_PM		300
++
++/*
++ * The steep regions of this pack's OCV curve, where a voltage is worth a
++ * percentage: above 55 percent (5.6 to 12.9 mV per point) and below 20
++ * (3.2 to 12.9 mV per point). Between them the shelf is under 2 mV a point
++ * and a voltage says nothing a counter does not say better. These are the
++ * Kobo Libra 2 pack's landmarks; another pack wants its own.
++ */
++#define BD71828_GAUGE_STEEP_HI_UV	3845310
++#define BD71828_GAUGE_STEEP_LO_UV	3749035
++
++#define BD71828_GAUGE_ACT_WRITE_CC	0x1u
++#define BD71828_GAUGE_ACT_WRITE_BATCAP	0x2u
++#define BD71828_GAUGE_ACT_CLEAR_FULL	0x4u
++#define BD71828_GAUGE_ACT_CALIB		0x8u
++
++#define BD71828_GAUGE_WR_CC		1
++#define BD71828_GAUGE_WR_BATCAP		2
++
++enum bd71828_gauge_status {
++	BD71828_GAUGE_DISCHARGING = 0,
++	BD71828_GAUGE_CHARGING,
++	BD71828_GAUGE_FULL,
++	BD71828_GAUGE_NOT_CHARGING,
++	BD71828_GAUGE_UNKNOWN,
++};
++
++/* The same values as POWER_SUPPLY_CAPACITY_LEVEL_*, so the driver copies. */
++enum bd71828_gauge_level {
++	BD71828_GAUGE_LEVEL_UNKNOWN = 0,
++	BD71828_GAUGE_LEVEL_CRITICAL,
++	BD71828_GAUGE_LEVEL_LOW,
++	BD71828_GAUGE_LEVEL_NORMAL,
++	BD71828_GAUGE_LEVEL_HIGH,
++	BD71828_GAUGE_LEVEL_FULL,
++};
++
++/*
++ * UNLEARNED: the design figure, nothing has been counted. PROVISIONAL: a
++ * figure read from the chip at probe or restored from the card, which a later
++ * restore may replace. LEARNED: a figure this boot counted itself, which a
++ * restore may not replace.
++ */
++enum bd71828_gauge_learn {
++	BD71828_GAUGE_UNLEARNED = 0,
++	BD71828_GAUGE_PROVISIONAL,
++	BD71828_GAUGE_LEARNED,
++};
++
++struct bd71828_gauge_cfg {
++	u32 rsens_uohm;
++	u32 design_uah;
++	u32 r_uohm;
++	/* The pack's OCV table; returns percent, or negative when there is none. */
++	int (*ocv2cap)(void *ctx, int ocv_uv, int temp_c);
++	void *ctx;
++};
++
++struct bd71828_gauge_probe_in {
++	u32 cc;
++	u32 full_snap;
++	u16 batcap_units;
++	int batcap_read_ok;
++	int ocv_pwron_uv;
++	int vbat_uv;
++	int ibat_ua;
++	int ibat_avg_ua;
++	int temp_dc;
++	int dcin;
++	int pon;
++};
++
++struct bd71828_gauge_in {
++	u32 cc;
++	u32 full_snap;
++	int vbat_uv;
++	int ibat_ua;
++	int ibat_avg_ua;
++	int temp_dc;
++	int dcin;
++	enum bd71828_gauge_status status;
++	int rex_uv;
++	s64 elapsed_ms;
++	int after_resume;
++	s64 slept_ms;
++	u32 cc_before_sleep;
++	int after_dcin_edge;
++	int fast_tick;
++	int vbat_low;
++};
++
++struct bd71828_gauge_out {
++	unsigned int actions;
++	u32 cc_write;
++	u16 batcap_write;
++	/* Zero or more lines, each ended by a newline. */
++	char log[BD71828_GAUGE_LOG_LEN];
++	int changed;
++};
++
++struct bd71828_gauge_props {
++	int capacity;
++	int capacity_level;
++	s64 charge_now_uah;
++	s64 charge_full_uah;
++	s64 charge_full_design_uah;
++	s64 charge_counter_uah;
++	int time_to_empty_s;	/* -1 when there is no estimate */
++};
++
++enum bd71828_gauge_log_kind {
++	BD71828_GAUGE_LOG_REINIT = 0,
++	BD71828_GAUGE_LOG_RSAMPLE,
++	BD71828_GAUGE_LOG_VBAT_LOW,
++	BD71828_GAUGE_LOG_NO_EMPTY,
++	BD71828_GAUGE_LOG_GUARD,
++	BD71828_GAUGE_LOG_RESTIMATE,
++	BD71828_GAUGE_LOG_KINDS,
++};
++
++#define BD71828_GAUGE_ONCE_CC_WRITE_FAILED	0x1u
++#define BD71828_GAUGE_ONCE_CC_GRANULARITY	0x2u
++#define BD71828_GAUGE_ONCE_BATCAP_UNUSABLE	0x4u
++#define BD71828_GAUGE_ONCE_VBAT_UNCORRECTED	0x8u
++
++struct bd71828_gauge {
++	struct bd71828_gauge_cfg cfg;
++
++	/* Counts, derived from cfg at init. */
++	u32 c_design;
++	u32 c_min;
++	u32 c_max;
++	u32 win_lo;
++	u32 win_hi;
++
++	u32 cc;			/* the counter as this unit believes it */
++	u32 expected_cc;	/* what the next read should be near */
++	u32 c_full;		/* counts */
++	enum bd71828_gauge_learn learn_state;
++	bool cc_trusted;
++	bool batcap_usable;
++
++	bool pinned;
++	bool full_edge_seen_this_boot;
++	bool empty_valid;
++	u32 empty_cc;
++	int soc_ocv_at_empty;	/* per mille */
++	s64 anchor_since_pin;	/* counts the anchors added since the pin */
++	s64 anchor_since_empty;
++	int empty_ticks;
++
++	s64 rest_s;
++	s64 next_anchor_s;	/* rest_s at which the next anchor may fire */
++	int last_rex_uv;
++
++	int i_ema25;
++	int i_ema600;
++	bool ema_seeded;
++
++	int r_samples[BD71828_GAUGE_R_SAMPLES];
++	int r_count;
++	int r_next;
++	int r_est_uohm;		/* the median, the DTS figure until samples come */
++	int r_said_uohm;	/* the estimate as last logged */
++
++	int disp;		/* percent, what the world reads */
++	int truth_pm;		/* per mille, what the counter and guards say */
++	enum bd71828_gauge_status last_status;
++	s64 now_ms;
++	s64 last_climb_ms;
++	s64 last_fall_ms;
++	u32 fall_ref_cc;	/* the counter at the last fall of the display */
++	bool first_tick_done;
++
++	/* The two guards at the bottom of the pack. */
++	bool ceiling_latched;
++	bool floor_latched;
++	int guard_ref_pm;	/* the voltage term when it was last refreshed */
++	u32 guard_ref_cc;	/* and the counter at that moment */
++	int suspect_ticks;
++	s64 ceiling_hold_s;	/* low-load seconds the ceiling's case has held */
++	s64 floor_hold_s;
++	int r_bounded_uohm;	/* the median the bound held back, 0 when none */
++
++	bool vbat_low_pending;
++	bool vbat_low_latched;
++
++	int last_vbat;
++	int last_ibat;
++	int last_temp;
++	int last_dcin;
++
++	/* Counter and BATCAP writes in flight. */
++	u32 written_cc;
++	bool pin_write_pending;
++	int cc_write_retries;
++	u16 written_batcap;
++
++	unsigned int log_once;
++	s64 last_log_ms[BD71828_GAUGE_LOG_KINDS];
++	int diary_ticks;
++
++	struct bd71828_gauge_props props;
++	int level;
++};
++
++/* ------------------------------------------------------------------ units */
++
++static inline s64 bd71828_cc_to_uah(u32 rsens_uohm, s64 counts)
++{
++	s64 den = (s64)rsens_uohm * 2359296LL;
++
++	s64 num = counts * 1000000000LL;
++
++	if (den <= 0)
++		return 0;
++	/* To the nearest uAh, so 65,536 counts read as the 926 the bench did. */
++	if (num >= 0)
++		num += den / 2;
++	else
++		num -= den / 2;
++	return div64_s64(num, den);
++}
++
++static inline s64 bd71828_uah_to_cc(u32 rsens_uohm, s64 uah)
++{
++	return div_s64(uah * (s64)rsens_uohm * 2359296LL, 1000000000);
++}
++
++static inline bool bd71828_gauge_in_window(const struct bd71828_gauge *g,
++					   u32 cc)
++{
++	return cc >= g->win_lo && cc <= g->win_hi;
++}
++
++static inline bool bd71828_gauge_is_steep(int ocv_uv)
++{
++	return ocv_uv >= BD71828_GAUGE_STEEP_HI_UV ||
++	       ocv_uv <= BD71828_GAUGE_STEEP_LO_UV;
++}
++
++static inline u32 bd71828_gauge_quantise(s64 cc)
++{
++	if (cc < 0)
++		cc = 0;
++	if (cc > (s64)BD71828_GAUGE_CC_MASK)
++		cc = BD71828_GAUGE_CC_MASK;
++	return (u32)cc & BD71828_GAUGE_WRITE_MASK;
++}
++
++static inline s64 bd71828_gauge_abs64(s64 v)
++{
++	return v < 0 ? -v : v;
++}
++
++/* ---------------------------------------------------------------- logging */
++
++#if defined(__GNUC__)
++__attribute__((format(printf, 3, 4)))
++#endif
++static void bd71828_gauge_log(struct bd71828_gauge *g,
++			      struct bd71828_gauge_out *out,
++			      const char *fmt, ...)
++{
++	size_t used = strlen(out->log);
++	va_list ap;
++	int n;
++
++	(void)g;
++	if (used + 2 >= sizeof(out->log))
++		return;
++	va_start(ap, fmt);
++	n = vsnprintf(out->log + used, sizeof(out->log) - used - 1, fmt, ap);
++	va_end(ap);
++	if (n < 0)
++		return;
++	used = strlen(out->log);
++	out->log[used] = '\n';
++	out->log[used + 1] = '\0';
++}
++
++/* Once a minute per kind, so a fault that repeats every tick fills no log. */
++static bool bd71828_gauge_log_due(struct bd71828_gauge *g,
++				  enum bd71828_gauge_log_kind kind)
++{
++	if (g->now_ms - g->last_log_ms[kind] < 60000)
++		return false;
++	g->last_log_ms[kind] = g->now_ms;
++	return true;
++}
++
++/* ------------------------------------------------------------- arithmetic */
++
++static inline int bd71828_gauge_ocv_est(const struct bd71828_gauge *g,
++					int vbat_uv, int ibat_ua)
++{
++	/* ibat is negative on discharge, so the drop adds. */
++	return vbat_uv - (int)div_s64((s64)ibat_ua * g->r_est_uohm, 1000000);
++}
++
++/* The lowest and highest sample in the ring; false when it is empty. */
++static inline bool bd71828_gauge_r_spread(const struct bd71828_gauge *g,
++					  int *lo, int *hi)
++{
++	int i;
++
++	*lo = BD71828_GAUGE_R_MAX_UOHM;
++	*hi = BD71828_GAUGE_R_MIN_UOHM;
++	for (i = 0; i < g->r_count; i++) {
++		if (g->r_samples[i] < *lo)
++			*lo = g->r_samples[i];
++		if (g->r_samples[i] > *hi)
++			*hi = g->r_samples[i];
++	}
++	return g->r_count > 0;
++}
++
++/*
++ * The resistance allowance: the largest of 100 mOhm, the distance the
++ * estimate has been taken from the device tree's figure, and half the
++ * spread of the samples in the ring. A wrong estimate therefore widens
++ * the band by at least its own error, on the edge that error endangers:
++ * the distance counts for the low edge when the estimate is above the
++ * board's figure and for the high edge when it is below (THE
++ * RESISTANCE). bd71828_gauge_r_unc() is the low edge, the figure the
++ * diary line carries.
++ */
++static inline int bd71828_gauge_r_unc_edge(const struct bd71828_gauge *g,
++					   bool high_edge)
++{
++	int unc = BD71828_GAUGE_R_UNC_UOHM;
++	int dts = g->r_est_uohm - (int)g->cfg.r_uohm;
++	int lo, hi;
++
++	/* An estimate above the board's figure can only have read the
++	 * open-circuit voltage too high: that widens the low edge. One
++	 * below it read too low: that widens the high edge. */
++	if (high_edge)
++		dts = -dts;
++	if (dts > unc)
++		unc = dts;
++	if (bd71828_gauge_r_spread(g, &lo, &hi) && g->r_count >= 2 &&
++	    (hi - lo) / 2 > unc)
++		unc = (hi - lo) / 2;
++	return unc;
++}
++
++static inline int bd71828_gauge_r_unc(const struct bd71828_gauge *g)
++{
++	return bd71828_gauge_r_unc_edge(g, false);
++}
++
++/*
++ * The median of the ring, with the device tree's figure counted as one
++ * more sample until the ring is full. Eight or nine values, sorted in
++ * place on a copy.
++ */
++static int bd71828_gauge_r_median(const struct bd71828_gauge *g)
++{
++	int v[BD71828_GAUGE_R_SAMPLES + 1];
++	int n = 0, i, j;
++
++	for (i = 0; i < g->r_count; i++)
++		v[n++] = g->r_samples[i];
++	if (g->r_count < BD71828_GAUGE_R_SAMPLES)
++		v[n++] = (int)g->cfg.r_uohm;
++	for (i = 1; i < n; i++) {
++		int x = v[i];
++
++		for (j = i; j > 0 && v[j - 1] > x; j--)
++			v[j] = v[j - 1];
++		v[j] = x;
++	}
++	if (n == 0)
++		return (int)g->cfg.r_uohm;
++	if (n & 1)
++		return v[n / 2];
++	return (v[n / 2 - 1] + v[n / 2]) / 2;
++}
++
++/*
++ * The estimate: the median, held within a factor of two of the device
++ * tree's figure unless the ring is full and its eight samples agree
++ * within 20 percent (the highest at most a fifth above the lowest), in
++ * which case the samples are believed as far as the band allows. Sets
++ * g->r_bounded_uohm to the median the bound held back, or 0.
++ */
++static int bd71828_gauge_r_estimate(struct bd71828_gauge *g)
++{
++	int med = bd71828_gauge_r_median(g);
++	int dts = (int)g->cfg.r_uohm;
++	int lo, hi, bounded;
++	bool agreed;
++
++	g->r_bounded_uohm = 0;
++	if (dts <= 0)
++		return med;
++	agreed = g->r_count >= BD71828_GAUGE_R_SAMPLES &&
++		 bd71828_gauge_r_spread(g, &lo, &hi) &&
++		 (s64)hi * 100 <= (s64)lo * (100 + BD71828_GAUGE_R_AGREE_PCT);
++	if (agreed)
++		return med;
++	bounded = clamp_t(int, med, dts / BD71828_GAUGE_R_BOUND_FACTOR,
++			  dts * BD71828_GAUGE_R_BOUND_FACTOR);
++	if (bounded != med)
++		g->r_bounded_uohm = med;
++	return bounded;
++}
++
++/* Per mille from the table, or -1 when there is no table. */
++static inline int bd71828_gauge_soc_of_ocv(const struct bd71828_gauge *g,
++					   int ocv_uv, int temp_dc)
++{
++	int cap;
++
++	if (!g->cfg.ocv2cap)
++		return -1;
++	cap = g->cfg.ocv2cap(g->cfg.ctx, ocv_uv, temp_dc / 10);
++	if (cap < 0)
++		return -1;
++	return clamp_t(int, cap, 0, 100) * 10;
++}
++
++static inline s64 bd71828_gauge_charge_cc(const struct bd71828_gauge *g,
++					  u32 cc)
++{
++	s64 used = (s64)BD71828_GAUGE_K_FULL - (s64)cc;
++	s64 charge = (s64)g->c_full - used;
++
++	return clamp_t(s64, charge, 0, (s64)g->c_full);
++}
++
++static inline int bd71828_gauge_soc_of_cc(const struct bd71828_gauge *g,
++					  u32 cc)
++{
++	if (!g->c_full)
++		return 0;
++	return (int)div_s64(bd71828_gauge_charge_cc(g, cc) * 1000, g->c_full);
++}
++
++static inline int bd71828_gauge_pct(int pm)
++{
++	return clamp_t(int, (pm + 5) / 10, 0, 100);
++}
++
++/*
++ * How far the guards let the counter stray from the voltage: 30 per mille
++ * in the steep bottom, shrinking to nothing below 5 percent so that 5 and 2
++ * are read where the table puts them and powerd's warn and off land on the
++ * pack, not on the learned figure's error.
++ */
++static inline int bd71828_gauge_guard_margin(int s_ocv)
++{
++	return clamp_t(int, s_ocv - 50, 0, 30);
++}
++
++/* ---------------------------------------------------------------- state */
++
++static void bd71828_gauge_init(struct bd71828_gauge *g,
++			       const struct bd71828_gauge_cfg *cfg)
++{
++	int i;
++
++	memset(g, 0, sizeof(*g));
++	g->cfg = *cfg;
++	g->c_design = (u32)bd71828_uah_to_cc(cfg->rsens_uohm, cfg->design_uah);
++	g->c_min = (u32)div_s64((s64)g->c_design * BD71828_GAUGE_C_MIN_PM, 1000);
++	g->c_max = (u32)div_s64((s64)g->c_design * BD71828_GAUGE_C_MAX_PM, 1000);
++	g->win_lo = BD71828_GAUGE_K_FULL -
++		    (u32)div_s64((s64)g->c_max * BD71828_GAUGE_WIN_LO_PM, 1000);
++	g->win_hi = BD71828_GAUGE_K_FULL +
++		    (u32)div_s64((s64)g->c_design * BD71828_GAUGE_WIN_HI_PM, 1000);
++	g->c_full = g->c_design;
++	g->learn_state = BD71828_GAUGE_UNLEARNED;
++	g->cc_trusted = true;
++	g->batcap_usable = true;
++	g->last_status = BD71828_GAUGE_UNKNOWN;
++	g->next_anchor_s = 1800;
++	g->last_climb_ms = -60000;
++	g->last_fall_ms = -BD71828_GAUGE_FALL_MS;
++	g->r_est_uohm = clamp_t(int, (int)cfg->r_uohm, BD71828_GAUGE_R_MIN_UOHM,
++				BD71828_GAUGE_R_MAX_UOHM);
++	g->r_said_uohm = g->r_est_uohm;
++	for (i = 0; i < BD71828_GAUGE_LOG_KINDS; i++)
++		g->last_log_ms[i] = -60000;
++	g->props.time_to_empty_s = -1;
++	g->level = BD71828_GAUGE_LEVEL_UNKNOWN;
++}
++
++static void bd71828_gauge_request_cc(struct bd71828_gauge *g,
++				     struct bd71828_gauge_out *out, u32 cc,
++				     bool pin)
++{
++	cc = bd71828_gauge_quantise(cc);
++	g->cc = cc;
++	g->expected_cc = cc;
++	g->written_cc = cc;
++	g->fall_ref_cc = cc;	/* the honest fall counts from the new value */
++	g->cc_write_retries = 0;
++	g->pin_write_pending = pin;
++	out->actions |= BD71828_GAUGE_ACT_WRITE_CC;
++	out->cc_write = cc;
++}
++
++static void bd71828_gauge_request_batcap(struct bd71828_gauge *g,
++					 struct bd71828_gauge_out *out,
++					 u16 units)
++{
++	if (!g->batcap_usable)
++		return;
++	g->written_batcap = units & 0x0FFF;
++	out->actions |= BD71828_GAUGE_ACT_WRITE_BATCAP;
++	out->batcap_write = g->written_batcap;
++}
++
++/*
++ * The counter is set from a voltage. pon and ocv_pwron matter only at probe:
++ * OCV_PWRON is the chip's sample from its own power on, which is fresh only
++ * when the PMIC itself started, and stale by days after a warm reboot.
++ */
++static void bd71828_gauge_reinit(struct bd71828_gauge *g,
++				 struct bd71828_gauge_out *out,
++				 const char *reason, int vbat_uv, int ibat_ua,
++				 int temp_dc, int dcin, int pon,
++				 int ocv_pwron_uv, bool snap)
++{
++	const char *src;
++	int soc0;
++	int v;
++	s64 cc;
++
++	if (pon && ocv_pwron_uv >= 3400000 && ocv_pwron_uv <= 4300000 && !dcin) {
++		v = ocv_pwron_uv;
++		src = "OCV_PWRON";
++		soc0 = bd71828_gauge_soc_of_ocv(g, v, temp_dc);
++	} else if (ibat_ua >= -500000 && ibat_ua <= 500000) {
++		v = bd71828_gauge_ocv_est(g, vbat_uv, ibat_ua);
++		src = "IR-corrected VBAT";
++		soc0 = bd71828_gauge_soc_of_ocv(g, v, temp_dc);
++	} else {
++		v = vbat_uv;
++		src = "VBAT uncorrected";
++		soc0 = bd71828_gauge_soc_of_ocv(g, v, temp_dc);
++		if (!(g->log_once & BD71828_GAUGE_ONCE_VBAT_UNCORRECTED)) {
++			g->log_once |= BD71828_GAUGE_ONCE_VBAT_UNCORRECTED;
++			bd71828_gauge_log(g, out, "gauge: initialising under %d uA, the terminal voltage is taken as it is",
++					  ibat_ua);
++		}
++	}
++	if (soc0 < 0) {
++		soc0 = 500;
++		src = "no OCV table, half";
++	}
++
++	cc = (s64)BD71828_GAUGE_K_FULL -
++	     div_s64((s64)(1000 - soc0) * g->c_full, 1000);
++	bd71828_gauge_request_cc(g, out, (u32)cc, false);
++
++	g->pinned = false;
++	g->empty_valid = false;
++	g->empty_ticks = 0;
++	g->anchor_since_pin = 0;
++	g->anchor_since_empty = 0;
++	g->rest_s = 0;
++	g->next_anchor_s = 1800;
++	g->suspect_ticks = 0;
++	g->ceiling_latched = false;
++	g->floor_latched = false;
++	g->ceiling_hold_s = 0;
++	g->floor_hold_s = 0;
++	g->cc_trusted = true;
++	g->truth_pm = soc0;
++	/*
++	 * The display snaps: a re-initialisation is the one logged event at
++	 * which it may move faster than the count, in either direction.
++	 */
++	g->disp = bd71828_gauge_pct(soc0);
++	out->changed = 1;
++
++	/* A probe or a forget always says so; a runaway fault once a minute. */
++	if (snap || bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_REINIT))
++		bd71828_gauge_log(g, out, "gauge: counter initialised from %s %d uV as %d percent (reason: %s)",
++				  src, v, bd71828_gauge_pct(soc0), reason);
++}
++
++static void bd71828_gauge_learn(struct bd71828_gauge *g,
++				struct bd71828_gauge_out *out, s64 c_meas,
++				int depth_pm, const char *kind, int temp_dc)
++{
++	s64 lo, hi, c_new;
++	u32 old = g->c_full;
++
++	if (depth_pm < 600 || temp_dc < 100 || temp_dc > 400) {
++		bd71828_gauge_log(g, out, "gauge: %s cycle of %d percent at %d tenths teaches nothing",
++				  kind, depth_pm / 10, temp_dc);
++		return;
++	}
++	lo = div_s64((s64)old * 900, 1000);
++	hi = div_s64((s64)old * 1100, 1000);
++	c_new = clamp_t(s64, c_meas, lo, hi);
++	c_new = clamp_t(s64, c_new, (s64)g->c_min, (s64)g->c_max);
++	g->c_full = (u32)div_s64((s64)old + c_new, 2);
++	g->learn_state = BD71828_GAUGE_LEARNED;
++	bd71828_gauge_request_batcap(g, out, (u16)(g->c_full >> 16));
++	bd71828_gauge_log(g, out, "gauge: charge_full learned %lld uAh from %lld uAh (%s, cycle depth %d percent, temp %d, measured %lld uAh)",
++			  (long long)bd71828_cc_to_uah(g->cfg.rsens_uohm, g->c_full),
++			  (long long)bd71828_cc_to_uah(g->cfg.rsens_uohm, old),
++			  kind, depth_pm / 10, temp_dc,
++			  (long long)bd71828_cc_to_uah(g->cfg.rsens_uohm, c_meas));
++	out->changed = 1;
++}
++
++static void bd71828_gauge_publish(struct bd71828_gauge *g,
++				  struct bd71828_gauge_out *out,
++				  enum bd71828_gauge_status status,
++				  int vbat_uv, int ibat_ua, int temp_dc,
++				  int dcin, int fast_tick)
++{
++	struct bd71828_gauge_props *p = &g->props;
++	int ocv_est = bd71828_gauge_ocv_est(g, vbat_uv, ibat_ua);
++	s64 charge = bd71828_gauge_charge_cc(g, g->cc);
++	int level;
++	int s_ocv;
++
++	g->expected_cc = g->cc;
++	g->last_status = status;
++	g->last_vbat = vbat_uv;
++	g->last_ibat = ibat_ua;
++	g->last_temp = temp_dc;
++	g->last_dcin = dcin;
++	g->first_tick_done = true;
++
++	p->capacity = clamp_t(int, g->disp, 0, 100);
++	p->charge_now_uah = bd71828_cc_to_uah(g->cfg.rsens_uohm, charge);
++	p->charge_full_uah = bd71828_cc_to_uah(g->cfg.rsens_uohm, g->c_full);
++	p->charge_full_design_uah = g->cfg.design_uah;
++	p->charge_counter_uah = bd71828_cc_to_uah(g->cfg.rsens_uohm,
++						  (s64)g->cc - (s64)BD71828_GAUGE_K_FULL);
++	if (status == BD71828_GAUGE_DISCHARGING &&
++	    (g->i_ema600 <= -5000 || g->i_ema600 >= 5000)) {
++		s64 ua = g->i_ema600 < 0 ? -g->i_ema600 : g->i_ema600;
++
++		p->time_to_empty_s = (int)div64_s64(p->charge_now_uah * 3600, ua);
++	} else {
++		p->time_to_empty_s = -1;
++	}
++
++	if (status == BD71828_GAUGE_FULL)
++		level = BD71828_GAUGE_LEVEL_FULL;
++	else if (p->capacity <= 2 || ocv_est <= 3620000 || g->vbat_low_latched)
++		level = BD71828_GAUGE_LEVEL_CRITICAL;
++	else if (p->capacity <= 5)
++		level = BD71828_GAUGE_LEVEL_LOW;
++	else if (p->capacity >= 95)
++		level = BD71828_GAUGE_LEVEL_HIGH;
++	else
++		level = BD71828_GAUGE_LEVEL_NORMAL;
++	if (level != g->level)
++		out->changed = 1;
++	g->level = level;
++	p->capacity_level = level;
++
++	if (!fast_tick && ++g->diary_ticks >= 60) {
++		g->diary_ticks = 0;
++		s_ocv = bd71828_gauge_soc_of_ocv(g, ocv_est, temp_dc);
++		bd71828_gauge_log(g, out, "gauge: cc 0x%07x used %lld charge_now %lld uAh truth %d disp %d ocv_est %d soc_ocv %d status %d ibat %d temp %d learn %d trusted %d r %d unc %d",
++				  g->cc,
++				  (long long)((s64)BD71828_GAUGE_K_FULL - (s64)g->cc),
++				  (long long)p->charge_now_uah, g->truth_pm,
++				  g->disp, ocv_est, s_ocv, (int)status, ibat_ua,
++				  temp_dc, (int)g->learn_state, (int)g->cc_trusted,
++				  g->r_est_uohm, bd71828_gauge_r_unc(g));
++	}
++}
++
++/* ----------------------------------------------------------------- probe */
++
++static void bd71828_gauge_probe(struct bd71828_gauge *g,
++				const struct bd71828_gauge_probe_in *in,
++				struct bd71828_gauge_out *out)
++{
++	const char *reason = NULL;
++	char why[64];
++	u32 cc = in->cc & BD71828_GAUGE_CC_MASK;
++	int ocv_est, s_ocv, soc_cc;
++
++	memset(out, 0, sizeof(*out));
++	why[0] = '\0';
++
++	/* The chip's own store of the learned capacity. */
++	if (!in->batcap_read_ok) {
++		g->batcap_usable = false;
++		g->c_full = g->c_design;
++		g->learn_state = BD71828_GAUGE_UNLEARNED;
++		bd71828_gauge_log(g, out, "gauge: BATCAP_MON_LIMIT could not be read, not usable on this chip, the card is the only store");
++	} else {
++		u32 units = in->batcap_units & 0x0FFF;
++		u32 val = units << 16;
++
++		g->batcap_usable = true;
++		if (units == 0) {
++			g->c_full = g->c_design;
++			g->learn_state = BD71828_GAUGE_UNLEARNED;
++		} else if (val >= g->c_min && val <= g->c_max) {
++			g->c_full = val;
++			g->learn_state = BD71828_GAUGE_PROVISIONAL;
++			bd71828_gauge_log(g, out, "gauge: charge_full %lld uAh from the PMIC (provisional: stock's leftover or an earlier boot's learn)",
++					  (long long)bd71828_cc_to_uah(g->cfg.rsens_uohm, val));
++		} else {
++			g->c_full = g->c_design;
++			g->learn_state = BD71828_GAUGE_UNLEARNED;
++			bd71828_gauge_request_batcap(g, out, 0);
++			bd71828_gauge_log(g, out, "gauge: BATCAP_MON_LIMIT reads %u units, outside the pack's range, cleared",
++					  units);
++		}
++	}
++
++	if (in->pon) {
++		reason = "power-on reset";
++		g->learn_state = BD71828_GAUGE_UNLEARNED;
++		g->c_full = g->c_design;
++		bd71828_gauge_request_batcap(g, out, 0);
++	} else if (in->full_snap != 0 && bd71828_gauge_in_window(g, cc) &&
++		   in->full_snap >= cc &&
++		   in->full_snap - cc <= div_s64((s64)g->c_max * 1300, 1000)) {
++		u32 drawn = in->full_snap - cc;
++
++		cc = BD71828_GAUGE_K_FULL - drawn;
++		g->cc = cc;
++		bd71828_gauge_request_cc(g, out, cc, true);
++		cc = g->cc;
++		g->pinned = true;
++		bd71828_gauge_log(g, out, "gauge: a full charge was seen while this driver was not running, %lld uAh drawn since",
++				  (long long)bd71828_cc_to_uah(g->cfg.rsens_uohm, drawn));
++	}
++	out->actions |= BD71828_GAUGE_ACT_CLEAR_FULL;
++	g->cc = cc;
++	g->expected_cc = cc;
++
++	if (!reason && !bd71828_gauge_in_window(g, cc))
++		reason = "outside window";
++
++	/*
++	 * The disagreement test, in a steep region only and under 500 mA with
++	 * the IR correction (an R error of 20 mOhm at 500 mA is 10 mV, under
++	 * two points there). A boot draws 300 to 500 mA, so this catches a
++	 * counter from another kernel at most boots; when the load is higher
++	 * the next Full pins it instead.
++	 */
++	ocv_est = bd71828_gauge_ocv_est(g, in->vbat_uv, in->ibat_ua);
++	s_ocv = bd71828_gauge_soc_of_ocv(g, ocv_est, in->temp_dc);
++	soc_cc = bd71828_gauge_soc_of_cc(g, cc);
++	if (!reason && s_ocv >= 0 && bd71828_gauge_is_steep(ocv_est) &&
++	    in->ibat_ua >= -500000 && in->ibat_ua <= 500000 &&
++	    (soc_cc - s_ocv > 250 || s_ocv - soc_cc > 250)) {
++		snprintf(why, sizeof(why), "disagreed with the boot voltage by %d points",
++			 (soc_cc - s_ocv) / 10);
++		reason = why;
++	}
++
++	/*
++	 * Provisional, battery bench 20 Sep 2026: a valid retained counter can
++	 * be below estimated empty after power-off. Do not make a new charge
++	 * repay that negative estimate before reporting any stored charge.
++	 * Only on a charging boot, with low-voltage corroboration, no Full
++	 * snapshot and a small debt. Never alter learned capacity.
++	 */
++	if (!reason && !in->full_snap && in->dcin && in->ibat_ua > 5000 &&
++	    s_ocv >= 0 && s_ocv <= 100 &&
++	    cc < BD71828_GAUGE_K_FULL - g->c_full &&
++	    BD71828_GAUGE_K_FULL - g->c_full - cc <= g->c_full / 10) {
++		bd71828_gauge_log(g, out, "gauge: provisional charging boot clears %lld uAh below empty; revisit after charge bench",
++			(long long)bd71828_cc_to_uah(g->cfg.rsens_uohm,
++			BD71828_GAUGE_K_FULL - g->c_full - cc));
++		bd71828_gauge_request_cc(g, out,
++			(BD71828_GAUGE_K_FULL - g->c_full + 65535) & ~65535U, false);
++		cc = g->cc;
++		g->anchor_since_pin = true;
++		soc_cc = bd71828_gauge_soc_of_cc(g, cc);
++	}
++
++	if (reason) {
++		bd71828_gauge_reinit(g, out, reason, in->vbat_uv, in->ibat_ua,
++				     in->temp_dc, in->dcin, in->pon,
++				     in->ocv_pwron_uv, true);
++	} else {
++		g->truth_pm = soc_cc;
++		g->disp = bd71828_gauge_pct(soc_cc);
++		bd71828_gauge_log(g, out, "gauge: counter kept at 0x%07x, %d percent",
++				  cc, g->disp);
++	}
++	g->fall_ref_cc = g->cc;
++	out->actions |= BD71828_GAUGE_ACT_CALIB;
++	bd71828_gauge_publish(g, out, in->dcin ? BD71828_GAUGE_CHARGING :
++			      BD71828_GAUGE_DISCHARGING, in->vbat_uv,
++			      in->ibat_ua, in->temp_dc, in->dcin, 0);
++	g->first_tick_done = false;
++}
++
++/* ------------------------------------------------------------------ tick */
++
++static void bd71828_gauge_tick(struct bd71828_gauge *g,
++			       const struct bd71828_gauge_in *in,
++			       struct bd71828_gauge_out *out)
++{
++	u32 cc_in = in->cc & BD71828_GAUGE_CC_MASK;
++	int vbat = in->vbat_uv;
++	int ibat = in->ibat_ua;
++	int temp = in->temp_dc;
++	enum bd71828_gauge_status status = in->status;
++	s64 elapsed_s = in->elapsed_ms > 0 ? div_s64(in->elapsed_ms, 1000) : 0;
++	s64 slept_s = in->after_resume && in->slept_ms > 0 ?
++		      div_s64(in->slept_ms, 1000) : 0;
++	bool low_load = ibat >= -BD71828_GAUGE_LOW_LOAD_UA &&
++			ibat <= BD71828_GAUGE_LOW_LOAD_UA;
++	bool at_rest = ibat >= -BD71828_GAUGE_REST_UA &&
++		       ibat <= BD71828_GAUGE_REST_UA;
++	bool refresh = low_load && !in->dcin &&
++		       status != BD71828_GAUGE_CHARGING;
++	bool full_edge = false;
++	bool reinited = false;
++	int ocv_est = 0, s_ocv = -1, soc_cc = 0, truth = 0, truth_counter = 0;
++	int s_ocv_hi = -1, s_ocv_lo = -1, dv = 0, dv_hi = 0, i_unc, r_unc;
++	int truth_pct;
++	/* What a tick adds to a guard's hold: nothing on the resume tick. */
++	s64 hold_s = in->after_resume ? 0 : (elapsed_s > 0 ? elapsed_s : 1);
++	s64 allowed;
++	u32 cc;
++	char why[64];
++
++	memset(out, 0, sizeof(*out));
++	g->now_ms += in->elapsed_ms;
++	/* A cable event makes the old average a different current. */
++	if (status != g->last_status)
++		g->ema_seeded = false;
++
++	/*
++	 * A sleep with the counter falling slower than 20 mA counts as rest.
++	 * The line is the bench's only evidence that the snap and the rest
++	 * credit ran on hardware: the seconds come from CLOCK_BOOTTIME across
++	 * the sleep, the movement is signed the way charge_counter is (a
++	 * drain reads negative), and the rest is the total after the credit.
++	 */
++	if (in->after_resume) {
++		s64 drained = (s64)(in->cc_before_sleep & BD71828_GAUGE_CC_MASK) -
++			      (s64)cc_in;
++		s64 uah = bd71828_cc_to_uah(g->cfg.rsens_uohm, drained);
++		s64 ua = slept_s > 0 ? div64_s64(uah * 3600, slept_s) : 0;
++
++		if (ua > -20000 && ua < 20000) {
++			g->rest_s += slept_s;
++		} else {
++			g->rest_s = 0;
++			g->next_anchor_s = 1800;
++		}
++		bd71828_gauge_log(g, out, "gauge: resumed after %lld s, counter moved %lld uAh, rest %lld s",
++				  (long long)slept_s, (long long)-uah,
++				  (long long)g->rest_s);
++	} else if (!in->fast_tick) {
++		/*
++		 * Seeded from the instantaneous current, past the fast window
++		 * that follows a cable event, because the chip's own average
++		 * still remembers the current before the event.
++		 */
++		if (!g->ema_seeded) {
++			g->i_ema25 = in->ibat_ua;
++			g->i_ema600 = in->ibat_ua;
++			g->ema_seeded = true;
++		} else {
++			g->i_ema25 += (in->ibat_avg_ua - g->i_ema25) / 5;
++			g->i_ema600 += (in->ibat_avg_ua - g->i_ema600) / 120;
++		}
++		if (in->ibat_avg_ua > 20000 || in->ibat_avg_ua < -20000) {
++			g->rest_s = 0;
++			g->next_anchor_s = 1800;
++		} else {
++			g->rest_s += elapsed_s;
++		}
++	}
++
++	/*
++	 * The resistance: a step of 100 mA or more inside a second gives a
++	 * sample, the median of the ring is the estimate, and a move of
++	 * 10 mOhm or more is said (once a minute at most).
++	 */
++	if ((in->after_dcin_edge || in->fast_tick) && g->first_tick_done) {
++		s64 step = (s64)ibat - g->last_ibat;
++
++		if (step >= 100000 || step <= -100000) {
++			s64 r = div64_s64((s64)(vbat - g->last_vbat) * 1000000,
++					  step);
++
++			if (r >= BD71828_GAUGE_R_MIN_UOHM &&
++			    r <= BD71828_GAUGE_R_MAX_UOHM) {
++				g->r_samples[g->r_next] = (int)r;
++				g->r_next = (g->r_next + 1) % BD71828_GAUGE_R_SAMPLES;
++				if (g->r_count < BD71828_GAUGE_R_SAMPLES)
++					g->r_count++;
++				g->r_est_uohm = bd71828_gauge_r_estimate(g);
++				if (bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_RSAMPLE))
++					bd71828_gauge_log(g, out, "gauge: R sample %lld uOhm from a step of %lld uA",
++							  (long long)r, (long long)step);
++				if ((g->r_est_uohm - g->r_said_uohm >= 10000 ||
++				     g->r_said_uohm - g->r_est_uohm >= 10000 ||
++				     g->r_bounded_uohm) &&
++				    bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_RESTIMATE)) {
++					if (g->r_bounded_uohm)
++						bd71828_gauge_log(g, out, "gauge: R estimate %d uOhm from %d samples (was %d; the median %d is held within a factor of %d of the device tree's %d until eight samples agree)",
++								  g->r_est_uohm, g->r_count,
++								  g->r_said_uohm,
++								  g->r_bounded_uohm,
++								  BD71828_GAUGE_R_BOUND_FACTOR,
++								  (int)g->cfg.r_uohm);
++					else
++						bd71828_gauge_log(g, out, "gauge: R estimate %d uOhm from %d samples (was %d)",
++								  g->r_est_uohm, g->r_count,
++								  g->r_said_uohm);
++					g->r_said_uohm = g->r_est_uohm;
++				}
++			}
++		}
++	}
++
++	if (in->vbat_low)
++		g->vbat_low_pending = true;
++
++	if (!bd71828_gauge_in_window(g, cc_in)) {
++		bd71828_gauge_reinit(g, out, "outside window", vbat, ibat, temp,
++				     in->dcin, 0, 0, false);
++		reinited = true;
++		goto display;
++	}
++	allowed = 24000 * (elapsed_s > 0 ? elapsed_s : 1) + 131072 +
++		  24000 * slept_s;
++	if (g->first_tick_done &&
++	    bd71828_gauge_abs64((s64)cc_in - (s64)g->expected_cc) > allowed) {
++		snprintf(why, sizeof(why), "moved %lld counts in %lld s",
++			 (long long)((s64)cc_in - (s64)g->expected_cc),
++			 (long long)(elapsed_s + slept_s));
++		bd71828_gauge_reinit(g, out, why, vbat, ibat, temp, in->dcin,
++				     0, 0, false);
++		reinited = true;
++		goto display;
++	}
++	cc = cc_in;
++	g->cc = cc;
++
++	/*
++	 * THE BAND. The table is read three times: at the IR-corrected
++	 * voltage, and at that voltage plus and minus the allowance times
++	 * the current the pack remembers (the largest of the instantaneous
++	 * current and the 25 s and 600 s averages, because the slow
++	 * polarisation of a long load outlives the load by minutes). A guard
++	 * that limits the counter from above compares it with the high
++	 * reading, one that limits it from below with the low one, so an
++	 * R error inside the allowance cannot engage either, and at rest the
++	 * band is a point or two wide.
++	 */
++	ocv_est = bd71828_gauge_ocv_est(g, vbat, ibat);
++	s_ocv = bd71828_gauge_soc_of_ocv(g, ocv_est, temp);
++	soc_cc = bd71828_gauge_soc_of_cc(g, cc);
++	truth = soc_cc;
++	r_unc = bd71828_gauge_r_unc(g);
++	i_unc = ibat < 0 ? -ibat : ibat;
++	if (g->ema_seeded) {
++		int a = g->i_ema25 < 0 ? -g->i_ema25 : g->i_ema25;
++		int b = g->i_ema600 < 0 ? -g->i_ema600 : g->i_ema600;
++
++		i_unc = max_t(int, i_unc, max_t(int, a, b));
++	}
++	dv = (int)div_s64((s64)i_unc * r_unc, 1000000);
++	dv_hi = (int)div_s64((s64)i_unc * bd71828_gauge_r_unc_edge(g, true), 1000000);
++	if (s_ocv >= 0) {
++		s_ocv_hi = bd71828_gauge_soc_of_ocv(g, ocv_est + dv_hi, temp);
++		s_ocv_lo = bd71828_gauge_soc_of_ocv(g, ocv_est - dv, temp);
++	}
++
++	/*
++	 * The chip's own alarm at 3.392 V terminal. One edge is not enough: a
++	 * burst on a cold or aged pack reaches it at a true 20 percent, so the
++	 * latch is confirmed on the next low-load tick against the corrected
++	 * voltage, and dropped with a line when the pack is not flat.
++	 */
++	if (g->vbat_low_pending && low_load) {
++		int ocv_hi = ocv_est +
++			     (int)div_s64((s64)(ibat < 0 ? -ibat : ibat) *
++					  bd71828_gauge_r_unc_edge(g, true),
++					  1000000);
++
++		g->vbat_low_pending = false;
++		if (ocv_hi <= 3650000) {
++			g->vbat_low_latched = true;
++			out->changed = 1;
++			if (bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_VBAT_LOW))
++				bd71828_gauge_log(g, out, "gauge: vbat-low alarm confirmed at ocv_est %d uV, capacity 0 until charging",
++						  ocv_est);
++		} else if (bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_VBAT_LOW)) {
++			bd71828_gauge_log(g, out, "gauge: vbat-low alarm dropped, ocv_est %d uV at %d uA is not a flat pack",
++					  ocv_est, ibat);
++		}
++	}
++	if (g->vbat_low_latched && status == BD71828_GAUGE_CHARGING) {
++		g->vbat_low_latched = false;
++		out->changed = 1;
++		bd71828_gauge_log(g, out, "gauge: vbat-low latch released by charging");
++	}
++
++	if (g->vbat_low_latched) {
++		truth = 0;
++	} else if (s_ocv >= 0) {
++		int margin = bd71828_gauge_guard_margin(s_ocv);
++
++		/*
++		 * THE GUARDS. Below 20 percent by the table, at low load off
++		 * the cable, the counter may not read more than the table
++		 * plus a margin (the ceiling), and a counter that says empty
++		 * while the table, in a steep region, says five points or
++		 * more above it follows the table (the floor). Each is read
++		 * against its own edge of the band: the ceiling against the
++		 * high reading, the floor against the low one, so an R error
++		 * inside the allowance engages neither; each needs its case
++		 * to hold for 60 s of low-load ticks (a burst in between
++		 * neither counts nor resets, a resume tick counts for
++		 * nothing and the hold carries through a sleep whose wake
++		 * still holds the case, so a sleep never engages a guard on
++		 * the wake and a run of short sleeps cannot starve one);
++		 * and between refreshes the
++		 * counted charge carries the term, so a burst or the charger
++		 * cannot move the reading. On the bench of 16 September 2026
++		 * the ceiling engaged on one tick's sag at a counted 41
++		 * percent under 270 mA with a fixed 130 mOhm: with the band
++		 * and the hold that tick is inside the allowance, and the
++		 * counter, the only instrument with authority in the flat
++		 * region, is left alone.
++		 */
++		if (!g->ceiling_latched && refresh) {
++			if (s_ocv_hi <= 200 && soc_cc > s_ocv_hi + margin)
++				g->ceiling_hold_s += hold_s;
++			else
++				g->ceiling_hold_s = 0;
++			if (g->ceiling_hold_s >= BD71828_GAUGE_GUARD_HOLD_S) {
++				g->ceiling_latched = true;
++				g->ceiling_hold_s = 0;
++				g->guard_ref_pm = s_ocv_hi + margin;
++				g->guard_ref_cc = cc;
++				if (bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_GUARD))
++					bd71828_gauge_log(g, out, "gauge: ceiling engaged, counter %d and table %d per mille (%d with the allowance of %d uV at %d uOhm), display %d follows it at a point per %d s",
++							  soc_cc, s_ocv, s_ocv_hi, dv,
++							  g->r_est_uohm, g->disp,
++							  BD71828_GAUGE_GUARD_FALL_MS / 1000);
++			}
++		}
++		if (g->ceiling_latched) {
++			int cap;
++
++			if (refresh) {
++				g->guard_ref_pm = s_ocv_hi + margin;
++				g->guard_ref_cc = cc;
++			}
++			cap = g->guard_ref_pm +
++			      (int)div_s64(((s64)cc - (s64)g->guard_ref_cc) * 1000,
++					   g->c_full);
++			truth = min_t(int, soc_cc, cap);
++		}
++		/*
++		 * THE FLOOR. The counter says empty and the voltage, in a
++		 * steep region at low load, says five points or more above
++		 * it even at the low edge of the band: the learned capacity
++		 * is under and the reading follows the voltage. The forget,
++		 * which re-initialises the counter from the table and throws
++		 * the learned figure away, needs a further 60 s of ticks at
++		 * rest (inside 60 mA) on which the case still holds with the
++		 * band all but closed; a tick under load neither counts nor
++		 * resets, a rest tick on which the table no longer says five
++		 * points above the counter starts the minute again. Under
++		 * load the floor forgets nothing: the review's harness fed
++		 * eight bad samples at 350 mOhm to a 130 mOhm pack and the
++		 * old floor re-initialised an honest counter at a true 5
++		 * percent under 270 mA, reading 17.
++		 */
++		if (!g->floor_latched && refresh) {
++			if (soc_cc <= 100 && s_ocv_lo >= soc_cc + 50 &&
++			    bd71828_gauge_is_steep(ocv_est))
++				g->floor_hold_s += hold_s;
++			else
++				g->floor_hold_s = 0;
++			if (g->floor_hold_s >= BD71828_GAUGE_GUARD_HOLD_S) {
++				g->floor_latched = true;
++				g->floor_hold_s = 0;
++				g->guard_ref_pm = s_ocv_lo - margin;
++				g->guard_ref_cc = cc;
++				g->suspect_ticks = 0;
++				if (bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_GUARD))
++					bd71828_gauge_log(g, out, "gauge: floor engaged, counter %d and table %d per mille (%d with the allowance of %d uV at %d uOhm)",
++							  soc_cc, s_ocv, s_ocv_lo, dv,
++							  g->r_est_uohm);
++			}
++		}
++		if (g->floor_latched) {
++			int fl;
++
++			if (refresh) {
++				g->guard_ref_pm = s_ocv_lo - margin;
++				g->guard_ref_cc = cc;
++				if (at_rest && s_ocv_lo >= soc_cc + 50 &&
++				    bd71828_gauge_is_steep(ocv_est))
++					g->suspect_ticks++;
++				else if (at_rest)
++					g->suspect_ticks = 0;
++			}
++			fl = g->guard_ref_pm +
++			     (int)div_s64(((s64)cc - (s64)g->guard_ref_cc) * 1000,
++					  g->c_full);
++			truth = max_t(int, truth, fl);
++			if (g->suspect_ticks >= 12) {
++				g->learn_state = BD71828_GAUGE_UNLEARNED;
++				g->c_full = g->c_design;
++				bd71828_gauge_request_batcap(g, out, 0);
++				bd71828_gauge_reinit(g, out, "floor", vbat, ibat,
++						     temp, in->dcin, 0, 0,
++						     false);
++				reinited = true;
++				goto display;
++			}
++		}
++		/*
++		 * Either guard lets go once the counter is back inside it at
++		 * the far edge of the band too, so a band that has just
++		 * widened after a burst cannot release and re-engage a guard.
++		 */
++		if (g->ceiling_latched && refresh &&
++		    soc_cc <= s_ocv_lo + margin)
++			g->ceiling_latched = false;
++		if (g->floor_latched && refresh &&
++		    soc_cc >= s_ocv_hi - margin) {
++			g->floor_latched = false;
++			g->suspect_ticks = 0;
++		}
++
++		/*
++		 * THE EMPTY ANCHOR, once per discharge, at 50 per mille by the
++		 * table and not 30. The counter must reach it before powerd's
++		 * off at 2 percent, and a c_full a few points UNDER the pack
++		 * puts the counter under the table by that much: at 30 the
++		 * harness stalled on seeds of 0.95 to 0.97 times the pack (the
++		 * display read 2 at a true 6 to 7 percent, no anchor, no learn,
++		 * ever), while the floor, which needs five points of
++		 * disagreement, never engaged. At 50 the seeds 0.96 and up
++		 * anchor before the off; 0.95 and under still stall, and the
++		 * record says so. The kernel's table lookup truncates, so a
++		 * reading of 50 is a true 5.0 to 6.0 percent and the learn
++		 * formula below, which scales by 1000 - s_ocv, carries at most
++		 * a point of that; a rest of 30 minutes below 20 percent moves
++		 * the counter onto the table and frees a stalled pack. The
++		 * anchor reads the table at the centre of the band, not its
++		 * high edge: taken at the edge it came a point later and the
++		 * 0.96 seed stalled again (the display read 2 first). What an
++		 * under-estimated resistance costs here is a learn a few
++		 * percent under, bounded by the 10 percent clamp and the
++		 * halving, and the resistance is learned from the cable steps
++		 * before the anchor on any normal day.
++		 */
++		if (s_ocv <= 50 && low_load && status == BD71828_GAUGE_DISCHARGING)
++			g->empty_ticks++;
++		else
++			g->empty_ticks = 0;
++		if (g->empty_ticks == 3 && !g->empty_valid) {
++			g->empty_cc = cc;
++			g->empty_valid = true;
++			g->soc_ocv_at_empty = s_ocv;
++			g->anchor_since_empty = 0;
++			bd71828_gauge_log(g, out, "gauge: empty at 0x%07x, %d per mille by the table",
++					  cc, s_ocv);
++			if (g->pinned && g->full_edge_seen_this_boot) {
++				s64 drawn = (s64)BD71828_GAUGE_K_FULL - (s64)cc +
++					    g->anchor_since_pin;
++				s64 c_meas = div_s64(drawn * 1000, 1000 - s_ocv);
++				int depth = (int)div_s64(drawn * 1000, g->c_full);
++
++				bd71828_gauge_learn(g, out, c_meas, depth,
++						    "discharge", temp);
++			}
++		}
++	}
++	truth_counter = truth;
++
++	/* Full: the pin, and the charge learn when there was an empty. */
++	if (status == BD71828_GAUGE_FULL && g->last_status != BD71828_GAUGE_FULL) {
++		u32 lost = (in->full_snap != 0 && in->full_snap > cc) ?
++			   in->full_snap - cc : 0;
++
++		if (g->empty_valid && ibat >= -100000 && ibat <= 100000 &&
++		    vbat >= 4150000 && temp >= 100 && temp <= 400) {
++			s64 charged = (s64)cc + lost - (s64)g->empty_cc -
++				      g->anchor_since_empty;
++			s64 c_meas = div_s64(charged * 1000,
++					     1000 - g->soc_ocv_at_empty);
++			int depth = (int)div_s64(charged * 1000, g->c_full);
++
++			bd71828_gauge_learn(g, out, c_meas, depth, "charge", temp);
++		} else if (!g->empty_valid) {
++			if (bd71828_gauge_log_due(g, BD71828_GAUGE_LOG_NO_EMPTY))
++				bd71828_gauge_log(g, out, "gauge: no empty anchor this cycle, so this full teaches nothing");
++		} else {
++			bd71828_gauge_log(g, out, "gauge: full at %d uA, %d uV, temp %d, so this full teaches nothing",
++					  ibat, vbat, temp);
++		}
++		bd71828_gauge_request_cc(g, out, BD71828_GAUGE_K_FULL - lost, true);
++		cc = g->cc;
++		out->actions |= BD71828_GAUGE_ACT_CLEAR_FULL;
++		g->pinned = true;
++		g->full_edge_seen_this_boot = true;
++		g->anchor_since_pin = 0;
++		g->empty_valid = false;
++		g->rest_s = 0;
++		g->next_anchor_s = 1800;
++		g->ceiling_latched = false;
++		g->floor_latched = false;
++		g->suspect_ticks = 0;
++		g->vbat_low_latched = false;
++		g->vbat_low_pending = false;
++		bd71828_gauge_log(g, out, "gauge: pinned at Full, cc := K_FULL - %u (lost %lld uAh since DONE)",
++				  lost, (long long)bd71828_cc_to_uah(g->cfg.rsens_uohm, lost));
++		truth = 1000;
++		truth_counter = 1000;
++		full_edge = true;
++		out->changed = 1;
++	} else if (status != BD71828_GAUGE_FULL &&
++		   g->last_status == BD71828_GAUGE_FULL &&
++		   cc > BD71828_GAUGE_K_FULL) {
++		/* The trickle above the pin is the ADC offset, not charge. */
++		bd71828_gauge_log(g, out, "gauge: counter trimmed from %u above K_FULL as charging stopped",
++				  cc - BD71828_GAUGE_K_FULL);
++		bd71828_gauge_request_cc(g, out, BD71828_GAUGE_K_FULL, false);
++		cc = g->cc;
++	}
++
++	/*
++	 * The rest anchor, in a steep region only: half the disagreement at
++	 * 30 minutes of rest, the rest of it at 60, and again every hour after
++	 * that; a fresh VBAT_REX_AVG from the chip is a strong one at once. A
++	 * disagreement over a quarter of the pack is not anchored but treated
++	 * as a counter that is wrong.
++	 */
++	if (!full_edge && s_ocv >= 0 && refresh &&
++	    bd71828_gauge_is_steep(ocv_est)) {
++		bool rex_new = in->rex_uv != 0 && in->rex_uv != g->last_rex_uv && bd71828_gauge_abs64((s64)in->rex_uv - ocv_est) <= 150000; /* VBAT_REX_AVG read 3.19 V against a 4.2 V pack on the bench, 16 Sep 2026: only a value near the pack is an anchor */
++		bool due = at_rest && g->rest_s >= g->next_anchor_s && g->rest_s >= 1800;
++		bool strong = rex_new || (due && g->rest_s >= 3600);
++		bool weak = !strong && due;
++
++		if (strong || weak) {
++			int v = rex_new ? in->rex_uv : ocv_est;
++			int soc_v = bd71828_gauge_soc_of_ocv(g, v, temp);
++			s64 delta = div_s64((s64)(soc_v - soc_cc) * g->c_full, 1000);
++			s64 applied;
++			u32 new_cc;
++
++			if (rex_new)
++				g->last_rex_uv = in->rex_uv;
++			if (bd71828_gauge_abs64(delta) > div_s64((s64)g->c_full, 4)) {
++				snprintf(why, sizeof(why), "rest disagreed by %d points",
++					 (soc_v - soc_cc) / 10);
++				bd71828_gauge_reinit(g, out, why, vbat, ibat,
++						     temp, in->dcin, 0, 0,
++						     false);
++				reinited = true;
++				goto display;
++			}
++			if (weak) {
++				delta = div_s64(delta, 2);
++				g->next_anchor_s = 3600;
++			} else {
++				g->next_anchor_s = (g->rest_s >= 3600 ? g->rest_s : 3600) + 3600;
++			}
++			new_cc = bd71828_gauge_quantise((s64)cc + delta);
++			applied = (s64)new_cc - (s64)cc;
++			if (applied != 0) {
++				bd71828_gauge_request_cc(g, out, new_cc, false);
++				cc = g->cc;
++				g->anchor_since_pin += applied;
++				g->anchor_since_empty += applied;
++				bd71828_gauge_log(g, out, "gauge: %s anchor at %d uV moved the counter by %lld uAh",
++						  strong ? "strong" : "weak", v,
++						  (long long)bd71828_cc_to_uah(g->cfg.rsens_uohm, applied));
++				soc_cc = bd71828_gauge_soc_of_cc(g, cc);
++				truth = g->vbat_low_latched ? 0 : soc_cc;
++				out->changed = 1;
++			}
++		}
++	}
++
++display:
++	if (!reinited)
++		g->truth_pm = truth;
++	if (!g->cc_trusted && !reinited) {
++		/* The counter is not believed: the table, slewed. */
++		int s = bd71828_gauge_soc_of_ocv(g, bd71828_gauge_ocv_est(g, vbat, ibat), temp);
++
++		if (s >= 0)
++			g->truth_pm = s;
++		truth_counter = g->truth_pm;
++	}
++	truth_pct = bd71828_gauge_pct(g->truth_pm);
++	if (!g->first_tick_done) {
++		g->disp = truth_pct;
++	} else if (in->after_resume && !reinited) {
++		/* The sleep's drain appears at once; an anchor slews after. */
++		g->disp = bd71828_gauge_pct(truth_counter);
++	} else if (full_edge) {
++		g->disp = 100;
++	} else if (status == BD71828_GAUGE_FULL) {
++		if (g->disp < 100)
++			g->disp++;
++	} else if (status == BD71828_GAUGE_CHARGING) {
++		if (truth_pct > g->disp)
++			g->disp++;
++	} else {
++		if (truth_pct < g->disp) {
++			/*
++			 * A point when the counter has counted one since the
++			 * last fall, or after a minute: the honest rate. A
++			 * ceiling that has engaged (its case held 60 s at the
++			 * high edge of the band) is followed at a point per
++			 * 5 s, so an over-learned figure is caught before the
++			 * chip's alarm; see THE FALL.
++			 */
++			bool counted = bd71828_gauge_soc_of_cc(g, g->fall_ref_cc) -
++				       soc_cc >= 10;
++			bool slow = g->now_ms - g->last_fall_ms >=
++				    BD71828_GAUGE_FALL_MS;
++			bool guarded = g->ceiling_latched &&
++				       g->now_ms - g->last_fall_ms >=
++				       BD71828_GAUGE_GUARD_FALL_MS;
++
++			if (counted || slow || guarded) {
++				g->disp--;
++				g->last_fall_ms = g->now_ms;
++				g->fall_ref_cc = g->cc;
++			}
++		} else if (truth_pct >= g->disp + 5 &&
++			   g->now_ms - g->last_climb_ms >= 60000) {
++			g->disp++;
++			g->last_climb_ms = g->now_ms;
++		}
++	}
++	g->disp = clamp_t(int, g->disp, 0, 100);
++	if (g->vbat_low_latched)
++		g->disp = 0;
++	if (g->disp != g->props.capacity)
++		out->changed = 1;
++
++	bd71828_gauge_publish(g, out, status, vbat, ibat, temp, in->dcin,
++			      in->fast_tick);
++}
++
++/* ---------------------------------------------------------- write results */
++
++static void bd71828_gauge_write_result(struct bd71828_gauge *g, int which,
++				       u32 read_back, int io_error,
++				       struct bd71828_gauge_out *out)
++{
++	if (which == BD71828_GAUGE_WR_CC) {
++		s64 diff;
++
++		read_back &= BD71828_GAUGE_CC_MASK;
++		diff = bd71828_gauge_abs64((s64)read_back - (s64)g->written_cc);
++		if (io_error || diff > BD71828_GAUGE_QUANTUM) {
++			if (g->cc_write_retries < 1) {
++				g->cc_write_retries++;
++				out->actions |= BD71828_GAUGE_ACT_WRITE_CC;
++				out->cc_write = g->written_cc;
++				return;
++			}
++			g->cc_trusted = false;
++			g->pin_write_pending = false;
++			if (!io_error) {
++				g->cc = read_back;
++				g->expected_cc = read_back;
++			}
++			if (!(g->log_once & BD71828_GAUGE_ONCE_CC_WRITE_FAILED)) {
++				g->log_once |= BD71828_GAUGE_ONCE_CC_WRITE_FAILED;
++				bd71828_gauge_log(g, out, "gauge: counter write did not land (wrote 0x%07x, read 0x%07x, error %d), capacity from the voltage table until the next Full",
++						  g->written_cc, read_back, io_error);
++			}
++			out->changed = 1;
++			return;
++		}
++		if (read_back != g->written_cc &&
++		    !(g->log_once & BD71828_GAUGE_ONCE_CC_GRANULARITY)) {
++			g->log_once |= BD71828_GAUGE_ONCE_CC_GRANULARITY;
++			bd71828_gauge_log(g, out, "gauge: counter writes land at 65536-count granularity (wrote 0x%07x, read 0x%07x)",
++					  g->written_cc, read_back);
++		}
++		g->cc = read_back;
++		g->expected_cc = read_back;
++		g->cc_write_retries = 0;
++		if (g->pin_write_pending) {
++			g->pin_write_pending = false;
++			if (!g->cc_trusted) {
++				g->cc_trusted = true;
++				bd71828_gauge_log(g, out, "gauge: a full pin landed, the counter is trusted again");
++			}
++		}
++		return;
++	}
++	if (which == BD71828_GAUGE_WR_BATCAP) {
++		if (io_error || (read_back & 0x0FFF) != g->written_batcap) {
++			g->batcap_usable = false;
++			if (!(g->log_once & BD71828_GAUGE_ONCE_BATCAP_UNUSABLE)) {
++				g->log_once |= BD71828_GAUGE_ONCE_BATCAP_UNUSABLE;
++				bd71828_gauge_log(g, out, "gauge: BATCAP_MON_LIMIT does not hold a write (wrote 0x%03x, read 0x%03x, error %d), the card is the only store",
++						  g->written_batcap, read_back & 0x0FFF, io_error);
++			}
++		}
++	}
++}
++
++/* ------------------------------------------------------------ charge_full */
++
++/* 0 or -EINVAL; out->log carries the reason either way. */
++static int bd71828_gauge_set_charge_full(struct bd71828_gauge *g, int uah,
++					 struct bd71828_gauge_out *out)
++{
++	s64 lo = bd71828_cc_to_uah(g->cfg.rsens_uohm, g->c_min);
++	s64 hi = bd71828_cc_to_uah(g->cfg.rsens_uohm, g->c_max);
++	u32 want;
++
++	memset(out, 0, sizeof(*out));
++	if (uah == 0) {
++		g->learn_state = BD71828_GAUGE_UNLEARNED;
++		g->c_full = g->c_design;
++		bd71828_gauge_request_batcap(g, out, 0);
++		bd71828_gauge_reinit(g, out, "forget", g->last_vbat, g->last_ibat,
++				     g->last_temp, g->last_dcin, 0, 0, true);
++		g->props.capacity = g->disp;
++		return 0;
++	}
++	if (g->learn_state == BD71828_GAUGE_LEARNED) {
++		bd71828_gauge_log(g, out, "gauge: refused charge_full %d uAh, the chip already holds a figure learned this boot",
++				  uah);
++		return -EINVAL;
++	}
++	if (uah < lo || uah > hi) {
++		bd71828_gauge_log(g, out, "gauge: refused charge_full %d uAh, outside %lld..%lld",
++				  uah, (long long)lo, (long long)hi);
++		return -EINVAL;
++	}
++	want = (u32)bd71828_uah_to_cc(g->cfg.rsens_uohm, uah);
++	if (g->learn_state == BD71828_GAUGE_PROVISIONAL &&
++	    (want >> 16) == (g->c_full >> 16))
++		return 0;
++	g->c_full = want;
++	g->learn_state = BD71828_GAUGE_PROVISIONAL;
++	bd71828_gauge_request_batcap(g, out, (u16)(g->c_full >> 16));
++	/*
++	 * The restore lands at boot, before anything has read capacity for
++	 * long: the design figure's error goes at once rather than a point a
++	 * tick, the way a probe's own figure does.
++	 */
++	if (!g->vbat_low_latched && g->cc_trusted) {
++		g->truth_pm = bd71828_gauge_soc_of_cc(g, g->cc);
++		g->disp = bd71828_gauge_pct(g->truth_pm);
++		g->props.capacity = g->disp;
++	}
++	bd71828_gauge_log(g, out, "gauge: charge_full %d uAh restored from userspace, capacity %d",
++			  uah, g->disp);
++	out->changed = 1;
++	return 0;
++}
++
++static inline void bd71828_gauge_read(const struct bd71828_gauge *g,
++				      struct bd71828_gauge_props *p)
++{
++	*p = g->props;
++}
++
++#endif /* BD71828_GAUGE_H */
+--- a/drivers/power/supply/bd71828-power.c
++++ b/drivers/power/supply/bd71828-power.c
+@@ -13,7 +13,13 @@
+ #include <linux/property.h>
+ #include <linux/power_supply.h>
+ #include <linux/slab.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
+ 
++#include "bd71828-gauge.h"
++
+ /* common defines */
+ #define BD7182x_MASK_VBAT_U			0x1f
+ #define BD7182x_MASK_VDCIN_U			0x0f
+@@ -46,6 +52,26 @@
+  */
+ #define VBAT_LOW_TH			0x00D4
+ 
++/*
++ * libra2 round 85: the coulomb counter block. The control bits are the
++ * BD71815 datasheet's CC_CTRL (bit 7 resets the counter, bit 6 enables it,
++ * bit 5 forces a calibration) as ROHM's own RFC driver maps them onto the
++ * BD71828's COULOMB_CTRL; the BD71828 datasheet itself was not to hand.
++ * The reset bit has no name here on purpose: this driver never writes it.
++ */
++#define BD7182x_MASK_CC_CCNTD		0x0FFFFFFF
++#define BD7182x_MASK_CCNTENB		0x40
++#define BD7182x_MASK_CCCALIB		0x20
++#define BD7182x_MASK_CC_FULL_CLR	0x10
++#define BD7182x_MASK_BATCAP_MON		0x0FFF
++
++#define GAUGE_TICK_MS			5000
++#define GAUGE_FAST_TICK_MS		1000
++#define GAUGE_FAST_WINDOW_MS		10000
++/* The Kobo Libra 2 pack, when the battery node does not say. */
++#define GAUGE_DESIGN_UAH		1500000
++#define GAUGE_R_UOHM			130000
++
+ struct pwr_regs {
+ 	unsigned int vbat_avg;
+ 	unsigned int ibat;
+@@ -64,6 +90,17 @@
+ 	unsigned int conf;
+ 	unsigned int vdcin;
+ 	unsigned int vdcin_himask;
++	/*
++	 * libra2 round 85: the coulomb counter block. cc_cnt is 0 on a chip
++	 * this driver does not gauge, and everything below is skipped there.
++	 */
++	unsigned int cc_cnt;
++	unsigned int cc_full;
++	unsigned int coulomb_ctrl;
++	unsigned int coulomb_ctrl2;
++	unsigned int batcap_mon_limit_u;
++	unsigned int vbat_rex_avg;
++	unsigned int ocv_pwron;
+ };
+ 
+ static const struct pwr_regs pwr_regs_bd71828 = {
+@@ -84,6 +121,13 @@
+ 	.conf = BD71828_REG_CONF,
+ 	.vdcin = BD71828_REG_VDCIN_U,
+ 	.vdcin_himask = BD7182x_MASK_VDCIN_U,
++	.cc_cnt = BD71828_REG_CC_CNT3,
++	.cc_full = BD71828_REG_CC_CNT_FULL3,
++	.coulomb_ctrl = BD71828_REG_COULOMB_CTRL,
++	.coulomb_ctrl2 = BD71828_REG_COULOMB_CTRL2,
++	.batcap_mon_limit_u = BD71828_REG_BATCAP_MON_LIMIT_U,
++	.vbat_rex_avg = BD71828_REG_VBAT_REX_AVG_U,
++	.ocv_pwron = BD71828_REG_OCV_PWRON_U,
+ };
+ 
+ static const struct pwr_regs pwr_regs_bd71815 = {
+@@ -156,6 +200,33 @@
+ 	int *irqs;
+ 	int num_irqs;
+ 	bool irqs_disabled;
++
++	/*
++	 * libra2 round 85: the gauge. g, gauge_out and props are read and
++	 * written under gauge_lock; the flags below them are set by the
++	 * interrupt handlers and consumed by the next tick.
++	 */
++	struct bd71828_gauge g;
++	struct bd71828_gauge_out gauge_out;
++	struct bd71828_gauge_props props;
++	struct mutex gauge_lock;
++	struct delayed_work gauge_work;
++	int pon;
++	ktime_t last_tick;
++	ktime_t fast_until;
++	ktime_t suspend_boottime;
++	u32 suspend_cc;
++	bool dcin_edge_pending;
++	bool resume_pending;
++	bool vbat_low_pending;
++	bool full_snap_stuck;
++	bool gauge_ready;
++	/*
++	 * Set by suspend before anything else it does and cleared by resume:
++	 * while it is set a kick from an interrupt thread queues nothing, so
++	 * the poll cannot run on an I2C adapter that is going down.
++	 */
++	bool suspending;
+ };
+ 
+ static int bd7182x_write16(struct bd71828_power *pwr, int reg, u16 val)
+@@ -208,12 +279,19 @@
+ 	int *vals[] = { curr, curr_avg };
+ 	int ret, i;
+ 
+-	for (dir = 1, i = 0; i < ARRAY_SIZE(regs); i++) {
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+ 		ret = regmap_bulk_read(pwr->regmap, regs[i], &tmp_curr,
+ 				       sizeof(tmp_curr));
+ 		if (ret)
+ 			break;
+ 
++		/*
++		 * libra2 round 85: each register carries its own direction
++		 * bit. With dir set once outside the loop, a discharging
++		 * ibat made the average read negative whatever its own bit
++		 * said, and the gauge reads both.
++		 */
++		dir = 1;
+ 		if (*tmp & BD7182x_MASK_CURDIR_DISCHG)
+ 			dir = -1;
+ 
+@@ -404,6 +482,386 @@
+ 	return ret;
+ }
+ 
++
++/*
++ * libra2 round 85: the coulomb counter block. What the gauge does with these
++ * registers is bd71828-gauge.h; this is only the I2C, in ROHM's own order.
++ */
++static int bd71828_cc_read(struct bd71828_power *pwr, unsigned int reg, u32 *cc)
++{
++	__be32 raw;
++	int ret;
++
++	ret = regmap_bulk_read(pwr->regmap, reg, &raw, sizeof(raw));
++	if (ret)
++		return ret;
++	*cc = be32_to_cpu(raw);
++	if (*cc & ~BD7182x_MASK_CC_CCNTD)
++		dev_info_once(pwr->dev, "gauge: register 0x%02x reads 0x%08x with bits above 27 set\n",
++			      reg, *cc);
++	*cc &= BD7182x_MASK_CC_CCNTD;
++
++	return 0;
++}
++
++/*
++ * Stop the counter, write all four bytes with the low sixteen zero, start it
++ * again, read back what landed. The reset bit is never touched.
++ */
++static int bd71828_cc_write(struct bd71828_power *pwr, u32 cc, u32 *read_back)
++{
++	__be32 raw = cpu_to_be32(cc & BD71828_GAUGE_WRITE_MASK);
++	int ret, started;
++
++	ret = regmap_clear_bits(pwr->regmap, pwr->regs->coulomb_ctrl,
++				BD7182x_MASK_CCNTENB);
++	if (ret)
++		return ret;
++	ret = regmap_bulk_write(pwr->regmap, pwr->regs->cc_cnt, &raw, sizeof(raw));
++	started = regmap_set_bits(pwr->regmap, pwr->regs->coulomb_ctrl,
++				  BD7182x_MASK_CCNTENB);
++	if (ret)
++		return ret;
++	if (started)
++		return started;
++
++	return bd71828_cc_read(pwr, pwr->regs->cc_cnt, read_back);
++}
++
++static int bd71828_batcap_read(struct bd71828_power *pwr, u16 *units)
++{
++	u16 raw;
++	int ret;
++
++	ret = bd7182x_read16_himask(pwr, pwr->regs->batcap_mon_limit_u, 0x0f,
++				    &raw);
++	if (ret)
++		return ret;
++	*units = raw & BD7182x_MASK_BATCAP_MON;
++
++	return 0;
++}
++
++static int bd71828_batcap_write(struct bd71828_power *pwr, u16 units,
++				u16 *read_back)
++{
++	int ret;
++
++	ret = bd7182x_write16(pwr, pwr->regs->batcap_mon_limit_u,
++			      units & BD7182x_MASK_BATCAP_MON);
++	if (ret)
++		return ret;
++
++	return bd71828_batcap_read(pwr, read_back);
++}
++
++/* VBAT_REX_AVG and OCV_PWRON are VBAT-shaped: raw x 1000 is uV. */
++static int bd71828_vbat_reg_read(struct bd71828_power *pwr, unsigned int reg,
++				 int *uv)
++{
++	u16 raw;
++	int ret;
++
++	ret = bd7182x_read16_himask(pwr, reg, BD7182x_MASK_VBAT_U, &raw);
++	if (ret)
++		return ret;
++	*uv = (int)raw * 1000;
++
++	return 0;
++}
++
++/* The pack's OCV table, which the core parsed into the supply's battery_info. */
++static int bd71828_gauge_ocv2cap(void *ctx, int ocv_uv, int temp_c)
++{
++	struct power_supply *psy = ctx;
++
++	if (!psy || !psy->battery_info)
++		return -ENODATA;
++
++	return power_supply_batinfo_ocv2cap(psy->battery_info, ocv_uv, temp_c);
++}
++
++static enum bd71828_gauge_status bd71828_gauge_status_of(struct bd71828_power *pwr)
++{
++	int status, health;
++
++	if (bd71828_charge_status(pwr, &status, &health))
++		return BD71828_GAUGE_UNKNOWN;
++
++	switch (status) {
++	case POWER_SUPPLY_STATUS_CHARGING:
++		return BD71828_GAUGE_CHARGING;
++	case POWER_SUPPLY_STATUS_FULL:
++		return BD71828_GAUGE_FULL;
++	case POWER_SUPPLY_STATUS_DISCHARGING:
++		return BD71828_GAUGE_DISCHARGING;
++	case POWER_SUPPLY_STATUS_NOT_CHARGING:
++		return BD71828_GAUGE_NOT_CHARGING;
++	default:
++		return BD71828_GAUGE_UNKNOWN;
++	}
++}
++
++/* The gauge's lines, one dev_info each. */
++static void bd71828_gauge_say(struct bd71828_power *pwr, char *log)
++{
++	char *line = log;
++
++	while (line && *line) {
++		char *nl = strchr(line, '\n');
++
++		if (nl)
++			*nl = '\0';
++		if (*line)
++			dev_info(pwr->dev, "%s\n", line);
++		line = nl ? nl + 1 : NULL;
++	}
++}
++
++/*
++ * What the gauge asked for, in the order that matters: the counter, then the
++ * chip's store, then the snapshot clear, then the calibration. Called with
++ * gauge_lock held.
++ */
++static void bd71828_gauge_act(struct bd71828_power *pwr,
++			      struct bd71828_gauge_out *out)
++{
++	struct bd71828_gauge_out follow;
++	unsigned int actions = out->actions;
++	u32 cc_write = out->cc_write;
++	int guard = 0;
++
++	bd71828_gauge_say(pwr, out->log);
++
++	while ((actions & BD71828_GAUGE_ACT_WRITE_CC) && guard++ < 3) {
++		u32 back = 0;
++		int ret = bd71828_cc_write(pwr, cc_write, &back);
++
++		memset(&follow, 0, sizeof(follow));
++		bd71828_gauge_write_result(&pwr->g, BD71828_GAUGE_WR_CC, back, ret,
++					   &follow);
++		bd71828_gauge_say(pwr, follow.log);
++		actions = follow.actions;
++		cc_write = follow.cc_write;
++	}
++	if (out->actions & BD71828_GAUGE_ACT_WRITE_BATCAP) {
++		u16 back = 0;
++		int ret = bd71828_batcap_write(pwr, out->batcap_write, &back);
++
++		memset(&follow, 0, sizeof(follow));
++		bd71828_gauge_write_result(&pwr->g, BD71828_GAUGE_WR_BATCAP, back,
++					   ret, &follow);
++		bd71828_gauge_say(pwr, follow.log);
++	}
++	if (out->actions & BD71828_GAUGE_ACT_CLEAR_FULL) {
++		u32 snap = 0;
++
++		if (!regmap_set_bits(pwr->regmap, pwr->regs->coulomb_ctrl2,
++				     BD7182x_MASK_CC_FULL_CLR) &&
++		    !bd71828_cc_read(pwr, pwr->regs->cc_full, &snap) &&
++		    snap != 0 && !pwr->full_snap_stuck) {
++			pwr->full_snap_stuck = true;
++			dev_info(pwr->dev, "gauge: FULL_CCNTD still reads 0x%07x after FULL_CC_CLR, so the snapshot is not consumed on this chip\n",
++				 snap);
++		}
++	}
++	if (out->actions & BD71828_GAUGE_ACT_CALIB)
++		regmap_set_bits(pwr->regmap, pwr->regs->coulomb_ctrl,
++				BD7182x_MASK_CCCALIB);
++}
++
++/* One tick: read the chip, run the gauge, do what it asked, publish. */
++static void bd71828_gauge_poll(struct bd71828_power *pwr)
++{
++	struct bd71828_gauge_in in = {};
++	ktime_t now = ktime_get_boottime();
++	int vbat = 0, ibat = 0, ibat_avg = 0, temp = 0, dcin = 0, rex = 0;
++	u32 cc = 0, snap = 0;
++	int changed;
++
++	/* An I2C fault is a tick skipped, not a tick run on zeros. */
++	if (bd71828_cc_read(pwr, pwr->regs->cc_cnt, &cc) ||
++	    bd71828_get_vbat(pwr, &vbat) ||
++	    bd71828_get_current_ds_adc(pwr, &ibat, &ibat_avg) ||
++	    pwr->get_temp(pwr, &temp) ||
++	    get_chg_online(pwr, &dcin))
++		return;
++	in.status = bd71828_gauge_status_of(pwr);
++	bd71828_vbat_reg_read(pwr, pwr->regs->vbat_rex_avg, &rex);
++	if (in.status == BD71828_GAUGE_FULL)
++		bd71828_cc_read(pwr, pwr->regs->cc_full, &snap);
++
++	mutex_lock(&pwr->gauge_lock);
++	in.cc = cc;
++	in.full_snap = snap;
++	in.vbat_uv = vbat;
++	in.ibat_ua = ibat;
++	in.ibat_avg_ua = ibat_avg;
++	in.temp_dc = temp;
++	in.dcin = dcin;
++	in.rex_uv = rex;
++	in.elapsed_ms = ktime_ms_delta(now, pwr->last_tick);
++	if (pwr->resume_pending) {
++		in.after_resume = 1;
++		in.slept_ms = ktime_ms_delta(now, pwr->suspend_boottime);
++		in.cc_before_sleep = pwr->suspend_cc;
++		pwr->resume_pending = false;
++	}
++	in.after_dcin_edge = pwr->dcin_edge_pending;
++	pwr->dcin_edge_pending = false;
++	in.fast_tick = ktime_before(now, pwr->fast_until);
++	in.vbat_low = pwr->vbat_low_pending;
++	pwr->vbat_low_pending = false;
++	pwr->last_tick = now;
++
++	bd71828_gauge_tick(&pwr->g, &in, &pwr->gauge_out);
++	bd71828_gauge_act(pwr, &pwr->gauge_out);
++	bd71828_gauge_read(&pwr->g, &pwr->props);
++	changed = pwr->gauge_out.changed;
++	mutex_unlock(&pwr->gauge_lock);
++
++	if (changed && pwr->bat)
++		power_supply_changed(pwr->bat);
++}
++
++static void bd71828_gauge_work_fn(struct work_struct *work)
++{
++	struct bd71828_power *pwr = container_of(work, struct bd71828_power,
++						 gauge_work.work);
++	unsigned int next = GAUGE_TICK_MS;
++
++	/* A tick that slipped in behind suspend's cancel: resume re-queues. */
++	if (pwr->suspending)
++		return;
++	bd71828_gauge_poll(pwr);
++	if (ktime_before(ktime_get_boottime(), pwr->fast_until))
++		next = GAUGE_FAST_TICK_MS;
++	schedule_delayed_work(&pwr->gauge_work, msecs_to_jiffies(next));
++}
++
++/*
++ * An interrupt that changes what the next tick should see brings it forward.
++ * A no-op while suspending: the DCIN and charge-done threads keep running
++ * after suspend has cancelled the work (this device is a wake source by
++ * default, so 0032 masks nothing), and a cable event across a sleep is a
++ * resume tick's business, not an R sample's.
++ */
++static void bd71828_gauge_kick(struct bd71828_power *pwr, bool dcin_edge)
++{
++	if (!pwr->gauge_ready || pwr->suspending)
++		return;
++	if (dcin_edge) {
++		pwr->dcin_edge_pending = true;
++		pwr->fast_until = ktime_add_ms(ktime_get_boottime(),
++					       GAUGE_FAST_WINDOW_MS);
++	}
++	mod_delayed_work(system_wq, &pwr->gauge_work, 0);
++}
++
++/*
++ * The gauge at probe: the counter and the chip's store as they are, the
++ * design figures from the battery node or built in, one synchronous tick so
++ * capacity is readable before udev, powerd and the launcher ask for it.
++ */
++static void bd71828_gauge_setup(struct bd71828_power *pwr)
++{
++	struct bd71828_gauge_cfg cfg = {};
++	struct bd71828_gauge_probe_in in = {};
++	struct power_supply_battery_info *info = pwr->bat->battery_info;
++	bool from_node = info && info->charge_full_design_uah > 0;
++	u16 units = 0;
++	u32 cc = 0, snap = 0;
++	int ret;
++
++	cfg.rsens_uohm = pwr->rsens;
++	cfg.design_uah = from_node ? info->charge_full_design_uah :
++			 GAUGE_DESIGN_UAH;
++	cfg.r_uohm = info && info->factory_internal_resistance_uohm > 0 ?
++		     info->factory_internal_resistance_uohm : GAUGE_R_UOHM;
++	cfg.ocv2cap = bd71828_gauge_ocv2cap;
++	cfg.ctx = pwr->bat;
++	dev_info(pwr->dev, "gauge: design %u uAh and R %u uOhm %s\n",
++		 cfg.design_uah, cfg.r_uohm,
++		 from_node ? "from the battery node" : "built in");
++	bd71828_gauge_init(&pwr->g, &cfg);
++
++	ret = bd71828_cc_read(pwr, pwr->regs->cc_cnt, &cc);
++	if (ret) {
++		dev_err(pwr->dev, "gauge: the coulomb counter could not be read (%d), so there is no gauge\n",
++			ret);
++		return;
++	}
++	bd71828_cc_read(pwr, pwr->regs->cc_full, &snap);
++	in.batcap_read_ok = bd71828_batcap_read(pwr, &units) == 0;
++	in.batcap_units = units;
++	bd71828_vbat_reg_read(pwr, pwr->regs->ocv_pwron, &in.ocv_pwron_uv);
++	bd71828_get_vbat(pwr, &in.vbat_uv);
++	bd71828_get_current_ds_adc(pwr, &in.ibat_ua, &in.ibat_avg_ua);
++	pwr->get_temp(pwr, &in.temp_dc);
++	get_chg_online(pwr, &in.dcin);
++	in.cc = cc;
++	in.full_snap = snap;
++	in.pon = pwr->pon;
++
++	mutex_lock(&pwr->gauge_lock);
++	bd71828_gauge_probe(&pwr->g, &in, &pwr->gauge_out);
++	bd71828_gauge_act(pwr, &pwr->gauge_out);
++	mutex_unlock(&pwr->gauge_lock);
++	dev_info(pwr->dev, "gauge: coulomb counter 0x%07x (%lld uAh), %u counts per mAh at %u uOhm\n",
++		 cc, (long long)bd71828_cc_to_uah(pwr->rsens, cc),
++		 (unsigned int)bd71828_uah_to_cc(pwr->rsens, 1000), pwr->rsens);
++
++	pwr->last_tick = ktime_get_boottime();
++	pwr->fast_until = pwr->last_tick;
++	bd71828_gauge_poll(pwr);
++	pwr->gauge_ready = true;
++	schedule_delayed_work(&pwr->gauge_work, msecs_to_jiffies(GAUGE_TICK_MS));
++}
++
++static int bd71828_gauge_get_property(struct bd71828_power *pwr,
++				      enum power_supply_property psp,
++				      union power_supply_propval *val)
++{
++	struct bd71828_gauge_props p;
++
++	if (!pwr->gauge_ready)
++		return -ENODATA;
++
++	mutex_lock(&pwr->gauge_lock);
++	p = pwr->props;
++	mutex_unlock(&pwr->gauge_lock);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CAPACITY:
++		val->intval = p.capacity;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
++		val->intval = p.capacity_level;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		val->intval = (int)p.charge_now_uah;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		val->intval = (int)p.charge_full_uah;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		val->intval = (int)p.charge_full_design_uah;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++		val->intval = (int)p.charge_counter_uah;
++		break;
++	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
++		if (p.time_to_empty_s < 0)
++			return -ENODATA;
++		val->intval = p.time_to_empty_s;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static int bd71828_init_hardware(struct bd71828_power *pwr)
+ {
+ 	int ret;
+@@ -422,6 +880,22 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/*
++	 * libra2 round 85: PON set means the PMIC itself came up from reset,
++	 * so its counter and its capacity store are not this driver's; the
++	 * gauge starts over from the chip's own power-on OCV sample.
++	 */
++	pwr->pon = ret;
++
++	/*
++	 * libra2 round 85: the VBAT alarm limit on every probe, not only after
++	 * a power-on reset. The gauge's vbat-low latch listens to that alarm,
++	 * and a register nobody has written on this chip is a latch that never
++	 * fires.
++	 */
++	if (bd7182x_write16(pwr, pwr->regs->vbat_alm_limit_u, VBAT_LOW_TH))
++		return -EIO;
++
+ 	if (ret) {
+ 		/* WDT_FST auto set */
+ 		ret = regmap_update_bits(pwr->regmap, pwr->regs->chg_set1,
+@@ -430,11 +904,6 @@
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = bd7182x_write16(pwr, pwr->regs->vbat_alm_limit_u,
+-				      VBAT_LOW_TH);
+-		if (ret)
+-			return ret;
+-
+ 		/*
+ 		 * On BD71815 "we mask the power-state" from relax detection.
+ 		 * I am unsure what the impact of the power-state would be if
+@@ -451,6 +920,14 @@
+ 		}
+ 	}
+ 
++	/* libra2 round 85: the counter runs. A no-op on the reset value 0x40. */
++	if (pwr->regs->cc_cnt) {
++		ret = regmap_set_bits(pwr->regmap, pwr->regs->coulomb_ctrl,
++				      BD7182x_MASK_CCNTENB);
++		if (ret)
++			return ret;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -620,10 +1097,27 @@
+ 		val->intval = tmp;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CAPACITY:
++		/*
++		 * libra2 round 85: the gauge's slewed percentage once it runs;
++		 * until its first tick, the table lookup on the live voltage
++		 * as before.
++		 */
++		if (pwr->gauge_ready) {
++			ret = bd71828_gauge_get_property(pwr, psp, val);
++			break;
++		}
+ 		ret = bd71828_get_capacity(pwr, psy, &tmp);
+ 		if (!ret)
+ 			val->intval = tmp;
+ 		break;
++	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
++		ret = bd71828_gauge_get_property(pwr, psp, val);
++		break;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+ 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+ 		break;
+@@ -674,6 +1168,23 @@
+ 						 BD7182x_MASK_CHG_EN,
+ 						 0);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		/*
++		 * libra2 round 85: a learned capacity restored from the card,
++		 * accepted only while the chip holds nothing it learned this
++		 * boot; 0 forgets. The gauge says why it refused, in the log.
++		 */
++		if (!pwr->gauge_ready)
++			return -ENODATA;
++		mutex_lock(&pwr->gauge_lock);
++		ret = bd71828_gauge_set_charge_full(&pwr->g, val->intval,
++						    &pwr->gauge_out);
++		bd71828_gauge_act(pwr, &pwr->gauge_out);
++		bd71828_gauge_read(&pwr->g, &pwr->props);
++		mutex_unlock(&pwr->gauge_lock);
++		if (!ret)
++			power_supply_changed(pwr->bat);
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -684,9 +1195,13 @@
+ static int bd71828_battery_property_is_writeable(struct power_supply *psy,
+ 						 enum power_supply_property psp)
+ {
++	struct bd71828_power *pwr = dev_get_drvdata(psy->dev.parent);
++
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return true;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		return !!pwr->regs->cc_cnt;
+ 	default:
+ 		return false;
+ 	}
+@@ -703,9 +1218,14 @@
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+-	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_CURRENT_AVG,
+@@ -837,6 +1357,7 @@
+ 
+ 	power_supply_changed(pwr->ac);
+ 	dev_dbg(pwr->dev, "DCIN removed\n");
++	bd71828_gauge_kick(pwr, true);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -846,6 +1367,7 @@
+ 	struct bd71828_power *pwr = (struct bd71828_power *)data;
+ 
+ 	power_supply_changed(pwr->bat);
++	bd71828_gauge_kick(pwr, false);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -856,6 +1378,7 @@
+ 
+ 	dev_dbg(pwr->dev, "DCIN inserted\n");
+ 	power_supply_changed(pwr->ac);
++	bd71828_gauge_kick(pwr, true);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -874,6 +1397,13 @@
+ 	struct bd71828_power *pwr = (struct bd71828_power *)data;
+ 
+ 	dev_dbg(pwr->dev, "VBAT LOW Detected\n");
++	/*
++	 * libra2 round 85: the gauge confirms this on its next low-load tick
++	 * before it reads 0; the alarm clearing again does not un-latch it,
++	 * only charging does.
++	 */
++	pwr->vbat_low_pending = true;
++	bd71828_gauge_kick(pwr, false);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1261,6 +1791,17 @@
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(pwr->bat),
+ 				     "failed to register bat\n");
+ 
++	/*
++	 * libra2 round 85: the gauge, on chips whose counter this driver
++	 * reads. After both supplies, because the OCV table is in the
++	 * battery's battery_info; before the interrupts, whose handlers
++	 * bring its tick forward.
++	 */
++	mutex_init(&pwr->gauge_lock);
++	INIT_DELAYED_WORK(&pwr->gauge_work, bd71828_gauge_work_fn);
++	if (pwr->regs->cc_cnt)
++		bd71828_gauge_setup(pwr);
++
+ 	ret = bd7182x_get_irqs(pdev, pwr);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "failed to request IRQs");
+@@ -1333,6 +1874,22 @@
+ 	struct bd71828_power *pwr = dev_get_drvdata(dev);
+ 	int i;
+ 
++	/*
++	 * libra2 round 85: the gauge's bookkeeping comes BEFORE the wakeup
++	 * test below, because this device is a wake source by default and
++	 * nothing after that test runs on it. The flag goes first: a DCIN or
++	 * charge-done interrupt thread arriving after the cancel would
++	 * otherwise re-queue the work through bd71828_gauge_kick, and the
++	 * work function itself returns on the flag if one slipped through.
++	 */
++	pwr->suspending = true;
++	if (pwr->gauge_ready) {
++		cancel_delayed_work_sync(&pwr->gauge_work);
++		pwr->suspend_boottime = ktime_get_boottime();
++		pwr->suspend_cc = pwr->g.cc;
++		bd71828_cc_read(pwr, pwr->regs->cc_cnt, &pwr->suspend_cc);
++	}
++
+ 	if (device_may_wakeup(dev))
+ 		return 0;
+ 
+@@ -1348,6 +1905,13 @@
+ {
+ 	struct bd71828_power *pwr = dev_get_drvdata(dev);
+ 	int i;
++
++	/* libra2 round 85: before the early return, for the same reason. */
++	pwr->suspending = false;
++	if (pwr->gauge_ready) {
++		pwr->resume_pending = true;
++		mod_delayed_work(system_wq, &pwr->gauge_work, msecs_to_jiffies(2000));
++	}
+ 
+ 	if (!pwr->irqs_disabled)
+ 		return 0;

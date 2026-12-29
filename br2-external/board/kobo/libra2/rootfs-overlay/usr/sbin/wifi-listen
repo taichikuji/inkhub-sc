@@ -1,0 +1,286 @@
+#!/bin/sh
+#
+# wifi-listen - ask the radio one question: can it hear anything at all?
+#
+# The deaf-radio investigation has been running since
+# docs/kernel-boot-experiments.md section 15. The chip initialises perfectly
+# under mainline: rtw88_8723ds identifies it, the efuse reads back the real
+# calibration data, firmware 48.0.0 loads, wlan0 registers with the MAC from
+# the factory efuse. Then every scan returns zero networks.
+#
+# Section 16 tried to localise that with rtw88's debugfs and read
+# "CCA (CCK, OFDM, Total) = (0, 0, 0)" as proof that the baseband had never
+# seen energy on the channel. Those counters cannot say that in the state they
+# were sampled in, and this script exists because of it:
+#
+#   - the CCA and false-alarm counters are only ever refreshed by
+#     rtw_phy_dynamic_mechanism(), which runs from rtw88's watchdog work
+#     (rtw88/main.c, rtw_watch_dog_work);
+#   - that watchdog returns early while a scan is in flight
+#     ("if (test_bit(RTW_FLAG_SCANNING, rtwdev->flags)) goto unlock;"), so
+#     "during a scan" is precisely when the counters cannot move;
+#   - and when the interface is up but idle, mac80211 puts the device into
+#     idle power save, rtw88 calls rtw_core_stop() (rtw88/ps.c,
+#     rtw_enter_ips), the RTW_FLAG_RUNNING bit is cleared and the watchdog is
+#     cancelled outright. A register dump taken there is a dump of a chip that
+#     is powered down, which is the likeliest reading of section 16's constant
+#     0x000aeaea rf_dump.
+#
+# Monitor mode is the way out. mac80211 counts a running monitor interface as
+# "active" (net/mac80211/iface.c, __ieee80211_recalc_idle: "active =
+# force_active || !list_empty(&local->chanctx_list) || local->monitors"), so
+# the hardware never goes idle, rtw88 stays out of idle power save, the
+# watchdog runs every two seconds and the counters mean something. Better
+# still, in monitor mode every frame the driver receives is counted on the
+# interface, so the primary answer needs no debugfs at all.
+#
+# Reading the result:
+#
+#   rx frames climb          the radio hears. The fault is above the receive
+#                            path, in scanning, regulatory or association, and
+#                            the hardware verdict is wrong.
+#   rx frames flat, CCA
+#     climbs                 the baseband hears energy but nothing reaches the
+#                            driver. rtw88's SDIO receive path is driven
+#                            entirely by the in-band SDIO interrupt
+#                            (rtw88/sdio.c: rtw_sdio_rx_isr is called only
+#                            from rtw_sdio_handle_interrupt, and there is no
+#                            polling fallback anywhere in the file), so this
+#                            says the interrupt is not being delivered.
+#   both flat, over every
+#     channel, for the whole
+#     dwell                  now, and only now, the receiver really is deaf.
+#
+# POSIX sh, both-busybox clean. Nothing here writes to the card, and the
+# interface is put back the way it was found on every exit path.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+case "$(uname -r)" in
+"${WIFI_STOCK_KERNEL_PREFIX}"*) WIFI_MODULE_SET="${WIFI_MODULES}" ;;
+*) WIFI_MODULE_SET="${WIFI_MODULES_MAINLINE}" ;;
+esac
+
+LOG_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log"
+LOG_FILE="${LOG_DIR}/wifi-listen.log"
+
+# Seconds to sit on each channel. Three channels, so the default run is a
+# minute and a half. Long enough that a lived-in building will have put a
+# beacon on channel 1, 6 or 11 many times over.
+DWELL="${1:-30}"
+CHANNELS="1 6 11"
+
+RX_STAT="/sys/class/net/${WIFI_IFACE}/statistics/rx_packets"
+PHY_DIR=/sys/kernel/debug/ieee80211/phy0/rtw88
+
+usage() {
+	cat <<EOF
+usage: wifi-listen [SECONDS_PER_CHANNEL]
+
+Puts ${WIFI_IFACE} into monitor mode, sits on channels ${CHANNELS} in turn and
+reports what the radio heard. Default dwell is ${DWELL}s per channel.
+
+This takes the radio away from wpa_supplicant, so run "wifi down" first if it
+is associated, and "wifi up" afterwards to get it back.
+
+A transcript is appended to:
+  ${LOG_FILE}
+EOF
+}
+
+say() {
+	printf '%s\n' "$*"
+	if [ -d "${LOG_DIR}" ]; then
+		printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" \
+			>>"${LOG_FILE}" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# say_file LABEL PATH - copy a file into the transcript, or say it is absent.
+say_file() {
+	if [ -r "$2" ]; then
+		say "--- $1 ($2)"
+		while read -r line; do
+			say "    ${line}"
+		done <"$2"
+	else
+		say "--- $1 ($2): not present"
+	fi
+	return 0
+}
+
+module_loaded() {
+	[ -r /proc/modules ] || return 1
+	cut -d' ' -f1 /proc/modules | grep -qx "$1"
+}
+
+# The host controller interrupt the SDIO card shares. Its count rising is
+# necessary, not sufficient, for the in-band SDIO interrupt to be arriving;
+# its count NOT rising while frames should be coming in is conclusive.
+host_irq_count() {
+	# /proc/interrupts is "NN:  count count ... chipname hwirq type name", so
+	# sum the counts and stop at the first field that is not one. Summing to
+	# the end of the line would swallow the hwirq number too; harmless for a
+	# delta, but this is cheaper to reason about.
+	awk '/2198000\.mmc/ {
+		s = 0
+		for (i = 2; i <= NF; i++) {
+			if ($i ~ /^[0-9]+$/) s += $i
+			else break
+		}
+		print s
+		exit
+	}' /proc/interrupts 2>/dev/null
+}
+
+rx_frames() {
+	cat "${RX_STAT}" 2>/dev/null || printf '0\n'
+}
+
+# The CCA and false-alarm lines out of rtw88's phy_info, one line, or nothing
+# when rtw88 debugfs is not built in.
+cca_line() {
+	[ -r "${PHY_DIR}/phy_info" ] || return 0
+	grep -i 'CCA\|False Alarm' "${PHY_DIR}/phy_info" 2>/dev/null |
+		while read -r l; do printf '%s | ' "${l}"; done
+	printf '\n'
+}
+
+restore() {
+	say "restoring ${WIFI_IFACE} to managed, and leaving it down"
+	say "run \"wifi up\" to hand it back to wpa_supplicant"
+	ifconfig "${WIFI_IFACE}" down 2>/dev/null || true
+	iw dev "${WIFI_IFACE}" set type managed 2>/dev/null || true
+	return 0
+}
+
+# A session interrupted halfway through must not leave the radio in monitor
+# mode: the next thing anyone tries is "wifi up", and it would fail in a way
+# that looks like a new fault. Not an EXIT trap, because every ordinary path
+# out of this script calls restore for itself.
+trap 'restore; exit 130' INT TERM
+
+require() {
+	if ! command -v "$1" >/dev/null 2>&1; then
+		say "wifi-listen: no ${1} on this device, and there is no way to do"
+		say "wifi-listen: this without it. Rebuild with BR2_PACKAGE_IW=y."
+		exit 1
+	fi
+	return 0
+}
+
+case "${1:-}" in
+-h | --help | help)
+	usage
+	exit 0
+	;;
+esac
+
+# Checked after the help case, so "wifi-listen --help" is help and not a
+# complaint about a dwell that is not a number.
+case "${DWELL}" in
+'' | *[!0-9]*)
+	printf 'wifi-listen: "%s" is not a number of seconds\n' "${DWELL}" >&2
+	exit 1
+	;;
+esac
+
+require iw
+
+mkdir -p "${LOG_DIR}" 2>/dev/null || true
+
+say ""
+say "=== wifi-listen $(date '+%Y-%m-%dT%H:%M:%S') ==="
+say "kernel:     $(uname -r)"
+say "module set: ${WIFI_MODULE_SET}"
+
+for m in ${WIFI_MODULE_SET}; do
+	if module_loaded "${m}"; then
+		say "  ${m} already loaded"
+		continue
+	fi
+	if modprobe "${m}" 2>&1 && module_loaded "${m}"; then
+		say "  modprobe ${m}"
+	else
+		say "  modprobe ${m} FAILED - carrying on, the interface may still be there"
+	fi
+done
+
+if [ ! -e "/sys/class/net/${WIFI_IFACE}" ]; then
+	say "wifi-listen: there is no ${WIFI_IFACE}, so there is nothing to listen with"
+	say "wifi-listen: loaded modules: $(cut -d' ' -f1 /proc/modules 2>/dev/null | while read -r m; do printf '%s ' "${m}"; done)"
+	exit 1
+fi
+
+say "loaded:     $(cut -d' ' -f1 /proc/modules 2>/dev/null | grep 'rtw88\|8723' | while read -r m; do printf '%s ' "${m}"; done)"
+say "regulatory: $(iw reg get 2>/dev/null | sed -n 's/^country //p' | head -n 1)"
+
+# The state before anything is disturbed, so a reader can see what the driver
+# thought of itself at rest.
+say_file "phy_info at rest" "${PHY_DIR}/phy_info"
+say_file "coex_info at rest" "${PHY_DIR}/coex_info"
+
+say ""
+say "putting ${WIFI_IFACE} into monitor mode"
+ifconfig "${WIFI_IFACE}" down 2>/dev/null || true
+if ! iw dev "${WIFI_IFACE}" set type monitor 2>&1; then
+	say "wifi-listen: could not set monitor mode. mac80211 registers MONITOR as"
+	say "wifi-listen: a software interface type for every driver, so this failing"
+	say "wifi-listen: is itself a finding worth reporting."
+	restore
+	exit 1
+fi
+if ! ifconfig "${WIFI_IFACE}" up 2>&1; then
+	say "wifi-listen: ${WIFI_IFACE} would not come up in monitor mode"
+	restore
+	exit 1
+fi
+
+total_frames=0
+for ch in ${CHANNELS}; do
+	if ! iw dev "${WIFI_IFACE}" set channel "${ch}" 2>&1; then
+		say "channel ${ch}: refused, skipping"
+		continue
+	fi
+
+	rx0="$(rx_frames)"
+	irq0="$(host_irq_count)"
+	say ""
+	say "channel ${ch}: listening for ${DWELL}s (rx ${rx0}, host irq ${irq0:-unknown})"
+	sleep "${DWELL}"
+	rx1="$(rx_frames)"
+	irq1="$(host_irq_count)"
+
+	rxd=$((rx1 - rx0))
+	total_frames=$((total_frames + rxd))
+	if [ -n "${irq0}" ] && [ -n "${irq1}" ]; then
+		irqd=$((irq1 - irq0))
+	else
+		irqd="unknown"
+	fi
+
+	say "channel ${ch}: ${rxd} frames received, host irq +${irqd}"
+	say "channel ${ch}: $(cca_line)"
+done
+
+say ""
+say "=== verdict ==="
+say "frames received across channels ${CHANNELS}: ${total_frames}"
+if [ "${total_frames}" -gt 0 ]; then
+	say "The radio hears. Whatever is wrong is above the receive path, not in"
+	say "the RF, and the hardware verdict is disproven. Next question is why"
+	say "scanning finds nothing when monitor mode finds this."
+else
+	say "No frames in monitor mode. Read the CCA lines above before concluding"
+	say "anything: CCA climbing with zero frames means the baseband hears and"
+	say "the driver never gets the data, which points at the in-band SDIO"
+	say "interrupt, not at the antenna. CCA flat at zero across every channel,"
+	say "sampled here where the watchdog is provably running, is the first"
+	say "measurement this project has taken that can honestly say the receiver"
+	say "is deaf."
+fi
+
+restore
+say "=== wifi-listen done ==="

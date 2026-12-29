@@ -1,0 +1,14 @@
+  1 This fixture is a hand written excerpt in WordNet's own database file  
+  2 format. Not one line of it is WordNet's: every gloss was written for  
+  3 tests/89h-games.sh, and the words are the ones the rules have to be  
+  4 right about. A database file's licence header is these numbered lines,  
+  5 which every reader of these files skips.  
+00000101 06 n 01 crane 0 000 | a tall machine for lifting
+00000202 06 n 01 brace 0 000 | a thing that holds another thing steady
+00000303 15 n 01 Wales 0 000 | a country of the west
+00000404 06 n 02 china 0 China 0 000 | the ware a table is laid with
+00000505 06 n 01 abbey 0 000 | a house of monks
+00000606 06 n 01 dog_ear 0 000 | a corner of a page folded down
+00000707 06 n 01 x-ray 0 000 | a picture taken through a thing
+00000808 06 n 01 book 0 000 | a written work bound between covers
+00000909 06 n 01 chapter 0 000 | a main division of a book

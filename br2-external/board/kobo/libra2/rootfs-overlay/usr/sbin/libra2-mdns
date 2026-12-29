@@ -1,0 +1,556 @@
+#!/bin/sh
+#
+# libra2-mdns - this device's name on the local network.
+#
+# The libra2-bt and libra2-wifi shape, deliberately: one process per question,
+# one line per answer, a plain sentence on stderr and a non-zero status
+# whenever the answer is no.
+#
+#   libra2-mdns start     announce this device on the Wi-Fi link
+#   libra2-mdns stop      stop announcing
+#   libra2-mdns status    key<TAB>value lines: daemon, name, host, bus
+#
+# WHO CALLS IT, AND ROUND 28c MOVED THE FIRST ONE.
+#
+#   /usr/share/udhcpc/default.script.d/50libra2-network-up   start, and stop
+#     The DHCP client's own event. A responder publishes an ADDRESS, so the
+#     start follows the lease rather than a wait for one: round 28b started it
+#     inside S40libra2-wifi's 25 second wait, and on the bench the lease landed
+#     after that wait had given up. The device had an address and no name.
+#   /etc/init.d/S40libra2-wifi                               stop
+#     On the way down, before the interface goes, because this is holding a
+#     multicast socket on it.
+#   /usr/sbin/libra2-resolve                                 start
+#     On demand, when something asks for a name and there is an address but no
+#     daemon. A lookup is the one moment somebody is waiting for this.
+#   /usr/sbin/libra2-share-wifi                              start
+#     Before it publishes a service record, because a record in a directory
+#     nothing is watching is a share nobody finds.
+#
+# A responder on a device with no address on any network is a daemon answering
+# a question nobody can ask, and it would still be holding a multicast socket
+# on the USB cable's link while it did it. So nothing here starts it without an
+# address to publish.
+#
+# WHAT DOES THE ANNOUNCING. avahi-daemon 0.8, from
+# br2-external/package/avahi_static. docs/mdns.md is the survey and the choice.
+# This file is a wrapper and nothing else: it decides WHAT NAME is published,
+# ON WHICH INTERFACE, and WHEN, and it does none of the answering.
+#
+# ------------------------------------------------------------------ THE NAME
+#
+# THE OS-NAME FILE, LOWER CASED, READ AT START. ${MDNS_NAME_FILE} is the one
+# file on this image the product is named in, and this script reads it every
+# time it starts the daemon rather than having the name written into a
+# configuration file that ships. A rename is that one file and a reboot, which
+# is the same promise S05libra2-usbgadget makes for the product string a
+# computer sees and S21libra2-splash makes for the word under the mark.
+#
+# The name is lower cased and anything that is not a letter, a digit or a
+# hyphen becomes a hyphen, because that is what a DNS label may hold. A name
+# is matched case insensitively and SHOWN exactly as it was published, and a
+# Finder sidebar full of capitals is not what the rest of a network looks like.
+#
+# ------------------------------------------------------------ THE INTERFACE
+#
+# THE Wi-Fi INTERFACE, AND NOTHING ELSE. allow-interfaces in the configuration
+# below names ${WIFI_IFACE} and only that, for the reason
+# /usr/sbin/libra2-share-wifi binds one address: the USB gadget link is up
+# whenever the cable is plugged in, including to charge, and this device
+# announcing itself and its services down a charging cable is not something
+# anybody asked for.
+#
+# ------------------------------------------------------------------ THE BUS
+#
+# avahi-daemon needs the system bus, because that is the only way anything
+# asks it a question - /usr/sbin/libra2-resolve reaches it through
+# avahi-resolve-host-name, which is a D-Bus client. Until this round the bus
+# had exactly one user and one owner: S47libra2-bluetooth started it with
+# bluetoothd and stopped it again with bluetoothd.
+#
+# There are two of them now, and NEITHER OWNS IT. This script starts the bus
+# if it is not there, and stops it only when bluetoothd is neither running nor
+# on its way up; S47 does the same in the other direction and stops the bus
+# only when this daemon is not running. That is two symmetric questions and no shared state, no
+# reference count and no third daemon: each side asks whether the other is
+# there, and the last one out turns the light off. The failure it exists to
+# stop is the quiet one - Bluetooth being switched off taking the device's
+# name off the network with it, because "killall dbus-daemon" does not know
+# who else was talking.
+#
+# The start is a copy of S47libra2-bluetooth's own start_dbus rather than a
+# call into it, for the reason S40libra2-wifi copies S30libra2-usbnet's module
+# search: an init script that has to work when everything else is missing may
+# not depend on another init script being there.
+#
+# POSIX sh, busybox ash on the device.
+#
+# shellcheck source=/dev/null
+
+set -u
+
+LAYOUT="${LIBRA2_MDNS_LAYOUT:-/etc/libra2-linux/layout.conf}"
+
+die() {
+	printf 'libra2-mdns: %s\n' "$*" >&2
+	exit 1
+}
+
+[ -f "${LAYOUT}" ] || die "no layout.conf at ${LAYOUT}"
+. "${LAYOUT}"
+
+DAEMON="${LIBRA2_MDNS_DAEMON:-${MDNS_DAEMON}}"
+NAME_FILE="${LIBRA2_MDNS_NAME_FILE:-${MDNS_NAME_FILE}}"
+IFACE="${LIBRA2_MDNS_IFACE:-${WIFI_IFACE}}"
+# The real directory behind ${MDNS_SERVICES_DIR}, which is a symlink into
+# tmpfs. This script creates it and never writes in it: a service record is
+# written by the program that is running the service, which today is
+# /usr/sbin/libra2-share-wifi and nothing else.
+SERVICES_STATE_DIR="${LIBRA2_MDNS_SERVICES_STATE_DIR:-${MDNS_SERVICES_STATE_DIR}}"
+
+# The stock Kobo rootfs has no /run, only /var/run, and this script is also run
+# by hand on a stock system while a build is being tested. The same choice
+# S40libra2-wifi, S47libra2-bluetooth and pm all make, for the same reason.
+if [ -n "${LIBRA2_MDNS_RUN_DIR:-}" ]; then
+	RUN_DIR="${LIBRA2_MDNS_RUN_DIR}"
+elif [ -d /run ]; then
+	RUN_DIR=/run
+else
+	RUN_DIR=/var/run
+fi
+CONF_DIR="${RUN_DIR}/${MDNS_RUN_SUBDIR}"
+CONF="${CONF_DIR}/${MDNS_CONF_NAME}"
+
+# Where the daemon's own complaint is kept while it is being read. A start
+# that failed has to be able to say WHAT the daemon said, and the daemon says
+# it once, on stderr, before it has a syslog connection to say it down. See
+# cmd_start.
+DAEMON_ERR="${CONF_DIR}/daemon-stderr"
+
+# dbus-daemon's own two paths are COMPILED IN, not chosen here:
+# --with-system-socket=/run/dbus/system_bus_socket and
+# --with-system-pid-file=/run/messagebus.pid (Buildroot's dbus.mk). Named
+# exactly as S47libra2-bluetooth names them, because they are the same daemon.
+DBUS_PIDFILE="${LIBRA2_MDNS_DBUS_PIDFILE:-/run/messagebus.pid}"
+DBUS_RUN_DIR="${LIBRA2_MDNS_DBUS_RUN_DIR:-${BT_DBUS_RUN_DIR}}"
+DBUS_DAEMON="${LIBRA2_MDNS_DBUS_DAEMON:-/usr/bin/dbus-daemon}"
+DBUS_UUIDGEN="${LIBRA2_MDNS_DBUS_UUIDGEN:-/usr/bin/dbus-uuidgen}"
+DBUS_STATE_DIR="${LIBRA2_MDNS_DBUS_STATE_DIR:-${BT_DBUS_STATE_DIR}}"
+
+# The other user of the bus. S47libra2-bluetooth writes this file; this script
+# only ever reads it, and only to answer "is anybody else still talking".
+BLUETOOTHD_PIDFILE="${LIBRA2_MDNS_BLUETOOTHD_PIDFILE:-${RUN_DIR}/bluetoothd.pid}"
+
+# AND THE OTHER HALF OF THAT QUESTION, WHICH IS ROUND 14K. The pidfile above
+# only exists once bluetoothd has been started, and S47's start spends up to
+# half a minute before that binding the radio and waiting for the chip to say
+# who it is. This file exists for exactly that stretch and holds S47's own pid.
+# Written by S47libra2-bluetooth, read here and nowhere else, and read only to
+# answer "is somebody on their way to the bus".
+BT_STARTING_FILE="${LIBRA2_MDNS_BT_STARTING_FILE:-${RUN_DIR}/libra2-bt-starting}"
+
+PROC="${LIBRA2_MDNS_PROC:-/proc}"
+
+LOG_DIR="${LIBRA2_MDNS_LOG_DIR:-${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log}"
+LOG_FILE="${LOG_DIR}/${WIFI_LOG_NAME:-wifi.log}"
+
+TAB="$(printf '\t')"
+
+usage() {
+	cat <<'EOF'
+usage: libra2-mdns COMMAND
+
+  start    announce this device on the Wi-Fi link, under the name in
+           /usr/share/libra2-linux/os-name, lower cased, with ".local" after
+           it. Starts the system bus if nothing else has.
+  stop     stop announcing, and stop the system bus if Bluetooth is not using
+           it.
+  status   one "key<TAB>value" line each for daemon, name, host and bus.
+
+Every command exits non-zero with a reason on stderr when it does not do what
+it was asked. Nothing here survives a reboot: the responder comes up with the
+Wi-Fi link and goes down with it.
+EOF
+}
+
+say() {
+	printf '%s\n' "$*"
+}
+
+# One line in the Wi-Fi log, which is where the link's own story is told.
+# Always returns 0: this is called in condition position.
+logline() {
+	logger -t libra2-mdns "$*" 2>/dev/null || true
+	if [ -d "${LOG_DIR}" ]; then
+		printf '%s libra2-mdns: %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" \
+			>>"${LOG_FILE}" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# pid_running PID - true when PID is a process that is still running.
+#
+# S30libra2-usbnet's own, copied for the reason S40libra2-wifi copies it: a
+# directory in /proc is not enough, because a process that has been signalled
+# and has gone but has not been reaped yet still has one. Those read Z in the
+# State line and nothing else does.
+pid_running() {
+	[ -n "$1" ] || return 1
+	[ -d "${PROC}/$1" ] || return 1
+	pid_state="$(awk '$1 == "State:" { print $2; exit }' \
+		"${PROC}/$1/status" 2>/dev/null || true)"
+	[ "${pid_state}" != "Z" ]
+}
+
+# pid_alive PIDFILE - true when the file names a process that still exists.
+pid_alive() {
+	[ -f "$1" ] || return 1
+	pid="$(cat "$1" 2>/dev/null)"
+	[ -n "${pid}" ] || return 1
+	pid_running "${pid}"
+}
+
+# A fifth of a second where busybox carries the applet and a whole one where it
+# does not. Bounded by ${MDNS_START_TRIES}.
+nap() {
+	usleep 200000 2>/dev/null || sleep 1
+}
+
+# daemon_running - avahi's own answer, not ours.
+#
+# "avahi-daemon -c" is the check the program ships for exactly this question:
+# it reads its own pidfile, at its own compiled-in path, and signals the
+# process to be sure it is really that daemon. Reading a pidfile here instead
+# would be a second opinion about a file we do not write.
+daemon_running() {
+	[ -x "${DAEMON}" ] || return 1
+	"${DAEMON}" -c >/dev/null 2>&1
+}
+
+# daemon_said - the last thing the daemon printed on its way out, in one line.
+#
+# THE LAST LINE AND NOT THE FIRST, because avahi's start is a list of things
+# that went right followed by the one that did not: "Found user 'avahi'",
+# "dropped root privileges", and then the sentence that matters. Never empty:
+# a refusal that quoted nothing would be the sentence this replaced.
+daemon_said() {
+	said="$(sed -e 's/\r$//' -e '/^[[:space:]]*$/d' "${DAEMON_ERR}" 2>/dev/null |
+		tail -n 1)"
+	if [ -n "${said}" ]; then
+		printf '%s\n' "${said}"
+	else
+		printf 'nothing at all\n'
+	fi
+}
+
+# published_name - the os-name file, lower cased, as a DNS label.
+#
+# Refuses rather than guessing: a device with no name file gets no name on the
+# network, because the alternative is announcing whatever Buildroot's
+# BR2_TARGET_GENERIC_HOSTNAME happened to be and telling nobody.
+published_name() {
+	[ -r "${NAME_FILE}" ] || return 1
+	# awk's tolower rather than tr, because tr's character classes are the
+	# one thing busybox's implementation has been caught not carrying
+	# (tests/lib.sh records [:print:] emitting nothing on a Kobo busybox),
+	# and "tr A-Z a-z" is a range rather than a class.
+	head -n 1 "${NAME_FILE}" 2>/dev/null |
+		awk '{ gsub(/\r/, ""); print tolower($0); exit }' |
+		sed -e 's/[^a-z0-9-]/-/g' -e 's/^-*//' -e 's/-*$//'
+}
+
+# ---------------------------------------------------------------------------
+# The bus
+# ---------------------------------------------------------------------------
+
+# start_dbus - S47libra2-bluetooth's own, copied. See the header for why.
+start_dbus() {
+	if pid_alive "${DBUS_PIDFILE}"; then
+		return 0
+	fi
+	rm -f "${DBUS_PIDFILE}"
+
+	[ -x "${DBUS_DAEMON}" ] || return 1
+
+	# Buildroot points /var/lib/dbus at /tmp/dbus, so the machine-id ends up
+	# there and the directory has to exist first. The socket directory is
+	# compiled into the daemon, so it has to exist too.
+	mkdir -p "${DBUS_STATE_DIR}" "${DBUS_RUN_DIR}" 2>/dev/null || true
+
+	# AND BOTH ARE 0755, WHICH IS ROUND 28c AND MEASURED ON THE BENCH. mkdir
+	# takes the mode from the umask, and the umask an init script inherits
+	# here leaves these 0700. That was invisible while root's bluetoothd was
+	# the only thing on the bus. avahi-daemon is not root: it finds its own
+	# user, drops privileges, and only then connects, so with 0700 it dies
+	# with
+	#
+	#     dbus_bus_get_private(): Failed to connect to socket
+	#     /run/dbus/system_bus_socket: Permission denied
+	#
+	# and this device has no name on the network. The SOCKET directory is
+	# the one that was measured: it has to be traversable by the user the
+	# daemon becomes. The state directory is set with it because it is made
+	# by the same mkdir under the same umask and the machine id under it is
+	# read by processes that have already dropped root, not because it has
+	# been seen to stop one. Set every start rather than at creation, so a
+	# directory another program left 0700 is put right too.
+	chmod 0755 "${DBUS_RUN_DIR}" "${DBUS_STATE_DIR}" 2>/dev/null ||
+		logline "could not set ${DBUS_RUN_DIR} to 0755, so a daemon that drops root may not reach the bus"
+
+	if [ -x "${DBUS_UUIDGEN}" ]; then
+		"${DBUS_UUIDGEN}" --ensure >/dev/null 2>&1 ||
+			logline "dbus-uuidgen --ensure failed, carrying on"
+	fi
+
+	"${DBUS_DAEMON}" --system >/dev/null 2>&1 || return 1
+
+	# --system forks and detaches, so the status above only says the fork
+	# happened. What proves the bus is up is the socket. Three seconds,
+	# bounded like every other wait here.
+	i=0
+	while [ "${i}" -lt 3 ]; do
+		if [ -S "${DBUS_RUN_DIR}/system_bus_socket" ]; then
+			logline "started the system bus"
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# stop_dbus_if_alone - the light goes off only when the room is empty, and
+# nobody is on their way into it.
+#
+# The mirror image of the guard in S47libra2-bluetooth's own stop_dbus. See
+# the header: neither side owns the bus, and each asks whether the other is
+# still on it before taking it away.
+#
+# ROUND 14K TIGHTENED IT BY ONE QUESTION. "Is bluetoothd running" is a pidfile
+# written at the END of S47's start, and that start is slow on purpose: it
+# binds the driver, waits for hci0 to appear and then waits for the controller
+# to report an address, tens of seconds in which the honest answer to that
+# question is "not yet" and the answer this read gets is "no". A stop in that
+# window - the Wi-Fi link dropping, which is a thing that happens on any boot
+# where the association is slow - would take the bus down under a start that is
+# about to need it, and BlueZ's whole interface is that bus. So the start's own
+# marker is asked for first, and it is a pid rather than a flag: the bus is
+# held only while that process is alive, so a start that was killed where it
+# stood cannot hold the bus up for the rest of the uptime.
+stop_dbus_if_alone() {
+	if pid_alive "${BT_STARTING_FILE}"; then
+		logline "leaving the system bus up: a Bluetooth start is still running (pid $(cat "${BT_STARTING_FILE}" 2>/dev/null))"
+		return 0
+	fi
+	if pid_alive "${BLUETOOTHD_PIDFILE}"; then
+		logline "leaving the system bus up: bluetoothd is still on it"
+		return 0
+	fi
+	if pid_alive "${DBUS_PIDFILE}"; then
+		kill "$(cat "${DBUS_PIDFILE}")" 2>/dev/null || true
+	fi
+	killall -q dbus-daemon 2>/dev/null || true
+	rm -f "${DBUS_PIDFILE}"
+	logline "stopped the system bus: nothing else was on it"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The configuration
+# ---------------------------------------------------------------------------
+
+# write_conf NAME - the daemon's whole configuration, in tmpfs, every start.
+#
+# It is written rather than shipped because the host name in it is read from
+# the os-name file at this moment. The file avahi installs at
+# /etc/avahi/avahi-daemon.conf is left exactly as upstream wrote it, and
+# avahi-daemon is given this one with -f.
+#
+# Every line is a decision:
+#
+#   use-ipv6=no        this device has no IPv6 address on any network it has
+#                      ever joined, and a responder answering AAAA questions
+#                      it has no answer to is noise on a shared multicast
+#                      group. The resolver asks -4 for the same reason.
+#   allow-interfaces   the Wi-Fi link and nothing else. See the header.
+#   enable-wide-area=no
+#                      avahi can also do unicast DNS-SD, which means reading
+#                      the resolver configuration and talking to whatever DNS
+#                      server the network handed out. This round is about
+#                      ".local" and nothing else.
+#   enable-dbus=yes    the only way anything asks this daemon a question.
+#                      /usr/sbin/libra2-resolve is that anything.
+#   publish-hinfo=no   HINFO is the machine's CPU and operating system, told
+#                      to everyone on the network. Upstream's own default
+#                      file says no and this agrees with it.
+#   publish-workstation=no
+#                      the _workstation._tcp record, which is what puts a
+#                      device in a "Network" list as a login target. This
+#                      device publishes the share while the share is running
+#                      and nothing else, which is the round's rule.
+#   enable-reflector=no
+#                      this is a reader, not a router between two subnets.
+write_conf() {
+	mkdir -p "${CONF_DIR}" 2>/dev/null ||
+		die "there is nowhere to write the responder's configuration. (${CONF_DIR} cannot be created)"
+	cat >"${CONF}.new" 2>/dev/null <<EOF || die "could not write ${CONF}"
+# Written by ${MDNS_HELPER} at every start. Not the shipped file: the host
+# name below is read from ${NAME_FILE} at the moment the daemon starts.
+[server]
+host-name=$1
+domain-name=local
+use-ipv4=yes
+use-ipv6=no
+allow-interfaces=${IFACE}
+ratelimit-interval-usec=1000000
+ratelimit-burst=1000
+
+[wide-area]
+enable-wide-area=no
+
+[publish]
+publish-addresses=yes
+publish-hinfo=no
+publish-workstation=no
+
+[reflector]
+enable-reflector=no
+EOF
+	mv "${CONF}.new" "${CONF}" 2>/dev/null || die "could not replace ${CONF}"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The verbs
+# ---------------------------------------------------------------------------
+
+cmd_start() {
+	[ -x "${DAEMON}" ] ||
+		die "this device cannot answer to a name on the network. (There is no executable at ${DAEMON})"
+
+	name="$(published_name)"
+	[ -n "${name}" ] ||
+		die "this device has no name to announce. (${NAME_FILE} is missing or empty, and that file is the one place the product is named)"
+
+	if daemon_running; then
+		say "${name}.local"
+		return 0
+	fi
+
+	# The services directory before the daemon, and this order is not a
+	# preference. It is a symlink into tmpfs (see avahi_static.mk), avahi
+	# watches it with inotify, and a watch cannot be added to a directory
+	# that is not there - so a daemon started first would never notice the
+	# share publishing itself.
+	mkdir -p "${SERVICES_STATE_DIR}" 2>/dev/null ||
+		die "there is nowhere to publish services. (${SERVICES_STATE_DIR} cannot be created)"
+
+	write_conf "${name}"
+
+	start_dbus ||
+		die "this device cannot answer to a name, because the system bus would not start. (nothing is listening on ${DBUS_RUN_DIR}/system_bus_socket)"
+
+	# -D daemonizes and -f is the configuration written above. Its own log
+	# goes to syslog, which S00libra2-logs puts on the card with everything
+	# else, so there is no second file for one daemon.
+	#
+	# ITS STDERR IS KEPT, AND ROUND 28c IS WHY. Everything that stops this
+	# daemon starting happens BEFORE it has a syslog connection to say so
+	# down: it finds its user, drops root, and connects to the bus, and the
+	# refusal that cost a bench afternoon was printed on stderr and thrown
+	# away here. The file is in tmpfs and it is one start's worth.
+	: >"${DAEMON_ERR}" 2>/dev/null || true
+	"${DAEMON}" -D -s -f "${CONF}" >/dev/null 2>"${DAEMON_ERR}" || true
+
+	# A daemonizing program reports that the fork worked and nothing else.
+	# What proves it is up is its own -c, asked up to ${MDNS_START_TRIES}
+	# times a fifth of a second apart - the same shape and the same number
+	# as libra2-share-wifi's start check.
+	tries=0
+	while [ "${tries}" -lt "${MDNS_START_TRIES}" ]; do
+		if daemon_running; then
+			logline "announcing this device as ${name}.local on ${IFACE}"
+			say "${name}.local"
+			return 0
+		fi
+		nap
+		tries=$((tries + 1))
+	done
+
+	said="$(daemon_said)"
+	logline "avahi-daemon would not start: ${said}"
+	die "this device could not announce itself on the network. (${DAEMON} did not come up, and said: ${said})"
+}
+
+cmd_stop() {
+	if daemon_running; then
+		"${DAEMON}" -k >/dev/null 2>&1 || true
+		tries=0
+		while [ "${tries}" -lt "${MDNS_START_TRIES}" ]; do
+			daemon_running || break
+			nap
+			tries=$((tries + 1))
+		done
+		if daemon_running; then
+			stop_dbus_if_alone
+			die "this device is still announcing itself. (${DAEMON} would not stop)"
+		fi
+		logline "stopped announcing this device"
+	fi
+
+	# The configuration is a statement about a daemon that is running, so it
+	# goes with it. Nothing reads it afterwards and a stale one would be a
+	# name nothing is publishing.
+	rm -f "${CONF}" "${DAEMON_ERR}"
+	stop_dbus_if_alone
+	say "this device is no longer announcing itself"
+	return 0
+}
+
+cmd_status() {
+	if [ ! -x "${DAEMON}" ]; then
+		printf 'daemon%sabsent\n' "${TAB}"
+	elif daemon_running; then
+		printf 'daemon%srunning\n' "${TAB}"
+	else
+		printf 'daemon%sstopped\n' "${TAB}"
+	fi
+
+	name="$(published_name)"
+	printf 'name%s%s\n' "${TAB}" "${name:--}"
+	if [ -n "${name}" ]; then
+		printf 'host%s%s.local\n' "${TAB}" "${name}"
+	else
+		printf 'host%s-\n' "${TAB}"
+	fi
+
+	if pid_alive "${DBUS_PIDFILE}"; then
+		printf 'bus%sup\n' "${TAB}"
+	else
+		printf 'bus%sdown\n' "${TAB}"
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "${cmd}" in
+start) cmd_start ;;
+stop) cmd_stop ;;
+status) cmd_status ;;
+-h | --help | help)
+	usage
+	;;
+'')
+	usage >&2
+	exit 1
+	;;
+*)
+	printf 'libra2-mdns: no such command: %s\n' "${cmd}" >&2
+	usage >&2
+	exit 1
+	;;
+esac

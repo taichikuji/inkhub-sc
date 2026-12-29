@@ -1,0 +1,864 @@
+Add wb_mode=external: the vendor's external working buffer, built by
+the CPU.
+
+Round 4's architecture pivot (docs/plans/round-4-external-wb.md; the
+architecture study is in the round-4 DEVIATIONS entries). Default
+internal = bit-for-bit today's driver: priv->wb_external stays false,
+every new branch is untaken, every register write is today's value in
+today's order. This is the standing review gate.
+
+Why the pivot: eight instrumented rounds (sections 17-21, DEVIATIONS
+104-132) established that the internal-WB engine's rendering on this
+panel is scrambled by machinery no static model fits -- the round-3h
+semantics sweep's best fits are the trivial baselines wearing costumes
+(DEVIATIONS 127). The shipped vendor driver never uses that engine at
+all: in EPDC_STANDARD_MODE (mxc_epdc_v2_fb.c:152) the PXP's WFE-A
+builds a 16-bit EXTERNAL working buffer per update
+(pxp_wfe_a_process, :3859) and the EPDC only scans it
+(EPDC_FORMAT_WB_TYPE_WB_EXTERNAL16, :2418-2425). Round 4 adopts that
+architecture with the WFE-A's job done on the CPU, where it can be
+seen: for a reader the entry build (~150-250 ms worst-case full-screen
+on this A9, dominated by the same uncached fb read the internal
+conversion already does) sits comfortably under a GC16 update's own
+drive time (~29 frames at ~46 fps under the 101.6 MHz pix clock,
+~630 ms). Driving the PXP WFE-A hardware from mainline is the recorded
+performance upgrade path, not this patch.
+
+The entry format, pinned from the vendor's WFE-A engine configuration
+and three independent cross-checks (full study in DEVIATIONS):
+
+  [3:0]   CP, current 4-bit gray   (WFA_ARRAY_PIXEL0_MASK span 0-3,
+          pxp_dma_v3.c:2021-2029; store-stage "fetch CP" mask 0xf,
+          :2122-2123; EPDC WB_FIELD1 POR 0xa003 = USAGE CP FROM 0,
+          section 21)
+  [7:4]   NP, target 4-bit gray    (WFA_ARRAY_PIXEL1_MASK span 4-7,
+          :2031-2039; WB_FIELD2 POR 0xc443 = USAGE NP FROM 4; the
+          vendor's own CPU init writes 0x00F0 = "at black, heading
+          to white", mxc_epdc_v2_fb.c:8670-8675; and the update-byte
+          fetch reads the HIGH nibble, :2062-2070, matching the
+          vendor's "gcPix & 0xf0" quantizer, :10275)
+  [9:8]   PTS flags                (WFA_ARRAY_PIXEL3_MASK span 8-9,
+          :2041-2049; the vendor's WB_FIELD3 PTS write names FROM 8,
+          mxc_epdc_v2_fb.c:2429-2441). Our waveform replicates each
+          frame's 256-nibble matrix 4x (DEVIATIONS 107) -- the PTS
+          address space -- so any value reads the same data; the
+          builder writes 0 and the caveat is recorded in DEVIATIONS.
+  [15:10] owning LUT number, 6 bits (WFA_ARRAY_PIXEL4_MASK span
+          10-15, :2051-2059; store-stage "fetch LUT" 6-bit mask,
+          :2140-2141; the PXP's 64-bit lut-active bitmaps keyed by
+          it, :1280-1281, :4097-4146)
+
+The EPDC resolves a scanned entry to LUT address {PTS->9:8, NP->7:4,
+CP->3:0} (the WB_FIELD TO values), which is exactly the to4*16+from4
+matrix layout DEVIATIONS 107 proved from the blob. The POR WB_FIELD1/2
+values describe this entry layout; external mode therefore leaves them
+unwritten exactly as the vendor does (the round-3g wb_field1/2 knobs
+still land if EXPLICITLY set, for future archaeology).
+
+What external mode changes, each item transcribed from the vendor and
+cited in place: EPDC_CTRL UPD_DATA_SWIZZLE = ALL_BYTES_SWAP
+(mxc_epdc_v2_fb.c:2407-2409); EPDC_FORMAT = TFT_2BIT | WB_EXTERNAL16 |
+P4N (:2418-2425, P4N forced with a dev_info if the header chose P5N);
+WB_FIELD3 = PTS config iff the waveform carries the advanced tail,
+else 0 (:2427-2441, gated by the vendor's own reading of the luts
+header bits, :7805-7818); WB_FIELD1/2 not written (POR stands);
+EPDC_UPD_ADDR = 0 and EPDC_UPD_STRIDE = 0 (:1858-1863, :1937-1943 --
+there is no update-buffer fetch); every submission carries USE_FIXED
+(:2032-2036) and the test-mode INIT fixes CP as well as NP
+(:2005-2013); AUTO waveform modes are resolved in software before
+submission (the vendor resolves them from the PXP histogram,
+:3889-3935; without that histogram the fallback is GC16, and
+force_wv_mode still takes precedence); LUT 0 is reserved (:226,
+:2199) and LUT choose/availability go by raw LUT status rather than
+STATUS_NEXTLUT (:2140-2147, :2190-2207); collisions are detected by
+the CPU builder against EPDC_STATUS_LUTS (the same status the vendor
+hands its engine, :9848-9850) and fed into the driver's existing
+collision-resubmission machinery in place of the internal engine's
+registers (the vendor substitutes identically, :6535-6550); completed
+LUTs' entries are retired so numbers can be reused (the vendor's
+"lut_clean" machinery, pxp_dma_v3.c:4097-4146, done eagerly here);
+and the working buffer is initialised to the vendor's idle entry
+0x00F0 (mxc_epdc_v2_fb.c:8670-8675). The buf_fmt / force_wv_mode /
+log_hist / wb_field1/2 knobs all stay functional in internal mode,
+untouched.
+
+PREDICTIONS -- what the standing rasters MUST show under
+wb_mode=external if the study is right, pass/fail on sight:
+
+  1. The section-18 ramp (tools/gen-testpat.py, force_wv_mode=2):
+     16 monotone steps from true black to true white. Not 8 paired
+     levels, not the dark compressed oscillation of sections 17-18.
+  2. The DU matrix (bands, settle, bars; force_wv_mode=1): item
+     107's decoded chunk verbatim -- to-row 0 solid black, the
+     diagonal (to == from) holding, everything else holding. No 2x2
+     to-row pairing, no diagonal necking.
+  3. GC16 matrix: a clean to-gradient -- every to-row a uniform bar
+     at its own gray, from-independent.
+  4. A full-screen white GC16 pass scrubs the ghost that has
+     survived every internal-mode session.
+
+Any of the four failing = the study is wrong somewhere named, and the
+photos say where: pairing artifacts point at the entry's NP placement,
+a scrambled-but-structured matrix points at the LUT-address mapping,
+no image at all points at the scan plumbing (USE_FIXED/UPD_ADDR=0).
+
+FIELD PLAN (one boot; rmmod between legs is five-times field-proven;
+note the panel temperature EVERY leg -- section 21's TRT boundary at
+29/30 C moved a matrix):
+
+  leg 1  wb_mode=external force_wv_mode=2: the ramp raster -- the
+         reader-relevant image, prediction 1, and a GC16 matrix if
+         time allows (prediction 3).
+  leg 2  wb_mode=external force_wv_mode=1: the DU matrix
+         (prediction 2), photographed for the record.
+  leg 3  no parameters (wb_mode defaults internal): one draw,
+         proving the default path renders exactly as section 17-21
+         sessions did -- the bit-identity leg.
+
+The panel cost is the section-20/21 exposure class: one INIT plus a
+handful of updates per leg, zero card writes.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+@@ -16,6 +16,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/string.h>
+ 
+ #include "mxc_epdc.h"
+ #include "epdc_regs.h"
+@@ -47,6 +48,25 @@
+ MODULE_PARM_DESC(wb_field2,
+ 		 "Override the EPDC_WB_FIELD2 (NP) value, 0x0-0xffff; -1=driver's per-format value (default)");
+ 
++/*
++ * Working-buffer architecture selector (libra2 round 4,
++ * docs/plans/round-4-external-wb.md). "internal" (default) = today's
++ * driver bit-for-bit: the EPDC's internal engine builds the working
++ * buffer from the update buffer -- the configuration eight
++ * instrumented rounds could not make render (DEVIATIONS 127).
++ * "external" = the architecture the vendor shipped on this exact
++ * panel: a 16-bit external working buffer is built per update (by the
++ * PXP WFE-A there, by the CPU here -- epdc_update.c) and the EPDC
++ * merely scans it (EPDC_FORMAT WB_TYPE_WB_EXTERNAL16, vendor
++ * mxc_epdc_v2_fb.c:2418-2425). Validated and announced once per probe
++ * in mxc_epdc_init_hw(); consumed as priv->wb_external everywhere
++ * else.
++ */
++static char wb_mode[16] = "internal";
++module_param_string(wb_mode, wb_mode, sizeof(wb_mode), 0444);
++MODULE_PARM_DESC(wb_mode,
++		 "Working buffer mode: internal (default, today's driver) or external (the vendor architecture, CPU-built entries)");
++
+ void mxc_epdc_powerup(struct mxc_epdc *priv)
+ {
+ 	int ret = 0;
+@@ -242,18 +262,86 @@
+ 	/* EPDC_CTRL */
+ 	reg_val = epdc_read(priv, EPDC_CTRL);
+ 	reg_val &= ~EPDC_CTRL_UPD_DATA_SWIZZLE_MASK;
+-	reg_val |= EPDC_CTRL_UPD_DATA_SWIZZLE_NO_SWAP;
++	if (priv->wb_external)
++		/*
++		 * The vendor recipe, copied not rationalised: in
++		 * EPDC_STANDARD_MODE the vendor sets ALL_BYTES_SWAP on the
++		 * UPD_DATA side (mxc_epdc_v2_fb.c:2407-2409) while LUT
++		 * data stays NO_SWAP (:2413-2414, re-proven byte-exact in
++		 * DEVIATIONS 117). With EPDC_UPD_ADDR = 0 the update-data
++		 * fetch this nominally swizzles may never happen, but the
++		 * working configuration ships this bit and this round
++		 * copies a proven machine.
++		 */
++		reg_val |= EPDC_CTRL_UPD_DATA_SWIZZLE_ALL_BYTES_SWAP;
++	else
++		reg_val |= EPDC_CTRL_UPD_DATA_SWIZZLE_NO_SWAP;
+ 	reg_val &= ~EPDC_CTRL_LUT_DATA_SWIZZLE_MASK;
+ 	reg_val |= EPDC_CTRL_LUT_DATA_SWIZZLE_NO_SWAP;
+ 	epdc_write(priv, EPDC_CTRL_SET, reg_val);
+ 
+ 	/* EPDC_FORMAT - 2bit TFT and buf_pix_fmt Buf pixel format */
+-	reg_val = EPDC_FORMAT_TFT_PIXEL_FORMAT_2BIT
+-		| priv->buf_pix_fmt
+-	    | ((0x0 << EPDC_FORMAT_DEFAULT_TFT_PIXEL_OFFSET) &
+-	       EPDC_FORMAT_DEFAULT_TFT_PIXEL_MASK);
++	if (priv->wb_external) {
++		/*
++		 * The vendor's EPDC_FORMAT, verbatim: TFT_2BIT |
++		 * WB_TYPE_WB_EXTERNAL16 | P4N (mxc_epdc_v2_fb.c:2418-2425).
++		 * P4N is hardcoded there for every waveform (DEVIATIONS
++		 * 104); the external entry format is 4-bit CP/NP, so P4N
++		 * is part of the architecture, not a preference -- if the
++		 * waveform header (or buf_fmt) selected P5N, say so and
++		 * override it here, at the only register that carries it.
++		 */
++		if (priv->buf_pix_fmt != EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N)
++			dev_info(priv->drm.dev,
++				 "wb_mode=external: forcing P4N in EPDC_FORMAT (selected format was %x)\n",
++				 priv->buf_pix_fmt);
++		reg_val = EPDC_FORMAT_TFT_PIXEL_FORMAT_2BIT
++			| EPDC_FORMAT_WB_TYPE_WB_EXTERNAL16
++			| EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N
++		    | ((0x0 << EPDC_FORMAT_DEFAULT_TFT_PIXEL_OFFSET) &
++		       EPDC_FORMAT_DEFAULT_TFT_PIXEL_MASK);
++	} else {
++		reg_val = EPDC_FORMAT_TFT_PIXEL_FORMAT_2BIT
++			| priv->buf_pix_fmt
++		    | ((0x0 << EPDC_FORMAT_DEFAULT_TFT_PIXEL_OFFSET) &
++		       EPDC_FORMAT_DEFAULT_TFT_PIXEL_MASK);
++	}
+ 	epdc_write(priv, EPDC_FORMAT, reg_val);
+-	if (priv->rev >= 30) {
++
++	if (priv->wb_external) {
++		/*
++		 * External mode leaves WB_FIELD1/2 alone: the vendor never
++		 * writes them (DEVIATIONS 104), and their POR values --
++		 * 0xa003 = CP FROM 0, 0xc443 = NP FROM 4 (section 21) --
++		 * describe exactly where the external entry builder in
++		 * epdc_update.c puts CP and NP. The round-3g wb_field1/2
++		 * knobs stay honoured when EXPLICITLY set, so future
++		 * archaeology can probe the external engine too.
++		 */
++		if (priv->rev >= 30 && wb_field2 >= 0)
++			epdc_write(priv, EPDC_WB_FIELD2, wb_field2);
++		if (priv->rev >= 30 && wb_field1 >= 0)
++			epdc_write(priv, EPDC_WB_FIELD1, wb_field1);
++		/*
++		 * WB_FIELD3: the PTS field config iff the waveform carries
++		 * the advanced vcd/acd tail, else explicit zero -- the
++		 * vendor's only WB_FIELD write, transcribed from
++		 * mxc_epdc_v2_fb.c:2427-2441 (USAGE 7 = PTS, FROM 8,
++		 * TO 8, LEN 1). Ours is advanced (luts = 0x04, item 104).
++		 */
++		reg_val = 0;
++		if (priv->waveform_advanced)
++			reg_val =
++			    ((EPDC_WB_FIELD_USAGE_PTS << EPDC_WB_FIELD_USAGE_OFFSET) &
++			      EPDC_WB_FIELD_USAGE_MASK)
++			    | ((0x8 << EPDC_WB_FIELD_FROM_OFFSET) &
++			      EPDC_WB_FIELD_FROM_MASK)
++			    | ((0x8 << EPDC_WB_FIELD_TO_OFFSET) &
++			      EPDC_WB_FIELD_TO_MASK)
++			    | ((0x1 << EPDC_WB_FIELD_LEN_OFFSET) &
++			      EPDC_WB_FIELD_LEN_MASK);
++		epdc_write(priv, EPDC_WB_FIELD3, reg_val);
++	} else if (priv->rev >= 30) {
+ 		if (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P5N) {
+ 			/* 110 00101 0101 0100*/
+ 			epdc_write(priv, EPDC_WB_FIELD2,
+@@ -565,6 +653,27 @@
+ 			 "wb_field2=0x%04x: overriding the EPDC_WB_FIELD2 write in both format branches\n",
+ 			 wb_field2);
+ 
++	/*
++	 * Validate and announce the round-4 working-buffer mode once per
++	 * probe. Anything that is not exactly "internal" or "external"
++	 * falls back to internal -- the default path must stay bit-for-bit
++	 * today's driver, so an unrecognised string must not half-select
++	 * anything.
++	 */
++	if (strcmp(wb_mode, "external") == 0) {
++		priv->wb_external = true;
++		dev_info(priv->drm.dev,
++			 "wb_mode=external: WB_TYPE_WB_EXTERNAL16, CPU-built working-buffer entries (round 4)\n");
++		if (priv->rev < 30)
++			dev_warn(priv->drm.dev,
++				 "wb_mode=external is untested on EPDC rev %d < 30; the vendor recipe is from rev 3.x silicon\n",
++				 priv->rev);
++	} else if (strcmp(wb_mode, "internal") != 0) {
++		dev_warn(priv->drm.dev,
++			 "wb_mode=\"%s\" is not internal/external; keeping internal\n",
++			 wb_mode);
++	}
++
+ 	/* Initialize EPDC pins */
+ 	pinctrl = devm_pinctrl_get_select_default(priv->drm.dev);
+ 	if (IS_ERR(pinctrl)) {
+--- a/drivers/gpu/drm/mxc-epdc/epdc_regs.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_regs.h
+@@ -197,6 +197,15 @@
+ 	EPDC_FORMAT_BUF_PIXEL_SCALE_ROUND = 0x1000000,
+ 	EPDC_FORMAT_DEFAULT_TFT_PIXEL_MASK = 0xFF0000,
+ 	EPDC_FORMAT_DEFAULT_TFT_PIXEL_OFFSET = 16,
++	/*
++	 * Working-buffer type (libra2 round 4, wb_mode=external). Values
++	 * from the vendor tree's epdc_v2_regs.h:227-233; no public RM
++	 * documents them. WB_EXTERNAL16 is the only WB type the shipped
++	 * vendor pipeline ever programs (mxc_epdc_v2_fb.c:2418-2425).
++	 */
++	EPDC_FORMAT_WB_TYPE_MASK = 0x3000,
++	EPDC_FORMAT_WB_TYPE_WB_INTERNAL = 0x0,
++	EPDC_FORMAT_WB_TYPE_WB_EXTERNAL16 = 0x2000,
+ 	EPDC_FORMAT_BUF_PIXEL_FORMAT_MASK = 0x700,
+ 	EPDC_FORMAT_BUF_PIXEL_FORMAT_P2N = 0x200,
+ 	EPDC_FORMAT_BUF_PIXEL_FORMAT_P3N = 0x300,
+@@ -207,6 +216,25 @@
+ 	EPDC_FORMAT_TFT_PIXEL_FORMAT_4BIT = 0x2,
+ 	EPDC_FORMAT_TFT_PIXEL_FORMAT_4BIT_VCOM = 0x3,
+ 
++/*
++ * EPDC_WB_FIELDn field values (libra2 round 4). From the vendor tree's
++ * epdc_v2_regs.h:245-267 (NXP's own masks; no public RM). A WB_FIELD
++ * register describes one field of the 16-bit working-buffer entry:
++ * USAGE names it (5 = CP, 6 = NP, 7 = PTS), FROM is its bit position
++ * in the entry, TO its bit position in the LUT address, LEN its
++ * length minus one. The vendor's only WB_FIELD write is the FIELD3
++ * PTS config for advanced waveforms (mxc_epdc_v2_fb.c:2429-2441).
++ */
++	EPDC_WB_FIELD_USAGE_MASK = 0xE000,
++	EPDC_WB_FIELD_USAGE_OFFSET = 13,
++	EPDC_WB_FIELD_USAGE_PTS = 0x7,
++	EPDC_WB_FIELD_FROM_MASK = 0x1F00,
++	EPDC_WB_FIELD_FROM_OFFSET = 8,
++	EPDC_WB_FIELD_TO_MASK = 0xF0,
++	EPDC_WB_FIELD_TO_OFFSET = 4,
++	EPDC_WB_FIELD_LEN_MASK = 0xF,
++	EPDC_WB_FIELD_LEN_OFFSET = 0,
++
+ /* EPDC_FIFOCTRL field values */
+ 	EPDC_FIFOCTRL_ENABLE_PRIORITY = 0x80000000,
+ 	EPDC_FIFOCTRL_FIFO_INIT_LEVEL_MASK = 0xFF0000,
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/delay.h>
++#include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <asm/cacheflush.h>
+@@ -114,6 +115,18 @@
+ {
+ 	u32 val;
+ 
++	/*
++	 * External working buffer: there is no update buffer to fetch --
++	 * the entries already carry NP -- and the vendor writes literal
++	 * zeros here (mxc_epdc_v2_fb.c:1858-1863 for UPD_ADDR,
++	 * :1937-1943 for UPD_STRIDE). Coordinates and size still
++	 * describe the region the EPDC processes.
++	 */
++	if (priv->wb_external) {
++		addr = 0;
++		stride = 0;
++	}
++
+ 	epdc_write(priv, EPDC_UPD_ADDR, addr);
+ 	val = (y << EPDC_UPD_CORD_YCORD_OFFSET) | x;
+ 	epdc_write(priv, EPDC_UPD_CORD, val);
+@@ -260,8 +273,19 @@
+ 	 * completes.  Also, note that there is no impact to other versions
+ 	 * of EPDC by reading LUT status here.
+ 	 */
+-	if (priv->cur_update != NULL)
+-		priv->epdc_colliding_luts = epdc_get_colliding_luts(priv);
++	if (priv->cur_update != NULL) {
++		/*
++		 * External mode: collisions are found by the CPU entry
++		 * builder, not the EPDC (whose collision engine belongs
++		 * to the internal-WB path; the vendor substitutes its
++		 * PXP's collision info the same way,
++		 * mxc_epdc_v2_fb.c:6547-6550).
++		 */
++		if (priv->wb_external)
++			priv->epdc_colliding_luts = priv->extwb_colliding_luts;
++		else
++			priv->epdc_colliding_luts = epdc_get_colliding_luts(priv);
++	}
+ 
+ 	/* Clear the interrupt mask for any interrupts signalled */
+ 	epdc_write(priv, EPDC_IRQ_MASK_CLEAR, ints_fired);
+@@ -390,6 +414,177 @@
+ }
+ 
+ /*
++ * ---- The external working buffer (libra2 round 4, wb_mode=external) ----
++ *
++ * The vendor architecture on this panel (docs/plans/round-4-external-wb.md
++ * and the round-4 DEVIATIONS entries): a 16-bit external working buffer is
++ * rebuilt per update -- there by the PXP WFE-A engine
++ * (mxc_epdc_v2_fb.c:3859, pxp_wfe_a_process), here by the CPU -- and the
++ * EPDC merely scans it. The entry format, pinned from the WFE-A engine
++ * configuration (pxp_dma_v3.c) and three independent cross-checks (the
++ * round-4 architecture study):
++ *
++ *   [3:0]   CP, the pixel's current 4-bit gray  (WFA_ARRAY_PIXEL0_MASK
++ *           span 0-3, pxp_dma_v3.c:2021-2029; "fetch CP" mask 0xf,
++ *           :2122-2123; WB_FIELD1 POR 0xa003 = USAGE CP, FROM 0)
++ *   [7:4]   NP, the 4-bit gray it is heading to (WFA_ARRAY_PIXEL1_MASK
++ *           span 4-7, :2031-2039; WB_FIELD2 POR 0xc443 = USAGE NP,
++ *           FROM 4; the vendor's own CPU init writes 0x00F0 = "at
++ *           black, heading to white", mxc_epdc_v2_fb.c:8670-8675)
++ *   [9:8]   PTS flags (WFA_ARRAY_PIXEL3_MASK span 8-9, :2041-2049; the
++ *           vendor's WB_FIELD3 PTS write names FROM 8,
++ *           mxc_epdc_v2_fb.c:2429-2441). Our waveform's frames
++ *           replicate their 256-nibble matrix 4x (DEVIATIONS 107), so
++ *           every PTS value reads the same data; the builder writes 0.
++ *   [15:10] the LUT number that owns the pixel (WFA_ARRAY_PIXEL4_MASK
++ *           span 10-15, :2051-2059; "fetch LUT" 6-bit mask, :2140-2141;
++ *           64 LUTs)
++ *
++ * The EPDC resolves each scanned entry to LUT address
++ * {PTS->bits 9:8, NP->bits 7:4, CP->bits 3:0} (the WB_FIELD TO values),
++ * which is exactly DEVIATIONS 107's proven to4*16+from4 matrix layout.
++ * LUT 0 is reserved: the init fill leaves every pixel carrying LUT 0
++ * (used once, by the mode-0 INIT), so handing it to a later update
++ * would make the whole panel that update's property (the vendor
++ * reserves it the same way, mxc_epdc_v2_fb.c:226, :2199).
++ */
++
++/*
++ * Pure entry arithmetic, deliberately free of kernel types' headers so
++ * the bench self-test in tests/56-mainline-kernel.sh can extract,
++ * compile and run it against known vectors. Promote-and-pack: the old
++ * entry's NP is the state the pixel reached (or is heading to -- the
++ * caller has already excluded still-driving pixels as collisions), the
++ * update byte's HIGH nibble is the new target (the vendor Y4 quantizer
++ * writes "gcPix & 0xf0", mxc_epdc_v2_fb.c:10275, and the WFE-A reads
++ * the update byte's span 4-7, pxp_dma_v3.c:2062-2070).
++ */
++/* EXTWB-ENTRY-BEGIN (bench self-test marker; keep self-contained) */
++static u16 epdc_extwb_entry(u16 old_entry, u8 upd_byte, u32 lut_num)
++{
++	u16 cp = (old_entry >> 4) & 0xf;
++	u16 np = (upd_byte >> 4) & 0xf;
++
++	return cp | (np << 4) | ((u16)(lut_num & 0x3f) << 10);
++}
++/* EXTWB-ENTRY-END */
++
++/*
++ * Rebuild the external working-buffer entries for one update region:
++ * the CPU replacement for the vendor's per-update pxp_wfe_a_process
++ * pass (fetch update buffer + old WB, store new WB). Runs under
++ * queue_mutex, strictly serialised against the scrub below. Reads and
++ * writes the DMA working buffer in place; entries are 16-bit and the
++ * TCE may be scanning other regions concurrently, exactly as it does
++ * under the vendor's WFE-A.
++ *
++ * Collision policy, the vendor's: a pixel whose old entry names a LUT
++ * that is still driving (EPDC_STATUS_LUTS, the same status the vendor
++ * hands its engine, mxc_epdc_v2_fb.c:9848-9850) is left untouched and
++ * its LUT recorded; the update still submits for the pixels it won,
++ * and the driver's existing collision machinery resubmits the region
++ * when the victims complete.
++ */
++static void epdc_extwb_build(struct mxc_epdc *priv, struct drm_rect *rect,
++			     u32 lut_num, u32 update_mode)
++{
++	u16 *wb = (u16 *)priv->working_buffer_virt;
++	u8 *upd = (u8 *)priv->epdc_mem_virt;
++	u64 active_luts;
++	u32 x, y;
++	int claimed = 0;
++
++	active_luts = (u64)epdc_read(priv, EPDC_STATUS_LUTS) |
++		      ((u64)epdc_read(priv, EPDC_STATUS_LUTS2) << 32);
++
++	priv->extwb_colliding_luts = 0;
++	drm_rect_init(&priv->extwb_coll_rect, 0, 0, 0, 0);
++
++	for (y = rect->y1; y < rect->y2; y++) {
++		u32 row = y * priv->epdc_mem_width;
++
++		for (x = rect->x1; x < rect->x2; x++) {
++			u16 old = wb[row + x];
++			u32 old_lut = (old >> 10) & 0x3f;
++			u16 entry;
++
++			if (old_lut != 0 &&
++			    (active_luts & BIT_ULL(old_lut))) {
++				/* still driving: this pixel is a collision */
++				if (priv->extwb_colliding_luts == 0)
++					drm_rect_init(&priv->extwb_coll_rect,
++						      x, y, 1, 1);
++				priv->extwb_coll_rect.x1 =
++					min_t(int, priv->extwb_coll_rect.x1, x);
++				priv->extwb_coll_rect.y1 =
++					min_t(int, priv->extwb_coll_rect.y1, y);
++				priv->extwb_coll_rect.x2 =
++					max_t(int, priv->extwb_coll_rect.x2, x + 1);
++				priv->extwb_coll_rect.y2 =
++					max_t(int, priv->extwb_coll_rect.y2, y + 1);
++				priv->extwb_colliding_luts |= BIT_ULL(old_lut);
++				continue;
++			}
++
++			entry = epdc_extwb_entry(old, upd[row + x], lut_num);
++
++			if (update_mode == UPDATE_MODE_PARTIAL &&
++			    (entry & 0xf) == ((entry >> 4) & 0xf))
++				/* partial update: unchanged pixel stays out */
++				continue;
++
++			wb[row + x] = entry;
++			claimed++;
++		}
++	}
++
++	/* the region this LUT's entries live in, for scrub-on-complete */
++	priv->extwb_lut_rect[lut_num & 0x3f] = *rect;
++
++	/* entries must be in DRAM before EPDC_UPD_CTRL is written */
++	wmb();
++
++	dev_dbg(priv->drm.dev,
++		"extwb build: lut %u, %d claimed, collisions 0x%llx\n",
++		lut_num, claimed, priv->extwb_colliding_luts);
++}
++
++/*
++ * Retire a completed LUT's entries: clear the LUT field (to reserved
++ * LUT 0) so the number can be reassigned without stale pixels tagging
++ * along, keeping CP/NP intact for the next promote. The vendor does
++ * this with WFE cleanup passes (the "lut_clean" stage tables,
++ * pxp_dma_v3.c:4097-4146, and pxp_clear_wb_work_func on exhaustion,
++ * mxc_epdc_v2_fb.c:2190-2199); doing it eagerly at completion keeps
++ * the invariant simple: entries only ever name an active LUT or LUT 0.
++ * Runs from the interrupt workqueue under queue_mutex, serialised
++ * against the builder.
++ */
++static void epdc_extwb_scrub_lut(struct mxc_epdc *priv, u32 lut_num)
++{
++	u16 *wb = (u16 *)priv->working_buffer_virt;
++	struct drm_rect *rect = &priv->extwb_lut_rect[lut_num & 0x3f];
++	u32 x, y;
++
++	if (lut_num == 0 || drm_rect_width(rect) <= 0)
++		return;
++
++	for (y = rect->y1; y < rect->y2; y++) {
++		u32 row = y * priv->epdc_mem_width;
++
++		for (x = rect->x1; x < rect->x2; x++) {
++			u16 old = wb[row + x];
++
++			if (((old >> 10) & 0x3f) == (lut_num & 0x3f))
++				wb[row + x] = old & 0x03ff;
++		}
++	}
++
++	drm_rect_init(rect, 0, 0, 0, 0);
++	wmb();
++}
++
++/*
+  * Waveform-mode pin (libra2 grayscale experiment, round 3e).
+  * -1 = keep today's behaviour bit-for-bit: updates carrying
+  * WAVEFORM_MODE_AUTO set the AUTOWV bit below and the EPDC hardware
+@@ -426,6 +621,19 @@
+ 		    ((np_val << EPDC_UPD_FIXED_FIXNP_OFFSET) &
+ 		     EPDC_UPD_FIXED_FIXNP_MASK) | EPDC_UPD_FIXED_FIXNP_EN;
+ 
++		/*
++		 * External mode: the vendor's test-mode (INIT) submit
++		 * fixes CP as well as NP (mxc_epdc_v2_fb.c:2005-2013);
++		 * this fork only fixes NP, which is field-proven for the
++		 * internal engine (section 17's INIT) but not for the
++		 * external one, so external mode copies the vendor
++		 * exactly.
++		 */
++		if (priv->wb_external)
++			reg_val |=
++			    ((np_val << EPDC_UPD_FIXED_FIXCP_OFFSET) &
++			     EPDC_UPD_FIXED_FIXCP_MASK) | EPDC_UPD_FIXED_FIXCP_EN;
++
+ 		epdc_write(priv, EPDC_UPD_FIXED, reg_val);
+ 
+ 		reg_val = EPDC_UPD_CTRL_USE_FIXED;
+@@ -439,6 +647,21 @@
+ 		waveform_mode = force_wv_mode;
+ 	}
+ 
++	/*
++	 * External mode never hands the mode choice to hardware AUTOWV:
++	 * the vendor resolves AUTO in software before submission (from
++	 * the PXP histogram, mxc_epdc_v2_fb.c:3889-3935; NXP's production
++	 * path never sets the AUTOWV bit in standard mode). Without the
++	 * PXP histogram the safe universal resolution is GC16, the same
++	 * mode merge conflicts already collapse to. force_wv_mode above
++	 * still takes precedence when set.
++	 */
++	if (priv->wb_external && waveform_mode == WAVEFORM_MODE_AUTO) {
++		dev_dbg(priv->drm.dev, "wb_mode=external: AUTO -> gc16 (%d)\n",
++			priv->wv_modes.mode_gc16);
++		waveform_mode = priv->wv_modes.mode_gc16;
++	}
++
+ 	if (waveform_mode == WAVEFORM_MODE_AUTO)
+ 		reg_val |= EPDC_UPD_CTRL_AUTOWV;
+ 	else
+@@ -450,6 +673,16 @@
+ 	    ((lut_num << EPDC_UPD_CTRL_LUT_SEL_OFFSET) &
+ 	     EPDC_UPD_CTRL_LUT_SEL_MASK) |
+ 	    update_mode;
++
++	/*
++	 * The vendor ORs USE_FIXED into every standard-mode submission
++	 * (reg_val |= 0x80000000, mxc_epdc_v2_fb.c:2032-2036) -- with the
++	 * FIX enables clear this is the "no update data" form of the
++	 * update-processing pass. Copied as part of the recipe.
++	 */
++	if (priv->wb_external)
++		reg_val |= EPDC_UPD_CTRL_USE_FIXED;
++
+ 	epdc_write(priv, EPDC_UPD_CTRL, reg_val);
+ }
+ 
+@@ -484,7 +717,20 @@
+ 
+ static inline bool epdc_any_luts_available(struct mxc_epdc *priv)
+ {
+-	bool luts_available =
++	bool luts_available;
++
++	/*
++	 * External mode does not trust STATUS_NEXTLUT (it belongs to the
++	 * internal-WB machinery; the vendor's standard mode replaces both
++	 * this check and the chooser with software over the raw LUT
++	 * status, mxc_epdc_v2_fb.c:2140-2147, :2190-2207). Available
++	 * means: any LUT beyond the reserved LUT 0 idle.
++	 */
++	if (priv->wb_external)
++		return (epdc_read(priv, EPDC_STATUS_LUTS) != 0xFFFFFFFE) ||
++		       (epdc_read(priv, EPDC_STATUS_LUTS2) != 0xFFFFFFFF);
++
++	luts_available =
+ 	    (epdc_read(priv, EPDC_STATUS_NEXTLUT) &
+ 	     EPDC_STATUS_NEXTLUT_NEXT_LUT_VALID) ? true : false;
+ 	return luts_available;
+@@ -533,6 +779,17 @@
+ 	used_luts = luts_status | unprocessed_luts;
+ 
+ 	/*
++	 * External working buffer: LUT 0 is reserved (the idle entries
++	 * and the one-shot INIT own it -- see the entry-format comment
++	 * above; the vendor's standard-mode chooser pins it the same way,
++	 * "do not use LUT0", mxc_epdc_v2_fb.c:226, :2199), so it is
++	 * always "used" here. Everything else is the driver's normal
++	 * rev >= 30 selection.
++	 */
++	if (priv->wb_external)
++		used_luts |= 0x1;
++
++	/*
+ 	 * Selecting a LUT to minimize incidence of TCE Underrun Error
+ 	 * --------------------------------------------------------
+ 	 * We want to find the lowest order LUT that is of greater
+@@ -776,6 +1033,18 @@
+ 	epdc_write(priv, EPDC_TEMP,
+ 		   mxc_epdc_fb_get_temp_index(priv, TEMP_USE_AMBIENT));
+ 
++	/*
++	 * External working buffer: build the region's entries on the CPU
++	 * before the EPDC is told anything -- the vendor sequence, where
++	 * the WFE-A pass completes before the EPDC submission
++	 * (mxc_epdc_v2_fb.c:5045-5071). Any collisions found are held in
++	 * priv->extwb_colliding_luts for the IRQ path.
++	 */
++	if (priv->wb_external)
++		epdc_extwb_build(priv, &adj_update_region,
++				 upd_data_list->lut_num,
++				 upd_data_list->update_desc->upd_data.update_mode);
++
+ 	/* Program EPDC update to process buffer */
+ 
+ 	epdc_set_update_area(priv, update_addr,
+@@ -881,7 +1150,15 @@
+ {
+ 	struct update_desc_list *upd_desc;
+ 
+-	if ((priv->rev < 30) || (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N))
++	/*
++	 * External mode always converts with the Y4-in-the-high-nibble
++	 * quantizer: the intermediate buffer plays the vendor's Y4
++	 * update-buffer role (the WFE-A reads the byte's high nibble,
++	 * pxp_dma_v3.c:2062-2070; the vendor quantizer is "gcPix & 0xf0",
++	 * mxc_epdc_v2_fb.c:10275), whatever the header selected.
++	 */
++	if (priv->wb_external ||
++	    (priv->rev < 30) || (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N))
+ 		epdc_from_rgb_clear_lower_nibble(clip, vaddr, pitch,
+ 						 (u8 *)priv->epdc_mem_virt,
+ 						 priv->epdc_mem_width);
+@@ -958,9 +1235,22 @@
+ 	/* Capture EPDC status one time to limit exposure to race conditions */
+ 	epdc_luts_active = epdc_any_luts_active(priv);
+ 	epdc_wb_busy = epdc_is_working_buffer_busy(priv);
+-	epdc_lut_cancelled = epdc_is_lut_cancelled(priv);
+ 	epdc_luts_avail = epdc_any_luts_available(priv);
+-	epdc_collision = epdc_is_collision(priv);
++
++	/*
++	 * External mode: cancel and collision status come from the CPU
++	 * entry builder, not the internal-WB engine's registers. The
++	 * vendor makes the same substitution in its standard mode --
++	 * cancelled forced 0, collision from its engine's report
++	 * (mxc_epdc_v2_fb.c:6535-6550).
++	 */
++	if (priv->wb_external) {
++		epdc_lut_cancelled = 0;
++		epdc_collision = (priv->extwb_colliding_luts != 0);
++	} else {
++		epdc_lut_cancelled = epdc_is_lut_cancelled(priv);
++		epdc_collision = epdc_is_collision(priv);
++	}
+ 
+ 	epdc_irq_stat = (u64)epdc_read(priv, EPDC_IRQ1) |
+ 			((u64)epdc_read(priv, EPDC_IRQ2) << 32);
+@@ -989,6 +1279,15 @@
+ 
+ 		epdc_clear_lut_complete_irq(priv, i);
+ 
++		/*
++		 * External mode: retire the completed LUT's entries so
++		 * the number can be reassigned without stale pixels
++		 * tagging along (see epdc_extwb_scrub_lut above). Under
++		 * queue_mutex, so serialised against the builder.
++		 */
++		if (priv->wb_external)
++			epdc_extwb_scrub_lut(priv, i);
++
+ 		priv->luts_complete_wb |= 1ULL << i;
+ 
+ 		priv->lut_update_order[i] = 0;
+@@ -1110,17 +1409,28 @@
+ 			 * are provided by HW.  Recompute new bounds here.
+ 			 */
+ 
+-			coll_coord = epdc_read(priv, EPDC_UPD_COL_CORD);
+-			coll_size = epdc_read(priv, EPDC_UPD_COL_SIZE);
+-			drm_rect_init(&priv->cur_update->update_desc->upd_data.update_region,
+-				(coll_coord & EPDC_UPD_COL_CORD_XCORD_MASK)
+-					>> EPDC_UPD_COL_CORD_XCORD_OFFSET,
+-				(coll_coord & EPDC_UPD_COL_CORD_YCORD_MASK)
+-					>> EPDC_UPD_COL_CORD_YCORD_OFFSET,
+-				((coll_size & EPDC_UPD_COL_SIZE_WIDTH_MASK)
+-					>> EPDC_UPD_COL_SIZE_WIDTH_OFFSET),
+-				((coll_size & EPDC_UPD_COL_SIZE_HEIGHT_MASK)
+-					>> EPDC_UPD_COL_SIZE_HEIGHT_OFFSET));
++			if (priv->wb_external) {
++				/*
++				 * The CPU builder tracked the collided
++				 * pixels' bounding box; the UPD_COL
++				 * registers belong to the internal
++				 * engine's collision hardware.
++				 */
++				priv->cur_update->update_desc->upd_data.update_region =
++					priv->extwb_coll_rect;
++			} else {
++				coll_coord = epdc_read(priv, EPDC_UPD_COL_CORD);
++				coll_size = epdc_read(priv, EPDC_UPD_COL_SIZE);
++				drm_rect_init(&priv->cur_update->update_desc->upd_data.update_region,
++					(coll_coord & EPDC_UPD_COL_CORD_XCORD_MASK)
++						>> EPDC_UPD_COL_CORD_XCORD_OFFSET,
++					(coll_coord & EPDC_UPD_COL_CORD_YCORD_MASK)
++						>> EPDC_UPD_COL_CORD_YCORD_OFFSET,
++					((coll_size & EPDC_UPD_COL_SIZE_WIDTH_MASK)
++						>> EPDC_UPD_COL_SIZE_WIDTH_OFFSET),
++					((coll_size & EPDC_UPD_COL_SIZE_HEIGHT_MASK)
++						>> EPDC_UPD_COL_SIZE_HEIGHT_OFFSET));
++			}
+ 
+ 			/*
+ 			 * If we collide with newer updates, then
+@@ -1193,6 +1503,9 @@
+ 		/* Clear current update */
+ 		priv->cur_update = NULL;
+ 
++		/* and the CPU builder's collision report along with it */
++		priv->extwb_colliding_luts = 0;
++
+ 		/* Clear IRQ for working buffer */
+ 		epdc_working_buf_intr(priv, false);
+ 		epdc_clear_working_buf_irq(priv);
+--- a/drivers/gpu/drm/mxc-epdc/epdc_waveform.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_waveform.c
+@@ -193,6 +193,16 @@
+ 	else
+ 		priv->buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N;
+ 
++	/*
++	 * The vendor's reading of the same two bits (round 4): nonzero
++	 * means the file carries the advanced vcd/acd tail
++	 * (WAVEFORM_HDR_LUT_ADVANCED_ALGO_MASK, vendor mxc_epdc_v2_fb.c
++	 * :518, :7805-7818; the disagreement is DEVIATIONS 104). Only
++	 * consumed by wb_mode=external, to gate the WB_FIELD3 PTS write
++	 * exactly as it gates the vendor's.
++	 */
++	priv->waveform_advanced = (wv_file->wdh.luts & 0xC) != 0;
++
+ 	switch (buf_fmt) {
+ 	case 0:
+ 		break;
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -34,6 +34,14 @@
+ 
+ #define FB_POWERDOWN_DISABLE			-1
+ 
++/*
++ * The idle external working-buffer entry (wb_mode=external, round 4):
++ * CP = 0 (black), NP = 0xF (white), LUT 0, flags 0 -- the vendor's own
++ * init value (mxc_epdc_v2_fb.c:8673), consistent with the
++ * flash-to-white INIT that follows it. Entry format: epdc_update.c.
++ */
++#define EPDC_EXTWB_IDLE_ENTRY			0x00F0
++
+ struct mxcfb_update_data {
+ 	struct drm_rect update_region;
+ 	u32 waveform_mode;
+@@ -91,6 +99,27 @@
+ 	dma_addr_t working_buffer_phys;
+ 	u32 working_buffer_size;
+ 
++	/*
++	 * External working-buffer mode (libra2 round 4, wb_mode=external;
++	 * docs/plans/round-4-external-wb.md). All false/zero in internal
++	 * mode, where none of it is ever read.
++	 */
++	bool wb_external;
++	/*
++	 * The waveform carries the advanced vcd/acd tail: header luts
++	 * field & 0xC nonzero, the vendor's reading of the bits mainline
++	 * reads as a buffer-width selector (DEVIATIONS 104; vendor
++	 * mxc_epdc_v2_fb.c:7805-7818). Gates the WB_FIELD3 PTS write in
++	 * external mode, exactly as it gates the vendor's.
++	 */
++	bool waveform_advanced;
++	/* colliding-LUT mask found by the CPU entry builder for cur_update */
++	u64 extwb_colliding_luts;
++	/* bounding box of the collided pixels, for resubmission */
++	struct drm_rect extwb_coll_rect;
++	/* region each LUT's entries were claimed in, for scrub-on-complete */
++	struct drm_rect extwb_lut_rect[64];
++
+ 	/* waveform related stuff */
+ 	int trt_entries;
+ 	int temp_index;
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -203,6 +203,21 @@
+ 				   &priv->working_buffer_phys,
+ 				   GFP_DMA | GFP_KERNEL);
+ 
++	/*
++	 * External working buffer (wb_mode=external, round 4): initialise
++	 * every 16-bit entry to the vendor's idle value -- exactly the CPU
++	 * fill the vendor does at probe (mxc_epdc_v2_fb.c:8670-8675). In
++	 * internal mode the buffer is left untouched, as today.
++	 */
++	if (priv->wb_external && priv->working_buffer_virt) {
++		u16 *wk_p = (u16 *)priv->working_buffer_virt;
++		int i;
++
++		for (i = 0; i < m->hdisplay * m->vdisplay; i++)
++			wk_p[i] = EPDC_EXTWB_IDLE_ENTRY;
++		wmb();
++	}
++
+ 	if (priv->working_buffer_virt && priv->epdc_mem_virt) {
+ 		struct drm_rect clip;
+ 		struct drm_gem_dma_object *gem;

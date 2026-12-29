@@ -1,0 +1,10 @@
+[Unit]
+Description=Choose reMarkable interface
+RequiresMountsFor=/home/root/inkhub-dev
+Before=xochitl.service inkhub.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/select.sh
+RemainAfterExit=yes

@@ -1,0 +1,597 @@
+Replace Kobo's four Wi-Fi scripts with calls into libra2-wifi.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree, after 0001-0013; upstream files
+enable-wifi.sh, disable-wifi.sh, obtain-ip.sh and release-ip.sh, which
+the kobo release ships at the top of the payload and which
+frontend/device/kobo/device.lua execs by relative path (:27, :30,
+:1118, :1122). Round 9d, the audit's last Wi-Fi row
+(docs/koreader-port.md section 10).
+
+WHAT WAS BROKEN, and it was two things that had to be fixed together.
+
+The four scripts are written for Nickel's world. enable-wifi.sh wants
+PLATFORM and WIFI_MODULE in the environment, insmods vendor modules out
+of /drivers/${PLATFORM}/wifi, toggles the chip's power rail through
+ntx_io ioctl 208 or sdio_wifi_pwr, and points wpa_supplicant at
+/mnt/onboard/.kobo/wpa_supplicant.conf. Not one of those exists on this
+system: the radio is rtw88_8723ds under a mainline kernel, the power
+rail belongs to the device tree's reg_wifi and wifi_pwrseq, and the
+config lives on the card at libra2-linux/wifi/wpa_supplicant.conf. So
+KOReader's Wi-Fi menu did nothing at all, quietly.
+
+And INTERFACE was not exported by our wrapper, so device.lua:1110 fell
+back to "eth0" and every NetworkMgr state read looked at an interface
+that is not there. That half is fixed in koreader-launch.sh, which now
+exports INTERFACE from layout.conf's WIFI_IFACE - the launcher owns
+where that name is written down, and a second copy of it inside a patch
+would be the "two mappings of one table" this series already refuses.
+
+WHY BOTH IN ONE CHANGE. Section 10 of the port memo said it plainly:
+exporting INTERFACE on its own would make things WORSE. device.lua:1123
+kills the Wi-Fi at start if the interface is up and not yet associated,
+so with a working INTERFACE and Kobo's own disable-wifi.sh, KOReader
+would have torn down a connection this system had made. The scripts had
+to become ours in the same change that told KOReader which interface to
+look at.
+
+WHAT THEY BECOME. enable-wifi.sh and disable-wifi.sh are one line each,
+into /usr/sbin/libra2-wifi, which is the same helper the launcher's own
+Wi-Fi page runs: one implementation of turning this radio on, whoever
+asked, and the switch on the card written either way, so the launcher
+and the reader's app cannot disagree about the state. obtain-ip.sh and
+release-ip.sh talk to the udhcpc S40libra2-wifi already started - SIGUSR1
+to renew, SIGUSR2 to release - rather than starting and killing clients
+of their own, so exactly one thing owns that process's lifetime.
+
+restore-wifi-async.sh is left exactly as upstream wrote it. It calls
+./enable-wifi.sh and ./obtain-ip.sh and waits for wpa_state=COMPLETED in
+between, which is correct against these replacements as it stands; a
+fifth rewritten script would have been a fifth thing to keep in step for
+no gain.
+
+Not environment-gated, unlike patches 0001 and 0004. There is nothing to
+preserve for a stock Kobo here: these four files are being replaced with
+code that names /usr/sbin/libra2-wifi and /etc/libra2-linux/layout.conf,
+and a payload assembled by this tree is never run on stock firmware.
+
+--- a/enable-wifi.sh
++++ b/enable-wifi.sh
+@@ -1,226 +1,20 @@
+ #!/bin/sh
+-
+-# NOTE: Close any non-standard fds, so that it doesn't come back to bite us in the ass with USBMS (or sockets) later...
+-for fd in /proc/"$$"/fd/*; do
+-    close_me="false"
+-    fd_id="$(basename "${fd}")"
+-    fd_path="$(readlink -f "${fd}")"
+-
+-    if [ -e "${fd}" ] && [ "${fd_id}" -gt 2 ]; then
+-        if [ -S "${fd}" ]; then
+-            # Close any and all sockets
+-            # NOTE: Old busybox builds do something stupid when attempting to canonicalize pipes/sockets...
+-            #       (i.e., they'll spit out ${fd} as-is, losing any and all mention of a socket/pipe).
+-            fd_path="$(readlink "${fd}")"
+-            close_me="true"
+-        elif [ -p "${fd}" ]; then
+-            # We *might* be catching temporary pipes created by this very test, se we have to leave pipes alone...
+-            # Although it would take extremely unlucky timing, as by the time we go through the top-level -e test,
+-            # said temporary pipe is already gone, and as such we *should* never really enter this branch for temporary pipes ;).
+-            fd_path="$(readlink "${fd}")"
+-            close_me="false"
+-        else
+-            # NOTE: dash (meaning, in turn, busybox's ash) uses fd 10+ open to /dev/tty or $0 (w/ CLOEXEC)
+-            # NOTE: The last fd != fd_path check is there to (potentially) whitelist non-regular files we might have failed to handle,
+-            #       it's designed to match the unhelpful result from old buysbox's readlink -f on non-regular files (c.f., previous notes).
+-            if [ "${fd_path}" != "/dev/tty" ] && [ "${fd_path}" != "$(readlink -f "${0}")" ] && [ "${fd}" != "${fd_path}" ]; then
+-                close_me="true"
+-            else
+-                close_me="false"
+-            fi
+-        fi
+-    fi
+-
+-    if [ "${fd_id}" -gt 2 ]; then
+-        if [ "${close_me}" = "true" ]; then
+-            eval "exec ${fd_id}>&-"
+-            echo "[enable-wifi.sh] Closed fd ${fd_id} -> ${fd_path}"
+-        else
+-            # Try to log something more helpful when old busybox's readlink -f mangled it...
+-            if [ "${fd}" = "${fd_path}" ]; then
+-                fd_path="${fd_path} => $(readlink "${fd}")"
+-                if [ ! -e "${fd}" ]; then
+-                    # Flag (potentially?) temporary items as such
+-                    fd_path="${fd_path} (temporary?)"
+-                fi
+-            fi
+-            echo "[enable-wifi.sh] Left fd ${fd_id} -> ${fd_path} open"
+-        fi
+-    fi
+-done
+-
+-# Some platforms do *NOT* use sdio_wifi_pwr, even when it is physically there...
+-POWER_TOGGLE="module"
+-# We also want to choose the wpa_supplicant driver depending on the module...
+-WPA_SUPPLICANT_DRIVER="wext"
+-# And some platforms also put the modules in some funkier paths...
+-KMOD_PATH="/drivers/${PLATFORM}/wifi"
+-case "${WIFI_MODULE}" in
+-    "moal")
+-        POWER_TOGGLE="ntx_io"
+-        WPA_SUPPLICANT_DRIVER="nl80211"
+-        ;;
+-    "wlan_drv_gen4m")
+-        POWER_TOGGLE="wmt"
+-        WPA_SUPPLICANT_DRIVER="nl80211"
+-        KMOD_PATH="/drivers/${PLATFORM}/mt66xx"
+-        ;;
+-esac
+-
+-# Load the requested module if it isn't already
+-insmod_asneeded() {
+-    kmod="${1}"
+-    shift
+-
+-    if ! grep -q "^${kmod} " "/proc/modules"; then
+-        insmod "${KMOD_PATH}/${kmod}.ko" "${@}"
+-        usleep 250000
+-    fi
+-}
+-
+-# Power up WiFi chip
+-case "${POWER_TOGGLE}" in
+-    "ntx_io")
+-        # 208 is CM_WIFI_CTRL
+-        ./luajit frontend/device/kobo/ntx_io.lua 208 1
+-        ;;
+-    "wmt")
+-        # NOTE: Unlike earlier platforms, it seems the WiFi modules are only loaded once, and never unloaded.
+-        #       So, just make sure they actually are loaded before we go on...
+-        insmod_asneeded "wmt_drv"
+-        insmod_asneeded "wmt_chrdev_wifi"
+-        insmod_asneeded "wmt_cdev_bt"
+-        insmod_asneeded "${WIFI_MODULE}"
+-
+-        # Black magic courtesy of wmt_dbg_func_ctrl @ (out of tree) modules/connectivity/wmt_mt66xx/common_main/linux/wmt_dbg.c
+-        # Enable debug commands
+-        echo "0xDB9DB9" >/proc/driver/wmt_dbg
+-        # Disable the LPBK test
+-        echo "7 9 0" >/proc/driver/wmt_dbg
+-        # Nickel appears to sleep for ~1s
+-        sleep 1
+-        echo "0xDB9DB9" >/proc/driver/wmt_dbg
+-        # Enable the LPBK test (this'll block for ~1.3s)
+-        echo "7 9 1" >/proc/driver/wmt_dbg
+-        # Finally, power on the chip
+-        echo 1 >/dev/wmtWifi
+-        ;;
+-    *)
+-        if ! grep -q "^sdio_wifi_pwr " "/proc/modules"; then
+-            if [ -e "${KMOD_PATH}/sdio_wifi_pwr.ko" ]; then
+-                # Handle the shitty DVFS switcheroo...
+-                if [ -n "${CPUFREQ_DVFS}" ]; then
+-                    echo "userspace" >"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+-                    echo "1" >"/sys/devices/platform/mxc_dvfs_core.0/enable"
+-                fi
+-
+-                insmod "${KMOD_PATH}/sdio_wifi_pwr.ko"
+-            else
+-                # Poke the kernel via ioctl on platforms without the dedicated power module...
+-                ./luajit frontend/device/kobo/ntx_io.lua 208 1
+-            fi
+-        fi
+-        ;;
+-esac
+-# Moar sleep!
+-usleep 250000
+-
+-# Load WiFi modules
+-# NOTE: Used to be exported in WIFI_MODULE_PATH before FW 4.23
+-if ! grep -q "^${WIFI_MODULE} " "/proc/modules"; then
+-    # Set the Wi-Fi regulatory domain properly if necessary...
+-    WIFI_COUNTRY_CODE_PARM=""
+-    if grep -q "^WifiRegulatoryDomain=" "/mnt/onboard/.kobo/Kobo/Kobo eReader.conf"; then
+-        WIFI_COUNTRY_CODE="$(grep "^WifiRegulatoryDomain=" "/mnt/onboard/.kobo/Kobo/Kobo eReader.conf" | cut -d '=' -f2)"
+-
+-        case "${WIFI_MODULE}" in
+-            "8821cs")
+-                WIFI_COUNTRY_CODE_PARM="rtw_country_code=${WIFI_COUNTRY_CODE}"
+-                ;;
+-            "moal")
+-                WIFI_COUNTRY_CODE_PARM="reg_alpha2=${WIFI_COUNTRY_CODE}"
+-                ;;
+-        esac
+-    fi
+-
+-    VENDOR_WIFI_PARM=""
+-    case "${WIFI_MODULE}" in
+-        "moal")
+-            # NXP's driver for the Marvell 88W8987 RF SoC needs to be told what to choose between client, AP & WiFi DIRECT mode.
+-            VENDOR_WIFI_PARM="mod_para=nxp/wifi_mod_para_sd8987.conf"
+-
+-            # And, of course, it requires a submodule...
+-            WIFI_DEP_MOD="mlan"
+-            insmod "${KMOD_PATH}/${WIFI_DEP_MOD}.ko"
+-            # NOTE: Nickel sleeps for two whole seconds after each module loading.
+-            #       Let's try our usual timing instead...
+-            usleep 250000
+-            ;;
+-        "wlan_drv_gen4m")
+-            # Nothing to do here, we only load the modules once, so we should never enter this branch.
+-            ;;
+-    esac
+-
+-    WIFI_PARM=""
+-    if [ -n "${WIFI_COUNTRY_CODE_PARM}" ]; then
+-        if [ -n "${WIFI_PARM}" ]; then
+-            WIFI_PARM="${WIFI_PARM} ${WIFI_COUNTRY_CODE_PARM}"
+-        else
+-            WIFI_PARM="${WIFI_COUNTRY_CODE_PARM}"
+-        fi
+-    fi
+-    if [ -n "${VENDOR_WIFI_PARM}" ]; then
+-        if [ -n "${WIFI_PARM}" ]; then
+-            WIFI_PARM="${WIFI_PARM} ${VENDOR_WIFI_PARM}"
+-        else
+-            WIFI_PARM="${VENDOR_WIFI_PARM}"
+-        fi
+-    fi
+-
+-    if [ -e "${KMOD_PATH}/${WIFI_MODULE}.ko" ]; then
+-        if [ -n "${WIFI_PARM}" ]; then
+-            # shellcheck disable=SC2086
+-            insmod "${KMOD_PATH}/${WIFI_MODULE}.ko" ${WIFI_PARM}
+-        else
+-            insmod "${KMOD_PATH}/${WIFI_MODULE}.ko"
+-        fi
+-    elif [ -e "/drivers/${PLATFORM}/${WIFI_MODULE}.ko" ]; then
+-        # NOTE: Modules are unsorted on Mk. 8
+-        if [ -n "${WIFI_PARM}" ]; then
+-            # shellcheck disable=SC2086
+-            insmod "/drivers/${PLATFORM}/${WIFI_MODULE}.ko" ${WIFI_PARM}
+-        else
+-            insmod "/drivers/${PLATFORM}/${WIFI_MODULE}.ko"
+-        fi
+-    fi
+-fi
+-
+-# Race-y as hell, don't try to optimize this!
+-# NOTE: We're after a module insert, meaning Nickel may sleep for two whole seconds here.
+-case "${WIFI_MODULE}" in
+-    "moal")
+-        # NOTE: Bringup may be genuinely slower than usual with this chip, so, mimic Nickel's sleep patterns.
+-        sleep 2
+-        ;;
+-    *)
+-        sleep 1
+-        ;;
+-esac
+-
+-# Bring the network interface up & setup WiFi
+-ifconfig "${INTERFACE}" up
+-[ "${WIFI_MODULE}" = "dhd" ] && wlarm_le -i "${INTERFACE}" up
+-
+-# The wifi config moved in FW 5.x
+-if [ -f "/mnt/onboard/.kobo/wpa_supplicant.conf" ]; then
+-    # FIXME: This *might* be problematic for USBMS, as we allow Wi-Fi during USBMS (and it happens to be super useful for debugging).
+-    #        Although wpa_supplicant doesn't appear to keep an fd open to it (good boy!).
+-    WPA_SUPP_CONF="/mnt/onboard/.kobo/wpa_supplicant.conf"
+-    # -s not supported in FW 5.x
+-    WPA_SUPP_EXTRA_PARAMS=""
+-else
+-    WPA_SUPP_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
+-    WPA_SUPP_EXTRA_PARAMS="-s"
+-fi
+-pkill -0 wpa_supplicant ||
+-    wpa_supplicant -D "${WPA_SUPPLICANT_DRIVER}" ${WPA_SUPP_EXTRA_PARAMS} -i "${INTERFACE}" -c "${WPA_SUPP_CONF}" -C /var/run/wpa_supplicant -B
++#
++# libra2-linux: KOReader's "turn the Wi-Fi on" hook, wired to this system.
++#
++# Upstream's copy of this file is written for Nickel's world: it reads
++# PLATFORM and WIFI_MODULE out of the environment, insmods vendor modules
++# from /drivers/<platform>/wifi, pokes ntx_io ioctl 208 for the power rail
++# and points wpa_supplicant at /mnt/onboard/.kobo/wpa_supplicant.conf. None
++# of those exists here. The radio is rtw88_8723ds under a mainline kernel,
++# the power rail is the device tree's, and the config lives on the card
++# under libra2-linux/wifi.
++#
++# So the whole thing is one line. libra2-wifi loads the radio, starts
++# wpa_supplicant against that config, and writes the switch, which means the
++# launcher's own Wi-Fi page and quick settings show the same state a moment
++# later rather than disagreeing with the app that changed it.
++#
++# It is deliberately the same helper the launcher runs: one implementation of
++# turning this radio on, whoever asked.
++exec /usr/sbin/libra2-wifi on
+--- a/disable-wifi.sh
++++ b/disable-wifi.sh
+@@ -1,108 +1,14 @@
+ #!/bin/sh
+-
+-# Disable wifi, and remove all modules.
+-# NOTE: Save our resolv.conf to avoid ending up with an empty one, in case the DHCP client wipes it on release (#6424).
+-cp -a "/etc/resolv.conf" "/tmp/resolv.ko"
+-old_hash="$(md5sum "/etc/resolv.conf" | cut -f1 -d' ')"
+-
+-if [ -x "/sbin/dhcpcd" ]; then
+-    dhcpcd -d -k "${INTERFACE}"
+-    killall -q -TERM udhcpc default.script
+-else
+-    killall -q -TERM udhcpc default.script dhcpcd
+-fi
+-
+-# NOTE: dhcpcd -k waits for the signalled process to die, but busybox's killall doesn't have a -w, --wait flag,
+-#       so we have to wait for udhcpc to die ourselves...
+-# NOTE: But if all is well, there *isn't* any udhcpc process or script left to begin with...
+-kill_timeout=0
+-while pkill -0 udhcpc; do
+-    # Stop waiting after 5s
+-    if [ ${kill_timeout} -ge 20 ]; then
+-        break
+-    fi
+-    usleep 250000
+-    kill_timeout=$((kill_timeout + 1))
+-done
+-
+-new_hash="$(md5sum "/etc/resolv.conf" | cut -f1 -d' ')"
+-# Restore our network-specific resolv.conf if the DHCP client wiped it when releasing the lease...
+-if [ "${new_hash}" != "${old_hash}" ]; then
+-    mv -f "/tmp/resolv.ko" "/etc/resolv.conf"
+-else
+-    rm -f "/tmp/resolv.ko"
+-fi
+-
+-wpa_cli -i "${INTERFACE}" terminate
+-
+-[ "${WIFI_MODULE}" = "dhd" ] && wlarm_le -i "${INTERFACE}" down
+-ifconfig "${INTERFACE}" down
+-
+-# Handle dependencies, if any
+-WIFI_DEP_MOD=""
+-# Honor the platform's preferred method to toggle power
+-POWER_TOGGLE="module"
+-# Some platforms never unload the wifi modules
+-SKIP_UNLOAD=""
+-case "${WIFI_MODULE}" in
+-    "moal")
+-        WIFI_DEP_MOD="mlan"
+-        POWER_TOGGLE="ntx_io"
+-        ;;
+-    "wlan_drv_gen4m")
+-        POWER_TOGGLE="wmt"
+-        SKIP_UNLOAD="true"
+-        ;;
+-esac
+-
+-if [ -z "${SKIP_UNLOAD}" ]; then
+-    # Some sleep in between may avoid system getting hung
+-    # (we test if a module is actually loaded to avoid unneeded sleeps)
+-    if grep -q "^${WIFI_MODULE} " "/proc/modules"; then
+-        usleep 250000
+-        # NOTE: Kobo's busybox build is weird. rmmod appears to be modprobe in disguise, defaulting to the -r flag...
+-        #       But since there's currently no modules.dep file being shipped, nor do they include the depmod applet,
+-        #       go with what the FW is doing, which is rmmod.
+-        # c.f., #2394?
+-        rmmod "${WIFI_MODULE}"
+-    fi
+-
+-    if [ -n "${WIFI_DEP_MOD}" ]; then
+-        if grep -q "^${WIFI_DEP_MOD} " "/proc/modules"; then
+-            usleep 250000
+-            rmmod "${WIFI_DEP_MOD}"
+-        fi
+-    fi
+-fi
+-
+-case "${POWER_TOGGLE}" in
+-    "ntx_io")
+-        usleep 250000
+-        ./luajit frontend/device/kobo/ntx_io.lua 208 0
+-        ;;
+-    "wmt")
+-        echo 0 >/dev/wmtWifi
+-        ;;
+-    *)
+-        if grep -q "^sdio_wifi_pwr " "/proc/modules"; then
+-            # Handle the shitty DVFS switcheroo...
+-            if [ -n "${CPUFREQ_DVFS}" ]; then
+-                echo "0" >"/sys/devices/platform/mxc_dvfs_core.0/enable"
+-                if [ -n "${CPUFREQ_CONSERVATIVE}" ]; then
+-                    echo "conservative" >"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+-                else
+-                    echo "userspace" >"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+-                    cat "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq" >"/sys/devices/system/cpu/cpu0/cpufreq/scaling_setspeed"
+-                fi
+-            fi
+-            usleep 250000
+-            rmmod sdio_wifi_pwr
+-        fi
+-
+-        # Poke the kernel via ioctl on platforms without the dedicated power module...
+-        if [ ! -e "/drivers/${PLATFORM}/wifi/sdio_wifi_pwr.ko" ]; then
+-            usleep 250000
+-            ./luajit frontend/device/kobo/ntx_io.lua 208 0
+-        fi
+-        ;;
+-esac
++#
++# libra2-linux: KOReader's "turn the Wi-Fi off" hook, wired to this system.
++#
++# Upstream's copy unloads vendor modules and drops the ntx_io power line; see
++# enable-wifi.sh beside this file for why none of that applies here.
++#
++# WHAT THIS MEANS FOR THE SWITCH, said plainly because it is a real
++# consequence: KOReader turns the radio off by itself in one case nobody
++# asked it to - at start, if the radio is up and not associated, it calls
++# turnOffWifi() (frontend/device/kobo/device.lua). That now writes the
++# switch, so the launcher's page will say off afterwards. That is the honest
++# outcome: the radio IS off, and a page that still said on would be lying.
++exec /usr/sbin/libra2-wifi off
+--- a/obtain-ip.sh
++++ b/obtain-ip.sh
+@@ -1,60 +1,41 @@
+ #!/bin/sh
++#
++# libra2-linux: KOReader's "get an address" hook.
++#
++# Upstream's copy prefers dhcpcd, falls back to udhcpc with Kobo's own script
++# path, and closes stray file descriptors first for USBMS's sake. There is no
++# dhcpcd here, no USBMS, and the DHCP script is busybox's own at
++# /usr/share/udhcpc/default.script.
++#
++# S40libra2-wifi has already started udhcpc in the background on this
++# interface, and it retries for as long as it is up, so most of the time an
++# address is on its way before KOReader asks. This therefore asks the running
++# client to renew NOW - SIGUSR1 is udhcpc's "renew" - and only starts one when
++# there is none.
++#
++# The invocation below is a copy of S40libra2-wifi's, not a shared function,
++# for the reason S40's own header gives about copied code: this runs inside an
++# app payload that is unpacked from a release zip, and a shared file it could
++# fail to find is a Wi-Fi that does not work with nothing on screen to say so.
++#
++# shellcheck source=/dev/null
++[ -r /etc/libra2-linux/layout.conf ] && . /etc/libra2-linux/layout.conf
+ 
+-# NOTE: Close any non-standard fds, so that it doesn't come back to bite us in the ass with USBMS (or sockets) later...
+-for fd in /proc/"$$"/fd/*; do
+-    close_me="false"
+-    fd_id="$(basename "${fd}")"
+-    fd_path="$(readlink -f "${fd}")"
+-
+-    if [ -e "${fd}" ] && [ "${fd_id}" -gt 2 ]; then
+-        if [ -S "${fd}" ]; then
+-            # Close any and all sockets
+-            # NOTE: Old busybox builds do something stupid when attempting to canonicalize pipes/sockets...
+-            #       (i.e., they'll spit out ${fd} as-is, losing any and all mention of a socket/pipe).
+-            fd_path="$(readlink "${fd}")"
+-            close_me="true"
+-        elif [ -p "${fd}" ]; then
+-            # We *might* be catching temporary pipes created by this very test, se we have to leave pipes alone...
+-            # Although it would take extremely unlucky timing, as by the time we go through the top-level -e test,
+-            # said temporary pipe is already gone, and as such we *should* never really enter this branch for temporary pipes ;).
+-            fd_path="$(readlink "${fd}")"
+-            close_me="false"
+-        else
+-            # NOTE: dash (meaning, in turn, busybox's ash) uses fd 10+ open to /dev/tty or $0 (w/ CLOEXEC)
+-            # NOTE: The last fd != fd_path check is there to (potentially) whitelist non-regular files we might have failed to handle,
+-            #       it's designed to match the unhelpful result from old buysbox's readlink -f on non-regular files (c.f., previous notes).
+-            if [ "${fd_path}" != "/dev/tty" ] && [ "${fd_path}" != "$(readlink -f "${0}")" ] && [ "${fd}" != "${fd_path}" ]; then
+-                close_me="true"
+-            else
+-                close_me="false"
+-            fi
+-        fi
+-    fi
+-
+-    if [ "${fd_id}" -gt 2 ]; then
+-        if [ "${close_me}" = "true" ]; then
+-            eval "exec ${fd_id}>&-"
+-            echo "[obtain-ip.sh] Closed fd ${fd_id} -> ${fd_path}"
+-        else
+-            # Try to log something more helpful when old busybox's readlink -f mangled it...
+-            if [ "${fd}" = "${fd_path}" ]; then
+-                fd_path="${fd_path} => $(readlink "${fd}")"
+-                if [ ! -e "${fd}" ]; then
+-                    # Flag (potentially?) temporary items as such
+-                    fd_path="${fd_path} (temporary?)"
+-                fi
+-            fi
+-            echo "[obtain-ip.sh] Left fd ${fd_id} -> ${fd_path} open"
+-        fi
+-    fi
+-done
+-
+-./release-ip.sh
+-
+-# NOTE: Prefer dhcpcd over udhcpc if available. That's what Nickel uses,
+-#       and udhcpc appears to trip some insanely wonky corner cases on current FW (#6421)
+-if [ -x "/sbin/dhcpcd" ]; then
+-    dhcpcd -d -t 30 -w "${INTERFACE}"
++iface="${INTERFACE:-${WIFI_IFACE:-wlan0}}"
++if [ -d /run ]; then
++	run_dir=/run
+ else
+-    udhcpc -S -i "${INTERFACE}" -s /etc/udhcpc.d/default.script -b -q
++	run_dir=/var/run
+ fi
++pidfile="${run_dir}/udhcpc.${iface}.pid"
++
++pid=""
++[ -f "${pidfile}" ] && pid="$(cat "${pidfile}" 2>/dev/null)"
++if [ -n "${pid}" ] && [ -d "/proc/${pid}" ]; then
++	echo "[obtain-ip.sh] asking udhcpc ${pid} on ${iface} to renew"
++	kill -USR1 "${pid}" 2>/dev/null
++	exit 0
++fi
++
++echo "[obtain-ip.sh] starting udhcpc on ${iface}"
++exec udhcpc -b -i "${iface}" -p "${pidfile}"
+--- a/release-ip.sh
++++ b/release-ip.sh
+@@ -1,35 +1,36 @@
+ #!/bin/sh
++#
++# libra2-linux: KOReader's "give the address back" hook.
++#
++# Upstream's copy kills dhcpcd or udhcpc outright and then does a md5 dance to
++# put /etc/resolv.conf back, because Kobo's DHCP client wipes it on release
++# (KOReader issue #6424). Neither half applies here: there is no dhcpcd, and
++# busybox's own default.script - the one this image uses - rewrites resolv.conf
++# per interface on deconfig rather than emptying it.
++#
++# So this releases the lease the polite way. SIGUSR2 is udhcpc's "release",
++# which sends a DHCPRELEASE and leaves the client running for the next renew,
++# and the address is cleared behind it. The client is NOT killed: S40libra2-wifi
++# started it and libra2-wifi off is what stops it, so exactly one thing owns
++# its lifetime.
++#
++# shellcheck source=/dev/null
++[ -r /etc/libra2-linux/layout.conf ] && . /etc/libra2-linux/layout.conf
+ 
+-# Release IP and shutdown udhcpc.
+-# NOTE: Save our resolv.conf to avoid ending up with an empty one, in case the DHCP client wipes it on release (#6424).
+-cp -a "/etc/resolv.conf" "/tmp/resolv.ko"
+-old_hash="$(md5sum "/etc/resolv.conf" | cut -f1 -d' ')"
+-
+-if [ -x "/sbin/dhcpcd" ]; then
+-    dhcpcd -d -k "${INTERFACE}"
+-    killall -q -TERM udhcpc default.script
++iface="${INTERFACE:-${WIFI_IFACE:-wlan0}}"
++if [ -d /run ]; then
++	run_dir=/run
+ else
+-    killall -q -TERM udhcpc default.script dhcpcd
+-    ifconfig "${INTERFACE}" 0.0.0.0
++	run_dir=/var/run
+ fi
++pidfile="${run_dir}/udhcpc.${iface}.pid"
+ 
+-# NOTE: dhcpcd -k waits for the signalled process to die, but busybox's killall doesn't have a -w, --wait flag,
+-#       so we have to wait for udhcpc to die ourselves...
+-# NOTE: But if all is well, there *isn't* any udhcpc process or script left to begin with...
+-kill_timeout=0
+-while pkill -0 udhcpc; do
+-    # Stop waiting after 5s
+-    if [ ${kill_timeout} -ge 20 ]; then
+-        break
+-    fi
+-    usleep 250000
+-    kill_timeout=$((kill_timeout + 1))
+-done
+-
+-new_hash="$(md5sum "/etc/resolv.conf" | cut -f1 -d' ')"
+-# Restore our network-specific resolv.conf if the DHCP client wiped it when releasing the lease...
+-if [ "${new_hash}" != "${old_hash}" ]; then
+-    mv -f "/tmp/resolv.ko" "/etc/resolv.conf"
+-else
+-    rm -f "/tmp/resolv.ko"
++pid=""
++[ -f "${pidfile}" ] && pid="$(cat "${pidfile}" 2>/dev/null)"
++if [ -n "${pid}" ] && [ -d "/proc/${pid}" ]; then
++	echo "[release-ip.sh] asking udhcpc ${pid} on ${iface} to release its lease"
++	kill -USR2 "${pid}" 2>/dev/null
+ fi
++
++ifconfig "${iface}" 0.0.0.0 2>/dev/null
++exit 0

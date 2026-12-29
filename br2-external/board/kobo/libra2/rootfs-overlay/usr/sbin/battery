@@ -1,0 +1,162 @@
+#!/bin/sh
+#
+# battery - what the charge is doing, in one line.
+#
+#   battery       a line for a person
+#   battery -r    key=value for a script
+#
+# Reads /sys/class/power_supply, which on this device (MEASURED) holds ac,
+# battery and usb, with capacity, status, current_now and voltage_now on the
+# battery node - the bd71827-power driver's soc/vbat/curr telemetry.
+#
+# About the units. The kernel's power_supply class documents current_now and
+# voltage_now as microamps and microvolts, and that is an ABI rather than a
+# guess, so this divides by 1000 and prints mA and mV. It has NOT been checked
+# against this particular driver on hardware yet: if the numbers come out a
+# thousand times too small the line says so out loud instead of printing a
+# plausible lie, and "battery -r" always carries the raw values. See
+# DEVIATIONS.md.
+#
+# POSIX sh, no bashisms: this also runs under Kobo's busybox 1.31 during
+# pre-flash testing on the stock system.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+BATTERY_DIR="${POWER_SUPPLY_DIR}/${POWER_SUPPLY_BATTERY}"
+
+usage() {
+	cat <<EOF
+usage: battery [-r]
+
+  (no argument)  one line: charge, what it is doing, volts and amps
+  -r             capacity=..., one key=value per line, raw sysfs values
+
+Reads ${BATTERY_DIR}
+EOF
+}
+
+# read_attr NODE ATTR - the first line of an attribute, or nothing.
+read_attr() {
+	f="${POWER_SUPPLY_DIR}/$1/$2"
+	[ -r "${f}" ] || return 1
+	head -n 1 "${f}" 2>/dev/null
+}
+
+is_int() {
+	case "$1" in
+	'') return 1 ;;
+	-*)
+		case "${1#-}" in
+		'' | *[!0-9]*) return 1 ;;
+		esac
+		;;
+	*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+capacity=$(read_attr "${POWER_SUPPLY_BATTERY}" capacity) || capacity=""
+status=$(read_attr "${POWER_SUPPLY_BATTERY}" status) || status=""
+current=$(read_attr "${POWER_SUPPLY_BATTERY}" current_now) || current=""
+voltage=$(read_attr "${POWER_SUPPLY_BATTERY}" voltage_now) || voltage=""
+ac=$(read_attr "${POWER_SUPPLY_AC}" online) || ac=""
+usb=$(read_attr "${POWER_SUPPLY_USB}" online) || usb=""
+
+raw() {
+	printf 'capacity=%s\n' "${capacity}"
+	printf 'status=%s\n' "${status}"
+	printf 'current_now=%s\n' "${current}"
+	printf 'voltage_now=%s\n' "${voltage}"
+	printf 'ac_online=%s\n' "${ac}"
+	printf 'usb_online=%s\n' "${usb}"
+}
+
+# milli VALUE UNIT FLOOR - microunits to milliunits, or a complaint.
+#
+# FLOOR is the smallest magnitude that could be a real reading in microunits.
+# It is not a guess at a tolerance: for voltage it is 0.1 V, and a lithium cell
+# that this device will still boot on sits between 3 and 4.4 V, so anything
+# under that is the driver reporting in some other unit. Exactly zero is always
+# allowed, because zero is a reading.
+milli() {
+	v="$1"
+	unit="$2"
+	floor="$3"
+	if ! is_int "${v}"; then
+		printf '? %s' "m${unit}"
+		return 0
+	fi
+	abs="${v#-}"
+	if [ "${abs}" -ne 0 ] && [ "${abs}" -lt "${floor}" ]; then
+		# Dividing by 1000 would round this to nothing and call the
+		# result a reading. Say what was actually there instead.
+		printf 'raw %s (too small to be micro-%s; this driver does not follow the power_supply ABI)' \
+			"${v}" "${unit}"
+		return 0
+	fi
+	printf '%s %s' "$((v / 1000))" "m${unit}"
+}
+
+human() {
+	line=""
+
+	if [ -n "${capacity}" ]; then
+		line="${capacity}%"
+	else
+		line="capacity unknown"
+	fi
+
+	if [ -n "${status}" ]; then
+		line="${line} ${status}"
+	else
+		line="${line}, status unknown"
+	fi
+
+	if [ -n "${voltage}" ]; then
+		line="${line}, $(milli "${voltage}" V 100000)"
+	fi
+	if [ -n "${current}" ]; then
+		# A device that is asleep can genuinely draw single-digit
+		# milliamps, so the floor here is a thousandth of the voltage
+		# one: 1 mA.
+		line="${line}, $(milli "${current}" A 1000)"
+	fi
+
+	if [ -n "${ac}" ] || [ -n "${usb}" ]; then
+		line="${line} (ac ${ac:-?}, usb ${usb:-?})"
+	fi
+
+	printf '%s\n' "${line}"
+}
+
+if [ ! -d "${BATTERY_DIR}" ]; then
+	echo "battery: there is no ${BATTERY_DIR} on this system" >&2
+	# A glob rather than ls or find: parsing ls output is a bad habit, and
+	# this line runs when something is already wrong, which is the worst
+	# moment to be surprised by a filename.
+	found=""
+	for d in "${POWER_SUPPLY_DIR}"/*; do
+		[ -e "${d}" ] || continue
+		found="${found}$(basename "${d}") "
+	done
+	echo "battery: ${POWER_SUPPLY_DIR} holds: ${found}" >&2
+	exit 1
+fi
+
+case "${1:-}" in
+'')
+	human
+	;;
+-r | --raw)
+	raw
+	;;
+-h | --help)
+	usage
+	;;
+*)
+	echo "battery: unknown argument: $1" >&2
+	usage >&2
+	exit 2
+	;;
+esac

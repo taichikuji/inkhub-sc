@@ -1,0 +1,163 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0029] Reuse bounded compiled stylesheet fragments
+
+Retain up to four document-owned fragments, keyed by exact source and parser
+context. Clone and merge compiled selectors without changing source order.
+Preserve completed-DOM rechecks and clear retained rules on document changes
+or stylesheet reset. Oversized inputs remain supported without retention.
+No persistent layout format or publisher style semantics change.
+
+--- a/crengine/include/lvstsheet.h
++++ b/crengine/include/lvstsheet.h
+@@ -38,6 +38,8 @@
+ #ifndef __LVSTSHEET_H_INCLUDED__
+ #define __LVSTSHEET_H_INCLUDED__
+ 
++#include <memory>
++#include <tuple>
+ #include <map>
+ #include <string>
+ #include <vector>
+@@ -150,6 +152,7 @@
+         if (_next)
+             delete _next;
+     }
++    bool needsCompleteDOM() const;
+     bool isClass() const { return _type == cssrt_class; }
+     /// check condition for node
+     bool check(const ldomNode*& node);
+@@ -207,6 +210,7 @@
+     bool classMayMatch(const ldomNode* node) const {
+         return !_rules || !_rules->isClass() || _rules->check(node);
+     }
++    bool needsCompleteDOM() const;
+     bool parse(const char*& str, lxmlDocBase* doc);
+     lUInt16 getElementNameId() {
+         return _id;
+@@ -257,6 +261,15 @@
+     LVArray<int> _selector_count_stack;
+     lString8 _charset;
+ 
++    // Exact source and parser context, scoped to this document. No hash-only key.
++    typedef std::tuple<std::string, std::string, std::string, int, lUInt32,
++                       lUInt32, int, bool> ParseKey;
++    std::map<ParseKey, std::shared_ptr<LVStyleSheet>> _parsedSheets;
++    bool _parsedCacheEnabled = true;
++    unsigned _parsedCacheHits = 0;
++    bool _needsCompleteDOM = false;
++    bool parseUncached(const char* str, bool higher_importance, lString32 codeBase);
++    void appendParsed(LVStyleSheet& parsed);
+     typedef std::pair<int, std::string> CandidateKey;
+     bool _classCandidatesEnabled = true;
+     std::map<CandidateKey, std::vector<LVCssSelector*>> _classCandidates;
+@@ -277,6 +290,11 @@
+ 
+     void set(LVPtrVector<LVCssSelector>& v);
+ public:
++    void setParsedCacheEnabled(bool enabled) {
++        _parsedCacheEnabled = enabled;
++        _parsedSheets.clear();
++    }
++    unsigned parsedCacheHits() const { return _parsedCacheHits; }
+     // Diagnostic control for pixel-equivalence checks against the full scan.
+     void setClassCandidateCacheEnabled(bool enabled) {
+         _classCandidatesEnabled = enabled;
+@@ -305,6 +323,7 @@
+ 
+     /// remove all rules from stylesheet
+     void clear() {
++        _parsedSheets.clear();
+         _classCandidates.clear();
+         _selector_count = 0;
+         _selector_count_stack.clear();
+@@ -313,6 +332,7 @@
+     }
+     /// set document to retrieve ID values from
+     void setDocument(lxmlDocBase* doc) {
++        _parsedSheets.clear();
+         _classCandidates.clear();
+         _doc = doc;
+     }
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -4782,7 +4782,80 @@
+     return hash;
+ }
+ 
++bool LVCssSelectorRule::needsCompleteDOM() const {
++    return _type == cssrt_pseudoclass && _attrid >= csspc_last_child
++        && _attrid != csspc_libra_prose;
++}
++
++bool LVCssSelector::needsCompleteDOM() const {
++    for (auto* rule = _rules; rule; rule = rule->getNext())
++        if (rule->needsCompleteDOM()) return true;
++    return false;
++}
++
++void LVStyleSheet::appendParsed(LVStyleSheet& parsed) {
++    _classCandidates.clear();
++    for (int id = 0; id < parsed._selectors.length(); ++id) {
++        if (!parsed._selectors[id]) continue;
++        if (_selectors.length() <= id) _selectors.set(id, NULL);
++        LVCssSelector* incoming = new LVCssSelector(*parsed._selectors[id]);
++        LVCssSelector* existing = _selectors[id];
++        LVCssSelector* head = NULL;
++        LVCssSelector* tail = NULL;
++        while (incoming || existing) {
++            LVCssSelector* next;
++            if (existing && (!incoming || existing->getSpecificity() <= incoming->getSpecificity())) {
++                next = existing;
++                existing = existing->getNext();
++            } else {
++                next = incoming;
++                incoming = incoming->getNext();
++            }
++            if (tail) tail->setNext(next); else head = next;
++            tail = next;
++        }
++        tail->setNext(NULL);
++        _selectors[id] = head;
++    }
++    _selector_count = parsed._selector_count;
++    _charset = parsed._charset;
++    if (parsed._needsCompleteDOM) _doc->setNodeStylesInvalidIfLoading();
++}
++
+ bool LVStyleSheet::parse(const char* str, bool higher_importance, lString32 codeBase) {
++    if (!_doc || !_parsedCacheEnabled || strlen(str) > 262144)
++        return parseUncached(str, higher_importance, codeBase);
++    lString8 base = UnicodeToUtf8(codeBase);
++    ParseKey key(std::string(str), std::string(base.c_str()), std::string(_charset.c_str()),
++                 _selector_count, _doc->getDOMVersionRequested(),
++                 _doc->getRenderBlockRenderingFlags(),
++                 _doc->getProps()->getIntDef(DOC_PROP_FILE_FORMAT_ID, doc_format_none),
++                 higher_importance);
++    auto found = _parsedSheets.find(key);
++    if (found != _parsedSheets.end()) {
++        ++_parsedCacheHits;
++        appendParsed(*found->second);
++        return _selectors.length() > 0;
++    }
++    std::shared_ptr<LVStyleSheet> parsed(new LVStyleSheet(_doc));
++    parsed->_selector_count = _selector_count;
++    parsed->_charset = _charset;
++    parsed->parseUncached(str, higher_importance, codeBase);
++    for (int id = 0; id < parsed->_selectors.length(); ++id)
++        for (auto* rule = parsed->_selectors[id]; rule; rule = rule->getNext())
++            parsed->_needsCompleteDOM |= rule->needsCompleteDOM();
++    bool retain = parsed->_selector_count - _selector_count <= 4096;
++    appendParsed(*parsed);
++    if (retain) {
++        // Four sheets, each at most 256 KiB of source and 4096 selectors.
++        // Oversized inputs still use the complete parser without retention.
++        if (_parsedSheets.size() >= 4) _parsedSheets.clear();
++        _parsedSheets.emplace(std::move(key), std::move(parsed));
++    }
++    return _selectors.length() > 0;
++}
++
++bool LVStyleSheet::parseUncached(const char* str, bool higher_importance, lString32 codeBase) {
+     _classCandidates.clear();
+     if (!_doc) {
+         // We can't parse anything if no _doc to get element name ids from

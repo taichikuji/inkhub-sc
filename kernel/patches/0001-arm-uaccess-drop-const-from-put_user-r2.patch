@@ -1,0 +1,37 @@
+ARM: uaccess: drop const from the r2 register variable in __put_user_check
+
+put_user() pins its value operand to r2 with a local register variable, and
+__put_user_x() asserts that with __asmeq("%2", "r2"). In this tree the variable
+is declared const:
+
+	register const typeof(*(p)) __r2 asm("r2") = (x);
+
+GCC 5 and later treat a const-qualified local register variable as
+rematerialisable and are free to satisfy the "r" constraint from a different
+register. They do exactly that here, so the assembler assertion fires:
+
+	.ifnc r3,r2; ... .err
+	kernel/.tmp_fork.s:1128: Error: .err encountered
+
+The assertion is doing its job: without it the value would be passed in r3
+while __put_user_4 reads it from r2, which is a silent miscompilation of every
+put_user() in the kernel. Upstream Linux carries the same declaration without
+const for this reason.
+
+Dropping const is the whole fix. Nothing else in the macro depends on it: __r2
+is assigned once at its declaration and only ever read.
+
+Applies to Kobo's Linux 4.1.15 drop for the i.MX6SLL boards
+(github.com/kobolabs/Kobo-Reader, hw/imx6sll-libra2/kernel.tar.bz2).
+
+--- a/arch/arm/include/asm/uaccess.h
++++ b/arch/arm/include/asm/uaccess.h
+@@ -220,7 +220,7 @@
+ 	({								\
+ 		unsigned long __limit = current_thread_info()->addr_limit - 1; \
+ 		const typeof(*(p)) __user *__tmp_p = (p);		\
+-		register const typeof(*(p)) __r2 asm("r2") = (x);	\
++		register typeof(*(p)) __r2 asm("r2") = (x);		\
+ 		register const typeof(*(p)) __user *__p asm("r0") = __tmp_p; \
+ 		register unsigned long __l asm("r1") = __limit;		\
+ 		register int __e asm("r0");				\

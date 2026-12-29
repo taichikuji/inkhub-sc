@@ -1,0 +1,4 @@
+daemon	stopped
+wifi	down
+note	-
+dir	/mnt/onboard/books

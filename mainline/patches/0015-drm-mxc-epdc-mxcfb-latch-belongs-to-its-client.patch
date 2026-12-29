@@ -1,0 +1,236 @@
+drm/mxc-epdc: the mxcfb latch belongs to the client that took it
+
+0012 gave the mxcfb ioctl surface a latch: the first client to issue
+SEND_UPDATE has declared that it drives the panel, so the deferred-io
+auto-refresh goes passive and the same frame is not driven twice. That
+patch released the latch when the LAST userspace opener of the fbdev
+node closed it.
+
+That release condition assumed there was no other long-lived opener of
+/dev/fb0, and libra2's launcher is exactly one by design: it opens the
+node at startup and holds it so it can blit. The two halves were each
+reasonable and jointly wrong.
+
+MEASURED ON THE DEVICE, 31 August, every step from the hardware:
+
+  1. dmesg: "mxc_epdc: mxcfb: a client has taken explicit update
+     control; deferred-io auto-refresh is now passive"
+  2. KOReader issued SEND_UPDATE, which set that latch.
+  3. This driver releases it in mxc_epdc_fb_release, logging "explicit
+     update control released", when the last userspace opener closes.
+  4. That message NEVER appeared.
+  5. Because `pid 177 (libra2-launcher) -> /dev/fb0`. The launcher's
+     own open kept the count at one when KOReader's went away, so the
+     count never reached zero and the latch never released.
+  6. Proven end to end: writing to the panel with fbink after the app
+     had exited changed the bytes of /dev/fb0 and did not refresh the
+     glass. The write lands; the update never fires.
+
+After any app exited, the panel never updated again until a power
+cycle. The owner reported it as "KOReader will not exit" and "the
+screen is stuck and will not respond". Both are this.
+
+WHAT THIS CHANGES
+
+The latch is now owned by the client that TOOK it. priv->mxcfb_owner
+records the thread group that issued the SEND_UPDATE, and the latch
+releases when that thread group closes the node, however many other
+openers remain. A later client that starts issuing updates takes
+ownership from the current one, because the one actually driving is the
+one whose exit should hand the panel back.
+
+The old condition is kept as a strict backstop: no userspace openers at
+all still releases. That case the original code got right, and it costs
+one comparison.
+
+WHY NOT PER-DESCRIPTOR, WHICH WOULD BE BETTER
+
+Because fbdev does not offer it. fb_open and fb_release are handed only
+(struct fb_info *, int user): there is no struct file, and there is no
+per-file driver hook to hang state on -- file->private_data belongs to
+fb_chrdev.c and holds the fb_info. So "that opener" cannot be named
+from inside these ops at all. The thread group is the finest identity
+the three ops this patch owns can all see, and all three run in the
+caller's process context, so `current` is meaningful in each.
+
+Two consequences, stated rather than hidden:
+
+  - A client holding TWO descriptors on the node releases the latch
+    when it closes the first. Bounded and self-healing: its next
+    SEND_UPDATE latches again, and the only exposure in the gap is one
+    deferred-io update with the default waveform, which is exactly what
+    that client's first update already pays. Early release is the safe
+    direction; the failure being replaced was a latch that never
+    released at all.
+  - A descriptor passed to another process that outlives the owner
+    keeps fb_release from running at all, so the latch persists until
+    that process closes. Nothing reachable from these ops can see that,
+    and it is the same mechanism by which an outstanding mmap holds the
+    file description open. No client on this device does it.
+
+The launcher is fixed independently and in the same change: it now
+drops its framebuffer before starting an app and reopens it afterwards,
+so the open count reaches zero even on a kernel without this patch.
+Either half fixes the reported bug. Both together mean the next
+long-lived opener of /dev/fb0 -- and there will be one -- does not
+re-break it.
+
+pid_t rather than struct pid: a bare tgid needs no reference count and
+cannot dangle, and its one hazard, a recycled pid closing the node and
+releasing the latch early, is the harmless direction.
+
+No ARM compiler on this bench: plain kernel C throughout, the compile
+proof is the next Mac build (the standing 0005 arrangement).
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -123,13 +123,22 @@
+ 
+ 	/*
+ 	 * mxcfb ioctl compatibility (libra2 round 6a-2, epdc_ioctl.c).
+-	 * Both are read and written only under the fbdev node's
++	 * All three are read and written only under the fbdev node's
+ 	 * info->lock, which fb_chrdev.c holds across fb_open, fb_release
+ 	 * and fb_ioctl alike; mxcfb_explicit is additionally read from
+ 	 * the damage path, hence the READ_ONCE/WRITE_ONCE pairing there.
+ 	 */
+ 	bool mxcfb_explicit;	/* a client drives the panel; damage is passive */
+ 	int mxcfb_users;	/* userspace opens of the fbdev node */
++	/*
++	 * Thread group that took explicit control, and whose close
++	 * releases it. Not a struct pid: a bare tgid needs no reference
++	 * and cannot dangle, and the only hazard it carries -- a recycled
++	 * pid closing the node and releasing early -- is the harmless
++	 * direction, since the next SEND_UPDATE latches again. Zero when
++	 * nothing is latched.
++	 */
++	pid_t mxcfb_owner;
+ 
+ 	/* waveform related stuff */
+ 	int trt_entries;
+--- a/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
+@@ -62,6 +62,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
++#include <linux/sched.h>
+ #include <linux/uaccess.h>
+ 
+ #include <drm/drm_fb_helper.h>
+@@ -201,18 +202,75 @@
+  *
+  * Clients that never issue an ioctl -- the launcher, fbink writing
+  * bytes, the console -- are never latched and behave exactly as they
+- * did before this patch. The latch releases when the last userspace
+- * opener of the node closes it, so a KOReader exit hands the panel
+- * back to the auto-refresh path automatically, and a KOReader crash
+- * does too.
++ * did before this patch.
++ *
++ * WHO OWNS THE LATCH (libra2 round 6c, and a field bug)
++ *
++ * This latch originally released when the LAST userspace opener of the
++ * node closed it. That condition quietly assumed there was no other
++ * long-lived opener, and the launcher is exactly one by design: it
++ * opens /dev/fb0 at startup and holds it so it can blit. So when
++ * KOReader latched and exited, the open count fell from two to one
++ * rather than to zero, this driver never logged the matching
++ * "released" line, and the panel was never driven again until a power
++ * cycle. Measured on the device on 31 August: dmesg carried the latch
++ * message and never the release; /proc showed pid 177
++ * (libra2-launcher) holding /dev/fb0; and an fbink write afterwards
++ * changed the framebuffer's bytes while the glass did not refresh.
++ * The owner experienced it as "KOReader will not exit". Both halves --
++ * a driver that assumed no long-lived opener, and a launcher that was
++ * one -- were reasonable alone and jointly wrong.
++ *
++ * So the latch now belongs to the CLIENT that took it, and releasing
++ * it is that client's business rather than a property of everyone else
++ * still being gone. mxcfb_owner is the thread group that issued the
++ * SEND_UPDATE; when it closes the node, the latch drops however many
++ * other openers remain.
++ *
++ * Per-descriptor ownership would be better still and is not reachable
++ * from here: fb_open and fb_release are handed only (struct fb_info *,
++ * int user). There is no struct file, and fbdev keeps no per-file
++ * driver hook -- file->private_data belongs to fb_chrdev.c and holds
++ * the fb_info. The thread group is the finest identity all three of
++ * the ops we replace can see, and all three run in the caller's own
++ * process context, so `current` is meaningful in each.
++ *
++ * What that costs, stated rather than hidden: a client holding TWO
++ * descriptors on the node releases the latch when it closes the first
++ * one. The cost is bounded and self-healing -- its next SEND_UPDATE
++ * latches again, and in the gap the only risk is one deferred-io
++ * update with the default waveform, which is exactly what the client's
++ * very first update already pays today. An early release is the safe
++ * direction; the failure this replaces was a latch that never released
++ * at all.
++ *
++ * The old condition is kept as well, as a strict backstop: no
++ * userspace openers at all still releases. That is the case the
++ * original code got right, and it costs one comparison to keep.
+  */
+ static void mxcfb_latch_explicit(struct mxc_epdc *priv)
+ {
+-	if (priv->mxcfb_explicit)
++	pid_t client = task_tgid_nr(current);
++
++	if (priv->mxcfb_explicit) {
++		/*
++		 * A different client is driving now. Ownership follows the
++		 * one actually issuing updates, because that is the one
++		 * whose exit should hand the panel back.
++		 */
++		if (priv->mxcfb_owner != client) {
++			dev_info(priv->drm.dev,
++				 "mxcfb: explicit update control passes from pid %d to pid %d\n",
++				 priv->mxcfb_owner, client);
++			priv->mxcfb_owner = client;
++		}
+ 		return;
++	}
+ 
++	priv->mxcfb_owner = client;
+ 	dev_info(priv->drm.dev,
+-		 "mxcfb: a client has taken explicit update control; deferred-io auto-refresh is now passive\n");
++		 "mxcfb: pid %d has taken explicit update control; deferred-io auto-refresh is now passive\n",
++		 client);
+ 	WRITE_ONCE(priv->mxcfb_explicit, true);
+ }
+ 
+@@ -360,14 +418,29 @@
+ static int mxc_epdc_fb_release(struct fb_info *info, int user)
+ {
+ 	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
++	const char *why = NULL;
+ 
+ 	if (user && priv->mxcfb_users > 0)
+ 		priv->mxcfb_users--;
+ 
+-	/* the last userspace opener has gone: auto-refresh resumes */
+-	if (!priv->mxcfb_users && priv->mxcfb_explicit) {
++	if (priv->mxcfb_explicit) {
++		/*
++		 * The owner first, because that is the condition that
++		 * survives another process keeping the node open for its
++		 * own reasons. `user` gates the comparison: on the fbcon
++		 * path there is no userspace task to compare against.
++		 */
++		if (user && task_tgid_nr(current) == priv->mxcfb_owner)
++			why = "its owner closed the node";
++		else if (!priv->mxcfb_users)
++			why = "the last opener closed the node";
++	}
++
++	if (why) {
+ 		dev_info(priv->drm.dev,
+-			 "mxcfb: explicit update control released; deferred-io auto-refresh resumes\n");
++			 "mxcfb: explicit update control released, owner pid %d (%s); deferred-io auto-refresh resumes\n",
++			 priv->mxcfb_owner, why);
++		priv->mxcfb_owner = 0;
+ 		WRITE_ONCE(priv->mxcfb_explicit, false);
+ 	}
+ 

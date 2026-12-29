@@ -1,0 +1,2 @@
+A0:8C:FD:32:19:07	Anker SoundCore	connected
+5C:F3:70:1A:2B:44	Jus's iPhone	disconnected

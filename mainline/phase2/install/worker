@@ -1,0 +1,42 @@
+#!/bin/sh
+# Fixed operations only, invoked by the RAM controller, never client commands.
+set -eu
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+. /etc/libra2-linux/layout.conf
+session_file=/run/inkhub-install-session
+case "${1:-}" in
+receive)
+    trap 'code=$?; [ "$code" -eq 0 ] || printf "ERROR preparation\n"' EXIT
+    {
+    /sbin/ram-boot-gate
+    /sbin/hwcfg-gate
+    /sbin/ram-storage-clock
+    [ "${LOG_PART}" = /dev/mmcblk0p3 ]
+    [ "${LOG_MOUNTPOINT}" = /mnt/onboard ]
+    # This worker is alone in the RAM image. Refuse an unexpected mount;
+    # a retry may reuse only the expected card already mounted here.
+    mounted="$(awk -v p="${LOG_MOUNTPOINT}" '$2 == p {print $1}' /proc/mounts)"
+    if [ -z "${mounted}" ]; then
+        mkdir -p "${LOG_MOUNTPOINT}"
+        mount -t vfat -o rw,noatime "${LOG_PART}" "${LOG_MOUNTPOINT}"
+    else
+        [ "${mounted}" = "${LOG_PART}" ]
+    fi
+    mkdir -p "${LOG_MOUNTPOINT}/${LOG_SUBDIR}/install"
+    session="$(mktemp -d "${LOG_MOUNTPOINT}/${LOG_SUBDIR}/install/session.XXXXXX")"
+    printf '%s\n' "${session}" >"${session_file}"
+    } >>/run/inkhub-install-prepare.log 2>&1
+    printf 'RECEIVING\n'
+    exec /sbin/inkhub-install-receive "${session}"
+    ;;
+install)
+    session="$(cat "${session_file}")"
+    case "${session}" in
+    "${LOG_MOUNTPOINT}/${LOG_SUBDIR}/install/session."*) ;;
+    *) exit 2 ;;
+    esac
+    exec /usr/sbin/libra2-update install-received --fake-release "${session}" --no-reboot
+    ;;
+*) exit 2 ;;
+esac

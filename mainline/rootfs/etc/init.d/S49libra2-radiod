@@ -1,0 +1,15 @@
+#!/bin/sh
+# Central radio policy; no app is responsible for accessory idle shutdown.
+pid=/run/libra2-radiod.pid
+case "$1" in
+ start)
+  [ -x /usr/bin/libra2-radiod ] || exit 0
+  mkdir -p /mnt/onboard/libra2-linux/log
+  if [ -f "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; then exit 0; fi
+  start-stop-daemon -S -b -m -p "$pid" -x /bin/sh -- -c 'exec /usr/bin/libra2-radiod >>/mnt/onboard/libra2-linux/log/radio.log 2>&1'
+
+  ;;
+ stop) start-stop-daemon -K -p "$pid"; rm -f "$pid" ;;
+ restart) "$0" stop; "$0" start ;;
+ *) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
+esac

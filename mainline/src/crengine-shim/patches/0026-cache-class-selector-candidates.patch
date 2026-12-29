@@ -1,0 +1,133 @@
+--- a/crengine/include/lvstsheet.h
++++ b/crengine/include/lvstsheet.h
+@@ -38,6 +38,9 @@
+ #ifndef __LVSTSHEET_H_INCLUDED__
+ #define __LVSTSHEET_H_INCLUDED__
+ 
++#include <map>
++#include <string>
++#include <vector>
+ #include <cssdef.h>
+ #include <lvstyles.h>
+ #include <lvptrvec.h>
+@@ -147,6 +150,7 @@
+         if (_next)
+             delete _next;
+     }
++    bool isClass() const { return _type == cssrt_class; }
+     /// check condition for node
+     bool check(const ldomNode*& node);
+     /// check next rules for node
+@@ -198,6 +202,11 @@
+         if (_rules)
+             delete _rules;
+     }
++    // Only the first rule sees the subject before any combinator. A class
++    // rejection here depends solely on the subject's exact class attribute.
++    bool classMayMatch(const ldomNode* node) const {
++        return !_rules || !_rules->isClass() || _rules->check(node);
++    }
+     bool parse(const char*& str, lxmlDocBase* doc);
+     lUInt16 getElementNameId() {
+         return _id;
+@@ -248,6 +257,9 @@
+     LVArray<int> _selector_count_stack;
+     lString8 _charset;
+ 
++    typedef std::pair<int, std::string> CandidateKey;
++    bool _classCandidatesEnabled = true;
++    std::map<CandidateKey, std::vector<LVCssSelector*>> _classCandidates;
+     LVPtrVector<LVCssSelector> _selectors;
+     LVPtrVector<LVPtrVector<LVCssSelector>> _stack;
+     LVPtrVector<LVCssSelector>* dup() {
+@@ -265,6 +277,11 @@
+ 
+     void set(LVPtrVector<LVCssSelector>& v);
+ public:
++    // Diagnostic control for pixel-equivalence checks against the full scan.
++    void setClassCandidateCacheEnabled(bool enabled) {
++        _classCandidatesEnabled = enabled;
++        _classCandidates.clear();
++    }
+     // save current state of stylesheet
+     void push() {
+         _selector_count_stack.add(_selector_count);
+@@ -288,6 +305,7 @@
+ 
+     /// remove all rules from stylesheet
+     void clear() {
++        _classCandidates.clear();
+         _selector_count = 0;
+         _selector_count_stack.clear();
+         _selectors.clear();
+@@ -295,6 +313,7 @@
+     }
+     /// set document to retrieve ID values from
+     void setDocument(lxmlDocBase* doc) {
++        _classCandidates.clear();
+         _doc = doc;
+     }
+     /// constructor
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -4640,6 +4640,7 @@
+ }
+ 
+ void LVStyleSheet::set(LVPtrVector<LVCssSelector>& v) {
++    _classCandidates.clear();
+     _selectors.clear();
+     if (!v.size())
+         return;
+@@ -4684,6 +4685,44 @@
+     // checking and applying them in the order of specificity/parsed position.
+     LVCssSelector* selector_0 = _selectors[0];
+     LVCssSelector* selector_id = id > 0 && id < _selectors.length() ? _selectors[id] : NULL;
++
++    // Repeated book classes need not test every unrelated class selector.
++    // This is only a candidate filter: full selector checks and cascade order
++    // are retained. Pseudo and boxing nodes keep their unboxing-aware path.
++    lString32 classes = node->getAttributeValue(attr_class);
++    if (_classCandidatesEnabled && node->getNodeId() != el_pseudoElem && !node->isBoxingNode()
++            && classes.length() <= 1024) {
++        lString8 utf8 = UnicodeToUtf8(classes);
++        CandidateKey key(id, std::string(utf8.c_str(), utf8.length()));
++        auto found = _classCandidates.find(key);
++        if (found != _classCandidates.end()) {
++            for (auto* selector : found->second)
++                selector->apply(node, style);
++            return;
++        }
++        std::vector<LVCssSelector*> candidates;
++        while (selector_0 || selector_id) {
++            LVCssSelector* next;
++            if (selector_0 && (!selector_id || selector_0->getSpecificity() < selector_id->getSpecificity())) {
++                next = selector_0;
++                selector_0 = selector_0->getNext();
++            } else {
++                next = selector_id;
++                selector_id = selector_id->getNext();
++            }
++            if (next->classMayMatch(node))
++                candidates.push_back(next);
++        }
++        for (auto* selector : candidates)
++            selector->apply(node, style);
++        // Bound both entry count and pointer storage for arbitrary EPUB CSS.
++        if (candidates.size() <= 1024) {
++            if (_classCandidates.size() >= 128)
++                _classCandidates.clear();
++            _classCandidates.emplace(std::move(key), std::move(candidates));
++        }
++        return;
++    }
+ 
+     for (;;) {
+         if (selector_0 != NULL) {
+@@ -4743,6 +4782,7 @@
+ }
+ 
+ bool LVStyleSheet::parse(const char* str, bool higher_importance, lString32 codeBase) {
++    _classCandidates.clear();
+     if (!_doc) {
+         // We can't parse anything if no _doc to get element name ids from
+         return false;

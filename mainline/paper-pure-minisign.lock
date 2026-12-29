@@ -1,0 +1,5 @@
+# Cached source releases already used by the existing Buildroot verifier.
+MINISIGN_VERSION=0.12
+MINISIGN_SHA256=796dce1376f9bcb1a19ece729c075c47054364355fe0c0c1ebe5104d508c7db0
+SODIUM_VERSION=1.0.18
+SODIUM_SHA256=6f504490b342a4f8a4c4a02fc9b866cbef8622d5df4e5452b46be121e46636c1

@@ -1,0 +1,263 @@
+// THE CALCULATOR (round 41a, docs/round-41a-calculator.md).
+//
+// THIS IS A FOURTH COMPILATION ROOT, the way ui/reader.slint is a second one
+// and ui/files.slint a third (build.rs, src/calculator/ui.rs). The shipped
+// launcher carries not one byte of it: `slint::include_modules!()` expands to
+// the LAST root build.rs compiled, which is ui/app.slint, and this one is
+// reached only by the module that includes it by name.
+//
+// WHAT IT SHARES RATHER THAN COPIES. The theme, the app header
+// and - the whole point of the round - the KEY BAND are imported from the
+// files that already own them. A calculator is a grid of controls and round
+// 7's keyboard is the one grid of controls this device has, so the pad is that
+// band with a different table behind it: no key has a border or a background,
+// one hairline separates the band from what is above it, and exactly one key
+// is emphasised. On the board that key is the commit key; here it is the
+// equals.
+//
+// WHAT IT DECIDES: nothing. Where every key is, what is on it, which one is
+// emphasised, what the display says and what the line above it says are all
+// Rust's - src/calculator/pad.rs for the rectangles and src/calculator/
+// engine.rs for the words - published as properties and a model, which is the
+// division every other screen in this tree keeps.
+//
+// BOTH WAYS UP. Every width here comes off `surface-w` and every height off
+// `surface-h`, and the band's own top arrives in `pad-top`, so this file draws
+// the portrait and the landscape without knowing which one it has. That is why
+// the header and the band each take a surface width now; they take
+// Theme's own page as their default and every other caller in this tree passes
+// nothing.
+//
+// NOTHING HERE IS GREY THAT MOVES. The display, the running expression and the
+// memory line all repaint on a keystroke, and round 6a-2 resolves an update to
+// the fast two-level waveform only where the damaged rectangle is pure ink and
+// paper: one intermediate grey in it forces the 402 ms full waveform on every
+// press. So all three are ink, and the only greys on this page are the
+// hairlines, which are drawn once on entry.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { LightSheet } from "chrome.slint";
+import { AppHeader } from "app-header.slint";
+// The band, and the struct its rectangles arrive in. Both are the board's own:
+// a second key-drawing component would be a second answer to what a key on
+// this device looks like.
+import { Keyboard, KeyCap } from "keyboard.slint";
+
+export component CalcWindow inherits Window {
+    in property <string> back-label: "My Apps";
+    /// A working app-owned frontlight command.
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    /// The surface, from src/calculator/pad.rs. The two the panel can present
+    /// are 1264x1680 and 1680x1264; nothing here assumes either.
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    /// Where the key band starts, from `pad::Pad::top`. Passed in for the same
+    /// reason the key rectangles are: one definition of the layout, in Rust.
+    in property <length> pad-top: 740px;
+
+    /// The keys, laid out. `src/calculator/view.rs` builds the model.
+    in property <[KeyCap]> keys;
+
+    /// The big line: what is being typed, the answer standing there, or the
+    /// sentence a fault leaves. `fault` says which, and it decides between two
+    /// separate elements rather than switching one element's size, because the
+    /// software renderer bakes glyphs at the sizes it can FOLD out of a
+    /// font-size binding and a conditional size folds to nothing at all.
+    in property <string> display: "0";
+    in property <bool> fault: false;
+
+    /// The line above it: every operation still waiting, ending on its mark.
+    in property <string> expression: "";
+
+    /// What is in memory, already composed ("M 42"), or nothing at all when
+    /// memory has never been set. There is no dimmed M: a memory that is empty
+    /// is a line that is not drawn.
+    in property <string> memory: "";
+
+    callback key-pressed(int);
+    callback back();
+
+    title: "Calculator";
+    width: root.surface-w;
+    height: root.surface-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0;
+        width: root.surface-w;
+        heading: "Calculator";
+        back-label: root.back-label;
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // --- what is in memory ---------------------------------------------------
+    //
+    // At the right-hand end of the title's own line, which is where My Library
+    // and the Files app put a row's overflow: the one place on a page of this
+    // UI that is not the title and not the content.
+    //
+    // A VALUE AND NOT A LAMP. A desk calculator lights an M and leaves the
+    // reader to remember what is behind it; there is room on this panel for
+    // the number itself, and a memory a reader can read is a memory they will
+    // use.
+    if root.memory != "": Text {
+        x: root.surface-w / 2;
+        y: 139px;
+        width: root.surface-w / 2 - Theme.margin;
+        height: 52px;
+        text: root.memory;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // --- the running expression ----------------------------------------------
+    //
+    // Above the display and set small, so the answer is the thing the eye
+    // lands on. It is the pending operations and nothing else, so it ends on a
+    // mark and the number that mark is waiting for is the one underneath it.
+    Text {
+        x: Theme.margin;
+        y: root.pad-top - 232px;
+        width: root.surface-w - 2 * Theme.margin;
+        height: 56px;
+        text: root.expression;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // --- the display ---------------------------------------------------------
+    //
+    // THE BODY SERIF AT A HEADLINE SIZE, right-aligned, which is where a
+    // number on a calculator has always sat: the digits line up under each
+    // other as they are typed and the last one typed is against the same edge
+    // as the one before it.
+    if !root.fault: Text {
+        x: Theme.margin;
+        y: root.pad-top - 170px;
+        width: root.surface-w - 2 * Theme.margin;
+        height: 130px;
+        text: root.display;
+        font-family: Theme.face-serif;
+        font-size: 100px;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // The same box, at the size a sentence fits in it. "Cannot divide by zero"
+    // at 100px would be elided down to about four characters, which is a
+    // display that says nothing at the one moment it has something to say.
+    if root.fault: Text {
+        x: Theme.margin;
+        y: root.pad-top - 170px;
+        width: root.surface-w - 2 * Theme.margin;
+        height: 130px;
+        text: root.display;
+        font-family: Theme.face-serif;
+        font-size: 48px;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // --- the pad -------------------------------------------------------------
+    Keyboard {
+        keys: root.keys;
+        top: root.pad-top;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.key-pressed(i); }
+    }
+
+    // --- glyph coverage --------------------------------------------------------
+    //
+    // Not decoration, and not dead code. ui/app.slint's own block says it at
+    // length and this is the same rule on this root: Slint's software-renderer
+    // font embedding bakes only the characters it can SEE in a string literal
+    // in this compilation unit, plus a fixed set it adds itself - a-z, A-Z,
+    // 0-9 and a run of ASCII punctuation. Anything Rust hands the UI at run
+    // time outside that set renders as a blank gap, silently, with no warning
+    // at build time and none at run time.
+    //
+    // Everything a number can be made of is ASCII and therefore already in the
+    // set: the digits, the point, the hyphen a negative takes and the `e` of
+    // an exponent. What is NOT are the two marks the multiply and the divide
+    // are drawn with, and the plus-or-minus on the sign key.
+    //
+    // THE SUBTRACTION MARK IS NOT HERE, and that is round 41a's one measured
+    // surprise rather than an omission. It was U+2212 MINUS SIGN, which is
+    // what a calculator's key carries and what every font in this image has a
+    // glyph for. It reaches the character map the compiler generates and it
+    // draws NOTHING on the glass; so do U+2013 EN DASH and U+2014 EM DASH,
+    // measured side by side with the ASCII hyphen in one probe string at this
+    // very size and face, where only the hyphen inked. So the mark is the
+    // ASCII hyphen-minus, in `engine::Op::mark`, with the measurement written
+    // down beside it. This is the second half of the rule U+25CF taught the
+    // About page (ui/app.slint's own block): embedded is not the same as
+    // drawable, and the only evidence that counts is ink on a render.
+    //
+    // Declared TWICE, at the two faces and sizes these characters reach the
+    // glass at: the serif at Theme.size-body, which is the running expression,
+    // and the sans at 48px, which is what a key is drawn with. Both are
+    // `visible: false` and neither is drawn anywhere.
+    Text {
+        visible: false;
+        text: "×÷";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+    }
+    Text {
+        visible: false;
+        text: "±×÷";
+        font-family: Theme.face-sans;
+        font-size: 48px;
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open && root.has-frontlight: LightSheet {
+        x: 0;
+        y: 0;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: root.surface-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

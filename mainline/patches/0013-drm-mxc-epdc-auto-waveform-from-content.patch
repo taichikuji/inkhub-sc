@@ -1,0 +1,235 @@
+drm/mxc-epdc: resolve AUTO waveform from the content
+
+AUTO means "you pick", and in external working-buffer mode this driver
+has always picked GC16 (epdc_update.c, the wb_external branch just
+above the AUTOWV bit). That is safe and it is slow. Round 6a-1's
+measured golden row puts the drive stage of a KOReader menu tap at
+402 ms, and round 3's cursor experiment showed that number is
+waveform-determined, not area-determined: an 8x16 cursor blink cost
+~400 ms too. Every AUTO update on this device pays full GC16.
+
+DU costs roughly half the drive time, and on this glass DU is not an
+approximation for two-level content -- it is exact. The photographed
+(from,to) matrix of round 3d says to=0 drives black, to=15 drives
+white, and every to in 1..14 holds (section 25). So for a region whose
+pixels are only levels 0 and 15, DU reaches the same final image GC16
+would, in half the time. For a region containing any intermediate
+grey, DU would HOLD those pixels -- visibly wrong -- and GC16 is the
+answer. That is the entire rule.
+
+The vendor stack makes exactly this decision, deriving the region's
+level distribution from a PXP histogram (mxc_epdc_v2_fb.c:3889-3935);
+the comment this patch rewrites in epdc_hw_send_update() says so, and
+concedes GC16 as the fallback "without the PXP histogram". This patch
+supplies the histogram from the pass that was already there. The
+RGB->Y4 conversion is the one place that already reads every pixel of
+the update region, so gathering a 16-bit "which levels did I write"
+mask costs one shift and one OR per pixel inside a loop that was
+already touching each of them -- no second pass, no PXP, no extra
+uncached traffic. epdc_from_rgb_clear_lower_nibble() returns that mask;
+epdc_send_update() resolves AUTO to DU when it shows only bits 0 and
+15 set.
+
+Scope and escape hatches, deliberately narrow:
+
+  - The 6-bit shift-path conversion (non-external, rev >= 30, not P4N)
+    does not produce a Y4 histogram, so it returns EPDC_LEVELS_UNKNOWN
+    (0xffff, which is never bichrome) and that path is bit-for-bit
+    unchanged.
+  - force_wv_mode (round 3e) keeps precedence. It exists so a human
+    can pin every AUTO update to one mode while watching the glass,
+    and the resolution stands down when it is set so that instrument
+    stays exact.
+  - auto_du=0 restores "AUTO always means GC16" exactly.
+  - Merging is unaffected: two updates whose modes disagree already
+    collapse to AUTO, and AUTO still resolves to GC16 by the time it
+    reaches the hardware.
+  - No client-requested mode is touched. This only fills in the blank
+    a client left, which is why it is separate from the mxcfb ioctl
+    patch: it also benefits clients that never issue an ioctl at all
+    -- the launcher's menu redraws and fbink's text are bichrome by
+    construction.
+
+The decision is traceable. Under update_trace a new line reports the
+histogram and the mode it produced:
+
+  epdc-trace: levels t=<ns> mask=0x8001 wv=1
+
+It is deliberately a separate line: the five stage lines named in the
+round 6a-1 instrument contract stay byte-identical, so the existing
+parser and the golden row remain comparable across this patch.
+
+Prediction, for the field (DEVIATIONS 203): a KOReader menu tap, which
+arrives as AUTO because KOReader's Kobo Mk7 profile maps waveform_ui to
+AUTO(257), renders bichrome text and so should resolve to DU, dropping
+the drive stage of the golden row from 402 ms to roughly half. If a
+tap's trace shows mask with intermediate bits set, the content is not
+two-level and GC16 is correct -- that is the rule working, not failing.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -432,9 +432,19 @@
+ 	return MERGE_OK;
+ }
+ 
+-static void epdc_from_rgb_clear_lower_nibble(struct drm_rect *clip, void *vaddr, int pitch, u8 *dst, int dst_pitch)
++/*
++ * Round 6a-2: the conversion returns the SET of grey levels it wrote,
++ * one bit per Y4 level, because it is the only pass that already looks
++ * at every target pixel -- gathering the histogram here costs a shift
++ * and an OR against work the loop was doing anyway, and it is what
++ * lets AUTO resolve to DU. See epdc_levels_bichrome() below.
++ */
++#define EPDC_LEVELS_UNKNOWN	0xffffU
++
++static u32 epdc_from_rgb_clear_lower_nibble(struct drm_rect *clip, void *vaddr, int pitch, u8 *dst, int dst_pitch)
+ {
+ 	unsigned int x, y;
++	u32 levels = 0;
+ 
+ 	dst += clip->y1 * dst_pitch;
+ 
+@@ -449,16 +459,22 @@
+ 
+ 			/* ITU BT.601: Y = 0.299 R + 0.587 G + 0.114 B */
+ 			u8 gray = (3 * r + 6 * g + b) / 10;
++			u8 y4;
+ 
+ 			/*
+ 			 * done in Tolino 3.0.x kernels via PXP_LUT_AA
+-			 * needed for 5 bit waveforms 
++			 * needed for 5 bit waveforms
+ 			 */
+ 
+-			dst[x] = gray & 0xF0;
++			y4 = gray & 0xF0;
++			/* branchless histogram: bit N set means level N used */
++			levels |= 1U << (y4 >> 4);
++			dst[x] = y4;
+ 			src++;
+ 		}
+ 	}
++
++	return levels;
+ }
+ 
+ /* found by experimentation, reduced number of levels of gray */
+@@ -918,10 +934,19 @@
+ 	 * External mode never hands the mode choice to hardware AUTOWV:
+ 	 * the vendor resolves AUTO in software before submission (from
+ 	 * the PXP histogram, mxc_epdc_v2_fb.c:3889-3935; NXP's production
+-	 * path never sets the AUTOWV bit in standard mode). Without the
+-	 * PXP histogram the safe universal resolution is GC16, the same
+-	 * mode merge conflicts already collapse to. force_wv_mode above
+-	 * still takes precedence when set.
++	 * path never sets the AUTOWV bit in standard mode). GC16 is the
++	 * safe universal resolution, the same mode merge conflicts
++	 * already collapse to.
++	 *
++	 * Round 6a-2 note: most AUTO updates no longer arrive here as
++	 * AUTO. epdc_send_update() resolves the two-level case to DU
++	 * from its own Y4 histogram before queueing (see
++	 * epdc_levels_bichrome there). What still carries AUTO this far
++	 * is what could not be proven bichrome -- the shift-path
++	 * conversion, merged updates whose modes disagreed, anything
++	 * with an intermediate grey in it -- and GC16 stays right for
++	 * all of them. force_wv_mode above still takes precedence, and
++	 * the 6a-2 resolution stands down for it.
+ 	 */
+ 	if (priv->wb_external && waveform_mode == WAVEFORM_MODE_AUTO) {
+ 		dev_dbg(priv->drm.dev, "wb_mode=external: AUTO -> gc16 (%d)\n",
+@@ -1469,11 +1494,52 @@
+ 	}
+ }
+ 
++/*
++ * Round 6a-2: resolve AUTO from the content, the way the vendor stack
++ * does and for the same reason.
++ *
++ * AUTO means "you pick". Before this, external mode picked GC16 every
++ * time, and GC16 costs a measured 402 ms of panel drive whatever the
++ * rectangle (section 35: even an 8x16 cursor blink cost ~400 ms --
++ * drive time is waveform-determined, not area-determined). DU costs
++ * roughly half, and on this glass DU is EXACT for two-level content:
++ * the photographed (from,to) matrix says to=0 drives black, to=15
++ * drives white, and to=1..14 hold (section 25).
++ *
++ * So: if every Y4 level the conversion just wrote into the update
++ * region is either 0 or 15, DU renders that region exactly, in half
++ * the time. If any intermediate level appears, DU would HOLD those
++ * pixels -- visibly wrong -- and GC16 is the answer. That is the whole
++ * rule, and it is the same decision the vendor stack derives from a
++ * PXP histogram of the update region; this derives it from the
++ * quantiser output it already had in hand, for the cost of a shift and
++ * an OR per pixel inside a loop that was already touching every one.
++ *
++ * This is the ONE place a waveform is chosen without a client saying
++ * so, which is why it is its own patch and its own knob: auto_du=0
++ * restores "AUTO always means GC16" exactly.
++ *
++ * It benefits ioctl-less clients too -- the launcher's menu redraws
++ * and fbink's text are bichrome by construction -- which is the reason
++ * it is not folded into the ioctl patch.
++ */
++static bool auto_du = true;
++module_param(auto_du, bool, 0644);
++MODULE_PARM_DESC(auto_du,
++		 "Resolve AUTO updates to DU when the region is two-level (default on; 0 restores AUTO=GC16 always)");
++
++static bool epdc_levels_bichrome(u32 levels)
++{
++	/* level 0 (black) and level 15 (white), and nothing else */
++	return levels && !(levels & ~(BIT(0) | BIT(15)));
++}
++
+ static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
+ 			    struct mxc_epdc *priv, u32 waveform_mode,
+ 			    u32 update_mode)
+ {
+ 	struct update_desc_list *upd_desc;
++	u32 levels;
+ 
+ 	/*
+ 	 * Round 6a-1 trace, damage: the entry point where fb damage --
+@@ -1498,13 +1564,36 @@
+ 	 */
+ 	if (priv->wb_external ||
+ 	    (priv->rev < 30) || (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N))
+-		epdc_from_rgb_clear_lower_nibble(clip, vaddr, pitch,
+-						 (u8 *)priv->epdc_mem_virt,
+-						 priv->epdc_mem_width);
+-	else
++		levels = epdc_from_rgb_clear_lower_nibble(clip, vaddr, pitch,
++							  (u8 *)priv->epdc_mem_virt,
++							  priv->epdc_mem_width);
++	else {
+ 		epdc_from_rgb_shift(clip, vaddr, pitch,
+ 				    (u8 *)priv->epdc_mem_virt,
+ 				    priv->epdc_mem_width);
++		/* the 6-bit quantizer's output is not a Y4 histogram */
++		levels = EPDC_LEVELS_UNKNOWN;
++	}
++
++	/*
++	 * force_wv_mode is the round-3e operator pin, and it must keep
++	 * winning: it exists so a human can nail every AUTO update to
++	 * one mode while looking at the glass. Standing down when it is
++	 * set keeps that instrument exact.
++	 */
++	if (waveform_mode == WAVEFORM_MODE_AUTO && auto_du &&
++	    force_wv_mode < 0 && epdc_levels_bichrome(levels))
++		waveform_mode = 1;	/* DU: exact here, and half the drive */
++
++	/*
++	 * Round 6a-2 trace: the histogram behind the AUTO decision. A
++	 * separate line, so the five stage lines the 0010 instrument
++	 * contract names stay byte-identical.
++	 */
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: levels t=%llu mask=0x%04x wv=%u\n",
++			 ktime_get_ns(), levels, waveform_mode);
+ 
+ 	/* Has EPDC HW been initialized? */
+ 	if (!priv->hw_ready) {

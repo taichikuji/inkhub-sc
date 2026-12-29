@@ -1,0 +1,49 @@
+Skip the -shared pthread consistency check when no shared library is built
+
+avahi's configure carries acx_pthread.m4, which after finding a working
+pthreads tries one more thing: it links a test program with
+
+    CFLAGS="-shared -fPIC -Wl,-z,defs $CFLAGS $PTHREAD_CFLAGS"
+
+to catch architectures where GCC drops flags it still needs once -shared is
+given. On a Buildroot BR2_STATIC_LIBS toolchain that link cannot succeed and
+must not: -static is in the flags, there is no shared libc to link against,
+and configure has already answered "whether to build shared libraries: no" a
+few hundred lines earlier. The failure is reported as
+
+    configure: WARNING: Impossible to determine how to use pthreads with shared libraries
+    configure: error: Missing POSIX Threads support
+
+which is a sentence about a library this build does not produce.
+
+So the check is skipped when --disable-shared was given, which is exactly the
+condition under which its answer could not matter. Nothing else changes: with
+shared libraries on, the check runs as before.
+
+This is what Buildroot's "depends on !BR2_STATIC_LIBS" on package/avahi is
+standing in front of, and it is the whole of it for the option set in
+br2-external/package/avahi_static/avahi_static.mk - the daemon and its two
+client tools build and link static once configure gets past this.
+
+Only configure is patched, and common/acx_pthread.m4 beside it is deliberately
+left alone: it is one of aclocal.m4's dependencies, so editing it would put
+automake's rebuild rules in front of a container that has no aclocal, to change
+a file whose generated copy is patched here anyway.
+
+Signed-off-by: libra2-linux <br2-external/package/avahi_static>
+
+--- a/configure
++++ b/configure
+@@ -17583,6 +17583,12 @@
+    { $as_echo "$as_me:${as_lineno-$LINENO}: checking whether to check for GCC pthread/shared inconsistencies" >&5
+ $as_echo_n "checking whether to check for GCC pthread/shared inconsistencies... " >&6; }
+    check_inconsistencies=yes
++   # No shared library is being built here, so a -shared link test cannot say
++   # anything about this build, and on a static toolchain it cannot even be
++   # attempted. libtool has already set enable_shared above.
++   if test "x$enable_shared" != "xyes"; then
++     check_inconsistencies=no
++   fi
+    case "${host_cpu}-${host_os}" in
+      *-darwin*) check_inconsistencies=no ;;
+    esac

@@ -1,0 +1,329 @@
+#!/bin/sh
+#
+# S15libra2-cpufreq - tell the CPU frequency governor what this machine is for.
+#
+# Round 7d deliverable 1 (docs/plans/round-7d-page-turn.md), and round 7d-2
+# deliverable 2, which reverses its one judgement call. Its own script by
+# instruction: S45libra2-power and usr/sbin/pm belong to the power-management
+# round and are not to be touched from here.
+#
+# WHY THIS EXISTS, measured rather than argued.
+#
+# DEVIATIONS 231 timed a KOReader page turn on this machine at a median
+# 1,052 ms against stock's estimated 450-500. The single largest term was not
+# the panel: it was the working-buffer build, a CPU pass over 2.1M pixels that
+# took either 155 ms or 350 ms at random on identical content. The randomness
+# was the governor. ondemand samples every 20 ms and ramps at up_threshold,
+# which this kernel sets to 95 (MICRO_FREQUENCY_UP_THRESHOLD, chosen because
+# the driver reports a fast transition latency); a 300 ms burst of work on an
+# otherwise idle reader does not reliably clear 95% in a 20 ms window, so the
+# core stayed at 198 MHz for some turns and ramped for others. Over a twelve
+# turn run the CPU spent 91% of its time at 198 MHz.
+#
+# WHAT WAS MEASURED, three legs, same image, same book, same twelve turns
+# (tools/page-turn-probe.sh; medians in ms):
+#
+#                            press>damage   build   press to glass   996 MHz
+#   ondemand, as shipped          211.3     350.3        1052.2         5.8%
+#   ondemand, tuned here          210.3     154.6         876.2        16.0%
+#   performance                   170.6     154.5         829.1       100.0%
+#
+# So the tuned ondemand takes 176 ms of the 223 ms that performance takes -
+# essentially the whole of the build term - and performance buys the last
+# 47 ms by holding 996 MHz through KOReader's own drawing as well.
+#
+# ROUND 7d CHOSE ondemand. ROUND 7d-2 CHOOSES performance, AND THIS IS WHY.
+#
+# Round 7d's judgement was that the last 47 ms was bought for ever, on a
+# battery reading it called comparative only. The coordinator's round 7d-2
+# brief reopened it with two facts round 7d did not have: the owner wants page
+# turns faster than stock, and suspend is not wired yet, so there is no idle
+# to protect this week. It set the test again, with a threshold: performance
+# unless it costs more than 15 mA at idle.
+#
+# THE IDLE MEASUREMENT, and what it can and cannot say. The PMIC's IBAT
+# (bd71828_bat/current_now, microamps by the power_supply ABI, quantum 333),
+# sampled every 2 s with the launcher up and no reader, in four five-minute
+# blocks interleaved A B B A so that the charger's own slow wander cannot be
+# read as a governor difference:
+#
+#   ondemand      mean -291 uA, 296 samples, 198 MHz 82% of the time
+#   performance   mean  +81 uA, 299 samples, 996 MHz 100% of the time
+#   difference    +373 uA, which is 0.373 mA
+#
+# 0.373 mA is far under the brief's 15 mA, so performance it is. THE NUMBER
+# IS NOT WORTH MUCH ON ITS OWN, and pretending otherwise would be the whole
+# error. This device lives on the USB cable, because RNDIS is its only
+# network (its WiFi silicon is dead, docs/wifi-dead-silicon/), the battery
+# reads Full, and with the charger online the system runs off VBUS. IBAT is
+# then a charge BALANCE, not the system draw: most samples read exactly 0,
+# and the quantum is 333 uA.
+#
+# How attenuated, from a control taken in the same session: one core in a
+# busy loop at 996 MHz, which really costs tens of milliamps at the system,
+# moves IBAT by 1,207 uA. So the governor's 373 uA is 29% of what a fully
+# loaded core reads on this instrument. Read as a fraction rather than a
+# current, that is the number round 7d rejected performance on, and it does
+# not clearly sit under 15 mA. Both readings are here because both are true:
+# IBAT says 0.373 mA and IBAT cannot resolve a governor while the charger is
+# attached. What settles it is the brief - the owner wants page turns faster
+# than stock, suspend is not wired, so idle is not this week's constraint -
+# and the fact that this is one word to reverse.
+#
+# charge_behaviour on this PMIC offers only auto and inhibit-charge, with no
+# force-discharge, so there is no way to make IBAT read the system draw here.
+# When suspend is wired and idle starts to mean idle, measure it again on a
+# device off the cable.
+#
+# It is one word to overrule: GOVERNOR=ondemand in
+# /etc/libra2-linux/cpufreq.conf, a file that does not exist by default. The
+# ondemand tunables below are still round 7d's measured ones, so that revert
+# lands on the tuned ondemand rather than on the shipped defaults that left
+# the build at 350 ms.
+#
+# SAMPLING_RATE, AND THE 10 ms THAT CANNOT BE SET. The round 7d spec asked for
+# sampling_rate 10000. This kernel refuses it, and the refusal is a floor, not
+# a policy: sampling_rate_store rejects anything below
+# CPUFREQ_DBS_MIN_SAMPLING_INTERVAL, which is 2 * TICK_NSEC, and this kernel
+# is CONFIG_HZ=100, so the floor is 20,000 us. Measured on the device: 1000,
+# 5000, 10000 and 15000 all return EINVAL, 20000 is accepted. Halving it would
+# be a CONFIG_HZ change affecting every timer in the system, which is not this
+# round's business. So 20000 is written explicitly rather than inherited - the
+# S20libra2-display rule, that a value this script does not write is a value it
+# does not know - and the shortfall is recorded here rather than papered over.
+#
+# House rule, same as every other init script here: nothing may block or fail
+# the boot. Every failure is logged and stepped over, and start() always
+# returns success.
+#
+# The two paths this script reads are overridable for the same reason
+# koreader-launch.sh's are: it is what lets tests/51-cpufreq.sh drive this
+# exact code against a synthetic sysfs tree instead of asserting about a copy
+# of it. Neither override exists on the device.
+LIBRA2_LAYOUT="${LIBRA2_LAYOUT:-/etc/libra2-linux/layout.conf}"
+CPUFREQ_ROOT="${LIBRA2_CPUFREQ_ROOT:-/sys/devices/system/cpu}"
+LIBRA2_CPUFREQ_CONF="${LIBRA2_CPUFREQ_CONF:-/etc/libra2-linux/cpufreq.conf}"
+
+if [ -r "${LIBRA2_LAYOUT}" ]; then
+	# shellcheck source=/dev/null
+	. "${LIBRA2_LAYOUT}"
+fi
+LOG_MOUNTPOINT="${LOG_MOUNTPOINT:-/mnt/onboard}"
+LOG_SUBDIR="${LOG_SUBDIR:-libra2-linux}"
+
+# Round 77, 11 September 2026: schedutil is now the measured default.
+# Lights-off, off-cable A/B/A/B/A comparisons suggest 10–19% lower awake idle
+# current versus surrounding performance baselines, with baseline drift noted.
+# Matched page turns showed no obvious slowdown; timed deep sleep/wake passed
+# and the owner confirmed clear Wonderboom playback without dropouts.
+# See docs/plans/round-77-schedutil.md for evidence and limits. The older
+# measurements above are history, not the rationale for today's default.
+# GOVERNOR=performance in cpufreq.conf remains the explicit rollback.
+#
+# The defaults, and each one is a measurement or a floor:
+#
+#   schedutil         follows scheduler utilization; performance remains an
+#                     explicit override for troubleshooting
+#   up_threshold 40   only applied under ondemand, and kept because the
+#                     revert has to land somewhere sensible: the shipped 95 is
+#                     what left the build at 350 ms, and 40 is the round 7d
+#                     spec's number, which moved it to 155 ms on every partial
+#                     turn
+#   io_is_busy 1      iowait counts as busy. KOReader's page turn reads the
+#                     epub off the card between the key and the draw, and
+#                     with io_is_busy 0 that read looks like idleness to the
+#                     sampler and holds the core down through it
+#   sampling_rate     the kernel's own floor; see above
+GOVERNOR=schedutil
+ONDEMAND_UP_THRESHOLD=40
+ONDEMAND_IO_IS_BUSY=1
+ONDEMAND_SAMPLING_RATE=20000
+
+say() {
+	printf 'libra2-cpufreq: %s\n' "$*"
+	logger -t libra2-cpufreq "$*" 2>/dev/null || true
+	# S00 mounted the FAT partition before us; leave the evidence where a
+	# computer with no working device can read it.
+	d="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log"
+	if [ -d "${d}" ]; then
+		printf '%s libra2-cpufreq: %s\n' \
+			"$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null)" "$*" \
+			>>"${d}/cpufreq.log" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# How big cpufreq.log is allowed to get before the last one is set aside.
+#
+# 262144 bytes and one generation, the number and the shape libra2-session
+# gives launcher.log and powerd gives power.log. A boot writes half a dozen
+# lines here, so the bound is years; the point is that it is a number.
+LOG_MAX_BYTES=262144
+
+# rotate - set cpufreq.log aside when it has reached the bound.
+#
+# libra2-session's rotate(), copied rather than shared: these init scripts have
+# no library between them and six lines is not a reason to give them one. The
+# path is worked out the way say() works it out, from the layout, because this
+# script deliberately reads that from the environment so the test suite can
+# drive it against a tree of its own.
+#
+# Tolerant of everything and always 0: nothing here may fail a boot.
+rotate() {
+	d="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log"
+	[ -f "${d}/cpufreq.log" ] || return 0
+	size="$(wc -c <"${d}/cpufreq.log" 2>/dev/null || echo 0)"
+	case "${size}" in
+	'' | *[!0-9]*) return 0 ;;
+	esac
+	[ "${size}" -ge "${LOG_MAX_BYTES}" ] || return 0
+	if mv "${d}/cpufreq.log" "${d}/cpufreq.log.1" 2>/dev/null; then
+		say "cpufreq.log had reached ${size} bytes, so it is now cpufreq.log.1"
+	else
+		say "cpufreq.log is ${size} bytes and could not be set aside - is the card read only?"
+	fi
+	return 0
+}
+
+# The override file, syntax-checked before it is sourced.
+#
+# `.` on a file with a shell syntax error does not return an error, it ABORTS
+# the whole script: dash exits 2 on the spot, and rc.d ignores exit codes, so a
+# single unterminated quote in a hand-edited conf file would leave the governor
+# unset with nothing in the boot log to say why. `sh -n` costs one fork at boot
+# and turns that into a message. The same shape exists in S20libra2-display
+# with display.conf and is not changed from here; it is recorded in DEVIATIONS
+# 250 with this one-line fix.
+if [ -r "${LIBRA2_CPUFREQ_CONF}" ]; then
+	if sh -n "${LIBRA2_CPUFREQ_CONF}" 2>/dev/null; then
+		# shellcheck source=/dev/null
+		. "${LIBRA2_CPUFREQ_CONF}"
+	else
+		say "${LIBRA2_CPUFREQ_CONF} is not valid shell - ignoring it entirely and using the built-in defaults"
+	fi
+fi
+
+# write_knob PATH VALUE DESCRIPTION
+#
+# One place where a sysfs write either happens or says why not. Nothing here
+# is fatal: a kernel without a knob is a kernel that runs at its own defaults,
+# which is slower and not broken.
+write_knob() {
+	knob="$1"
+	value="$2"
+	what="$3"
+
+	if [ ! -w "${knob}" ]; then
+		say "no ${knob} - ${what} left as the kernel has it"
+		return 1
+	fi
+	if printf '%s\n' "${value}" >"${knob}" 2>/dev/null; then
+		got="$(cat "${knob}" 2>/dev/null)"
+		if [ "${got}" = "${value}" ]; then
+			say "${what} = ${value}"
+			return 0
+		fi
+		say "wrote ${value} to ${knob} and it reads back ${got} - the kernel clamped it; ${what} is ${got}"
+		return 1
+	fi
+	say "the kernel REFUSED ${value} for ${what} (${knob}); it stays at $(cat "${knob}" 2>/dev/null)"
+	return 1
+}
+
+# A whole number, or the default. Same guard shape as S20libra2-display's.
+#
+# The answer comes back in ${checked} rather than on stdout, because say()
+# writes to stdout and a command substitution around this would swallow the
+# warning into the value it was warning about.
+checked=""
+check_number() { # check_number NAME VALUE DEFAULT -> ${checked}
+	case "$2" in
+	'' | *[!0-9]*)
+		say "cpufreq.conf $1=$2 is not a whole number - using $3"
+		checked="$3"
+		;;
+	*) checked="$2" ;;
+	esac
+	return 0
+}
+
+start() {
+	# Before the first line of this boot goes into it. Nothing holds this
+	# log open: say() opens, appends and closes, so the moment is a choice
+	# rather than a constraint, and the start of the writer is where the
+	# other three do it.
+	rotate
+
+	if [ ! -d "${CPUFREQ_ROOT}/cpu0/cpufreq" ]; then
+		say "no cpufreq on this kernel - nothing to set"
+		return 0
+	fi
+
+	avail="$(cat "${CPUFREQ_ROOT}/cpu0/cpufreq/scaling_available_governors" 2>/dev/null)"
+	# The governor is named, never taken on trust: asking for one the kernel
+	# does not have would leave the machine on whatever it booted with and
+	# say nothing.
+	found=0
+	for g in ${avail}; do
+		[ "${g}" = "${GOVERNOR}" ] && found=1
+	done
+	if [ "${found}" -ne 1 ]; then
+		say "governor '${GOVERNOR}' is not one of: ${avail:-none} - leaving the boot governor in place"
+		return 0
+	fi
+
+	# Every CPU that has a policy. One core today; written for the general
+	# case because a per-core loop costs nothing and a hardcoded cpu0 would
+	# silently half-configure a two-core successor.
+	for c in "${CPUFREQ_ROOT}"/cpu*/cpufreq; do
+		[ -d "${c}" ] || continue
+		cpu="${c%/cpufreq}"
+		write_knob "${c}/scaling_governor" "${GOVERNOR}" "${cpu##*/} governor"
+	done
+	say "governor: $(cat "${CPUFREQ_ROOT}/cpu0/cpufreq/scaling_governor" 2>/dev/null) at $(cat "${CPUFREQ_ROOT}/cpu0/cpufreq/scaling_cur_freq" 2>/dev/null) kHz"
+
+	# The ondemand tunables are shared across policies on this SoC and live
+	# under cpufreq/ondemand/, which only exists once ondemand is the
+	# governor somewhere. Set them AFTER the governor, never before.
+	tun="${CPUFREQ_ROOT}/cpufreq/ondemand"
+	if [ "${GOVERNOR}" != "ondemand" ]; then
+		say "governor is ${GOVERNOR}, so the ondemand tunables are not this boot's business"
+		return 0
+	fi
+	if [ ! -d "${tun}" ]; then
+		say "no ${tun} - ondemand is running on its own defaults, and the 350 ms working-buffer build of DEVIATIONS 231 is back"
+		return 0
+	fi
+
+	check_number ONDEMAND_UP_THRESHOLD "${ONDEMAND_UP_THRESHOLD}" 40
+	up="${checked}"
+	check_number ONDEMAND_IO_IS_BUSY "${ONDEMAND_IO_IS_BUSY}" 1
+	io="${checked}"
+	check_number ONDEMAND_SAMPLING_RATE "${ONDEMAND_SAMPLING_RATE}" 20000
+	sr="${checked}"
+
+	write_knob "${tun}/sampling_rate" "${sr}" "ondemand sampling_rate (us)"
+	write_knob "${tun}/up_threshold" "${up}" "ondemand up_threshold (%)"
+	write_knob "${tun}/io_is_busy" "${io}" "ondemand io_is_busy"
+	return 0
+}
+
+stop() {
+	# Nothing to undo. The governor is not a resource and putting the
+	# machine back on a slower ramp on the way to poweroff would only make
+	# the shutdown itself slower.
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

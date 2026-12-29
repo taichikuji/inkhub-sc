@@ -1,0 +1,91 @@
+A missing capacity file is a line in the log, not a silent 0%.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree; upstream file
+frontend/device/kobo/powerd.lua. Round 8e.
+
+THE REPORT AND THE ACTUAL FAULT. The owner saw 0% battery in
+KOReader on 0.7.0 build 183. Patch 0002 had already pointed
+the Kobo powerd at the right node - /sys/class/power_supply/
+bd71828_bat is the one this kernel registers - and the node is
+there, and it carries status, voltage_now, current_now, temp and
+the rest. What it does not carry is `capacity`, which is the one
+file KoboPowerD:getCapacityHW reads.
+
+The 0 comes from BasePowerD:read_int_file, which opens the file and
+returns 0 when it cannot (generic/powerd.lua:177-186). That is a
+sensible tolerance for a gauge that is briefly unreadable and a bad
+one for a gauge that is permanently absent: the reader sees a flat
+0%, the log says nothing, and there is no way to tell it apart from
+a genuinely empty pack.
+
+THE FIX IS IN THE KERNEL, AND IT IS NOT THIS PATCH. The pack's
+open-circuit-voltage curve is in our own device tree, on the
+simple-battery node the DTS already carries, and the PMIC node
+already points at it with monitored-battery. The mainline
+bd71828-power driver never reads it, because the MFD cell it binds
+to has no firmware node and so the core's monitored-battery lookup
+finds nothing. mainline/patches/0023-power-supply-bd71828-capacity-
+from-the-monitored-battery.patch gives it the parent's node and adds
+POWER_SUPPLY_PROP_CAPACITY. After that KOReader's read below returns
+a real number with nothing further to do here, and so do
+libra2-launcher2, libra2-powerd and fastfetch, all from the same
+file.
+
+WHY NOTHING IS DERIVED HERE. The obvious alternative was to have
+this function interpolate /proc/device-tree/battery/ocv-capacity-
+table-0 itself, the way the launcher does today. That would put a
+THIRD copy of the same mapping on the device, and patch 0002's own
+header states the rule this tree follows about that: two mappings of
+one table is how the dead one gets read by mistake. It would also
+still be needed after the kernel patch landed, since the code cannot
+know which kernel it is on, so the copy would never be removable.
+
+WHAT THIS PATCH DOES, therefore, is exactly one thing: it stops the
+absence being silent. unchecked_read_int_file returns nil rather
+than 0 for a file that is not there, the warning is logged once per
+run rather than once per poll (getCapacity polls every 60 s), and 0
+is still what the function returns, because BasePowerD:getCapacity
+and every battery widget in the tree assume a number.
+
+VERIFIED: the patched file loads under the payload's own luajit
+(qemu-arm-static + the shipped loader). Not verified on glass: the
+warning has not been seen in a device log, because the run that
+would produce it is the same build that already reports 0%.
+
+--- a/frontend/device/kobo/powerd.lua
++++ b/frontend/device/kobo/powerd.lua
+@@ -314,7 +314,32 @@
+ end
+ 
+ function KoboPowerD:getCapacityHW()
+-    return self:read_int_file(self.batt_capacity_file)
++    -- libra2-linux: read_int_file turns a missing file into 0 (generic/
++    -- powerd.lua:177-186), so a kernel that publishes no capacity reads as a
++    -- flat 0% for ever and nothing anywhere says why. That is what the owner
++    -- met on 0.7.0 build 183. The number still has to be a number -
++    -- BasePowerD:getCapacity and every battery widget assume one - but the
++    -- silence goes.
++    --
++    -- No percentage is derived here on purpose. The pack's open-circuit
++    -- voltage curve lives in the device tree and the kernel is the place that
++    -- reads it (mainline/patches/0023-power-supply-bd71828-capacity-from-the-
++    -- monitored-battery.patch), so that KOReader, libra2-launcher2, powerd and
++    -- fastfetch all read one file rather than each carrying its own copy of
++    -- the same table. A second mapping here is how the dead one gets read by
++    -- mistake.
++    local capacity = self:unchecked_read_int_file(self.batt_capacity_file)
++    if capacity == nil then
++        if not self.libra2_no_capacity_warned then
++            self.libra2_no_capacity_warned = true
++            logger.warn("KoboPowerD: no", self.batt_capacity_file,
++                "- this kernel publishes no state of charge, so the battery",
++                "reads 0%. See mainline/patches/0023-power-supply-bd71828-",
++                "capacity-from-the-monitored-battery.patch.")
++        end
++        return 0
++    end
++    return capacity
+ end
+ 
+ -- NOTE: Match the behavior of the ntx_io _Is_USB_plugged ioctl!

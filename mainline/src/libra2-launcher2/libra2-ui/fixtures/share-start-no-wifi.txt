@@ -1,0 +1,1 @@
+libra2-share-wifi: Wi-Fi is not connected, so there is no address to serve on. Turn Wi-Fi on and join a network first. (No IPv4 address on wlan0)

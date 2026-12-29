@@ -1,0 +1,7 @@
+EPD_VCOM=disabled
+GDOE=enabled
+SDOE=disabled
+sy7636a.power_good=ON
+sy7636a.state=no fault event
+sy7636a.vcom=-1270
+vcom=enabled

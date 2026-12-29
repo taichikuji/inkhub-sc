@@ -1,0 +1,2660 @@
+#!/bin/sh
+#
+# pm - suspend, resume and the state around them.
+#
+#   pm suspend [--wake-in SECONDS] [--standby] [--dry-run]
+#   pm status
+#   pm inhibit | uninhibit
+#
+# libra2-powerd decides WHEN to sleep. This decides HOW, and it is the only
+# place in the system that writes to /sys/power. Running it by hand is the
+# supported way to sleep the device on purpose.
+#
+# Round 7c: the last thing it puts on the panel before the sleep-state write is
+# the splash, drawn by /usr/bin/libra2-splash. E-ink holds it for free,
+# so that image is what a sleeping device looks like on a shelf. See do_suspend
+# for why it is the splash rather than a line of fbink text.
+#
+# Round 14 changed three things about the cycle, and each is in its own
+# function below:
+#
+#   - THE SLEEP CARD. The launcher has a sleep screen designed and reviewed
+#     (ui/screens.slint, SleepScreen: the book, the author, "Sleeping", the
+#     battery), and nothing has ever routed to it. sleep_card() asks the
+#     launcher for it and WAITS for the launcher to say it is on the glass.
+#     The splash is still the fallback and the fallback is loud: a sleeping
+#     device always has a deliberate image on it, never the half of a page the
+#     reader was on. See sleep_card() for the contract and for what the
+#     launcher still owes it.
+#   - THE FRONTLIGHT. Saved, taken to zero, and put back exactly as it was on
+#     the way up. A frontlight left on through a sleep is the largest single
+#     drain on a device that is meant to last weeks, and it is also the one
+#     thing that makes a sleeping device look broken.
+#   - THE REPAINT. DEVIATIONS 237 asked for a resume hook and the launcher
+#     built it: SIGUSR1 means "the panel is not where you left it" and costs
+#     one whole frame. pm never sent it. It does now, which is what takes the
+#     sleep card back off the glass. See restore_after.
+#
+# Round 14h changed one more thing, and it is the line the log tells you about
+# a sleep afterwards:
+#
+#   - WHAT WOKE IT is read out of the kernel now instead of guessed. Every deep
+#     resume used to be logged "wake=power-button", on the belief that nothing
+#     else could end a deep sleep. On the bench, build 300, 2026-09-03, three
+#     wakes in a row were logged that way and not one of them was a button: the
+#     device woke when the USB cable was pulled out, woke again when it was
+#     pushed back in, and the power key's own interrupt counter never moved
+#     through any of it. See "What woke it" below for how the answer is worked
+#     out and what it can and cannot say.
+#
+#     The two "probably-" labels went with the guess. A sleep that ended at its
+#     alarm is now called an alarm because the kernel named the RTC's
+#     interrupt, not because the arithmetic came out close to the number we
+#     asked for.
+#
+# Round 14k changed the ORDER of the way up, and what the log says about it:
+#
+#   - THE FRAME FIRST, EVERYTHING ELSE AFTER. restore_after used to put the
+#     radio, the USB link and the gadget back before it let the launcher have
+#     the panel, and on the bench that was five seconds of a reader looking at
+#     the sleeping face after they had pressed the button. Nothing the radios
+#     do is visible and nothing visible waits for them, so the light, the card
+#     and the one signal go first now and the links follow. restore_after has
+#     the order and the argument for it.
+#   - THE STAMP. Every line this writes into the power log carries the same
+#     monotonic clock the launcher stamps launcher.log with, so a line here and
+#     a line there can be subtracted. Before this, the two logs were a wall
+#     clock to the second and a monotonic clock to the millisecond, and the one
+#     question the round was asked - how long from the button to the frame -
+#     could not be answered from them at all. See mono_now below.
+#
+# Round 14l changed what a sleep that did NOT happen does to the panel:
+#
+#   - A REPAINT IS OWED ONLY FOR A FACE THAT WAS DRAWN. The kernel can refuse
+#     the write to /sys/power/state, and one of the two ways it does that on
+#     this device is a second cycle running at the same time (power.log,
+#     5 September 2026: "FAILED to write 'mem'" while another pm was mid-sleep
+#     three seconds earlier). Whatever the reason, nothing slept. If pm had
+#     also put nothing on the glass - no card because the launcher was busy,
+#     no splash because there is none installed - then the panel is exactly
+#     where the launcher left it, and the signal restore_after used to send
+#     anyway had the launcher repaint its own screen over whatever was in
+#     front of it. On a device whose reader is parked for a sleep that is the
+#     book replaced by Home for no reason at all. So the face pm drew is
+#     carried through the cycle and the frame is put back once, by the route
+#     that suits the face. See restore_after.
+#
+# Round 14o took the waiting out of both legs, and every one of its four
+# changes is a measurement rather than a tidy-up (docs/round-14o-sleep-wake-
+# latency.md):
+#
+#   - THE PID IS ASKED FOR ONCE, AND OF PIDOF. The /proc walk that found the
+#     launcher was MEASURED at 490 ms a call on the working reader and pidof
+#     answers the same question in 10 ms. It was called twice a cycle, so
+#     about a second of a press-to-face and a press-to-page was this. See
+#     launcher_pid and find_launcher.
+#   - THE FACE IS ASKED FOR FIRST. do_suspend used to read the radio, the USB
+#     link, the battery and the clock, and print four lines, before it told
+#     the launcher to draw. Those readings are for the log and for the way up;
+#     the picture needs none of them, so the launcher is drawing while pm
+#     takes them. See do_suspend.
+#   - THE FRAME IS THE FIRST THING THE WAKE DOES. The alarm disarm, the
+#     interrupt number, the attribution and the battery are all behind the
+#     signal now. What is NOT behind it is the /proc/interrupts snapshot,
+#     which round 14h requires to be taken as close to the resume as it can
+#     be; the comment at that line has the argument. See restore_panel.
+#   - AND THE LIGHT COMES BACK WITH THE FRAME, not in front of it, which is
+#     what stock does.
+#
+# Round 14q made this the one place that decides how many sleeps a press gets:
+#
+#   - ONE SLEEP AT A TIME. do_suspend takes /run/libra2-pm.lock before it does
+#     anything at all and holds it to the end of the cycle. A second pm that
+#     finds it held by a live pid says so in one line and exits 0 having done
+#     nothing: no face, no frontlight, no state write, no restore. On the bench
+#     of 6 September 2026 two pms ran one sleep - the launcher's, from a book,
+#     and the daemon's, from a press two seconds later while the face was
+#     already up - and the log carried two of every line. See take_lock.
+#   - AND THE TEARDOWN IS TIMED. Those two seconds between the face and the
+#     state write are the window that race lives in, and nothing said where
+#     they went. Every step in there now writes one stamped line with its own
+#     duration. Nothing was reordered to do it. See tear_step.
+#
+# --dry-run prints the plan and touches nothing. The plan is not a second
+# description of the sequence maintained alongside it: every step below is
+# printed by the same helper that performs it, so the plan and the run cannot
+# drift apart. tests/47-power.sh asserts the plan verbatim.
+#
+# POSIX sh, and no bashisms: this also runs under Kobo's busybox 1.31 during
+# pre-flash testing on the stock system.
+#
+# ---------------------------------------------------------------------------
+# The two sleeps, and how the field test rewrote this file
+# ---------------------------------------------------------------------------
+#
+# Everything below was MEASURED on the dev device (docs/plans/round-2b.md,
+# Addendum B). Most of it contradicts what this file was first written to do,
+# and it contradicts KOReader, which is the best available source for every
+# other Kobo. Believe the device.
+#
+# THERE ARE TWO SLEEPS, and round 14i settled which of them a scheduled wake
+# needs. It is not the shallow one:
+#
+#   deep     echo mem > /sys/power/state
+#            Suspends and resumes cleanly. Ends at the power button, at the
+#            sleep cover, at the USB cable moving, and AT AN RTC ALARM. This
+#            is what "pm suspend" does with or without --wake-in, and what
+#            powerd asks for every time.
+#
+#   standby  echo standby > /sys/power/state. Shallower, a different power
+#            figure, and no longer needed for anything: "pm suspend
+#            --wake-in N --standby" is kept so the round 2b figure can be
+#            reproduced on purpose, and nothing on this image asks for it.
+#
+# THE MEASUREMENT THAT MOVED IT, on the dev unit, build 311, kernel 7.1.10 with
+# patches to 0032, on 2026-09-03, twice each, with the device on the cable:
+#
+#   rtc1  snvs_rtc, 20cc000.snvs:snvs-rtc-lp. wakealarm +45, echo mem: off the
+#         USB bus in 3 s, back on it after 41 s, pm_wakeup_irq 254.
+#   rtc0  bd70528-rtc, bd71828-rtc.5.auto, wall-clock epoch. wakealarm +45: off
+#         the bus in 3 s, back after 42 s, pm_wakeup_irq 148, the PMIC's line.
+#
+# So BOTH RTCs end a deep sleep here. What this file used to say - that no
+# alarm of any kind brings a mem suspend back - was measured on the STOCK
+# 4.1.15 kernel in round 2b and was true of that kernel. It is not true of this
+# one, where rtc-snvs.c calls device_init_wakeup(true) and dev_pm_set_wake_irq()
+# in driver code. docs/power/sleep.md 15 has the run in full.
+#
+# THE NTX FLAG IS OFF BY DEFAULT, which is a straight divergence from KOReader
+# and from Nickel. /sys/power/state-extended is the Kobo gSleep_Mode_Suspend
+# flag, and KOReader sets it to 1 before writing mem, aborting the attempt if
+# that write fails (frontend/device/kobo/device.lua, Kobo:suspend). On THIS
+# device, setting it makes the kernel REFUSE the following mem write, while a
+# bare "echo mem" suspends fine. The state-extended write was the only
+# differing variable between the two runs. The root cause was not isolated, so
+# the flag is not removed, it is turned off: power.conf's use_state_extended
+# turns it back on for anyone who wants to chase it, and even then a refused
+# mem write is retried without the flag rather than reported as a failure to
+# suspend. DEVIATIONS.md item 50.
+#
+# For the record, the parts of KOReader still transcribed here, because they
+# are about the sequence rather than the flag:
+#
+#   - tear the radio down FIRST. "Murder Wi-Fi ... if NetworkMgr is attempting
+#     to connect or currently connected". Not a preference on this device
+#     either: 8723ds left loaded across a suspend wedges in
+#     "_rtw_pwr_wakeup wait bInSuspend timeout", and only a full rmmod and
+#     reload gets it back.
+#   - the 2 second settle after flipping state-extended, on the path that
+#     still flips it. "As nonsensical as it looks given that the above just
+#     flips a global, I have traumatic memories of things going awry if we
+#     don't sleep between the two writes".
+#   - the 0.1 second wait after clearing it. "HACK: wait a bit (0.1 sec) for
+#     the kernel to catch up", Kobo:resume.
+#   - Nickel's 1 -> mem -> 0 loop when a flagged mem write is refused.
+#   - NOT the /sys/power/wakeup_count dance, which is commented out in
+#     KOReader's own source: "it appears to be broken on older devices ... the
+#     system wakes up right away despite the successful write". This kernel is
+#     4.1.15, squarely in that bracket.
+#
+# THE ALARM EPOCH IS THE TRAP, and it survived the measurement above intact.
+# There are two RTCs and they do not keep the same time. rtc0 tracks wall clock
+# time. rtc1 is the SNVS RTC and it RUNS ITS OWN EPOCH, counting from boot
+# rather than from 1970. This file arms rtc1, so an alarm is
+#
+#     $(cat /sys/class/rtc/rtc1/since_epoch) + N
+#
+# and never $(date +%s) + N, which on a device up for two hours would be an
+# alarm fifty-six years late, arriving as silence. Writing 0 to the alarm
+# first is required rather than superstitious: the kernel's wakealarm_store
+# refuses a new alarm with EBUSY while one is still armed.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+WIFI_INIT=/etc/init.d/S40libra2-wifi
+USBNET_INIT=/etc/init.d/S30libra2-usbnet
+# The script that owns the configfs gadget, and therefore the only thing that
+# writes its UDC file. pm asks it for a rebind after a deep resume rather than
+# poking configfs itself. Two writers of one configfs attribute is how a gadget
+# ends up unbound with nobody left who knows it was. See restore_after.
+USBGADGET_INIT=/etc/init.d/S05libra2-usbgadget
+# The Wi-Fi book share (round 28). Not an init script: nothing starts it at
+# boot, and a reader turning it on from Settings is the only thing that ever
+# does. do_suspend stops it and NOTHING starts it again - see the call site.
+SHARE_WIFI_HELPER=/usr/sbin/libra2-share-wifi
+# The calibre wireless connection (round 30). The same shape and the same rule
+# as the share above it: nothing starts it at boot, do_suspend stops it, and
+# NOTHING starts it again. It is not bound to the Wi-Fi address the way the
+# share is - calibre listens and this device connects - but it is holding a
+# socket on that link and it is a connection somebody opened deliberately, so
+# it goes for both of the share's reasons.
+CALIBRE_HELPER=/usr/sbin/libra2-calibre
+
+# The two files the wake attribution reads (round 14h).
+#
+# NOT in layout.conf, and written as defaults rather than as assignments so
+# that a later round can move them there without touching this line. They are
+# not paths anything else in this system shares, and layout.conf was outside
+# this round's file area; tests/47-power.sh sets both to point at fixtures.
+#
+# pm_wakeup_irq is CONFIG_PM_SLEEP_DEBUG's, which this kernel has
+# (out/mainline/kernel.config:634). It reads as an error rather than as 0 when
+# the kernel has no answer, and that is treated as no answer.
+WAKEUP_IRQ_FILE="${POWER_WAKEUP_IRQ:-/sys/power/pm_wakeup_irq}"
+INTERRUPTS_FILE="${POWER_INTERRUPTS:-/proc/interrupts}"
+
+# THE CLOCK THE STAMPS COME FROM (round 14k), and it is not the wall clock.
+#
+# /proc/timer_list's "now at N nsecs" is printed from ktime_get(), which is
+# clock_gettime(CLOCK_MONOTONIC): the same reading, in the same units, as the
+# stamp the launcher, the reader, the Files app and the calibre daemon put on
+# every line they write (the crate's src/log.rs). That is the whole reason this
+# file is read at all: two logs stamped from one clock subtract, and a wall
+# clock to the second against a monotonic clock to the millisecond does not.
+#
+# /proc/uptime is NOT that clock, and the difference is exactly this file's
+# subject. It is ktime_get_boottime, which counts the time the device spends
+# asleep, so its reading and the launcher's drift apart by every second of
+# every sleep since boot. It is here as the fallback because a stamp that
+# cannot be subtracted still orders the lines in one log, and the fallback says
+# out loud which clock it is using so nobody subtracts one from the other.
+#
+# Defaults rather than layout.conf assignments, for the reason the two above
+# are: they are paths nothing else in this system shares, and tests/47-power.sh
+# points both at fixtures.
+MONOTONIC_CLOCK_FILE="${POWER_MONOTONIC_CLOCK:-/proc/timer_list}"
+BOOT_CLOCK_FILE="${POWER_BOOT_CLOCK:-/proc/uptime}"
+
+# Which of the two was found, decided once by mono_init; the reading itself,
+# split the way the stamp prints it; and the reading taken at the instant the
+# device came back, which is the one number a wake is measured from.
+MONO_SOURCE=none
+MONO_SECS=0
+MONO_MILLIS=000
+MONO_WOKE=""
+
+# The stock Kobo rootfs has no /run at all, only /var/run, and this script is
+# also run by hand on the stock system before anything is flashed. Same choice
+# S40libra2-wifi makes, for the same reason.
+if [ -d /run ]; then
+	RUN_DIR=/run
+else
+	RUN_DIR=/var/run
+fi
+INHIBIT_FILE="${RUN_DIR}/${POWER_INHIBIT_NAME}"
+SLEEP_CARD_FILE="${RUN_DIR}/${POWER_SLEEP_CARD_NAME}"
+SLEEP_CARD_ACK="${RUN_DIR}/${POWER_SLEEP_CARD_ACK_NAME}"
+FRONTLIGHT_STATE="${RUN_DIR}/${POWER_FRONTLIGHT_STATE_NAME}"
+# The lock one sleep holds while it is running (round 14q). See take_lock.
+PM_LOCK_FILE="${RUN_DIR}/${POWER_PM_LOCK_NAME}"
+
+BASE_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}"
+LOG_DIR="${BASE_DIR}/log"
+LOG_FILE="${LOG_DIR}/${POWER_LOG_NAME}"
+POWER_CONF="${BASE_DIR}/${POWER_CONF_NAME}"
+
+BATTERY_DIR="${POWER_SUPPLY_DIR}/${POWER_SUPPLY_BATTERY}"
+
+DRY=0
+WAKE_IN=""
+AUTO_DEADLINE=0
+BT_RESTORE=0
+BT_INIT="${POWER_BLUETOOTH_INIT:-/etc/init.d/S47libra2-bluetooth}"
+POWEROFF_CMD="${POWER_OFF_COMMAND:-/sbin/poweroff}"
+STANDBY=0
+STEP_N=0
+
+# What this cycle put on the glass before the sleep: card, splash, or none.
+#
+# Set in do_suspend where the choice is made and read on the way up, where it
+# decides what the panel is owed. It starts at "none" because that is true
+# until something is drawn, and because a cycle that ends before it draws
+# anything must not have the way up taking a face off that was never on.
+FACE=none
+
+# Whether this process is the one holding PM_LOCK_FILE (round 14q). Set by
+# take_lock, read by release_lock, and the reason release_lock can be called
+# from a trap on every path out without ever removing somebody else's lock.
+LOCK_HELD=0
+
+TAB=$(printf '\t')
+
+usage() {
+	cat <<EOF
+usage: pm suspend [--wake-in SECONDS] [--standby] [--dry-run]
+       pm status
+       pm inhibit | uninhibit
+
+  suspend      put the device into suspend to RAM. The power button, the sleep
+               cover, the USB cable and an armed alarm all end it.
+  --wake-in N  arm rtc1 to wake the device after N seconds. The sleep stays
+               deep: both RTCs were measured ending one on this kernel.
+  --standby    use the shallower standby state instead of ${POWER_SLEEP_STATE}. Kept for
+               reproducing the round 2b figure; nothing on this image asks
+               for it.
+  --dry-run    print the exact sequence and touch nothing
+
+  status       battery, charger, ssh sessions, what is holding suspend off
+  inhibit      create ${INHIBIT_FILE}; nothing suspends while it exists
+  uninhibit    remove it again
+
+Settings live on the FAT partition, editable from any computer:
+  ${POWER_CONF}
+The log is next to the others:
+  ${LOG_FILE}
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# The stamp
+# ---------------------------------------------------------------------------
+
+# mono_now - the clock into ${MONO_SECS} and ${MONO_MILLIS}. 1 when it cannot
+# be read at all, and the two are zeroed when that happens.
+#
+# NO FORK, which is why this sets two variables rather than printing one. It is
+# read at the instant the device comes back from a suspend, where the frame is
+# what everything is waiting for and a fork is a thing that can be measured;
+# every other caller reaches it through mono_stamp, where one more fork in a
+# line that is already forking for the date costs nothing.
+mono_now() {
+	mono_ns=""
+	if [ "${MONO_SOURCE}" = "monotonic" ] && [ -r "${MONOTONIC_CLOCK_FILE}" ]; then
+		# The line is "now at 281091000000 nsecs" and it is the third
+		# line of the file. Read with the shell's own builtin and
+		# broken out of at the match: the rest of that file is every
+		# timer on every CPU, and procfs only formats what is read.
+		while read -r w1 w2 w3 _; do
+			if [ "${w1}" = "now" ] && [ "${w2}" = "at" ]; then
+				mono_ns="${w3}"
+				break
+			fi
+		done <"${MONOTONIC_CLOCK_FILE}"
+		case "${mono_ns}" in
+		'' | *[!0-9]*) mono_ns="" ;;
+		esac
+	fi
+
+	if [ -n "${mono_ns}" ]; then
+		# Nanoseconds since boot, cut up as a STRING rather than
+		# divided. This number passes 2^31 in the third second of an
+		# uptime, and busybox's arithmetic is not promised to be wider
+		# than the machine's int on a build we did not configure.
+		while [ "${#mono_ns}" -lt 10 ]; do
+			mono_ns="0${mono_ns}"
+		done
+		MONO_SECS="${mono_ns%?????????}"
+		mono_frac="${mono_ns#"${MONO_SECS}"}"
+		MONO_MILLIS="${mono_frac%??????}"
+		return 0
+	fi
+
+	if [ "${MONO_SOURCE}" = "boot" ] && [ -r "${BOOT_CLOCK_FILE}" ]; then
+		mono_up=""
+		read -r mono_up _ <"${BOOT_CLOCK_FILE}" || mono_up=""
+		case "${mono_up}" in
+		'' | *[!0-9.]*) mono_up="" ;;
+		esac
+		if [ -n "${mono_up}" ]; then
+			MONO_SECS="${mono_up%%.*}"
+			mono_frac="${mono_up#"${MONO_SECS}"}"
+			mono_frac="${mono_frac#.}000"
+			while [ "${#mono_frac}" -gt 3 ]; do
+				mono_frac="${mono_frac%?}"
+			done
+			MONO_MILLIS="${mono_frac}"
+			return 0
+		fi
+	fi
+
+	MONO_SECS=0
+	MONO_MILLIS=000
+	return 1
+}
+
+# mono_stamp - the same reading, in the shape every other log on this device
+# stamps with: "[   281.091]".
+#
+# The format is not a free choice. It is dmesg's, it is what the crate's
+# log::line() prints in front of every line the launcher and the reader write,
+# and the point of stamping these lines at all is that the two files line up
+# when they are read side by side. A clock that cannot be read gives zeroes
+# rather than an error, exactly as log.rs does, because a run of [     0.000]
+# says what happened as plainly as any complaint would.
+mono_stamp() {
+	mono_now
+	printf '[%6s.%s]' "${MONO_SECS}" "${MONO_MILLIS}"
+}
+
+# mono_mark_wake - the instant the kernel handed control back, kept for the
+# resume line to carry.
+#
+# It is taken here rather than read off that line's own stamp because the line
+# is written at the END of the cycle, after everything the way up does, and the
+# number a wake is measured from is the moment the sleep ended. A function
+# call, so nothing forks between the resume and the reading.
+mono_mark_wake() {
+	mono_now
+	MONO_WOKE="${MONO_SECS}.${MONO_MILLIS}"
+}
+
+# mono_init - which clock the stamps come from, asked once and said out loud
+# when the answer is not the one that can be subtracted.
+#
+# Not in a dry run: a dry run writes nothing to the log, and a plan that grew a
+# line on a machine whose /proc is not this device's would be a plan that is
+# different everywhere it is printed.
+mono_init() {
+	MONO_SOURCE=monotonic
+	if mono_now; then
+		return 0
+	fi
+
+	MONO_SOURCE=boot
+	if mono_now; then
+		[ "${DRY}" -eq 1 ] ||
+			say "${MONOTONIC_CLOCK_FILE} is not readable here, so these stamps are ${BOOT_CLOCK_FILE}'s: that clock counts time asleep, so they cannot be subtracted from the launcher's"
+		return 0
+	fi
+
+	MONO_SOURCE=none
+	[ "${DRY}" -eq 1 ] ||
+		say "neither ${MONOTONIC_CLOCK_FILE} nor ${BOOT_CLOCK_FILE} can be read, so every stamp below is [     0.000]"
+	return 0
+}
+
+# say MESSAGE - to the console, and to the power log unless this is a dry run.
+#
+# THE STAMP GOES ON THE LOG LINE AND NOT ON THE CONSOLE ONE. The console is a
+# person watching this run in a terminal, where the clock is on their own
+# screen and the plan is asserted verbatim by tests/47-power.sh. The log is the
+# record that has to line up with launcher.log, and it is the only one of the
+# two that survives: libra2-powerd is a daemon with its stdout on /dev/null, so
+# every line this prints during a sleep the daemon asked for exists in the log
+# or nowhere.
+say() {
+	printf 'pm: %s\n' "$*"
+	if [ "${DRY}" -eq 0 ] && [ -d "${LOG_DIR}" ]; then
+		printf '%s %s pm: %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" \
+			"$(mono_stamp)" "$*" \
+			>>"${LOG_FILE}" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# log_event TEXT - one structured line in the power log.
+#
+# power.log has exactly one rule: field 2 of a battery reading is a NUMBER and
+# nothing else ever has one there. libra2-powerd writes the readings, this
+# writes the cycles, and from round 14k every line this file writes carries the
+# monotonic stamp between the date and the words. The stamp cannot be mistaken
+# for a reading (it opens with a bracket), it goes in FRONT of what names the
+# line for the reason the crate's log.rs puts it in front of the program name,
+# and every field after the words is still key=value with no space in it.
+log_event() {
+	[ "${DRY}" -eq 0 ] || return 0
+	[ -d "${LOG_DIR}" ] || return 0
+	printf '%s %s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$(mono_stamp)" "$*" \
+		>>"${LOG_FILE}" 2>/dev/null || true
+	return 0
+}
+
+step() {
+	STEP_N=$((STEP_N + 1))
+	printf '  %d. %s\n' "${STEP_N}" "$*"
+}
+
+# sysfs_write VALUE PATH [NOTE]
+sysfs_write() {
+	if [ -n "${3:-}" ]; then
+		step "write '$1' to $2   ($3)"
+	else
+		step "write '$1' to $2"
+	fi
+	if [ "${DRY}" -eq 1 ]; then
+		return 0
+	fi
+	if printf '%s\n' "$1" >"$2" 2>/dev/null; then
+		return 0
+	fi
+	say "FAILED to write '$1' to $2"
+	return 1
+}
+
+# run_cmd CMD... - announce it, then run it unless this is a dry run.
+run_cmd() {
+	step "run: $*"
+	if [ "${DRY}" -eq 1 ]; then
+		return 0
+	fi
+	"$@"
+}
+
+# run_quiet CMD... - the same, with the command's own output discarded.
+#
+# The redirection belongs INSIDE the helper. Putting it on the call would
+# swallow the step line as well, and the plan would silently lose steps.
+run_quiet() {
+	step "run: $*"
+	if [ "${DRY}" -eq 1 ]; then
+		return 0
+	fi
+	"$@" >/dev/null 2>&1
+}
+
+# wait_step SECONDS WHY
+wait_step() {
+	step "wait ${1}s   ($2)"
+	if [ "${DRY}" -eq 1 ]; then
+		return 0
+	fi
+	sleep "$1"
+}
+
+# wait_usec_step USEC WHY
+wait_usec_step() {
+	step "wait ${1}us   ($2)"
+	if [ "${DRY}" -eq 1 ]; then
+		return 0
+	fi
+	usleep "$1" 2>/dev/null || sleep 1
+}
+
+# ---------------------------------------------------------------------------
+# The lock: one sleep at a time (round 14q)
+# ---------------------------------------------------------------------------
+#
+# THE RACE THIS CLOSES, from the bench of 6 September 2026. A press from inside
+# a book is the launcher's sleep: the reader parks, the launcher runs this
+# script, and the park RELEASES the inhibitor hook, so from that instant the
+# power key belongs to libra2-powerd again. Between the face going on the glass
+# and the write to /sys/power/state there are about two seconds of teardown,
+# and a second press inside them is a fresh short press to the daemon, which
+# started a second pm while the first was still running. Both wrote to
+# /sys/power/state, both came back, both restored, both rebound the gadget, and
+# the log carried two of every line. Stock ignores the key for the whole of a
+# sleep; this file is where that is enforced for every caller at once, because
+# it is the only thing in the system that writes to /sys/power.
+#
+# THE FILE IS THE LOCK, and it is created with O_EXCL. "set -C" is noclobber,
+# and busybox ash implements it as O_CREAT|O_EXCL (verified in the build
+# container), so the create either wins outright or fails: there is no window
+# between a test and a write for a second pm to arrive in. mkdir would do the
+# same job and would need two objects, a directory to hold and a file inside it
+# to carry the pid; one file that IS the pid is the smaller thing to reason
+# about and the smaller thing to leave behind.
+#
+# The 2>/dev/null comes BEFORE the redirection it is there for, and that is not
+# a style choice: redirections are applied left to right, so with the file
+# first, the shell's own "can't create: File exists" is written to the stderr
+# this run inherited, which during a sleep the daemon asked for is nowhere and
+# during one a person asked for is the top of their terminal.
+#
+# ONE LINE, "PID DEPTH STAMP": the process holding it, the sleep it is running,
+# and the monotonic instant it started, which is the number every other line in
+# this log subtracts against.
+#
+# A LOCK WHOSE PID IS DEAD IS TAKEN OVER. /run is a tmpfs and a lock cannot
+# survive a reboot, but a pm killed mid-cycle leaves one behind, and a device
+# that would not sleep again until somebody removed a file by hand would be a
+# worse fault than the one this closes.
+#
+# LIVE IS "/proc/PID EXISTS", which is what S45libra2-power's pid_alive and
+# find_launcher both already ask, and it costs no fork. A system with no /proc
+# reads every lock as stale and this file is back to the behaviour it had
+# before this round, which is the safe direction: two sleeps rather than none.
+
+# lock_pid - the pid out of the lock file, or nothing at all.
+lock_pid() {
+	lp_line=""
+	read -r lp_line _ <"${PM_LOCK_FILE}" 2>/dev/null || lp_line=""
+	case "${lp_line}" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	printf '%s' "${lp_line}"
+	return 0
+}
+
+# lock_line - the whole line, for pm status and for the refusal.
+lock_line() {
+	ll_line=""
+	read -r ll_line <"${PM_LOCK_FILE}" 2>/dev/null || ll_line=""
+	printf '%s' "${ll_line}"
+}
+
+# take_lock DEPTH - 0 when this process now holds the lock, 1 when another live
+# pm holds it and this one must do nothing at all.
+#
+# A dry run takes no lock and needs none: it writes nothing, draws nothing and
+# sleeps nothing, so two of them racing is two plans printed.
+take_lock() {
+	[ "${DRY}" -eq 0 ] || return 0
+
+	mkdir -p "${RUN_DIR}" 2>/dev/null || true
+
+	tl_tries=0
+	while [ "${tl_tries}" -lt 2 ]; do
+		tl_tries=$((tl_tries + 1))
+		set -C
+		if printf '%s %s %s\n' "$$" "$1" "$(mono_stamp)" \
+			2>/dev/null >"${PM_LOCK_FILE}"; then
+			set +C
+			LOCK_HELD=1
+			# Every path out of this script from here on, including
+			# the refused alarm, the state write the kernel would
+			# not take, and a kill. The signal traps exit rather
+			# than returning, because a pm that carried on after
+			# one would be running the rest of a cycle with no lock
+			# behind it.
+			trap 'release_lock' EXIT
+			trap 'release_lock; exit 129' HUP
+			trap 'release_lock; exit 130' INT
+			trap 'release_lock; exit 143' TERM
+			return 0
+		fi
+		set +C
+
+		if tl_pid=$(lock_pid) && [ -d "/proc/${tl_pid}" ]; then
+			say "a sleep is already on its way, pid ${tl_pid} holds ${PM_LOCK_FILE} ($(lock_line)) - this pm does nothing: no face, no frontlight, no state write and no restore"
+			return 1
+		fi
+
+		# A create that failed with no file there at all is not a race
+		# with anybody: it is a /run this process cannot write. Nothing
+		# to take over and nothing to remove, so stop trying and say so
+		# below rather than announcing a takeover of nothing.
+		[ -e "${PM_LOCK_FILE}" ] || break
+
+		say "${PM_LOCK_FILE} was left behind by pid ${tl_pid:-nobody}, which is not running, so this sleep takes it over"
+		rm -f "${PM_LOCK_FILE}" 2>/dev/null || true
+	done
+
+	# Two failed creates with no live holder and no file to remove is not a
+	# race, it is a /run that cannot be written. Said out loud, and the
+	# sleep goes ahead unlocked, which is exactly what every build before
+	# this round did.
+	say "could not take ${PM_LOCK_FILE} and nothing holds it, so this sleep runs UNLOCKED and a second pm could race it"
+	return 0
+}
+
+# release_lock - only this process's own lock, and only once.
+release_lock() {
+	[ "${LOCK_HELD}" -eq 1 ] || return 0
+	LOCK_HELD=0
+	# The pid is checked again rather than assumed. The one way this file
+	# can hold somebody else's line by now is a takeover of a lock this
+	# process was believed to have left, and removing it then would hand a
+	# third pm a lock that is being held.
+	rl_pid=$(lock_pid) || rl_pid=""
+	if [ -n "${rl_pid}" ] && [ "${rl_pid}" != "$$" ]; then
+		say "${PM_LOCK_FILE} now says pid ${rl_pid} rather than $$, so it is left where it is"
+		return 0
+	fi
+	rm -f "${PM_LOCK_FILE}" 2>/dev/null || true
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The teardown clock (round 14q)
+# ---------------------------------------------------------------------------
+#
+# WHAT THE TWO SECONDS ARE SPENT ON. The bench log shows about two seconds
+# between the plan line and the kernel's suspend entry, and that stretch is
+# both the window the race above lives in and the time a device stands awake
+# with its sleeping face already up. Nothing in the log said which of the steps
+# it was, so every step between the face and the state write is now timed and
+# said, one line each, in the same stamped shape the rest of this log uses.
+#
+# NO STEP MOVED, was added or was taken away for this. The lines are a
+# measurement of the sequence as it is, so that the next round can argue about
+# the order from numbers rather than from guesses.
+#
+# WHAT THE MEASUREMENT COSTS, said rather than hidden: log_event forks twice, a
+# date and the stamp's own substitution, so a stamped step is a couple of forks
+# it did not have before. That is what buys a line whose stamp is the honest
+# instant the step ended, which is the only shape that subtracts against the
+# launcher's log.
+TEAR_SECS=0
+TEAR_MILLIS=000
+TEAR_ALL_SECS=0
+TEAR_ALL_MILLIS=000
+
+# The arithmetic of the two readings is fenced, so tests/47-power.sh can lift
+# it out and run it against readings this fixture cannot produce: a clock that
+# crosses a second, a device up for fifty days, and the milliseconds that look
+# like octal. Nothing between the markers reads a file, forks, or calls
+# anything defined outside them, which is the whole point of the fence.
+#
+# --- TEARDOWN-ARITHMETIC BEGIN ---
+#
+# strip_zeros WORD - the same number without its leading zeros, in SZ.
+#
+# "091" is not 91 to a shell: $((091)) is octal and busybox ash refuses it
+# outright. A function rather than a substitution because this runs between the
+# steps of a teardown and a fork here would be measuring itself.
+strip_zeros() {
+	SZ="$1"
+	while [ "${#SZ}" -gt 1 ]; do
+		case "${SZ}" in
+		0*) SZ="${SZ#0}" ;;
+		*) break ;;
+		esac
+	done
+	case "${SZ}" in
+	'' | *[!0-9]*) SZ=0 ;;
+	esac
+}
+
+# tear_diff S0 MS0 S1 MS1 - milliseconds between two readings, in TEAR_MS.
+#
+# The difference is taken in seconds FIRST and then in milliseconds, rather
+# than by turning each reading into a millisecond count and subtracting: a
+# device up for twenty-five days has more milliseconds of uptime than a 32-bit
+# int holds, and this file is not promised a wider one (see mono_now).
+#
+# A reading that went backwards is 0 rather than a negative number. It cannot
+# happen on a monotonic clock and it can on the boot clock fallback if the
+# device slept between the two, and "0 ms" is the smaller lie.
+tear_diff() {
+	strip_zeros "$1"
+	td_s0="${SZ}"
+	strip_zeros "$2"
+	td_ms0="${SZ}"
+	strip_zeros "$3"
+	td_s1="${SZ}"
+	strip_zeros "$4"
+	td_ms1="${SZ}"
+	TEAR_MS=$(((td_s1 - td_s0) * 1000 + td_ms1 - td_ms0))
+	[ "${TEAR_MS}" -ge 0 ] || TEAR_MS=0
+	return 0
+}
+# --- TEARDOWN-ARITHMETIC END ---
+
+# tear_start - the clock both timers below count from.
+tear_start() {
+	mono_now
+	TEAR_SECS="${MONO_SECS}"
+	TEAR_MILLIS="${MONO_MILLIS}"
+	TEAR_ALL_SECS="${MONO_SECS}"
+	TEAR_ALL_MILLIS="${MONO_MILLIS}"
+}
+
+# tear_ms SECS MILLIS - milliseconds from that reading to now, in TEAR_MS.
+tear_ms() {
+	mono_now
+	tear_diff "$1" "$2" "${MONO_SECS}" "${MONO_MILLIS}"
+}
+
+# tear_step NAME - one line for the step that has just finished, and the clock
+# starts again for the next one.
+#
+# Nothing in a dry run, where no step was performed and every number would be
+# zero, and nothing when the clock could not be read at all, where every number
+# would be zero as well and would look like a measurement. mono_init has
+# already said out loud which of those it is.
+tear_step() {
+	[ "${DRY}" -eq 0 ] || return 0
+	[ "${MONO_SOURCE}" != "none" ] || return 0
+	tear_ms "${TEAR_SECS}" "${TEAR_MILLIS}"
+	log_event "teardown step=$1 ms=${TEAR_MS}"
+	TEAR_SECS="${MONO_SECS}"
+	TEAR_MILLIS="${MONO_MILLIS}"
+	return 0
+}
+
+# tear_total - the whole stretch from the face to the state write, as its own
+# line, so the round note can say what the parts add up to and what is left
+# over in the readings and the log lines between them.
+tear_total() {
+	[ "${DRY}" -eq 0 ] || return 0
+	[ "${MONO_SOURCE}" != "none" ] || return 0
+	tear_ms "${TEAR_ALL_SECS}" "${TEAR_ALL_MILLIS}"
+	log_event "teardown step=all ms=${TEAR_MS} face=${FACE}"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# power.conf
+# ---------------------------------------------------------------------------
+#
+# Parsed rather than sourced. It sits on a FAT partition that anyone can write
+# to from any computer, so sourcing it would be handing the shell to whoever
+# last plugged the device in, and it would also reject "key = value" spacing
+# that a person would reasonably write.
+#
+# The same keys, the same ranges and the same rejections as powerd_core.c.
+# tests/47-power.sh checks the two parsers agree by feeding both the same file.
+
+CFG_idle_minutes=10
+CFG_power_off_minutes=60
+# Yes since round 14d, and the daemon's own comment carries the argument: a
+# charger does not stop a Kobo going to sleep, so it does not stop this one.
+# The key stays because "no" is how a field session over the USB cable keeps
+# the device awake under it.
+CFG_suspend_on_power=yes
+CFG_ssh_inhibits=yes
+CFG_ssh_port=22
+CFG_low_battery_warn_percent=5
+CFG_low_battery_off_percent=2
+# Round 85: the power off at low_battery_off_percent is refused while
+# voltage_now is above this; 0 disables the gate. Read by powerd, not by pm;
+# parsed here so the two parsers can be compared key for key.
+CFG_low_battery_off_max_voltage_uv=3750000
+CFG_battery_log_minutes=5
+CFG_long_press_ms=2000
+CFG_debounce_ms=400
+CFG_resume_settle_ms=1000
+CFG_poll_seconds=5
+CFG_wifi_on_suspend=down
+# On, because that is what a sleep cover is for. It exists to be turned off by
+# a reader whose hall sensor reads closed with no cover on it: that device will
+# not stay awake, and the only other way out is "pm inhibit", which stops every
+# sleep rather than this one. Read by powerd, not by pm; it is parsed here so
+# the two parsers can be compared key for key.
+CFG_cover_sleeps=yes
+# Off, against KOReader and against Nickel, because setting it is what made
+# this device refuse to suspend. See the header and DEVIATIONS.md item 50.
+CFG_use_state_extended=no
+
+# key min max, in the order pd_config_dump prints them.
+CFG_INT_KEYS="idle_minutes:0:100000 power_off_minutes:0:100000 ssh_port:1:65535 \
+low_battery_warn_percent:0:100 low_battery_off_percent:0:100 \
+low_battery_off_max_voltage_uv:0:5000000 \
+battery_log_minutes:0:100000 long_press_ms:100:60000 debounce_ms:0:10000 \
+resume_settle_ms:0:60000 poll_seconds:1:3600"
+CFG_BOOL_KEYS="suspend_on_power ssh_inhibits cover_sleeps use_state_extended"
+
+# KEYS THAT BELONG TO ANOTHER READER. Recognised so that pm does not report a
+# legitimate setting as a mistake, and deliberately NOT dumped, because the
+# dump is compared line for line against the daemon's own.
+#
+# cable_wakes is S45libra2-power's (round 14h): whether moving the USB cable
+# wakes a sleeping device. It is read once, at boot, by the script that writes
+# the charger's wakeup switch, and nothing pm or the daemon does later depends
+# on it.
+CFG_FOREIGN_KEYS="cable_wakes"
+
+# The two keys that take the word "never" as well as a number, both meaning 0.
+# The word is what the launcher's own rows say, so it is what the file it
+# writes is allowed to say. powerd_core.c's PD_TIMER_KEY is the same list.
+CFG_TIMER_KEYS="idle_minutes power_off_minutes"
+
+trim() {
+	_s="$1"
+	while :; do
+		case "${_s}" in
+		" "*) _s=${_s#?} ;;
+		"${TAB}"*) _s=${_s#?} ;;
+		*) break ;;
+		esac
+	done
+	while :; do
+		case "${_s}" in
+		*" ") _s=${_s%?} ;;
+		*"${TAB}") _s=${_s%?} ;;
+		*) break ;;
+		esac
+	done
+	printf '%s' "${_s}"
+}
+
+is_uint() {
+	case "$1" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+is_timer_key() {
+	for _t in ${CFG_TIMER_KEYS}; do
+		[ "$1" = "${_t}" ] && return 0
+	done
+	return 1
+}
+
+# A timer as it is written down: the minutes, or the word. Exactly what
+# pd_minutes_word does in the daemon, because the two dumps are compared line
+# for line by tests/47-power.sh.
+minutes_word() {
+	if [ "$1" -gt 0 ] 2>/dev/null; then
+		printf '%s' "$1"
+	else
+		printf 'never'
+	fi
+}
+
+CONFIG_ERRORS=0
+
+config_complain() {
+	CONFIG_ERRORS=$((CONFIG_ERRORS + 1))
+	printf 'pm: %s\n' "$*" >&2
+}
+
+load_config() {
+	[ -f "${POWER_CONF}" ] || return 0
+
+	lineno=0
+	# The file is edited on other people's computers, so CRLF endings are
+	# expected rather than an error. tr with a literal character, never a
+	# POSIX class: Kobo's busybox 1.31 tr emits nothing at all for a class.
+	while IFS= read -r raw || [ -n "${raw}" ]; do
+		lineno=$((lineno + 1))
+		line=$(printf '%s' "${raw}" | tr -d '\r')
+		line=$(trim "${line}")
+
+		case "${line}" in
+		'' | '#'*) continue ;;
+		*=*) ;;
+		*)
+			config_complain "power.conf line ${lineno} has no '=' and is not a comment: \"${line}\""
+			continue
+			;;
+		esac
+
+		key=$(trim "${line%%=*}")
+		val=$(trim "${line#*=}")
+
+		matched=0
+		for spec in ${CFG_INT_KEYS}; do
+			name=${spec%%:*}
+			rest=${spec#*:}
+			min=${rest%%:*}
+			max=${rest#*:}
+			[ "${key}" = "${name}" ] || continue
+			matched=1
+			if [ "${val}" = "never" ] && is_timer_key "${name}"; then
+				eval "CFG_${name}=0"
+				break
+			fi
+			if ! is_uint "${val}"; then
+				config_complain "power.conf line ${lineno}: ${name} wants a whole number, got \"${val}\" - keeping the default"
+				break
+			fi
+			if [ "${val}" -lt "${min}" ] || [ "${val}" -gt "${max}" ]; then
+				config_complain "power.conf line ${lineno}: ${name} = ${val} is outside ${min}..${max} - keeping the default"
+				break
+			fi
+			eval "CFG_${name}=\${val}"
+			break
+		done
+		[ "${matched}" -eq 0 ] || continue
+
+		for name in ${CFG_BOOL_KEYS}; do
+			[ "${key}" = "${name}" ] || continue
+			matched=1
+			case "${val}" in
+			yes | true | on | 1) eval "CFG_${name}=yes" ;;
+			no | false | off | 0) eval "CFG_${name}=no" ;;
+			*)
+				config_complain "power.conf line ${lineno}: ${name} wants yes or no, got \"${val}\" - keeping the default"
+				;;
+			esac
+			break
+		done
+		[ "${matched}" -eq 0 ] || continue
+
+		if [ "${key}" = "wifi_on_suspend" ]; then
+			case "${val}" in
+			down | keep) CFG_wifi_on_suspend="${val}" ;;
+			*)
+				config_complain "power.conf line ${lineno}: wifi_on_suspend wants down or keep, got \"${val}\" - keeping the default"
+				;;
+			esac
+			continue
+		fi
+
+		for name in ${CFG_FOREIGN_KEYS}; do
+			[ "${key}" = "${name}" ] || continue
+			matched=1
+			break
+		done
+		[ "${matched}" -eq 0 ] || continue
+
+		config_complain "power.conf line ${lineno}: no setting called \"${key}\" - ignored"
+	done <"${POWER_CONF}"
+	return 0
+}
+
+# Exactly the shape pd_config_dump prints, so the two parsers can be compared
+# byte for byte.
+dump_config() {
+	printf 'idle_minutes=%s\n' "$(minutes_word "${CFG_idle_minutes}")"
+	printf 'power_off_minutes=%s\n' "$(minutes_word "${CFG_power_off_minutes}")"
+	printf 'suspend_on_power=%s\n' "${CFG_suspend_on_power}"
+	printf 'ssh_inhibits=%s\n' "${CFG_ssh_inhibits}"
+	printf 'ssh_port=%s\n' "${CFG_ssh_port}"
+	printf 'low_battery_warn_percent=%s\n' "${CFG_low_battery_warn_percent}"
+	printf 'low_battery_off_percent=%s\n' "${CFG_low_battery_off_percent}"
+	printf 'low_battery_off_max_voltage_uv=%s\n' "${CFG_low_battery_off_max_voltage_uv}"
+	printf 'battery_log_minutes=%s\n' "${CFG_battery_log_minutes}"
+	printf 'long_press_ms=%s\n' "${CFG_long_press_ms}"
+	printf 'debounce_ms=%s\n' "${CFG_debounce_ms}"
+	printf 'resume_settle_ms=%s\n' "${CFG_resume_settle_ms}"
+	printf 'poll_seconds=%s\n' "${CFG_poll_seconds}"
+	printf 'wifi_on_suspend=%s\n' "${CFG_wifi_on_suspend}"
+	printf 'cover_sleeps=%s\n' "${CFG_cover_sleeps}"
+	printf 'use_state_extended=%s\n' "${CFG_use_state_extended}"
+}
+
+# ---------------------------------------------------------------------------
+# Reading the world
+# ---------------------------------------------------------------------------
+
+read_first_line() {
+	[ -r "$1" ] || return 1
+	head -n 1 "$1" 2>/dev/null
+}
+
+# The whole file, for the two that are read as a block rather than a value.
+read_whole() {
+	[ -r "$1" ] || return 1
+	cat "$1" 2>/dev/null
+}
+
+# Mainline and stock use different supply names. Match by type first.
+battery_dir() {
+	for bd in "${POWER_SUPPLY_DIR}"/*; do
+		if [ "$(read_first_line "${bd}/type")" = Battery ]; then
+			printf '%s' "${bd}"
+			return
+		fi
+	done
+	printf '%s' "${BATTERY_DIR}"
+}
+
+battery_capacity() {
+	read_first_line "$(battery_dir)/capacity" || printf '?'
+}
+
+battery_sample() {
+	bs_dir=$(battery_dir)
+	log_event "battery phase=$1 node=${bs_dir##*/} capacity=$(battery_capacity) voltage_uv=$(read_first_line "${bs_dir}/voltage_now" || printf '?') current_ua=$(read_first_line "${bs_dir}/current_now" || printf '?') charge_uah=$(read_first_line "${bs_dir}/charge_now" || printf '?')"
+}
+
+external_power() {
+	for ep in "${POWER_SUPPLY_DIR}"/*; do
+		case "$(read_first_line "${ep}/type")" in
+		Mains|USB|USB_*) [ "$(read_first_line "${ep}/online")" = 1 ] && return 0 ;;
+		esac
+	done
+	[ "$(supply_online "${POWER_SUPPLY_AC}")" = 1 ] ||
+		[ "$(supply_online "${POWER_SUPPLY_USB}")" = 1 ]
+}
+
+# The daemon publishes one deadline in CLOCK_BOOTTIME seconds, including
+# time already idle. Reject stale owners and settings changed since publish.
+# Explicit short --wake-in probes retain their earlier alarm.
+load_poweroff_deadline() {
+	AUTO_DEADLINE=0
+	[ "${CFG_power_off_minutes}" -gt 0 ] || return 0
+	external_power && return 0
+	read -r dl_pid dl_at dl_minutes <"${PM_LOCK_FILE}.deadline" 2>/dev/null || return 0
+	is_uint "${dl_pid}" && is_uint "${dl_at}" && is_uint "${dl_minutes}" || return 0
+	[ "${dl_pid}" -gt 0 ] && [ -d "/proc/${dl_pid}" ] || return 0
+	[ "${dl_minutes}" = "${CFG_power_off_minutes}" ] && [ "${dl_at}" -gt 0 ] || return 0
+	read -r dl_now _dl_unused <"${BOOT_CLOCK_FILE}" || return 0
+	dl_now=${dl_now%%.*}
+	is_uint "${dl_now}" || return 0
+	AUTO_DEADLINE=${dl_at}
+	dl_left=$((dl_at - dl_now))
+	[ "${dl_left}" -gt 0 ] || dl_left=1
+	if [ -z "${WAKE_IN}" ] || [ "${dl_left}" -lt "${WAKE_IN}" ]; then
+		WAKE_IN=${dl_left}
+	fi
+}
+
+# Run before restoring the panel, so a resident reader cannot retake its
+# inhibitor or record fresh activity ahead of an unattended shutdown.
+poweroff_due() {
+	[ "${AUTO_DEADLINE}" -gt 0 ] || return 1
+	[ "${wake_reason}" = alarm ] || return 1
+	load_config
+	[ "${CFG_power_off_minutes}" = "${dl_minutes}" ] || return 1
+	external_power && return 1
+	read -r due_now _due_unused <"${BOOT_CLOCK_FILE}" || return 1
+	due_now=${due_now%%.*}
+	is_uint "${due_now}" && [ "${due_now}" -ge "${AUTO_DEADLINE}" ]
+}
+
+finish_scheduled_poweroff() {
+	[ "${DRY}" -eq 0 ] && [ "${woke}" -eq 1 ] &&
+		[ "${AUTO_DEADLINE}" -gt 0 ] || return 1
+	wake_irq="$(trim "$(read_first_line "${WAKEUP_IRQ_FILE}")")" || wake_irq=""
+	wake_reason="$(wake_reason_of "${irqs_before}" "${irqs_after}" "${wake_irq}")"
+	poweroff_due || return 1
+	battery_sample after
+	log_event "scheduled poweroff: boot deadline=${AUTO_DEADLINE} wake=${wake_reason}"
+	sysfs_write 0 "${POWER_RTC_WAKE_ALARM}" "disarm before poweroff"
+	sync
+	if "${POWEROFF_CMD}"; then
+		# Keep the sleep face and radios off while init finishes shutdown.
+		return 0
+	fi
+	say "scheduled poweroff failed; restoring the device"
+	return 1
+}
+
+select_wifi_suspend_policy() {
+ # The installed RTL8723DS rtw88 driver has no WoWLAN implementation and
+ # requests MMC_PM_KEEP_POWER that this board does not advertise. A saved
+ # experimental "keep" value must not turn normal sleep into an -EINVAL
+ # abort. Use the verified teardown/reconnect path for this cycle only.
+ if [ "${CFG_wifi_on_suspend}" = "keep" ] &&
+    [ -d "${POWER_MODULE_DIR:-/sys/module}/rtw88_8723ds" ]; then
+  say "RTL8723DS retained association is not supported; using radio-down sleep"
+  CFG_wifi_on_suspend=down
+ fi
+}
+
+bluetooth_suspend() {
+	# stop drops BT_DIS but leaves the saved Bluetooth switch unchanged.
+	if [ -d "${POWER_BLUETOOTH_CLASS:-/sys/class/bluetooth}/hci0" ] && [ -x "${BT_INIT}" ]; then
+		BT_RESTORE=1
+		if ! run_quiet "${BT_INIT}" stop; then
+			say "Bluetooth stop failed; refusing to suspend with its shared supply held"
+			return 1
+		fi
+	fi
+}
+
+bluetooth_resume() {
+	if [ "${BT_RESTORE}" -eq 1 ]; then
+		# start checks the saved switch, including changes made during wake.
+		run_quiet "${BT_INIT}" start || say "Bluetooth could not be restored"
+		BT_RESTORE=0
+	fi
+}
+
+iface_present() {
+	[ -e "${POWER_NET_DIR}/$1" ]
+}
+
+wifi_state() {
+	if iface_present "${WIFI_IFACE}"; then
+		printf 'up'
+	else
+		printf 'down'
+	fi
+}
+
+usb_state() {
+	if iface_present "${USB_NET_IFACE}"; then
+		printf 'up'
+	else
+		printf 'down'
+	fi
+}
+
+supply_online() {
+	v=$(read_first_line "${POWER_SUPPLY_DIR}/$1/online") || {
+		printf '?'
+		return 0
+	}
+	printf '%s' "${v}"
+}
+
+# Established sessions on the ssh port, from /proc/net/tcp and /proc/net/tcp6.
+#
+# Field 2 is local_address as HEX:HEXPORT and field 4 is the connection state.
+# 01 is ESTABLISHED. 0A is LISTEN, which is dropbear's own listening socket:
+# counting that would inhibit idle suspend for ever.
+ssh_sessions() {
+	port_hex=$(printf '%04X' "${POWER_SSH_PORT}")
+	total=0
+	for f in /proc/net/tcp /proc/net/tcp6; do
+		[ -r "${f}" ] || continue
+		n=0
+		# The field names are here to document the format; only two of
+		# them are read.
+		# shellcheck disable=SC2034
+		while read -r sl laddr raddr st rest; do
+			case "${laddr}" in
+			*:"${port_hex}") ;;
+			*) continue ;;
+			esac
+			[ "${st}" = "01" ] || continue
+			n=$((n + 1))
+		done <"${f}"
+		total=$((total + n))
+	done
+	# The header line can never match a port, so it costs nothing to let it
+	# through the same filter as the rest.
+	printf '%s' "${total}"
+}
+
+# The armed alarm, in both clocks' terms.
+#
+# The raw number is rtc1's, which counts from boot, so on its own it means
+# nothing to anybody: 6179 is not a time. What makes it readable is rtc1's own
+# counter beside it, which turns the pair into a number of seconds from now,
+# and the wall clock, which is what a person reading the line has on their
+# wrist. Nothing is converted between the two, deliberately: the conversion is
+# the trap this whole file is written around, and printing both readings lets a
+# reader do the arithmetic without pm claiming an equivalence it cannot check.
+wakealarm_value() {
+	v=$(read_first_line "${POWER_RTC_WAKE_ALARM}") || {
+		printf 'unavailable'
+		return 0
+	}
+	# Empty is what a disarmed alarm reads as, and 0 is what the disarming
+	# write leaves behind anywhere the file keeps its value. Neither is an
+	# alarm: on a clock that counts from boot, second zero is behind every
+	# device that is running.
+	case "${v}" in
+	'' | 0)
+		printf 'none'
+		return 0
+		;;
+	esac
+
+	printf '%s' "${v}"
+	base=$(read_first_line "${POWER_RTC_WAKE_SINCE_EPOCH}") || base=""
+	case "${base}" in
+	'' | *[!0-9]*) base="" ;;
+	esac
+	case "${v}" in
+	*[!0-9]*) base="" ;;
+	esac
+	if [ -n "${base}" ]; then
+		if [ "${v}" -gt "${base}" ]; then
+			printf ' on rtc1, which reads %s, so it fires in %ss' \
+				"${base}" "$((v - base))"
+		else
+			printf ' on rtc1, which reads %s, so it is %ss in the past and will not fire' \
+				"${base}" "$((base - v))"
+		fi
+	fi
+	printf ' (wall clock now %s)' "$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null)"
+}
+
+powerd_pid() {
+	for d in /proc/[0-9]*; do
+		[ -r "${d}/comm" ] || continue
+		c=$(read_first_line "${d}/comm") || continue
+		if [ "${c}" = "libra2-powerd" ]; then
+			printf '%s' "${d#/proc/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# The launcher's pid, from argv[0] and NOT from comm.
+#
+# comm is TASK_COMM_LEN, sixteen bytes including the terminator, so on this
+# device /proc/PID/comm reads "libra2-launcher" for a process whose cmdline is
+# "/usr/bin/libra2-launcher2" (MEASURED, docs/apps.md section 7). Matching on
+# comm would match the launcher under a name that is not its own. powerd_pid
+# above can use comm because "libra2-powerd" is thirteen characters and fits.
+#
+# ROUND 14O: PIDOF FIRST, AND IT IS A MEASUREMENT RATHER THAN A PREFERENCE.
+# MEASURED on the working reader with "time", 5 September 2026: the walk below
+# is 490 ms a call, and "pidof libra2-launcher2" is 10 ms. pm asked for the pid
+# twice a cycle, once on the way in and once on the way out, so about a second
+# of a sleep and a wake was this one function and nothing else.
+#
+# The substitution is safe on the name this matches on: busybox's pidof
+# compares the basename of argv[0] as well as comm, so it answers for
+# "libra2-launcher2" where comm alone could not. The walk is kept whole, for
+# the system that has no pidof at all and for the one whose pidof answers
+# nothing, and it is the same answer either way.
+launcher_pid() {
+	if command -v pidof >/dev/null 2>&1; then
+		lp_list=$(pidof "${POWER_LAUNCHER_PROCESS}" 2>/dev/null) || lp_list=""
+		# pidof prints every match on one line. Two launchers is not a
+		# state this system has, and taking the first is the choice the
+		# walk below makes too: it stops at the first match it meets.
+		for lp in ${lp_list}; do
+			printf '%s' "${lp}"
+			return 0
+		done
+	fi
+	launcher_pid_from_proc
+}
+
+launcher_pid_from_proc() {
+	for d in /proc/[0-9]*; do
+		[ -r "${d}/cmdline" ] || continue
+		argv0=$(tr '\000' '\n' <"${d}/cmdline" 2>/dev/null | head -n 1)
+		[ -n "${argv0}" ] || continue
+		if [ "${argv0##*/}" = "${POWER_LAUNCHER_PROCESS}" ]; then
+			printf '%s' "${d#/proc/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# The pid this cycle is talking to, found once and kept (round 14o).
+#
+# A cycle asks twice: sleep_card on the way in and repaint_launcher on the way
+# out. The second question has the same answer as the first unless the launcher
+# died in between, so it is asked only when the pid this cycle already has is
+# gone from /proc. That check is one stat and no fork, against a fresh look
+# that is at best a pidof and at worst the walk above.
+#
+# A PID THAT CAME BACK AS SOMETHING ELSE is not worth guarding against here. It
+# would take the launcher dying during the sleep and the kernel handing its
+# number to another process inside the same cycle; inittab respawns the
+# launcher, so the pid that answers next is a launcher either way, and the one
+# thing this sends is a SIGUSR1 that the launcher's own handler reads.
+#
+# The result is a GLOBAL rather than something printed, because a command
+# substitution runs in a subshell and a variable set there dies with it: the
+# whole point of this function is that the answer outlives the call.
+LAUNCHER_PID=""
+
+find_launcher() {
+	if [ -n "${LAUNCHER_PID}" ] && [ -d "/proc/${LAUNCHER_PID}" ]; then
+		return 0
+	fi
+	LAUNCHER_PID="$(launcher_pid)" || LAUNCHER_PID=""
+	if [ -n "${LAUNCHER_PID}" ]; then
+		return 0
+	fi
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# What woke it
+# ---------------------------------------------------------------------------
+#
+# ROUND 14H. This used to be a guess, and the guess was wrong every time. A
+# deep resume was logged "wake=power-button" because deep sleep was believed to
+# end at the button and nowhere else. On the bench, build 300, 2026-09-03,
+# three consecutive wakes were logged that way and none of them was a press.
+#
+# THE KERNEL KNOWS AND WILL SAY. /sys/power/pm_wakeup_irq holds the number of
+# the interrupt that ended the last suspend. On the unplug that started this
+# round it read 148, and line 148 of /proc/interrupts is
+#
+#     148:   3   gpio-mxc  19 Level     bd71828_irq
+#
+# THE PMIC'S LINE IS NOT AN ANSWER BY ITSELF, and that is the whole
+# complication. The BD71828's children - the power key, the charger, the chip's
+# own RTC - all arrive on that one line, so "148" means "the power key, or
+# something else on the PMIC". Each child keeps its own counter in the same
+# file, so the discriminator is which of them MOVED across the sleep:
+# /proc/interrupts is read once just before the sleep and once just after the
+# resume, and the two are compared. On that unplug bd71828-pwr-dcin-out went
+# from 2 to 3 and the power key's gpio_keys stayed at 1.
+#
+# EVERY OTHER WAKE SOURCE HAS A LINE OF ITS OWN, so for those the name on the
+# line is the answer and no counter has to be compared: the sleep cover is
+# "Cover" on its own gpio4 line (its DTS label, which is what gpio_keys passes
+# to request_irq), and the SNVS RTC that ends a scheduled standby is
+# "rtc alarm".
+#
+# NO NUMBER MEANS NO ANSWER. If the kernel will not name the interrupt, this
+# says "unknown" rather than reading the counters on their own. A counter that
+# moved may have moved AFTER the resume - the charger's children in particular
+# fire the moment patch 0032's resume unmasks them again - and calling that the
+# wake would be a new wrong answer in the place of the old one.
+#
+# --- WAKE-ATTRIBUTION BEGIN ---
+#
+# Everything between these two markers is self-contained on purpose.
+# tests/47-power.sh lifts it straight out of this file and runs it against
+# fixture snapshots, because a resume cannot be staged on a build host and this
+# is the one part of pm whose answer a device cannot be asked for twenty times
+# a day. So nothing in here opens a file, reads a global it was not given, or
+# calls anything defined outside the markers.
+
+# The action names /proc/interrupts prints for the things that are allowed to
+# end a sleep on this device. MEASURED on the dev unit, build 300, 2026-09-03.
+#
+# These are the names the DRIVERS pass to request_irq, not device names and not
+# paths: "gpio_keys" is gpio-keys' fallback for a button with no label
+# (drivers/input/keyboard/gpio_keys.c), "Cover" is our own DTS label, and
+# "rtc alarm" is rtc-snvs.c's. Nothing else in this system shares them, which
+# is why they live here and not in layout.conf.
+#
+# One variable per name, and the helpers below take names as separate
+# arguments, because "rtc alarm" has a space in it: a list held in one variable
+# would have to be split on something, and every separator this file could pick
+# is a character one of these names is allowed to contain.
+WAKE_NAME_PMIC="bd71828_irq"
+WAKE_NAME_POWER_KEY="gpio_keys"
+WAKE_NAME_COVER="Cover"
+WAKE_NAME_CABLE_IN="bd71828-pwr-dcin-in"
+WAKE_NAME_CABLE_OUT="bd71828-pwr-dcin-out"
+WAKE_NAME_ALARM_SOC="rtc alarm"
+WAKE_NAME_ALARM_PMIC="bd70528-rtc"
+
+# wake_irq_line SNAPSHOT N - the /proc/interrupts line for interrupt N, with
+# its leading spaces gone. Prints nothing when the snapshot has no such line.
+wake_irq_line() {
+	printf '%s\n' "$1" | while IFS= read -r wl; do
+		# The numbers are right aligned in that file, so the leading
+		# spaces have to go before "N:" can be matched.
+		while :; do
+			case "${wl}" in
+			' '*) wl=${wl#?} ;;
+			*) break ;;
+			esac
+		done
+		case "${wl}" in
+		"$2:"*)
+			printf '%s' "${wl}"
+			break
+			;;
+		esac
+	done
+}
+
+# wake_irq_count SNAPSHOT NAME - the counters on the first line containing
+# NAME, added up across the CPU columns.
+#
+# Prints nothing when there is no such line, and that is not the same as
+# printing 0: an absent line means nothing ever requested that interrupt, and a
+# line reading 0 means something requested it and it has never fired.
+wake_irq_count() {
+	printf '%s\n' "$1" | while IFS= read -r wl; do
+		case "${wl}" in
+		*"$2"*) ;;
+		*) continue ;;
+		esac
+		wtotal=0
+		wfirst=1
+		# Deliberately unquoted: the columns are what is wanted.
+		# shellcheck disable=SC2086
+		for wf in ${wl}; do
+			if [ "${wfirst}" -eq 1 ]; then
+				# The "N:" column, which is not a count.
+				wfirst=0
+				continue
+			fi
+			# The counts run out where the chip name begins.
+			case "${wf}" in
+			'' | *[!0-9]*) break ;;
+			esac
+			wtotal=$((wtotal + wf))
+		done
+		printf '%s' "${wtotal}"
+		break
+	done
+}
+
+# wake_moved_any BEFORE AFTER NAME... - true when any of the NAMEs counted
+# higher after the sleep than before it. A name with no line at all in AFTER is
+# skipped rather than read as zero: it is an interrupt nothing requested.
+wake_moved_any() {
+	wmv_before="$1"
+	wmv_after="$2"
+	shift 2
+	for wn in "$@"; do
+		wa="$(wake_irq_count "${wmv_after}" "${wn}")"
+		[ -n "${wa}" ] || continue
+		wb="$(wake_irq_count "${wmv_before}" "${wn}")"
+		[ -n "${wb}" ] || wb=0
+		if [ "${wa}" -gt "${wb}" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# wake_line_says LINE NAME... - true when LINE contains any of the NAMEs.
+wake_line_says() {
+	wls_line="$1"
+	shift
+	for wn in "$@"; do
+		case "${wls_line}" in
+		*"${wn}"*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+# wake_reason_of BEFORE AFTER IRQ - the one word that goes in the log.
+#
+# BEFORE and AFTER are whole /proc/interrupts snapshots taken either side of
+# the sleep. IRQ is what /sys/power/pm_wakeup_irq said, or empty when the
+# kernel would not say. The words are power-button, cover, alarm, cable and
+# unknown, and nothing else.
+wake_reason_of() {
+	wirq="$3"
+
+	case "${wirq}" in
+	'' | *[!0-9]*)
+		printf 'unknown'
+		return 0
+		;;
+	esac
+
+	wline="$(wake_irq_line "$2" "${wirq}")"
+	if [ -z "${wline}" ]; then
+		printf 'unknown'
+		return 0
+	fi
+
+	case "${wline}" in
+	*"${WAKE_NAME_PMIC}"*)
+		# The PMIC's single line, where the power key, the charger and
+		# the chip's own RTC all arrive. The child that moved is the
+		# answer.
+		#
+		# THE ORDER IS THE RULE, and the power key is asked first. From
+		# round 14h the charger's children are masked across a suspend
+		# (mainline patch 0032), so they cannot be what woke the SoC;
+		# what they can still do is fire a moment after the resume,
+		# when the driver unmasks them again and the chip reports what
+		# it latched while they were off. A wake that moved both
+		# counters is therefore a button press with a cable event
+		# replayed behind it.
+		if wake_moved_any "$1" "$2" "${WAKE_NAME_POWER_KEY}"; then
+			printf 'power-button'
+		elif wake_moved_any "$1" "$2" \
+			"${WAKE_NAME_CABLE_IN}" "${WAKE_NAME_CABLE_OUT}"; then
+			printf 'cable'
+		elif wake_moved_any "$1" "$2" "${WAKE_NAME_ALARM_PMIC}"; then
+			printf 'alarm'
+		else
+			printf 'unknown'
+		fi
+		;;
+	*)
+		# Any other line belongs to one device, so its name is the
+		# whole answer and no counter has to be compared.
+		if wake_line_says "${wline}" "${WAKE_NAME_COVER}"; then
+			printf 'cover'
+		elif wake_line_says "${wline}" \
+			"${WAKE_NAME_ALARM_SOC}" "${WAKE_NAME_ALARM_PMIC}"; then
+			printf 'alarm'
+		elif wake_line_says "${wline}" "${WAKE_NAME_POWER_KEY}"; then
+			printf 'power-button'
+		elif wake_line_says "${wline}" \
+			"${WAKE_NAME_CABLE_IN}" "${WAKE_NAME_CABLE_OUT}"; then
+			printf 'cable'
+		else
+			printf 'unknown'
+		fi
+		;;
+	esac
+	return 0
+}
+# --- WAKE-ATTRIBUTION END ---
+
+# ---------------------------------------------------------------------------
+# The sleep card
+# ---------------------------------------------------------------------------
+#
+# WHAT A SLEEPING DEVICE SHOULD LOOK LIKE. E-ink holds its last frame with no
+# power behind it, so whatever is on the glass when the write to /sys/power
+# returns is what the device wears on a shelf for a fortnight. That makes the
+# last frame a design decision rather than an accident, and the design exists:
+# the launcher's SleepScreen (ui/screens.slint) is the book, its author,
+# "Sleeping", "Press any key to wake" and the battery. Its own comment recorded
+# that nothing had ever reached it, because suspend was parked. Something has
+# now: build 283 on the dev unit, 2026-09-02, where this handshake ran, the
+# launcher drew the card and the glass was photographed reading "Sleeping /
+# Press any key to wake / 97%" (DEVIATIONS 376, docs/power/sleep.md 7).
+#
+# WHY PM CANNOT DRAW IT. Only two programs in this system write the panel: the
+# launcher, and libra2-splash. That is not a convention, it is the mxcfb latch
+# (DEVIATIONS 240 and the header above): a third writer taking the explicit
+# update path while the launcher holds /dev/fb0 leaves the glass driven by
+# nobody. The card is the launcher's type, the launcher's fonts and the
+# launcher's frame, so the launcher draws it.
+#
+# THE CONTRACT, in full.
+#
+#   1. pm removes any stale ack, writes the reason into the request file, and
+#      signals the launcher with SIGUSR1.
+#   2. The launcher, seeing the request file on the pass that signal wakes,
+#      routes to screen "sleep", draws one whole frame, waits for the panel the
+#      way the hand-over card does, and creates the ack file.
+#   3. pm waits up to POWER_SLEEP_CARD_WAIT_MS for the ack and then sleeps.
+#   4. On the way back up pm removes both files and sends one more SIGUSR1,
+#      which is the launcher's existing "the panel is not where you left it"
+#      hook, and the card is replaced by the reader's own screen.
+#
+# The launcher implements this handshake, including resident app parking.
+# A timeout means it did not finish within the budget; it does not imply the
+# running build lacks the hook.
+sleep_card() {
+	reason="$1"
+
+	if ! find_launcher; then
+		step "no ${POWER_LAUNCHER_PROCESS} is running, so the splash is the sleeping face"
+		return 1
+	fi
+
+	step "write '${reason}' to ${SLEEP_CARD_FILE}   (ask the launcher for the sleep card)"
+	if [ "${DRY}" -eq 0 ]; then
+		mkdir -p "${RUN_DIR}" 2>/dev/null || true
+		rm -f "${SLEEP_CARD_ACK}" 2>/dev/null || true
+		printf '%s\n' "${reason}" >"${SLEEP_CARD_FILE}" 2>/dev/null || {
+			say "could not write ${SLEEP_CARD_FILE} - falling back to the splash"
+			return 1
+		}
+	fi
+
+	run_quiet kill -USR1 "${LAUNCHER_PID}"
+
+	tries=$((POWER_SLEEP_CARD_WAIT_MS * 1000 / POWER_SLEEP_CARD_POLL_USEC))
+	[ "${tries}" -ge 1 ] || tries=1
+	step "wait up to ${POWER_SLEEP_CARD_WAIT_MS}ms for ${SLEEP_CARD_ACK}   (the card is on the glass)"
+	if [ "${DRY}" -eq 1 ]; then
+		return 0
+	fi
+
+	i=0
+	while [ "${i}" -lt "${tries}" ]; do
+		if [ -e "${SLEEP_CARD_ACK}" ]; then
+			say "the launcher drew the sleep card"
+			return 0
+		fi
+		usleep "${POWER_SLEEP_CARD_POLL_USEC}" 2>/dev/null || sleep 1
+		i=$((i + 1))
+	done
+
+	say "the launcher did not take the sleep card within ${POWER_SLEEP_CARD_WAIT_MS}ms"
+	say "the sleep-card handover timed out; using the fallback splash (check launcher and app logs)"
+	return 1
+}
+
+# Both files gone, whatever happened. Called on every path out of a cycle, so a
+# request left behind cannot make the next launcher start draw a sleep card at
+# a device that is wide awake.
+clear_sleep_card() {
+	step "remove ${SLEEP_CARD_FILE} and ${SLEEP_CARD_ACK}"
+	[ "${DRY}" -eq 1 ] && return 0
+	rm -f "${SLEEP_CARD_FILE}" "${SLEEP_CARD_ACK}" 2>/dev/null || true
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The frontlight
+# ---------------------------------------------------------------------------
+#
+# A frontlight left on through a sleep is the biggest single drain on a device
+# whose whole promise is weeks between charges, and it is also what makes a
+# sleeping device look like a broken one. So it goes to zero for the sleep and
+# comes back to exactly the number it was on.
+#
+# EXACTLY, and by channel. This panel has two (warm and cool, S20libra2-display
+# has the measurement), and restoring one number to both would change the
+# reader's colour temperature every time they woke the device.
+#
+# The state file is only ever written when it does not already exist. A cycle
+# interrupted after the light went off still holds the reader's real level, and
+# writing the zeros over it would lose the setting for good.
+# brightness_is PATH VALUE - true when that channel already reads VALUE.
+#
+# A WRITE THAT CHANGES NOTHING IS NOT FREE HERE. Both loops below sit on the
+# critical path - one in front of the sleep, one in front of the frame - and a
+# write to a backlight attribute goes through the driver's own store, which on
+# this panel talks to the chip whether or not the number is the one already on
+# it. On the working reader both channels are parked at 0, so the sleep's two
+# writes are two conversations with the hardware about nothing.
+#
+# NO FORK, which is why this is the shell's own read builtin rather than
+# read_first_line: that one is a head(1) per channel, which would cost more
+# than the write it is deciding about. sysfs values are one short line, which
+# is exactly what read returns.
+brightness_is() {
+	bn_now=""
+	read -r bn_now <"$1" 2>/dev/null || bn_now=""
+	[ -n "${bn_now}" ] && [ "${bn_now}" = "$2" ]
+}
+
+frontlight_down() {
+	[ -d "${POWER_FRONTLIGHT_DIR}" ] || {
+		step "no ${POWER_FRONTLIGHT_DIR} on this kernel, so there is no frontlight to park"
+		return 0
+	}
+
+	if [ -e "${FRONTLIGHT_STATE}" ]; then
+		step "keep the levels already parked in ${FRONTLIGHT_STATE}   (an earlier cycle did not finish)"
+	else
+		saved=""
+		for d in "${POWER_FRONTLIGHT_DIR}"/*; do
+			[ -r "${d}/brightness" ] || continue
+			v=$(read_first_line "${d}/brightness") || continue
+			case "${v}" in '' | *[!0-9]*) continue ;; esac
+			saved="${saved}${d##*/} ${v}
+"
+		done
+		if [ -z "${saved}" ]; then
+			step "no readable brightness under ${POWER_FRONTLIGHT_DIR}, so there is nothing to park"
+			return 0
+		fi
+		step "park the frontlight levels in ${FRONTLIGHT_STATE}"
+		if [ "${DRY}" -eq 0 ]; then
+			mkdir -p "${RUN_DIR}" 2>/dev/null || true
+			printf '%s' "${saved}" >"${FRONTLIGHT_STATE}" 2>/dev/null || {
+				say "could not write ${FRONTLIGHT_STATE} - leaving the frontlight alone rather than losing the level"
+				return 0
+			}
+		fi
+	fi
+
+	if [ "${DRY}" -eq 0 ] && [ -x /usr/sbin/libra2-light-state ]; then
+		LIBRA2_LIGHT_PARKED="${FRONTLIGHT_STATE}" /usr/sbin/libra2-light-state save ||
+			say "could not persist boot frontlight levels; sleep restoration is unaffected"
+	fi
+
+	for d in "${POWER_FRONTLIGHT_DIR}"/*; do
+		[ -w "${d}/brightness" ] || continue
+		if brightness_is "${d}/brightness" 0; then
+			step "${d}/brightness is already 0, so the sleep does not write it"
+			continue
+		fi
+		sysfs_write 0 "${d}/brightness" "frontlight off for the sleep" || true
+	done
+	return 0
+}
+
+frontlight_up() {
+	if [ ! -e "${FRONTLIGHT_STATE}" ]; then
+		step "no ${FRONTLIGHT_STATE}, so there is no level to put back"
+		return 0
+	fi
+	step "put the frontlight back from ${FRONTLIGHT_STATE}"
+	if [ "${DRY}" -eq 1 ]; then
+		return 0
+	fi
+	while read -r name value; do
+		[ -n "${name}" ] || continue
+		[ -w "${POWER_FRONTLIGHT_DIR}/${name}/brightness" ] || {
+			say "${name} is gone, so its level could not be restored"
+			continue
+		}
+		if brightness_is "${POWER_FRONTLIGHT_DIR}/${name}/brightness" "${value}"; then
+			step "${name} is already at ${value}, so the wake does not write it"
+			continue
+		fi
+		printf '%s\n' "${value}" >"${POWER_FRONTLIGHT_DIR}/${name}/brightness" 2>/dev/null ||
+			say "could not restore ${name} to ${value}"
+	done <"${FRONTLIGHT_STATE}"
+	rm -f "${FRONTLIGHT_STATE}" 2>/dev/null || true
+	return 0
+}
+
+# One SIGUSR1 to the launcher, which is its "the panel is not where you left
+# it" hook: it repaints the WHOLE frame, because our damage region knows
+# nothing about what pm or the sleep card put on the glass (DEVIATIONS 237,
+# and the handler in the crate's main.rs).
+#
+# This is the line that takes the sleep card back off. Without it the card, or
+# the splash, stays on the glass until the reader touches something, which is
+# how round 7c left it.
+#
+# THE SIGNAL IS SENT BEFORE THE LINE IS WRITTEN, and that is round 14k in one
+# statement. The launcher is the thing the reader is waiting for; the log is a
+# thing nobody is waiting for. So the kill goes first and the stamped line goes
+# after it, which also makes the line an honest reading of when the signal
+# left: subtract it from the launcher's own "SIGUSR1: repainting the whole
+# panel" and the difference is the launcher's, not this script's.
+#
+# ROUND 14O: THE PID IS THE ONE THE WAY IN FOUND. find_launcher looks again
+# only when that process is gone from /proc, so the wake's signal costs a stat
+# rather than the second search that used to stand between the kernel's return
+# and the frame.
+repaint_launcher() {
+	if ! find_launcher; then
+		step "no ${POWER_LAUNCHER_PROCESS} to repaint; whatever is on the glass stays there until one starts"
+		return 0
+	fi
+	run_quiet kill -USR1 "${LAUNCHER_PID}"
+	[ "${DRY}" -eq 1 ] ||
+		say "the launcher was told to repaint, and nothing else has run yet"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# suspend
+# ---------------------------------------------------------------------------
+
+# What this kernel can actually do, checked before anything is written.
+#
+# The only hard requirement is /sys/power/state offering the state we are about
+# to write. state-extended is no longer required at all: it is off by default
+# because setting it is what made this device refuse to suspend.
+preflight() {
+	want="$1"
+	ok=0
+
+	if [ ! -e "${POWER_STATE}" ]; then
+		say "there is no ${POWER_STATE} on this kernel - it cannot suspend"
+		ok=1
+	elif ! grep -q "${want}" "${POWER_STATE}" 2>/dev/null; then
+		say "${POWER_STATE} does not offer '${want}': $(cat "${POWER_STATE}" 2>/dev/null)"
+		ok=1
+	fi
+
+	# The alarm decides this, not the depth. From round 14i a deep sleep can
+	# carry one, and a scheduled wake with no counter to compute it from is
+	# a device that sleeps and is not woken by the thing that asked.
+	if [ -n "${WAKE_IN}" ] && [ ! -e "${POWER_RTC_WAKE_SINCE_EPOCH}" ]; then
+		say "there is no ${POWER_RTC_WAKE_SINCE_EPOCH}, so there is no clock to set the alarm against"
+		say "rtc1 is the RTC this arms and it counts from boot, so its own since_epoch is the only number an alarm can be computed from"
+		ok=1
+	fi
+
+	if [ "${CFG_use_state_extended}" = "yes" ] && [ ! -e "${POWER_STATE_EXTENDED}" ]; then
+		say "use_state_extended is on but there is no ${POWER_STATE_EXTENDED} - carrying on without it"
+	fi
+
+	if [ "${ok}" -ne 0 ]; then
+		if [ "${DRY}" -eq 1 ]; then
+			say "dry run, so carrying on with the plan anyway"
+			return 0
+		fi
+		return 1
+	fi
+	return 0
+}
+
+# The alarm value for rtc1, which counts from boot rather than from 1970.
+# Prints nothing and returns 1 when the counter cannot be read, because
+# guessing here means an alarm that never fires and a device that never wakes.
+wake_alarm_value() {
+	base=$(read_first_line "${POWER_RTC_WAKE_SINCE_EPOCH}") || return 1
+	case "${base}" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	printf '%s' "$((base + $1))"
+}
+
+do_suspend() {
+	# THE DEPTH IS ITS OWN FLAG NOW, and --wake-in no longer picks one.
+	#
+	# Until round 14i a scheduled wake forced standby, because deep sleep was
+	# measured on the stock 4.1.15 kernel to end at the power button and
+	# nowhere else. On this kernel both RTCs were measured ending a mem
+	# suspend, twice each (the header, and docs/power/sleep.md 15), so an
+	# alarm and the deep sleep are no longer a choice between two things.
+	# --standby is what is left of the old behaviour, for whoever wants to
+	# reproduce the round 2b figure.
+	if [ "${STANDBY}" -eq 1 ]; then
+		DEPTH=standby
+		SLEEP_STATE="${POWER_STANDBY_STATE}"
+	else
+		DEPTH=deep
+		SLEEP_STATE="${POWER_SLEEP_STATE}"
+	fi
+
+	# THE LOCK IS THE FIRST THING (round 14q), before the kernel is even
+	# asked what it can do. A second pm has to cost nothing and change
+	# nothing: no face request, no frontlight, no teardown, no state write
+	# and no restore. It exits 0, because a sleep that is already on its
+	# way is the thing its caller asked for, arriving from somebody else.
+	take_lock "${DEPTH}" || return 0
+
+	select_wifi_suspend_policy
+	load_poweroff_deadline
+	preflight "${SLEEP_STATE}" || return 1
+
+	# THE DRY-RUN BANNER STAYS AT THE TOP and the plan below it does not,
+	# and that is round 14o. A person reading a plan has to be told it is a
+	# plan before the first step of it goes past; the plan's own lines need
+	# three readings of the world, and the face does not wait for those.
+	if [ "${DRY}" -eq 1 ]; then
+		printf 'pm: dry run. Nothing below is executed.\n'
+	fi
+
+	# The splash goes on the panel first, so the last thing on screen is the
+	# device's own face rather than a frozen half of whatever the reader was
+	# reading. E-ink holds it for nothing, so this is also what a sleeping
+	# device looks like on a shelf. Round 7c.
+	#
+	# It replaces the one-line "sleeping - press power to wake" this used to
+	# print through fbink, and both halves of that swap are deliberate:
+	#
+	#   - the line said what had happened, and the splash says it better, in
+	#     the one image the whole system uses for "not awake";
+	#   - fbink attempts the MXCFB refresh ioctl after every string, and on
+	#     the mainline driver that ioctl now EXISTS (patch 0012). It latches
+	#     explicit-update mode, and the latch only releases when the last
+	#     opener of /dev/fb0 closes. The launcher is an opener for its whole
+	#     life. So an fbink call made while the launcher runs would leave the
+	#     panel driven by nobody, and the device would come back from suspend
+	#     unable to repaint. libra2-splash issues no ioctl at all, on purpose;
+	#     its header has the mechanism in full.
+	#
+	# ROUND 14: the sleep card is asked for first, and the splash is what
+	# happens when it does not arrive. The paragraphs above still hold word
+	# for word for the splash; what changed is that the splash is now the
+	# second choice rather than the only one. sleep_card() carries the
+	# contract and what the launcher still owes it.
+	#
+	# ROUND 14L: WHICH OF THE THREE IT WAS IS CARRIED, in FACE. It decides
+	# what the way up owes the panel, and the way up cannot work it out for
+	# itself: "card" and "splash" are two different pictures and "none" is
+	# no picture at all. restore_after has what each one is owed.
+	# THE POWER KEY'S COUNTER AS THE FACE GOES UP (23 September 2026), so a
+	# press during the teardown below can be seen. The press that started
+	# this sleep was released before this script ran (powerd sleeps on the
+	# release, the reader parks on it), so anything that moves this counter
+	# from here on is a new press.
+	irqs_start="$(read_whole "${INTERRUPTS_FILE}")" || irqs_start=""
+
+	if sleep_card "${DEPTH}"; then
+		FACE=card
+		step "the sleep card is on the glass, so the splash is not drawn"
+	elif command -v libra2-splash >/dev/null 2>&1; then
+		FACE=splash
+		run_quiet libra2-splash
+	else
+		FACE=none
+		step "skip the splash: libra2-splash is not installed"
+		# Not in a dry run: nothing is drawn there either way, and this
+		# line belongs in the plan's outcome rather than in the plan.
+		[ "${DRY}" -eq 1 ] ||
+			say "NOTHING was drawn before this sleep: the glass keeps whatever was on it"
+	fi
+
+	# AND THE TEARDOWN CLOCK STARTS HERE (round 14q), at the face, because
+	# the face is the moment the reader sees the device go to sleep and
+	# everything after it is time the device spends awake looking asleep.
+	tear_start
+
+	# THE WORLD IS READ HERE, WITH THE LAUNCHER ALREADY DRAWING (round 14o).
+	#
+	# These three readings and the four lines they feed are for the log and
+	# for restore_after, and the face needs none of them. Until this round
+	# they ran in front of the request, so the launcher was told to draw the
+	# sleeping face after pm had read two directories, the battery and the
+	# clock the log is stamped with: MEASURED on the working reader,
+	# 5 September 2026, 535 ms from the launcher's own spawn of pm to the
+	# request being answered, most of it this and the pid walk above.
+	#
+	# The plan reads in the order a run happens, because that is what a plan
+	# is, so these lines are now under the face's steps rather than over
+	# them. Nothing about them changed otherwise.
+	wifi_before=$(wifi_state)
+	usb_before=$(usb_state)
+	cap_before=$(battery_capacity)
+	battery_sample before
+
+	printf 'pm: %s suspend plan, state %s (wifi is %s, %s is %s, battery %s%%):\n' \
+		"${DEPTH}" "${SLEEP_STATE}" "${wifi_before}" "${USB_NET_IFACE}" \
+		"${usb_before}" "${cap_before}"
+	# What ends this sleep, in the order a reader would meet them. Round 14h
+	# measured the cable and the cover ending one and round 14i measured the
+	# alarm, so the old single sentence about the power button is gone: it
+	# was written from the stock kernel's behaviour and this kernel does not
+	# have it.
+	if [ -n "${WAKE_IN}" ]; then
+		printf 'pm: an alarm is armed for %ss from now, and the power button, the cover and the cable end this sleep as well.\n' \
+			"${WAKE_IN}"
+	else
+		printf 'pm: the power button, the sleep cover and the USB cable end this sleep, and no alarm is armed.\n'
+	fi
+	if [ "${DEPTH}" = "standby" ]; then
+		printf 'pm: standby is the shallower sleep and nothing on this image asks for it; --standby is how the round 2b figure is reproduced.\n'
+	fi
+
+	log_event "suspend depth=${DEPTH} state=${SLEEP_STATE} wifi=${wifi_before} usb=${usb_before} battery=${cap_before} wake_in=${WAKE_IN:-none}"
+
+	# The three readings above and the four lines under them: not a step of
+	# the teardown, and timed all the same, because they are inside the
+	# stretch this round is measuring and a number nobody took is a number
+	# somebody will guess at.
+	tear_step world
+
+	# The light goes off after the panel has its picture, not before: the
+	# card is meant to be readable while it is being drawn, and on this
+	# panel the frame and the light are independent.
+	frontlight_down
+	tear_step frontlight
+
+	# THE BOOK SHARE GOES BEFORE THE RADIO, and it is not started again.
+	#
+	# BEFORE, because it is bound to the Wi-Fi address and the next thing
+	# this function does is take that address away: a server left listening
+	# on an interface that has gone is a process holding the reader's books
+	# open for nothing.
+	#
+	# NOT STARTED AGAIN, and that is the round's own rule rather than a
+	# convenience. Everything else here is restored on the way up, because
+	# everything else here is how the device works. This one is a door into
+	# somebody's library that they opened deliberately, and a device that
+	# came out of a pocket serving it again would be a door nobody remembered
+	# leaving open. The page is one tap away and it says what it is doing.
+	#
+	# Unconditional and quiet: with nothing running the helper says so and
+	# exits 0, and on an image built without a file server it says that and
+	# exits 1, neither of which is a reason not to sleep.
+	if [ -x "${SHARE_WIFI_HELPER}" ]; then
+		run_quiet "${SHARE_WIFI_HELPER}" stop
+		step "note: the Wi-Fi book share does NOT come back on resume, by design"
+	else
+		step "no ${SHARE_WIFI_HELPER} on this device, so there is no Wi-Fi book share to stop"
+	fi
+	tear_step share
+
+	# AND THE CALIBRE CONNECTION, on the same rule and for the same two
+	# reasons: it is holding a socket on the link this function is about to
+	# take away, and it is a connection a reader opened deliberately. It is
+	# not started again either.
+	if [ -x "${CALIBRE_HELPER}" ]; then
+		run_quiet "${CALIBRE_HELPER}" stop
+		step "note: the calibre connection does NOT come back on resume, by design"
+	else
+		step "no ${CALIBRE_HELPER} on this device, so there is no calibre connection to stop"
+	fi
+	tear_step calibre
+
+	# The radio goes first, and this is not a preference. 8723ds left loaded
+	# across a suspend wedges in "_rtw_pwr_wakeup wait bInSuspend timeout"
+	# and takes the interface with it; a full rmmod and reload is what gets
+	# it back. wifi_on_suspend=keep is kept only so the other way can be
+	# tried deliberately, and it is known to break.
+	if ! bluetooth_suspend; then
+		log_event "suspend-failed at=bluetooth-stop"
+		restore_after "${wifi_before}" "${usb_before}" 0
+		return 1
+	fi
+
+	if [ "${wifi_before}" = "up" ] && [ "${CFG_wifi_on_suspend}" = "down" ]; then
+		run_quiet "${WIFI_INIT}" stop
+		WIFI_TORN_DOWN=1
+	elif [ "${wifi_before}" = "up" ]; then
+		step "leave wifi loaded (wifi_on_suspend=keep; requires validated driver retention)"
+	else
+		step "no wifi to tear down (state ${wifi_before})"
+	fi
+	tear_step wifi
+
+	if [ -n "${WAKE_IN}" ]; then
+		# 0 first: the kernel refuses a new alarm with EBUSY while one is
+		# already armed, and a stale alarm from a previous cycle is
+		# exactly what would be armed.
+		sysfs_write 0 "${POWER_RTC_WAKE_ALARM}" "clear any alarm still armed"
+		if alarm_at=$(wake_alarm_value "${WAKE_IN}"); then
+			if ! sysfs_write "${alarm_at}" "${POWER_RTC_WAKE_ALARM}" \
+				"rtc1 since_epoch + ${WAKE_IN}s, NOT wall clock"; then
+				log_event "suspend-failed at=rtc1-arm"
+				say "refusing to sleep: the RTC rejected the wake alarm"
+				restore_after "${wifi_before}" "${usb_before}" 0
+				return 1
+			fi
+		elif [ "${DRY}" -eq 1 ]; then
+			step "write '<rtc1 since_epoch + ${WAKE_IN}>' to ${POWER_RTC_WAKE_ALARM}   (the counter is not readable here)"
+		else
+			say "cannot read ${POWER_RTC_WAKE_SINCE_EPOCH}, so there is no way to compute an alarm this device would honour"
+			say "refusing to sleep, because a scheduled wake was asked for and nothing would deliver it"
+			log_event "suspend-failed at=rtc1-since-epoch"
+			restore_after "${wifi_before}" "${usb_before}" 0
+			return 1
+		fi
+		tear_step alarm
+	fi
+
+	run_cmd sync
+	tear_step sync
+
+	# The NTX flag, only if asked for. Default off: see the header.
+	flagged=0
+	if [ "${CFG_use_state_extended}" = "yes" ] && [ -e "${POWER_STATE_EXTENDED}" ]; then
+		if sysfs_write 1 "${POWER_STATE_EXTENDED}" "NTX: gSleep_Mode_Suspend on (use_state_extended)"; then
+			flagged=1
+			wait_step "${POWER_SUSPEND_SETTLE_SECONDS}" \
+				"KOReader: things go awry without it"
+			run_cmd sync
+		else
+			say "the kernel would not take the state-extended flag; carrying on without it, which is the default anyway"
+		fi
+		tear_step state_extended
+	fi
+
+	# The whole stretch, from the face to the write below. The parts above
+	# do not add up to it and are not meant to: what is left over is the
+	# interrupt snapshot under this line and the log lines the steps
+	# themselves wrote.
+	tear_total
+
+	# The interrupt counters, taken as late as possible before the sleep:
+	# what moves between here and the resume is what the attribution reads.
+	# No step line, because reading a file changes nothing and the plan is
+	# a list of what a run performs.
+	irqs_before="$(read_whole "${INTERRUPTS_FILE}")" || irqs_before=""
+
+	# A PRESS DURING THE TEARDOWN CALLS THE SLEEP OFF (23 September 2026).
+	# From the sleep card to the write below is about four seconds, and on
+	# the bench a press inside them (somebody waking the device a moment
+	# after sleeping it) was dropped by powerd as part of this sleep, the
+	# write went ahead, and it took a second press to wake. Stock comes
+	# straight back on that press. So if the power key's counter moved since
+	# the face went up, nothing is written and the way up below runs as it
+	# does for a sleep the kernel refused.
+	cancelled=0
+	if [ -n "${irqs_start}" ] && [ -n "${irqs_before}" ] &&
+		wake_moved_any "${irqs_start}" "${irqs_before}" "${WAKE_NAME_POWER_KEY}"; then
+		cancelled=1
+	fi
+
+	slept_from=$(date +%s)
+	if [ "${cancelled}" -eq 1 ]; then
+		slept_to=$(date +%s)
+		woke=0
+		say "the power key was pressed while the device was going down, so the sleep is called off and it comes straight back, as stock's does"
+	elif sysfs_write "${SLEEP_STATE}" "${POWER_STATE}" "execution stops here until wakeup"; then
+		# The first thing after the resume, and before anything forks.
+		mono_mark_wake
+		slept_to=$(date +%s)
+		woke=1
+	else
+		slept_to=$(date +%s)
+		woke=0
+		if [ "${flagged}" -eq 1 ]; then
+			# This is the field-measured failure, and it has a known
+			# cure. Nickel's own 1 -> mem -> 0 loop, then the write
+			# that was proven to work.
+			say "the kernel refused '${SLEEP_STATE}' with the NTX flag set, which is exactly what the field test saw"
+			sysfs_write 0 "${POWER_STATE_EXTENDED}" "mimic Nickel's 1 -> state -> 0 on failure"
+			flagged=0
+			slept_from=$(date +%s)
+			if sysfs_write "${SLEEP_STATE}" "${POWER_STATE}" "retry without the NTX flag, which is the proven path"; then
+				mono_mark_wake
+				slept_to=$(date +%s)
+				woke=1
+				say "it suspended without the flag; set use_state_extended=no in power.conf to skip the first attempt"
+			else
+				slept_to=$(date +%s)
+				say "it refused that too (check the kernel log for the device that rejected suspend)"
+			fi
+		else
+			say "the kernel refused '${SLEEP_STATE}' (check the kernel log for the device that rejected suspend)"
+		fi
+	fi
+
+	# THE COUNTERS, AND THEN THE FRAME (round 14o).
+	#
+	# This one reading stays in front of the frame and everything else about
+	# the wake goes behind it. Round 14h's rule is that the after snapshot is
+	# taken as close to the resume as it can be, because every interrupt that
+	# fires past this point is one the comparison could mistake for the wake,
+	# and the frame is a signal, a light and two removed files - each of them
+	# something that can fire one. It is a single fork and the answer it
+	# freezes cannot be taken again later.
+	#
+	# What DOES go behind the frame is the rest of the attribution: the
+	# kernel latches pm_wakeup_irq at the resume and nothing changes it
+	# afterwards, and wake_reason_of only reads the two snapshots it is
+	# handed. They are a dozen forks between the button and the picture,
+	# for a word that goes in a log nobody is waiting for.
+	irqs_after="$(read_whole "${INTERRUPTS_FILE}")" || irqs_after=""
+
+	# THE FRAME, AND IT IS THE FIRST THING THE WAKE DOES. Everything below
+	# this line used to be above it: the flag, the alarm, the interrupt
+	# number, the attribution, the battery and the log. None of them is
+	# visible and nothing visible waits for any of them.
+	if finish_scheduled_poweroff; then
+		return 0
+	fi
+	restore_panel "${wifi_before}" "${usb_before}" "${woke}"
+
+	if [ "${flagged}" -eq 1 ]; then
+		sysfs_write 0 "${POWER_STATE_EXTENDED}" "NTX: gSleep_Mode_Suspend off"
+		wait_usec_step "${POWER_RESUME_SETTLE_USEC}" "KOReader: let the kernel catch up"
+	fi
+
+	if [ -n "${WAKE_IN}" ]; then
+		sysfs_write 0 "${POWER_RTC_WAKE_ALARM}" "disarm whatever is left"
+	fi
+
+	slept=$((slept_to - slept_from))
+
+	# WHAT WOKE IT, from the kernel (round 14h). The section above carries
+	# the mechanism and what the answer can and cannot say; what happens
+	# here is only the reading.
+	wake_irq="$(trim "$(read_first_line "${WAKEUP_IRQ_FILE}")")" || wake_irq=""
+
+	if [ "${woke}" -eq 0 ]; then
+		# Nothing slept, so whatever that file holds is the last real
+		# suspend's and reporting it would be reporting an older wake.
+		wake_irq=""
+		if [ "${cancelled}" -eq 1 ]; then
+			wake_reason="power-button-before-sleep"
+		else
+			wake_reason="did-not-suspend"
+		fi
+		slept=0
+	else
+		wake_reason="$(wake_reason_of "${irqs_before}" "${irqs_after}" "${wake_irq}")"
+	fi
+
+	restore_links "${wifi_before}" "${usb_before}" "${woke}"
+
+	cap_after=$(battery_capacity)
+	battery_sample after
+
+	# NOTHING IS PRINTED ON RESUME, and that is a decision rather than an
+	# omission. This used to print "awake - battery N%" through fbink.
+	#
+	# Two reasons it does not any more. The line would land ON TOP of the
+	# sleeping face, and one row of text over a full-screen mark is worse
+	# than either alone. And the fbink call is the latch hazard described at
+	# the draw above: made while the launcher holds /dev/fb0, it takes
+	# explicit-update control away from deferred-io and never gives it back,
+	# so the very repaint the reader is waiting for would never reach the
+	# glass.
+	#
+	# WHAT CLEARS THE SLEEPING FACE. Round 7c wrote the hook it wanted into
+	# this comment and could not build it, because that round could not edit
+	# the launcher crate. The crate built it since: SIGUSR1 means "the panel
+	# is not where you left it" and costs one whole frame (DEVIATIONS 237,
+	# main.rs install_panel_dirty_signal). What was still missing was the
+	# sender. restore_after sends it now, so the card or the splash is gone
+	# within a frame of the device being awake rather than sitting there
+	# until the reader touches the glass.
+
+	if [ "${DRY}" -eq 1 ]; then
+		# No timings and no wake reason: nothing slept, so reporting one
+		# would be inventing it.
+		say "dry run finished. ${STEP_N} steps, none of them executed."
+		return 0
+	fi
+
+	# irq= is a field of its own rather than part of the wake word, and that
+	# is a deliberate difference from the round 14h brief, which asked for
+	# "wake=unknown irq N". Every line in power.log is key=value and a value
+	# with a space in it would be the one that is not; the number is worth
+	# having on every line anyway, not only on the ones nothing could name.
+	# awake_at is the MONOTONIC reading taken the instant the sleep ended,
+	# and it is a field of its own because this line is written at the end of
+	# the way up: its own stamp is the end of the cycle and this is the
+	# start. The two subtracted are what the way up cost; awake_at against
+	# the launcher's own repaint line is what the reader waited for.
+	log_event "resume depth=${DEPTH} slept=${slept}s wake=${wake_reason} irq=${wake_irq:-none} battery=${cap_after} awake_at=${MONO_WOKE:-none}"
+	say "awake after ${slept}s, wake=${wake_reason} irq=${wake_irq:-none}, battery ${cap_after}%"
+	# Restoration must finish even when the kernel rejects the sleep. Once
+	# the panel, lights and links are back, report failure to powerd/callers.
+	if [ "${woke}" -eq 0 ]; then
+		log_event "suspend-failed at=power-state state=${SLEEP_STATE}"
+		return 1
+	fi
+	return 0
+}
+
+# THE WAY UP, IN TWO HALVES (round 14o).
+#
+# restore_panel is the frame and the light, and it runs the instant the kernel
+# hands control back. restore_links is the Wi-Fi, the USB link and the gadget
+# rebind, and it runs when the log has been worked out. restore_after is the
+# two of them together, for the one path that gets here without a sleep.
+#
+# Round 14k put the frame in front of the links and this round takes the rest
+# of the way up out from in front of it: the alarm disarm, the reading of
+# /sys/power/pm_wakeup_irq, the attribution's dozen forks and the battery all
+# used to stand between the resume and the signal. MEASURED on the working
+# reader, 5 September 2026: 555 ms from the kernel's return to the signal, of
+# which the pid walk was 490 and this was the rest.
+#
+# restore_panel WIFI_BEFORE USB_BEFORE SLEPT, with the first two unused, so
+# that the two halves and the whole take the same three arguments and no call
+# site has to remember which is which.
+#
+#   the sleep card's two files, because the launcher draws the card again if
+#     the request is still there when the signal arrives;
+#   THE SIGNAL, which is the frame;
+#   the frontlight, which comes back WITH the frame rather than in front of
+#     it. Round 14k had it first so that the frame landed on a lit panel; on
+#     the glass the two are one moment either way, and a light that comes on
+#     over a sleeping face is a device that looks awake before it is. Stock
+#     brings the page and the light back together, which is what this is.
+#
+# THE FRAME FIRST AND EVERYTHING ELSE AFTER. Until this round the radio came
+# up, then the USB link, then the gadget was rebound, and only then was the
+# launcher told it could have the panel back. MEASURED on the working reader,
+# build 449, 2026-09-05, out of its own power.log: a sleep written at about
+# 13:03:49, slept=4s, so a wake at about 13:03:53, the gadget rebind logged at
+# 13:03:57 and the cycle closed at 13:03:58. Four seconds of a reader who had
+# pressed the power button looking at the sleeping face of a device that was
+# fully awake underneath it, and the rebind is most of them.
+#
+# Nothing visible waits for the links and nothing about the links needs the
+# panel, so the two halves are simply in the wrong order, and putting them the
+# right way round costs nothing anywhere else: the radio comes back a few
+# hundred milliseconds later than it used to, on a device where the radio takes
+# seconds to associate anyway, and the host's DHCP client is asking for a lease
+# after a rebind it has not been given yet either way.
+#
+# ROUND 14L: THE FRAME IS OWED FOR A FACE THAT WAS DRAWN, AND ONLY THEN. FACE
+# says which of the three this cycle put on the glass and $3 says whether the
+# device actually slept, and the two together are the whole rule:
+#
+#   card    the launcher has its own picture up and knows it. One signal, and
+#           the launcher's resume route decides where the panel goes: back to
+#           a reader that parked for this sleep, or to the screen the sleep
+#           came from. That is the case a book's sleep takes, asleep or not.
+#   splash  pm's own picture is up and the launcher knows nothing about it.
+#           One signal, and the launcher repaints the screen it is on, which
+#           is what takes the splash off.
+#   none    NOTHING WAS DRAWN. If the device slept, the signal still goes: the
+#           launcher owes the resume its own work whatever the glass looks
+#           like, and a parked reader is waiting on it. If it did NOT sleep -
+#           the kernel refused the write - then nothing happened at all: the
+#           panel is exactly where the launcher left it, and a signal here
+#           would have the launcher repaint its own screen over whatever is in
+#           front of it. With a reader parked for a sleep that is Home
+#           replacing the book for no reason, which is the fault this closes.
+#
+# One signal in every case, or none. Never two.
+restore_panel() {
+	# Both sleep-card files, and then the one signal. In this order, because
+	# the launcher's SIGUSR1 handler draws the card when the request file is
+	# there: signalling first would ask it for the very picture we are
+	# taking off the glass (docs/power/sleep.md 6). This is the one ordering
+	# in the whole of the way up that is a correctness rule rather than a
+	# speed one, and round 14o keeps it exactly.
+	clear_sleep_card
+
+	if [ "${FACE}" = "none" ] && [ "$3" -eq 0 ]; then
+		say "nothing slept and nothing was drawn, so the launcher is not signalled: the panel is where it left it, and a repaint here would put its own screen over whatever is in front"
+	else
+		case "${FACE}" in
+		card)
+			step "the launcher has the sleep card up, so this signal is its resume route: a reader parked for this sleep gets the panel back, or the screen the sleep came from does"
+			;;
+		splash)
+			step "the splash is on the glass and the launcher does not know it is there, so this signal is what takes it off"
+			;;
+		*)
+			step "nothing was drawn for this sleep, but there was a sleep, so the launcher is still owed the resume"
+			;;
+		esac
+		repaint_launcher
+	fi
+
+	# The light, immediately after the signal and not before it.
+	frontlight_up
+	return 0
+}
+
+# restore_links WIFI_BEFORE USB_BEFORE SLEPT - the radio, the cable and the
+# gadget, none of which anybody is looking at.
+restore_links() {
+	bluetooth_resume
+	if [ "$1" = "up" ] && { [ "${CFG_wifi_on_suspend}" = "down" ] || [ "${WIFI_TORN_DOWN:-0}" = 1 ]; }; then
+		run_quiet "${WIFI_INIT}" start
+	fi
+
+	# The address and the DHCP server, first, so that whatever the host asks
+	# for next has something to answer it. "start" on an interface that is
+	# still there re-asserts the address and replaces the running udhcpd
+	# with a fresh one (round 14i-3), before the rebind below gives the host
+	# any chance to ask it for a lease.
+	#
+	# WHAT THIS CAN AND CANNOT PROMISE, said here rather than discovered on
+	# the bench. USB POWER is unaffected: charging is the PMIC's job and the
+	# PMIC does not sleep. THE LINK comes back within a few seconds of the
+	# rebind below. AN SSH SESSION OVER THAT LINK DOES NOT, and cannot: the
+	# host sees a disconnect and the device comes back as a new device with
+	# a new address, and no TCP session crosses that. libra2-powerd says so
+	# in the log before it sleeps a device with sessions open.
+	#
+	# The init script is checked for rather than assumed. A missing one used
+	# to be swallowed by run_quiet's redirection, which is the silent
+	# failure that would leave a resumed device with no way in and nothing
+	# in the log saying why.
+	#
+	# The check is skipped in a dry run, and that is not an oversight: a
+	# plan says what it WOULD do, and a plan that changed shape depending on
+	# which machine printed it would be useless for reviewing the sequence.
+	# The build host has no init scripts at all.
+	if [ "$2" = "up" ]; then
+		if [ "${DRY}" -eq 0 ] && [ ! -x "${USBNET_INIT}" ]; then
+			say "${USBNET_INIT} is not here, so the USB link was NOT put back"
+			say "the cable still charges, but ssh over it will not come back until something reloads the gadget"
+		else
+			run_quiet "${USBNET_INIT}" start
+		fi
+	fi
+
+	# THE GADGET IS REBOUND AFTER EVERY DEEP RESUME, and this is round 14i's
+	# other half.
+	#
+	# MEASURED on the dev unit, 2026-09-03: after a mem resume the gadget
+	# re-enumerates on the device side, and the Mac keeps the 169.254
+	# address it gave itself and never asks for a lease again. Only pulling
+	# the cable out and pushing it back in fixed it. Restarting S30 did not,
+	# and could not: usb0 never went away, so from the host's point of view
+	# nothing happened, and there was nothing to make it ask.
+	#
+	# Writing an empty string and then the controller's name to the gadget's
+	# UDC file is a disconnect and a fresh connect on the wire, so the host
+	# enumerates a new device and its DHCP client asks. usb0 survives it -
+	# the netdev belongs to the function instance, not to the binding - so
+	# the address stays and udhcpd keeps running through it.
+	#
+	# It goes through the gadget's own init script rather than through
+	# configfs from here, for the reason USBGADGET_INIT's comment gives, and
+	# that script is also the one that knows whether there is a bound gadget
+	# to rebind at all. Nothing changes for standby, which does not drop the
+	# bus.
+	#
+	# ONLY WHEN SOMETHING ACTUALLY SLEPT. The one path that gets here
+	# without a suspend is the refused scheduled wake below, and dropping a
+	# working host off the bus to recover from a sleep that never happened
+	# would be a second failure on top of the first.
+	if [ "${DEPTH}" = "deep" ] && [ "$3" -eq 1 ]; then
+		if [ "${DRY}" -eq 0 ] && [ ! -x "${USBGADGET_INIT}" ]; then
+			say "${USBGADGET_INIT} is not here, so the USB link was not re-enumerated and the host may keep an address it gave itself"
+		else
+			run_quiet "${USBGADGET_INIT}" rebind
+			[ "${DRY}" -eq 1 ] ||
+				say "the USB gadget was rebound, so the host sees a fresh plug and asks for an address"
+		fi
+	fi
+	return 0
+}
+
+# restore_after WIFI_BEFORE USB_BEFORE SLEPT - both halves, back to back.
+#
+# The one path that takes it is the scheduled wake this device could not
+# compute an alarm for: nothing slept, nothing is waiting on the log, and the
+# whole way up is owed at once.
+restore_after() {
+	restore_panel "$1" "$2" "$3"
+	restore_links "$1" "$2" "$3"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+do_status() {
+	if pid=$(powerd_pid); then
+		echo "powerd:     running, pid ${pid}"
+	else
+		echo "powerd:     not running"
+	fi
+
+	if [ -e "${POWER_STATE}" ]; then
+		echo "states:     $(cat "${POWER_STATE}" 2>/dev/null)"
+	else
+		echo "states:     ${POWER_STATE} does not exist"
+	fi
+	if [ -e "${POWER_STATE_EXTENDED}" ]; then
+		echo "extended:   $(cat "${POWER_STATE_EXTENDED}" 2>/dev/null) (NTX suspend flag)"
+	else
+		echo "extended:   ${POWER_STATE_EXTENDED} does not exist - pm suspend will refuse"
+	fi
+
+	echo "wakealarm:  $(wakealarm_value)"
+
+	# The clock the log is stamped with, and where it came from. A field
+	# session reading power.log beside launcher.log needs to know the two
+	# are the same clock before it subtracts one from the other, and this is
+	# the one place that can be asked without sleeping the device.
+	case "${MONO_SOURCE}" in
+	monotonic)
+		echo "clock:      $(mono_stamp) monotonic, from ${MONOTONIC_CLOCK_FILE} - the clock launcher.log is stamped with"
+		;;
+	boot)
+		echo "clock:      $(mono_stamp) from ${BOOT_CLOCK_FILE}, which counts time asleep - NOT the launcher's clock"
+		;;
+	*)
+		echo "clock:      none readable, so every stamp in the log is [     0.000]"
+		;;
+	esac
+
+	if [ -e "${INHIBIT_FILE}" ]; then
+		echo "inhibit:    ${INHIBIT_FILE} exists - NOTHING will suspend"
+	else
+		echo "inhibit:    none (${INHIBIT_FILE} absent)"
+	fi
+
+	# The lock, in the three states it has (round 14q). A held one is the
+	# answer to "why did my press do nothing"; a stale one is the answer to
+	# "what did the pm that was killed leave behind", and it costs the next
+	# sleep one line rather than anything else.
+	if [ ! -e "${PM_LOCK_FILE}" ]; then
+		echo "sleep lock: free (${PM_LOCK_FILE} absent)"
+	elif lock_holder=$(lock_pid) && [ -d "/proc/${lock_holder}" ]; then
+		echo "sleep lock: HELD by pid ${lock_holder} - a sleep is on its way ($(lock_line))"
+	else
+		echo "sleep lock: ${PM_LOCK_FILE} is stale ($(lock_line)) - the next sleep takes it over"
+	fi
+
+	if find_launcher; then
+		echo "launcher:   ${POWER_LAUNCHER_PROCESS} is running, pid ${LAUNCHER_PID}"
+	else
+		echo "launcher:   ${POWER_LAUNCHER_PROCESS} is not running - the splash is the sleeping face"
+	fi
+
+	# The two files that would be left behind by a cycle that did not finish.
+	# Both are harmless and both are worth seeing.
+	if [ -e "${SLEEP_CARD_FILE}" ]; then
+		echo "sleep card: ${SLEEP_CARD_FILE} is still there from an unfinished cycle"
+	else
+		echo "sleep card: none pending"
+	fi
+	if [ -e "${FRONTLIGHT_STATE}" ]; then
+		echo "frontlight: parked in ${FRONTLIGHT_STATE}: $(tr '\n' ' ' <"${FRONTLIGHT_STATE}")"
+	else
+		echo "frontlight: not parked; a sleep will save it to ${FRONTLIGHT_STATE}"
+	fi
+
+	n=$(ssh_sessions)
+	if [ "${CFG_ssh_inhibits}" = "yes" ] && [ "${n}" -gt 0 ]; then
+		echo "ssh:        ${n} established session(s) on port ${POWER_SSH_PORT} - idle suspend is held off"
+	else
+		echo "ssh:        ${n} established session(s) on port ${POWER_SSH_PORT}"
+	fi
+
+	ac=$(supply_online "${POWER_SUPPLY_AC}")
+	usb=$(supply_online "${POWER_SUPPLY_USB}")
+	if [ "${CFG_suspend_on_power}" = "no" ] && { [ "${ac}" = "1" ] || [ "${usb}" = "1" ]; }; then
+		echo "power:      ac=${ac} usb=${usb} - on power, so idle suspend is held off"
+	else
+		echo "power:      ac=${ac} usb=${usb}"
+	fi
+
+	if command -v battery >/dev/null 2>&1; then
+		echo "battery:    $(battery)"
+	else
+		echo "battery:    ${BATTERY_DIR}/capacity says $(battery_capacity)%"
+	fi
+
+	printf '%-11s %s\n' "wifi:" "$(wifi_state)"
+	printf '%-11s %s\n' "${USB_NET_IFACE}:" "$(usb_state)"
+
+	if [ -f "${POWER_CONF}" ]; then
+		if [ "${CONFIG_ERRORS}" -gt 0 ]; then
+			echo "config:     ${POWER_CONF} (${CONFIG_ERRORS} line(s) rejected, see above)"
+		else
+			echo "config:     ${POWER_CONF}"
+		fi
+	else
+		echo "config:     ${POWER_CONF} is absent, so these are the defaults"
+	fi
+	dump_config | while IFS= read -r l; do
+		printf '  %s\n' "${l}"
+	done
+
+	if [ -f "${LOG_FILE}" ]; then
+		echo "log:        ${LOG_FILE}, last lines:"
+		tail -n 3 "${LOG_FILE}" 2>/dev/null | while IFS= read -r l; do
+			printf '  %s\n' "${l}"
+		done
+	else
+		echo "log:        ${LOG_FILE} does not exist yet"
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+verb="${1:-}"
+[ $# -gt 0 ] && shift
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--dry-run) DRY=1 ;;
+	--wake-in)
+		shift
+		if [ $# -eq 0 ]; then
+			echo "pm: --wake-in needs a number of seconds" >&2
+			exit 2
+		fi
+		WAKE_IN="$1"
+		;;
+	--wake-in=*) WAKE_IN="${1#--wake-in=}" ;;
+	--standby) STANDBY=1 ;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		echo "pm: unknown option: $1" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+	shift
+done
+
+if [ -n "${WAKE_IN}" ]; then
+	if ! is_uint "${WAKE_IN}" || [ "${WAKE_IN}" -lt 1 ]; then
+		echo "pm: --wake-in wants a whole number of seconds, got \"${WAKE_IN}\"" >&2
+		exit 2
+	fi
+fi
+
+load_config
+
+# After the options, because it holds its tongue in a dry run, and before the
+# verb, because everything the verb writes to the log is stamped by it.
+mono_init
+
+case "${verb}" in
+suspend)
+	do_suspend
+	;;
+status)
+	do_status
+	;;
+inhibit)
+	mkdir -p "${RUN_DIR}" 2>/dev/null || true
+	if : >"${INHIBIT_FILE}" 2>/dev/null; then
+		echo "pm: ${INHIBIT_FILE} created - nothing will suspend until 'pm uninhibit'"
+	else
+		echo "pm: could not create ${INHIBIT_FILE}" >&2
+		exit 1
+	fi
+	;;
+uninhibit)
+	if [ -e "${INHIBIT_FILE}" ]; then
+		rm -f "${INHIBIT_FILE}" && echo "pm: ${INHIBIT_FILE} removed - suspend is allowed again"
+	else
+		echo "pm: ${INHIBIT_FILE} was not there; suspend was already allowed"
+	fi
+	;;
+-h | --help | help)
+	usage
+	;;
+*)
+	usage >&2
+	exit 1
+	;;
+esac

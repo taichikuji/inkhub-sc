@@ -1,0 +1,11 @@
+# Patches applied to the pinned armbian/rtl8723ds tree, in order, quilt style.
+#
+# scripts/in-container/build-rtl8723ds.sh reads this file and applies each
+# entry with "patch -p1", failing the build on the first one that does not
+# apply. Same mechanism, and the same fail-loud rule, as mainline/patches/series
+# uses for the kernel tree.
+#
+# Round 6d. Every entry here is ours. The upstream tree is unmodified
+# otherwise; mainline/rtl8723ds.lock says which commit and why.
+
+0001-strscpy-byte-count-sites-back-to-a-byte-copy.patch

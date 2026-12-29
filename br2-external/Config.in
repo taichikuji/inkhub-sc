@@ -1,0 +1,11 @@
+menu "libra2-linux packages"
+
+source "$BR2_EXTERNAL_KOBO_LIBRA2_PATH/package/avahi_static/Config.in"
+source "$BR2_EXTERNAL_KOBO_LIBRA2_PATH/package/bluez5_static/Config.in"
+source "$BR2_EXTERNAL_KOBO_LIBRA2_PATH/package/bluez_alsa_static/Config.in"
+source "$BR2_EXTERNAL_KOBO_LIBRA2_PATH/package/fastfetch/Config.in"
+source "$BR2_EXTERNAL_KOBO_LIBRA2_PATH/package/fbink/Config.in"
+source "$BR2_EXTERNAL_KOBO_LIBRA2_PATH/package/libra2-orientd/Config.in"
+source "$BR2_EXTERNAL_KOBO_LIBRA2_PATH/package/libra2-powerd/Config.in"
+
+endmenu

@@ -1,0 +1,4 @@
+# Cargo's build directory, when someone runs cargo here by hand. The scripts
+# and tests in this repository set CARGO_TARGET_DIR to /build/reader/rs-target
+# inside the build volume instead, so a normal build leaves nothing here.
+/target

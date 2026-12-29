@@ -1,0 +1,4 @@
+switch	on
+daemon	stopped
+adapter	none
+powered	no

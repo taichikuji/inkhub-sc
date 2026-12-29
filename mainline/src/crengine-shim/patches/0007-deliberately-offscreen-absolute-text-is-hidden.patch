@@ -1,0 +1,189 @@
+Recognize the Standard Ebooks accessibility duplicate convention:
+position:absolute with left <= -999em. Cascade both properties independently,
+including !important, before deriving display:none. Other units, smaller
+negative offsets, relative/fixed/sticky positioning, top/right/bottom and
+explicit inheritance of these two properties remain unsupported. This is
+a narrow compatibility rule, not general CSS positioning. Transient state is
+cleared before style caching, so serialization and rotation reuse are intact.
+
+diff --git a/crengine/src/lvstsheet.cpp b/crengine/src/lvstsheet.cpp
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -160,6 +160,8 @@
+     cssd_cr_ignore_if_dom_version_greater_or_equal,
+     cssd_cr_hint,
+     cssd_cr_only_if,
++    cssd_position,
++    cssd_left,
+     cssd_stop
+ };
+ 
+@@ -267,6 +269,8 @@
+     "-cr-ignore-if-dom-version-greater-or-equal",
+     "-cr-hint",
+     "-cr-only-if",
++    "position",
++    "left",
+     NULL
+ };
+ 
+@@ -1887,6 +1891,20 @@
+     cr_only_if_fb2_document, // fb2 or fb3
+ };
+ 
++// Require the whole value for the offscreen compatibility properties.
++// A valid prefix followed by garbage must not accidentally hide content.
++static bool offscreen_value_end(const char* str) {
++    skip_spaces(str);
++    if (*str == '!') {
++        str++;
++        skip_spaces(str);
++        if (!substr_icompare("important", str))
++            return false;
++        skip_spaces(str);
++    }
++    return !*str || *str == ';' || *str == '}';
++}
++
+ bool LVCssDeclaration::parse(const char*& decl, lUInt32 domVersionRequested, bool higher_importance, lxmlDocBase* doc, lString32 codeBase) {
+     if (!decl)
+         return false;
+@@ -2044,6 +2062,30 @@
+                         buf << (lUInt32)css_val_unspecified; // len.type
+                         buf << (lUInt32)hints;               // len.value
+                         // (css_val_unspecified just says this value has no unit)
++                    }
++                } break;
++                case cssd_position: {
++                    static const char* names[] = { "static", "relative", "absolute", "fixed", "sticky", NULL };
++                    // These non-inherited properties reset to their initial
++                    // values for both CSS-wide initial and unset.
++                    if (substr_icompare("initial", decl) || substr_icompare("unset", decl))
++                        n = 0;
++                    else
++                        n = parse_name(decl, names, -1);
++                    if (!offscreen_value_end(decl)) n = -1;
++                } break;
++                case cssd_left: {
++                    css_length_t offset;
++                    bool parsed;
++                    if (substr_icompare("initial", decl) || substr_icompare("unset", decl)) {
++                        offset = css_length_t(css_val_unspecified, css_generic_auto);
++                        parsed = true;
++                    } else {
++                        parsed = parse_number_value(decl, offset, true, true, true);
++                    }
++                    if (parsed && offset.type != css_val_inherited && offscreen_value_end(decl)) {
++                        buf << (lUInt32)(prop_code | importance | parse_important(decl));
++                        buf << (lUInt32)offset.type << (lUInt32)offset.value;
+                     }
+                 } break;
+                 case cssd_display:
+@@ -3105,6 +3147,12 @@
+         lUInt8 is_important = prop_code >> IMPORTANT_DECL_SHIFT; // 2 bits (importance, is_important)
+         prop_code = prop_code & IMPORTANT_DECL_REMOVE;
+         switch (prop_code) {
++            case cssd_position:
++                style->Apply(*p++, &style->offscreen_position, imp_bit_offscreen_position, is_important);
++                break;
++            case cssd_left:
++                style->Apply(read_length(p), &style->offscreen_left, imp_bit_offscreen_left, is_important);
++                break;
+             case cssd_display:
+                 style->Apply((css_display_t)*p++, &style->display, imp_bit_display, is_important);
+                 break;
+diff --git a/crengine/include/lvstyles.h b/crengine/include/lvstyles.h
+--- a/crengine/include/lvstyles.h
++++ b/crengine/include/lvstyles.h
+@@ -108,9 +108,11 @@
+     imp_bit_line_break,
+     imp_bit_word_break,
+     imp_bit_content,
+-    imp_bit_cr_hint
++    imp_bit_cr_hint,
++    imp_bit_offscreen_position,
++    imp_bit_offscreen_left
+ };
+-#define NB_IMP_BITS 68 // The number of lines in the enum above: KEEP IT UPDATED.
++#define NB_IMP_BITS 70 // The number of lines in the enum above: KEEP IT UPDATED.
+ 
+ #define NB_IMP_SLOTS ((NB_IMP_BITS - 1) >> 5) + 1
+ // In lvstyles.cpp, we have hardcoded important[0] ... importance[1]
+@@ -194,6 +196,26 @@
+     css_length_t cr_hint;
+     // The following should only be used when applying stylesheets while in lvend.cpp setNodeStyle(),
+     // and cleaned up there, before the style is cached and shared. They are not serialized.
++    // Narrow EPUB compatibility: independently cascade position and left,
++    // then suppress deliberate off-canvas accessibility duplicates. These
++    // fields and their importance bits are cleared before style caching;
++    // they are not general positioned layout and are not serialized.
++    int offscreen_position; // static=0, relative=1, absolute=2, fixed=3, sticky=4
++    css_length_t offscreen_left;
++    bool isOffscreenDuplicate() const {
++        // Standard Ebooks uses -999em. Keep ordinary negative offsets and
++        // every other positioning mode untouched, without page dimensions.
++        return offscreen_position == 2 && offscreen_left.type == css_val_em
++            && offscreen_left.value <= -999 * 256;
++    }
++    void clearOffscreenCascade() {
++        offscreen_position = 0;
++        offscreen_left = css_length_t(css_val_unspecified, css_generic_auto);
++        const lUInt32 mask = (1U << (imp_bit_offscreen_position & 31))
++            | (1U << (imp_bit_offscreen_left & 31));
++        important[imp_bit_offscreen_position >> 5] &= ~mask;
++        importance[imp_bit_offscreen_position >> 5] &= ~mask;
++    }
+     lInt8 flags; // bitmap of STYLE_REC_FLAG_*
+     css_style_rec_t* pseudo_elem_before_style;
+     css_style_rec_t* pseudo_elem_after_style;
+@@ -248,6 +270,8 @@
+             , line_break(css_lb_inherit)
+             , word_break(css_wb_inherit)
+             , cr_hint(css_val_inherited, 0)
++            , offscreen_position(0)
++            , offscreen_left(css_val_unspecified, css_generic_auto)
+             , flags(0)
+             , pseudo_elem_before_style(NULL)
+             , pseudo_elem_after_style(NULL) {
+diff --git a/crengine/src/lvrend.cpp b/crengine/src/lvrend.cpp
+--- a/crengine/src/lvrend.cpp
++++ b/crengine/src/lvrend.cpp
+@@ -9773,6 +9773,12 @@
+         }
+     }
+ 
++    // All stylesheet and inline declarations have now cascaded. Do not
++    // synthesize display:none per declaration: later position/left resets
++    // and !important on each independent property must still take effect.
++    if (pstyle->isOffscreenDuplicate())
++        pstyle->display = css_d_none;
++
+ #if MATHML_SUPPORT == 1
+     // We apply our internal MathML stylesheet *after* user-agent (including style tweaks)
+     // and publisher embedded styles, because:
+@@ -10279,7 +10285,7 @@
+     bool requires_pseudo_element_before = false;
+     bool requires_pseudo_element_after = false;
+     if (pstyle->pseudo_elem_before_style) {
+-        if (pstyle->pseudo_elem_before_style->display != css_d_none && pstyle->pseudo_elem_before_style->content.length() > 0 && pstyle->pseudo_elem_before_style->content[0] != U'X') {
++        if (!pstyle->pseudo_elem_before_style->isOffscreenDuplicate() && pstyle->pseudo_elem_before_style->display != css_d_none && pstyle->pseudo_elem_before_style->content.length() > 0 && pstyle->pseudo_elem_before_style->content[0] != U'X') {
+             // Not "display: none" and with "content:" different than "none":
+             // this pseudo element can be generated
+             requires_pseudo_element_before = true;
+@@ -10288,7 +10294,7 @@
+         pstyle->pseudo_elem_before_style = NULL;
+     }
+     if (pstyle->pseudo_elem_after_style) {
+-        if (pstyle->pseudo_elem_after_style->display != css_d_none && pstyle->pseudo_elem_after_style->content.length() > 0 && pstyle->pseudo_elem_after_style->content[0] != U'X') {
++        if (!pstyle->pseudo_elem_after_style->isOffscreenDuplicate() && pstyle->pseudo_elem_after_style->display != css_d_none && pstyle->pseudo_elem_after_style->content.length() > 0 && pstyle->pseudo_elem_after_style->content[0] != U'X') {
+             // Not "display: none" and with "content:" different than "none":
+             // this pseudo element can be generated
+             requires_pseudo_element_after = true;
+@@ -10305,6 +10311,7 @@
+         update_style_content_property(pstyle, enode);
+     }
+ 
++    pstyle->clearOffscreenCascade();
+     pstyle->flags = 0; // cleanup, before setStyle() adds it to cache
+ 
+     // set calculated style

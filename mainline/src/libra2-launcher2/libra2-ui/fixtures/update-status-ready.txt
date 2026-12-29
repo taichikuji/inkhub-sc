@@ -1,0 +1,13 @@
+checked	1788342060
+available	yes
+reason	
+phase	ready
+version	0.8.0
+build	201
+size	2201600
+downloaded	2201600
+percent	100
+error	
+installed_version	0.7.0
+installed_build	200
+can_verify	yes

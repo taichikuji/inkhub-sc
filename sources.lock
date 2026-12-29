@@ -1,0 +1,16 @@
+# libra2-linux source lock.
+#
+# Kobo publishes the Libra 2 GPL sources as plain files (not git-lfs pointers)
+# in github.com/kobolabs/Kobo-Reader under hw/imx6sll-libra2/. The URLs below
+# are pinned to commit fb6846604f975420f6d621b132d104181b2b2f8f ("libra2",
+# 2021-10-19), the commit that added that directory.
+#
+# Format, one record per line, whitespace separated:
+#   <sha256>  <filename under vendor/dl>  <url>
+#
+# fetch-sources.sh verifies every downloaded file against this list and fails
+# loud on a mismatch. An all-zero hash means "not pinned yet"; the first fetch
+# records the real hash. Re-pin an existing record with --relock.
+
+0005fed7385a47fbd2ce72ffcb9ee19d71c2b8084e3d50bf830c5db70b381cd5  bootloader.tar.bz2  https://raw.githubusercontent.com/kobolabs/Kobo-Reader/fb6846604f975420f6d621b132d104181b2b2f8f/hw/imx6sll-libra2/bootloader.tar.bz2
+6f8c5693a47b11ff9bcf96401a576a410dd6b13bd7df7e3700e9feaee4363b38  kernel.tar.bz2  https://raw.githubusercontent.com/kobolabs/Kobo-Reader/fb6846604f975420f6d621b132d104181b2b2f8f/hw/imx6sll-libra2/kernel.tar.bz2

@@ -1,0 +1,781 @@
+# Patches applied to the pinned kernel tree, in order, quilt style.
+#
+# postmarketOS's linux-postmarketos-imx-ereader package carries no kernel
+# patches at all: all of the Kobo work lives in the tree itself, which is why
+# this list is short and entirely ours. See docs/mainline.md.
+#
+# scripts/in-container/build-mainline.sh reads this file and applies each entry
+# with "patch -p1", failing the build on the first one that does not apply.
+
+0001-arm-dts-imx-add-the-kobo-libra2-dtb-target.patch
+0002-drm-mxc-epdc-buf_fmt-format-override-param.patch
+0003-drm-mxc-epdc-force-wv-mode-pin-param.patch
+0004-drm-mxc-epdc-wb-field-override-param.patch
+0005-drm-mxc-epdc-wb-mode-external-working-buffer.patch
+0006-drm-mxc-epdc-sddo-width-panel-bus.patch
+0007-drm-mxc-epdc-hscan-vscan-porch-order.patch
+0008-drm-mxc-epdc-fifoctrl-priority.patch
+0009-hid-i2c-hid-of-post-reset-deassert-delay-dt.patch
+0010-drm-mxc-epdc-update-trace-latency-instrument.patch
+0011-drm-mxc-epdc-extwb-fast-promote-walk.patch
+0012-drm-mxc-epdc-mxcfb-ioctl-compat-surface.patch
+0013-drm-mxc-epdc-auto-waveform-from-content.patch
+0014-drm-mxc-epdc-defio-window-tunable.patch
+0015-drm-mxc-epdc-mxcfb-latch-belongs-to-its-client.patch
+0016-drm-mxc-epdc-reagl-and-gl16-map-to-gl16.patch
+0018-drm-mxc-epdc-convert-four-pixels-at-a-time.patch
+0019-drm-mxc-epdc-vcom-from-hwconfig.patch
+0020-backlight-aw99703-brightness-before-enable.patch
+0021-iio-accel-kx022a-kx122-name.patch
+0022-drm-mxc-epdc-skip-empty-builds-and-submit-the-claimed-box.patch
+0023-power-supply-bd71828-capacity-from-the-monitored-battery.patch
+0024-drm-mxc-epdc-auto-partials-are-gl16.patch
+0025-drm-mxc-epdc-pwrdown-delay-holds-the-rails.patch
+0027-drm-mxc-epdc-cached-working-buffer-shadow.patch
+0028-drm-mxc-epdc-cached-update-buffer-in-external-mode.patch
+0029-drm-mxc-epdc-five-dead-locals-in-the-update-path.patch
+0030-drm-mxc-epdc-defio-whole-panel-auto-is-gc16.patch
+0031-mfd-rohm-bd71828-mid-push-is-a-key-of-its-own.patch
+0032-power-supply-bd71828-charger-irqs-respect-wakeup.patch
+0033-drm-mxc-epdc-claim-the-pxp-and-read-its-version.patch
+0034-drm-mxc-epdc-convert-on-the-pxp-legacy-path.patch
+0035-drm-mxc-epdc-contiguous-cached-fbdev-shadow.patch
+0036-drm-mxc-epdc-working-buffer-build-on-the-wfe-engine.patch
+0037-drm-mxc-epdc-wfe-side-buffers-on-first-use.patch
+0038-hid-i2c-hid-keep-power-in-suspend-dt.patch
+0040-bluetooth-a-dedicated-bond-we-asked-for-survives-a-no-bonding-answer.patch
+
+# THE SLOT NUMBERS ARE NOT CONTIGUOUS ON PURPOSE. 0017 is missing from the
+# list above and there is no 0017 patch in this directory, because a patch
+# number here is a name, not a queue position. Renumbering to make the list
+# tidy would break every DEVIATIONS entry and test that refers to a patch by
+# number, so a retired name stays retired and the next new patch takes 0018.
+#
+# Round 7d-2 (the coordinator's brief, DEVIATIONS 271 to 276):
+#   0015  CLAIMED and applied. The mxcfb explicit-update latch belongs to the
+#         client that took it rather than to the last of all openers. Held
+#         under the round 3c contract since 31 August; the field bug it fixes
+#         came back through tools/page-turn-probe.sh, which hand-launches
+#         KOReader while the launcher still holds /dev/fb0, so KOReader's exit
+#         left the count at one, the latch never released and the glass froze
+#         on the reader's last page. The launcher-side fix only covers apps
+#         the launcher itself starts. DEVIATIONS 274.
+#   0017  REVERTED and deleted, measured rather than argued. It bounded the
+#         external working-buffer build to the sub-rect the RGB-to-Y4
+#         conversion changed. On the flown kernel the box it found was
+#         1632x1224 of a 1680x1264 rect on all twelve turns, so the build had
+#         6 percent to give, while the per-pixel compare against uncached
+#         write-combining memory cost about 95 ms of a 55 ms conversion
+#         stage. The ceiling of the idea is below the floor of its cost.
+#         DEVIATIONS 271.
+#   0018  CLAIMED and applied, and it is the half of 0017 that was paying.
+#         0017 bundled a changed-pixel bounding box with a four-pixels-at-a-
+#         time walk. The box was worth nothing; the walk is worth 61 ns/px on
+#         the DAMAGE path, where the source is uncached DMA memory rather
+#         than the cached fbdev shadow the ioctl path reads. So the walk
+#         ships without the compare, behind conv_wide. DEVIATIONS 272.
+#
+# 0018 IS A JUDGEMENT CALL AND IS FLAGGED FOR REVIEW. The round 7d-2 brief
+# claims it only by implication: it says "make 0017 free or remove it", and
+# a plain revert would have failed the other half of the same acceptance,
+# "no regression on a small UI update", by 61 ns/px on every deferred-io
+# update. Reverting the slot is one line here plus one in tests/56.
+#
+# The held-for-review guard in tests/56-mainline-kernel.sh moves to 0020, the
+# next slot an unreviewed rendering change could land in. 0017 is retired: it
+# must not exist and must not be reused for something else.
+#
+# Round 8a (the coordinator's brief, docs/plans/round-8a-inkhub-live-and-
+# second-device.md part 2, DEVIATIONS 277):
+#   0019  CLAIMED and applied, under that reviewed spec. It programmes this
+#         panel's own VCOM into the JD9930 from the unit's NTX hwconfig record
+#         and refuses to bring the display up without one. It is a PANEL
+#         CALIBRATION patch, not a rendering one, so the round 3c guard it
+#         takes the slot from moves on rather than being spent: 0020 is now
+#         the slot an unreviewed rendering change could land in.
+#
+#         It is the one patch in this series with NO default-path
+#         bit-identity, deliberately. Before it, an unset knob meant "run at
+#         the device tree's VCOM"; after it, an unset knob means "do not run".
+#         The kernel half needs the DTS half (the vcom node is a range now,
+#         not a value) and the rootfs half (libra2-vcom, and S20libra2-display
+#         passing vcom_uv=) to ship in the SAME image, or the display does not
+#         come up. Three files, one flight.
+
+# Round 7k (the coordinator's brief, the keystroke trace):
+#   0022  CLAIMED and applied. Two changes to the external working-buffer
+#         submit path. A build that claimed no pixels and collided with
+#         nothing is no longer submitted: it owned no working-buffer
+#         entries, so it drove nothing, and the trace priced it at about
+#         344 ms of panel time each, several times per five keystrokes.
+#         And the rect programmed into EPDC_UPD_CORD/EPDC_UPD_SIZE is now
+#         the bounding box of the pixels the build actually claimed, with
+#         patch 0013's AUTO rule asked again over those pixels' histogram,
+#         so a two-tone key rect inside a grey page picks DU instead of
+#         GC16. It is a RENDERING patch, so the round 3c held-slot guard
+#         is SPENT here rather than moved on: the guard goes to 0024.
+#         It is not patch 0017 returning: 0017 found its box by comparing
+#         against the destination, one uncached read per four pixels;
+#         this one reads nothing the promote walk was not already reading.
+#   0023  the bd71828 battery capacity (round 8e), a power-supply patch,
+#         not a rendering one; it passes the guard on.
+
+# Round 7m, display parity phase 1 (docs/display-parity/epdc-parity.md
+# section 4, the coordinator's brief):
+#   0024  CLAIMED and applied. An AUTO update that is PARTIAL and is not
+#         two-level now resolves to GL16 (register mode 3) instead of
+#         GC16, which is the vendor's own last rung: stock reads its
+#         histogram and answers "GL16 if PARTIAL, GC16 if FULL"
+#         (mxc_epdc_v2_fb.c:3889-3935), and its AUTO_NTX_MODES path goes
+#         further still and upgrades a client's own partial GC16 to
+#         GLR16, so stock never drives a plain GC16 partially at all.
+#         Six frames off every KOReader UI tap and every launcher page
+#         change, and the flash with them. FULL keeps GC16 because FULL
+#         is the scrub. It is a RENDERING patch, so the round 3c
+#         held-slot guard is SPENT here rather than moved on: the guard
+#         goes to 0025. It takes patch 0016's mxcfb_gl16 gate rather
+#         than a second one, because it takes exactly 0016's risk: mode
+#         3 has still never been photographed rendering correctly
+#         through the external working buffer, and one gate means one
+#         photograph leg and one retreat.
+#   0025  CLAIMED and applied. The panel rails are held for 20 ms after
+#         the last update completes, which is the number the vendor
+#         assigns at probe (mxc_epdc_v2_fb.c:8927) and which this driver
+#         had never assigned at all, so the delay was the zero kzalloc
+#         left and every update ended in a full power-down and the next
+#         one paid a full power-up. It is a POWER SEQUENCING patch, not
+#         a rendering one -- no waveform, no register, no pixel differs
+#         -- so the round 3c held-slot guard moves on rather than being
+#         spent. It goes to 0027 rather than 0026, because 0026 is a
+#         name that is taken: it is written, measured and withdrawn
+#         below, and a retired name stays retired. The number is the module
+#         parameter pwrdown_delay_ms at 0644, read where it is used, and
+#         the vendor's MXCFB_SET_PWRDOWN_DELAY ioctl writes the same
+#         variable; the struct field that used to hold it is removed
+#         rather than left behind.
+#   0026  WRITTEN, MEASURED AND WITHDRAWN. It programmes the EPDC's
+#         slice of the i.MX6SLL QoS controller at 0x02094000 with the
+#         vendor's own five writes (_epdc_qos_setup,
+#         mxc_epdc_v2_fb.c:1383-1441), which this driver has never
+#         touched. The file stays in this directory and is NOT in the
+#         list above, because on the dev unit it makes the system worse:
+#         under memory contention with the panel driving, the unit stops
+#         responding and the 60 s hardware watchdog resets it. Five runs
+#         out of five with it on, none out of four with epdc_qos=0, and
+#         the same load with no panel updates survives in both states.
+#         It buys nothing measurable in exchange: the stage table is
+#         identical to a tenth of a millisecond and no TCE underrun
+#         appears either way. DEVIATIONS 328 carries the numbers.
+#
+#         It also carries one hardware fact the vendor source does not:
+#         the QoSC's EPDC slice is behind the EPDC's own clocks, and
+#         reading it with them gated does not return. It hung the dev
+#         unit and the watchdog rebooted it, from userspace, before the
+#         patch was written.
+#
+#         FOR REVIEW. The parity report ranked this as phase 3 and as
+#         insurance against section 24's hang; measured, it is the
+#         opposite on this kernel. Listing the file above is all it
+#         takes to reinstate it, and epdc_qos=0 is all it takes to
+#         neuter it if it ever is.
+#   0027  CLAIMED and applied, and DEFAULT OFF. DEVIATIONS 206's cached
+#         working buffer, in the one shape that has no cache
+#         maintenance in it: the DMA buffer stays coherent and is still
+#         the only thing the EPDC reads, and a plain cached vmalloc
+#         shadow sits beside it for the promote walk and the scrub to
+#         work in, with the changed region copied between the two after
+#         every operation. 206's hazard -- a maintenance slip corrupting
+#         a live drive -- is absent rather than managed.
+#
+#         It is a RENDERING patch and the round 3c held-slot guard is
+#         SPENT here: the guard goes to 0028.
+#
+#         extwb_cache defaults to 0 and MUST STAY THERE until the field
+#         leg DEVIATIONS 206 named has been photographed: a text page
+#         and a ramp after ten consecutive partial turns and one full
+#         refresh, at 1 and at 0. A stale line in the working buffer
+#         shows on the glass and nowhere else, and no bench test can
+#         see it. With the parameter unset there is no shadow, no copy
+#         and no allocation, so the shipped path is bit-for-bit what it
+#         was.
+
+# Round 7n, PXP phase A (the coordinator's brief, docs/display-parity/
+# pxp-survey.md section 4 and DEVIATIONS 329's closing finding):
+#   0028  CLAIMED and applied, and DEFAULT OFF. The update buffer is
+#         held in plain cached kernel memory instead of dma_alloc_wc,
+#         in external working-buffer mode only, where the EPDC never
+#         reads it: epdc_set_update_area writes literal zeros into
+#         EPDC_UPD_ADDR and EPDC_UPD_STRIDE whenever wb_external is
+#         set, and those two writes are the only writers of either
+#         register in this driver. So the buffer has exactly two users
+#         in that mode, the RGB-to-Y4 conversion that writes it and the
+#         promote walk that reads it, and both are the CPU.
+#
+#         The prize is the walk's reads. It takes one 32-bit load per
+#         four pixels, 530,880 of them for a full-screen build, and
+#         DEVIATIONS 271 priced that kind of load at 180 ns each and
+#         found the price unchanged between 198 MHz and 996 MHz. Cached,
+#         those become at most 66,360 line fills.
+#
+#         There is NO cache maintenance in it and, unlike 0027, not even
+#         a second buffer to keep equal: nothing but the CPU reads the
+#         memory, so there is nothing to clean and nothing to
+#         invalidate. Internal mode is refused loudly at the allocation
+#         and asserted against in epdc_set_update_area, because there
+#         the EPDC really does fetch from EPDC_UPD_ADDR.
+#
+#         upd_cached is 0444 rather than 0644, and that is the one thing
+#         about it that is not like 0027's knob: the buffer is allocated
+#         once as the pipe comes up and carries state between updates,
+#         so there is nothing a later write could mean. The A/B is a
+#         modprobe argument and a reload, the way wb_mode's is.
+#
+#         It is a RENDERING patch by the conservative reading -- it
+#         changes the memory the pixels pass through, even though no
+#         byte, no register and no waveform differs -- so the round 3c
+#         held-slot guard is SPENT here rather than moved on: the guard
+#         goes to 0029.
+#
+#         DEVIATIONS 336.
+
+# Warning cleanup (the owner's brief, DEVIATIONS 337):
+#   0029  CLAIMED and applied. The five -Wunused-but-set-variable
+#         warnings the mainline EPDC build has printed since round 2c,
+#         all of them in epdc_update.c: update_addr_virt and ret in
+#         epdc_submit_work_func, upd_buf_ptr in mxc_epdc_draw_mode0,
+#         wb_lut_done and epdc_luts_avail in epdc_intr_work_func. The
+#         five locals go and nothing else does.
+#
+#         IT IS NOT A RENDERING PATCH, so the round 3c held-slot guard
+#         MOVES ON rather than being spent: the guard goes to 0030.
+#         Saying so out loud because 0027 and 0028 both spent it on the
+#         conservative reading of their own changes. The reading here is
+#         not close: a rendering change is one that can put a different
+#         byte on the glass, and this one deletes stores that no load
+#         ever observed. No waveform, no register, no rect, no buffer
+#         and no allocation differs, and the module's disassembly
+#         differs only where the dead stores were.
+#
+#         TWO CALLS STAY, and they are the reason this is a patch rather
+#         than a delete. epdc_choose_next_lut still runs, unassigned: it
+#         is what fills in upd_data_list->lut_num for the four
+#         statements after it. epdc_any_luts_available still runs, its
+#         answer discarded and a comment saying why: it reaches
+#         EPDC_STATUS_LUTS and EPDC_STATUS_LUTS2 through readl, and a
+#         warning cleanup does not get to decide this driver touches the
+#         panel controller one bus read less often than it has since
+#         round 2c. That decision wants a measurement, and it is not
+#         this patch's.
+#
+#         THE BRIEF'S ATTRIBUTION DOES NOT HOLD, and DEVIATIONS 337 says
+#         so. It read at least two of the five as residue of DEVIATIONS
+#         271's revert of 0017. They are not: all five are already set
+#         and never read in the pinned tree itself, at the commit
+#         sources.lock names, before any patch in this series is
+#         applied. No patch here ever added a reader for one, and 0017's
+#         EPDC_Y4_WHITE memset wrote priv->epdc_mem_virt directly and
+#         named neither pointer. This is upstream dead code that our
+#         build compiles with warnings on, which is what
+#         scripts/in-container/build-mainline.sh refusing a -Wno- wall
+#         is for.
+
+# Round 14, the ghosting the launcher cannot ask to have cleared (the
+# coordinator's brief, DEVIATIONS 364):
+#   0030  CLAIMED and applied. An AUTO update whose damage rect is the
+#         whole panel AND which arrived through deferred-io resolves to
+#         GC16, the cleaning waveform. Every smaller AUTO partial stays
+#         GL16, exactly as 0024 left it, and so does every AUTO partial
+#         that came in through the mxcfb ioctl, which is KOReader's page
+#         turn: DEVIATIONS 334 shows twelve of those at 1680x1264,
+#         PARTIAL, GL16, 273 ms, and they are indistinguishable from a
+#         launcher page change by rect and by histogram. The
+#         discriminator is the entry point, and it is one caller wide at
+#         each door: mxc_epdc_send_single_update (mxc_epdc_drv.c:401 and
+#         :456, the framebuffer damage path) sets the flag,
+#         mxc_epdc_send_explicit_update (epdc_ioctl.c:318, the ioctl)
+#         clears it, and it rides the update descriptor to the
+#         resolution. The knob is defio_full_panel_gc16, bool, 0644,
+#         default on; N restores 0024's answer exactly, so the bench A/B
+#         is one write.
+#
+#         IT IS A RENDERING PATCH and the round 3c held-slot guard sits
+#         at 0030, so it would normally be spent here. Saying out loud
+#         why it may pass instead: this change RESTORES the pre-0024
+#         behaviour for exactly one class of update, and the owner has
+#         already seen the alternative on the glass. GC16 for a
+#         whole-panel page change is what this driver did on every page
+#         change from round 4 to round 7m; 0024 is what changed it, and
+#         the ghosting is the owner's own field report against that
+#         change. There is no unphotographed mode here and nothing new
+#         to photograph: GC16 through the external working buffer is the
+#         most photographed thing this driver has. The guard therefore
+#         moves to 0031, the next slot an unreviewed rendering change
+#         could land in.
+#
+#         It does NOT take patch 0016's mxcfb_gl16 gate, and that is the
+#         one place it declines to reuse an existing knob. mxcfb_gl16
+#         exists because register mode 3 has never been photographed
+#         rendering correctly through the external working buffer
+#         (DEVIATIONS 247). This takes none of that risk, and putting it
+#         behind that gate would mean the retreat FROM mode 3 also
+#         switching off a rule that has nothing to do with mode 3.
+
+# Round 14g, the power key that would not power off (the coordinator's brief,
+# DEVIATIONS 382):
+#   0031  CLAIMED and applied. The BD71828's gpio-keys cell gets a SECOND
+#         button, KEY_POWER2 on the virq of BD71828_INT_MIDPUSH, beside
+#         the KEY_POWER it has always had on BD71828_INT_SHORTPUSH. The
+#         hold this device's power key is supposed to have never existed
+#         in userspace: the cell is IRQ-only (.gpio = -1) with no
+#         debounce_interval, so gpio_keys_irq_isr reports press and
+#         release in the same instant, measured on the dev unit at thirty
+#         microseconds apart (1788387083.844139 and .844169, build 294).
+#         A four-second hold sent no KEY_POWER at all and left MIDPUSH
+#         (0x08) and PUSH (0x20) latched in the DCIN2 status register
+#         0xe2, with the mask register 0xd5 unmasking only SHORTPUSH
+#         (0x10). The chip measures the hold; this patch asks to hear the
+#         answer.
+#
+#         IT IS NOT A RENDERING PATCH, so the round 3c held-slot guard
+#         MOVES ON rather than being spent: the guard goes to 0032. It
+#         touches no waveform, no register of the EPDC, no rect and no
+#         buffer; it is one file in drivers/mfd and the only pixels it
+#         can affect are the ones that stop existing when the device is
+#         switched off.
+#
+#         LONGPUSH IS NOT TOUCHED and must not be. The chip's long push
+#         is the hardware rail cut, seen on this unit at ten seconds with
+#         the charger attached, and it is the last resort that works when
+#         nothing else does.
+#
+#         The rootfs half has to ship in the SAME image: S46libra2-powerkey
+#         listens for KEY_POWER2 now rather than timing a hold, and
+#         libra2-powerd drops the KEY_POWER tail of a mid push. Without
+#         this patch S46 waits for a key that is never reported and the
+#         device cannot be switched off from userspace at all.
+
+# Round 14h, the cable that woke a sleeping device (the coordinator's brief,
+# DEVIATIONS 387):
+#   0032  CLAIMED and applied. The BD71828 charger driver gets dev_pm_ops,
+#         and with them a reader for the wakeup flag it has always set and
+#         never consulted. In suspend, when !device_may_wakeup(dev), every
+#         interrupt the driver requested is disable_irq()d, which on a
+#         regmap-irq child writes the mask into the PMIC over I2C before the
+#         call returns; in resume they are enabled again and both supplies
+#         are reported, because a cable that arrived or left behind a mask
+#         has to be visible on the way back up.
+#
+#         The fault it fixes was MEASURED on the dev unit, build 300,
+#         2026-09-03: a sleep at 00:58:32, the cable pulled out, an immediate
+#         resume, /sys/power/pm_wakeup_irq reading 148, which is
+#         "gpio-mxc 19 Level bd71828_irq", the PMIC's single line;
+#         bd71828-pwr-dcin-out went 2 to 3 on the unplug and
+#         bd71828-pwr-dcin-in 2 to 3 on the replug, while the power key's own
+#         child stayed at 1. Writing "disabled" to the device's power/wakeup
+#         first read back "disabled" and changed nothing, because nothing in
+#         the driver had ever called device_may_wakeup().
+#
+#         IT IS NOT A RENDERING PATCH, so the round 3c held-slot guard MOVES
+#         ON rather than being spent: the guard goes to 0033. It is one file
+#         in drivers/power/supply, it touches no waveform, no EPDC register,
+#         no rect, no buffer and no allocation the panel can see, and the
+#         only thing it changes about the glass is that a sleeping device
+#         keeps the picture it went to sleep with when a cable moves.
+#
+#         DEFAULT-PATH BIT-IDENTITY, and it is exact: device_may_wakeup() is
+#         true by default because probe sets it, and with it true both
+#         callbacks return before doing anything. A kernel whose userspace
+#         does not write that file behaves as it did.
+#
+#         The rootfs half has to ship in the SAME image, the way 0019's and
+#         0031's did: S45libra2-power writes "disabled" into
+#         /sys/bus/platform/devices/bd71828-power.*/power/wakeup at boot, and
+#         without it this patch gives the flag a reader that always says
+#         "yes" and nothing changes.
+
+# Round 19a, the PXP wakes up (the coordinator's brief,
+# docs/plans/round-19a-pxp-phase-a.md, docs/display-parity/pxp-survey.md
+# section 4 phases 0 and A):
+#   0033  CLAIMED and applied. The EPDC driver claims pxp@20f0000 itself:
+#         of_iomap, the axi clock, a soft reset copied register for
+#         register from mainline imx-pxp's probe, HW_PXP_VERSION printed
+#         once with both interrupt numbers, the legacy interrupt taken
+#         and the WFE one only read and logged, and a pxp_regs dump in
+#         the DRM device's debugfs directory. Two new files,
+#         epdc_pxp.c and epdc_pxp.h, and the header carries the
+#         legacy-path register subset of
+#         drivers/media/platform/nxp/imx-pxp.h with that file's SPDX
+#         line and Freescale copyright, because the text is that file's.
+#
+#         NOTHING CALLS IT. No update path touches the PXP in this
+#         patch, no EPDC register differs, and the only visible change
+#         on a normal boot is one dev_info line. Every failure is a
+#         dev_info and priv->pxp staying NULL: a missing PXP must never
+#         cost the panel, and NULL is the condition every later caller
+#         tests.
+#
+#         IT IS NOT A RENDERING PATCH by any reading, so the round 3c
+#         held-slot guard MOVES ON rather than being spent: the guard
+#         goes to 0034. No waveform, no rect, no buffer, no EPDC
+#         register and no byte of any pixel differs, because nothing in
+#         the update path calls a line of it.
+#   0034  CLAIMED and applied, and DEFAULT OFF. The RGB-to-Y4
+#         conversion runs on the PXP's documented legacy path, PS in,
+#         CSC2 to luminance, OUT as Y8, into the same update buffer at
+#         the same offsets, behind pxp_convert (bool, 0644, off).
+#
+#         IT DOES NOT SERVE THE PATH THE BRIEF NAMED, and DEVIATIONS
+#         389 is the item. The brief asks for the explicit-ioctl path
+#         with the GEM object's dma_addr as the PXP's source. That path
+#         does not read the GEM object: mxcfb_send_update is served
+#         from info->screen_buffer, the vmalloc'd fbdev shadow
+#         drm_fbdev_ttm allocates, which has no contiguous physical
+#         address, while the GEM copy beside it trails by one
+#         deferred-io flush and names the previous frame. So the rule
+#         is about the buffer rather than the door: src_dma is threaded
+#         down from both entry points, the deferred-io path passes
+#         gem->dma_addr (there the source really IS the GEM object) and
+#         converts on the PXP, and the ioctl path passes 0, says so
+#         once, and converts on the CPU exactly as before.
+#
+#         The deferred-io door is where the CPU conversion is dearest,
+#         not cheapest: DEVIATIONS 272 measured 158 ns per pixel
+#         against uncached write-combining GEM memory there, where the
+#         ioctl path reads a cached shadow at about 21. So the half
+#         that can be served is the expensive half, which is the
+#         opposite of what the brief intended and is what the buffers
+#         permit.
+#
+#         The CSC2 weights are 77/154/25 over 256, read out of
+#         epdc_y4_from_rgb's own (3r + 6g + b) / 10 rather than from
+#         the BT.601 its comment names. The pass is synchronous with a
+#         200 ms budget, and a timeout logs once, stands the engine
+#         down for the boot and hands that update back to the CPU. A
+#         pxp_diff debugfs file arms one CPU-versus-PXP comparison and
+#         logs one epdc-trace line; the five 0010 stage lines and
+#         0013's levels line are untouched.
+#
+#         PHASE A ALONE COSTS ONE THING and it is named rather than
+#         discovered: levels is EPDC_LEVELS_UNKNOWN on the PXP path, so
+#         patch 0013's AUTO-to-DU question cannot fire and a two-level
+#         AUTO partial gets GL16 instead of DU. Phase C recovers it
+#         from HIST_B. Patch 0022's claimed box and its second AUTO
+#         question are NOT affected, because the build computes both by
+#         walking the update buffer's bytes rather than by watching the
+#         conversion.
+#
+#         IT IS A RENDERING PATCH and the round 3c held-slot guard sits
+#         at 0034, so it is SPENT here: a different engine writes the
+#         bytes the panel is driven from, and although the argument
+#         says they are the same bytes to within a Y8 step, that is an
+#         argument and the guard is for arguments. The guard goes to
+#         0035.
+#
+#         THE GLASS GATE. pxp_convert stays 0 until a field session has
+#         armed pxp_diff over one full-screen deferred-io update and
+#         read back a maximum Y8 difference of at most 2 with high
+#         nibble mismatches under 0.5 percent, and photographed a GC16
+#         page converted each way. DEVIATIONS 389.
+
+# Round 19c, the shadow gets a bus address (the coordinator's brief,
+# docs/plans/round-19c-contiguous-shadow.md):
+#   0035  CLAIMED and applied, and it is the line 0034's own header said
+#         it was waiting for: "the day the ioctl path has a physically
+#         contiguous source, this patch serves it without another line".
+#         The fbdev shadow is this driver's own allocation now,
+#         epdc_fbdev.c, which is drm_fbdev_ttm.c's probe copied with that
+#         file's MIT SPDX line and three differences: the shadow's
+#         allocation, its free, and fix.smem_start. dma_alloc_pages with
+#         DMA_TO_DEVICE gives physically contiguous, zeroed memory with a
+#         dma_addr_t whose kernel mapping is page_address of lowmem, so
+#         it is CACHED, which is the one thing this round was told not to
+#         trade away: DEVIATIONS 272 prices write-combining reads at
+#         about 158 ns per pixel against about 21 here, and the CPU walk
+#         is still the fallback and still the only path on a device whose
+#         PXP is down. One dma_sync_single_for_device over the clip's
+#         rows before each PXP pass is the whole cost of the design, and
+#         there is no invalidate to pair with it because the PXP only
+#         reads this buffer.
+#
+#         pxp_convert IS UNTOUCHED and still defaults off. NO NEW
+#         PARAMETER: the shadow is contiguous cached memory
+#         unconditionally, because the CPU path cannot tell which
+#         allocator won and a second knob would make the photograph leg
+#         ambiguous, which is tests/56's own rule for 0024. The one
+#         choice that remains is a fallback rather than a knob: a CMA
+#         that cannot give 8.5 MB at probe falls back to vzalloc with one
+#         dev_warn, and the driver is then exactly what it was before
+#         this round.
+#
+#         IT IS A RENDERING PATCH on the conservative reading that 0027
+#         and 0028 both took of themselves, so the round 3c held-slot
+#         guard is SPENT here rather than moved on: it changes the memory
+#         the pixels pass through, even though no byte, no register, no
+#         waveform and no page protection differs. The guard goes to
+#         0036.
+#
+#         THE GLASS GATE IS STILL 0034'S and this patch does not open it.
+#         pxp_convert stays 0 until the field session has read back a
+#         maximum Y8 difference of at most 2 with high nibble mismatches
+#         under 0.5 percent and photographed a page converted each way.
+#         What changes is that the session can now do it on a KOReader
+#         page turn, which is the leg round 19a could not run at all.
+#         DEVIATIONS 392.
+
+# Round 19d, PXP phase B and C (the coordinator's brief,
+# docs/plans/round-19d-pxp-phase-b.md, docs/display-parity/pxp-survey.md
+# section 4 phases B and C):
+#   0036  CLAIMED and applied, and DEFAULT OFF. The working-buffer build
+#         moves off the CPU and onto the PXP's WFE engine, replayed from
+#         round 19b's generated tables: one pass reads the update buffer
+#         and the old working buffer, writes the new working buffer and a
+#         y4c side buffer, and answers HIST_A's collision question and
+#         HIST_B's histogram question in the same pass. Phase C rides
+#         here because it is three writes and a read inside a pass that
+#         was happening anyway, and because patch 0034 took AUTO away on
+#         the PXP path and this is what gives it back.
+#
+#         NOTHING IS DECODED. The stage muxes, the 5x6 LUT tables and the
+#         ALU_B words are the engine's microcode and item 133's open
+#         point is untouched: the generated header arrives in the tree as
+#         drivers/gpu/drm/mxc-epdc/pxp_wfe_v3p_tables.h and is included
+#         by path, the vendor's field macros arrive verbatim beside it in
+#         pxp_wfe_v3p_regs.h, and tests/56 checks both against their
+#         sources. The one exception is a single comment-terminator
+#         substitution the copy needs to compile at all, which is a
+#         defect in the extractor's output and is asserted rather than
+#         hidden.
+#
+#         THREE DEVIATIONS FROM THE BRIEF, all in the patch header and in
+#         the round's DEVIATIONS item. The 205 configuration writes are
+#         done once and after any soft reset, as the brief asks, but the
+#         vendor does NOT rely on that latching: it soft resets the block
+#         after every pass and configures again. The 8x8 SRAM matrix the
+#         brief asks for belongs to pxp_wfe_b_configure, the REAGL pass,
+#         and no WFE-A path in the vendor uploads it, so it is not
+#         carried. And the clear pass needs a black fetch buffer the
+#         brief does not name, so a second 2.1 MB side buffer is
+#         allocated beside the y4c one, both only when the parameter
+#         asked for them as the pipe came up.
+#
+#         WHAT PATCH 0022 LOSES on this path is stated rather than
+#         discovered: the engine reports collisions, not claims, so the
+#         rect programmed is the client's own (which is what the vendor
+#         programs) and the empty-update drop cannot fire. HIST_B answers
+#         the second AUTO question 0022's claimed box was asked for.
+#
+#         IT IS A RENDERING PATCH by every reading, so the round 3c
+#         held-slot guard sits at 0036 and is SPENT here: a different
+#         engine writes the entries the panel is driven from, the scrub
+#         becomes lazy, the collision answer changes hands and AUTO is
+#         resolved from a register instead of from a walk. The guard goes
+#         to 0037, and round 19d-2's 0037 spends it again and moves it to
+#         0038.
+#
+#         THE GLASS GATE. pxp_wfe stays 0 until the field session has run
+#         wfe_diff over a KOReader page turn with zero entries differing
+#         in [7:0] and [15:10], compared HIST_A's victims against the CPU
+#         compare's on the same frames, checked HIST_B against patch
+#         0013's test frames, and photographed a GC16 page built each
+#         way. DEVIATIONS: round 19d.
+
+# Round 19d-2, the WFE side buffers on first use (the coordinator's brief;
+# one defect measured on build 328):
+#   0037  CLAIMED and applied, and it changes no default. Patch 0036's WFE
+#         path could never run. It allocated the y4c and black side
+#         buffers as the display pipe came up and only when priv->pxp was
+#         already present, and patch 0033 brings the PXP up at the END of
+#         probe, after drm_client_setup, deliberately (DEVIATIONS 389: so
+#         that nothing later in probe can leak a clock, a mapping or an
+#         interrupt belonging to a node this platform device does not
+#         own). The pipe comes up inside that same probe, so priv->pxp was
+#         NULL at every pipe enable, the buffers were allocated on no boot
+#         at all, and every pass the parameter asked for was refused. With
+#         pxp_wfe=1 set at module load, build 328 printed the refusal a
+#         second BEFORE the PXP announced itself.
+#
+#         THE BRING-UP DOES NOT MOVE, because 389's reason for running it
+#         last stands. The allocation moves instead, onto the first pass
+#         that wants the buffers, which is the hook 0036 already uses for
+#         the WFE interrupt one line below: one place decides everything
+#         the pass needs, the context is proven to allow it (a work item,
+#         where request_irq already sleeps), nothing at pipe-up has to
+#         keep believing anything about when the PXP comes up, and a knob
+#         offered at 0644 is finally live, so the glass gate can be armed
+#         with a write instead of a reboot.
+#
+#         A FAILED ALLOCATION IS STILL A REFUSAL and still the CPU build:
+#         one dev_warn_once, one attempt per pipe-up rather than two 2.1 MB
+#         contiguous allocations retried on every page turn, and the free
+#         stays where 0036 put it, at pipe disable, guarded on the
+#         pointers, so a pipe no pass ever ran on frees nothing.
+#
+#         NO DEFAULT MOVES. pxp_wfe still ships 0 at 0644, and with it
+#         unset the gate returns at its first line and neither buffer is
+#         asked for. But the patch is what makes a different engine able
+#         to write the entries the panel is driven from AT ALL, which is
+#         the reading 0036 took of itself, so the round 3c held-slot guard
+#         sits at 0037 and is SPENT here. The guard goes to 0038.
+#
+#         THE GLASS GATE IS 0036'S, unchanged and still shut: pxp_wfe
+#         stays 0 until the field session has run wfe_diff over a page
+#         turn, compared HIST_A's victims against the CPU compare's,
+#         checked HIST_B against patch 0013's test frames, run
+#         tools/page-turn-probe.sh before and after, and photographed a
+#         GC16 page built each way. What this patch changes is that the
+#         session can now run those legs at all. DEVIATIONS: round 19d-2.
+
+# Round 14o part C (docs/plans/round-14o-sleep-wake-latency.md, "Part C,
+# measured"):
+#   0038  CLAIMED and applied. The touch controller is not powered down for
+#         a system suspend when its node asks to keep power, so the wake
+#         stops rebooting its firmware and waiting the 300 ms our own 0009
+#         property makes it wait. Measured on the working reader: the
+#         i2c_hid_of resume was 399,063 us of a 410 ms "resume devices",
+#         and the next five devices together were 127 ms.
+#
+#         It is a POWER SEQUENCING patch, not a rendering one. No waveform,
+#         no register, no rect and no pixel of the panel is touched, and
+#         the display driver is not opened, so the round 3c held-slot guard
+#         moves on rather than being spent: THE GUARD GOES TO 0039, the
+#         next slot an unreviewed rendering change could land in.
+#
+#         The default path is bit-identical for every existing user of the
+#         i2c-hid transports: the flag is a new member of a struct all four
+#         allocate with devm_kzalloc, so it is false wherever the property
+#         is absent. What is NOT bit-identical is this board, deliberately:
+#         a suspended controller now sits in HID SLEEP with TP_RST released
+#         rather than held in reset. The retreat is one devicetree line.
+
+# Round 14p part C (docs/plans/round-14p-blit-and-the-double-sleep.md, "The
+# touch controller's last 60 ms"):
+#   0039  WITHDRAWN, and NOT in the list above. The patch file stays in this
+#         directory so the attempt is on record; no build applies it. It
+#         skipped the i2c-hid core's unconditional 60 ms settle after a
+#         PWR_ON on the single resume path where 0038 had kept the
+#         controller powered, and it bought what it said it would buy: most
+#         of the 115 ms the touch controller cost a resume.
+#
+#         IT LOST TAPS. Bench, 6 September 2026, the working reader, build
+#         485 with that kernel on it: after the wake at 400.4 s no touch
+#         reached the reader at all for the four seconds until the next
+#         sleep, while after the wake at 387.9 s taps turned pages at once.
+#         dmesg shows no i2c-hid error either way, so the controller simply
+#         did not report. That is the failure the round note named as the
+#         one check only the device could make, and it is a page turn that
+#         sometimes does not happen, which is worse than a slower wake.
+#
+#         So the retreat this patch named for itself is taken, whole. The
+#         kernel on the device is the one built with 0038 alone (the out/r52
+#         build, zImage md5 9842e78f77efd454092b28635ea3882b), and the
+#         resume is back where 0038 left it. The round 3c held-slot guard
+#         comes back with the slot: THE GUARD RETURNS TO 0039, the next slot
+#         an unreviewed rendering change could land in.
+#
+#         A second attempt would not start from zero. This controller wants
+#         SOME settle after a PWR_ON; what is not known is how much. That
+#         number has to be measured on this controller rather than argued
+#         from the resume trace, with 10, 20 and 30 ms tried on the bench,
+#         and a tap after EVERY wake has to be in the round's proof.
+
+# Round 34a (docs/plans/round-34-audio.md, the bench addendum of 7 September
+# 2026, "why a speaker cannot bond today"):
+#   0040  CLAIMED and applied. One guard at the top of hci_get_auth_req(), so
+#         that a dedicated bond THIS side asked for is not erased by a remote
+#         that answers No Bonding. Without it hci_persistent_key() judges the
+#         key non-persistent, the kernel reports it with store_hint 0,
+#         bluetoothd keeps nothing, and every pairing on this device is gone
+#         by the next connection. Diagnosed live on the bench with a UE
+#         Wonderboom 2 and bluetoothd in debug; the patch header carries the
+#         whole chain.
+#
+#         It is a NETWORKING patch, in net/bluetooth, and it touches no
+#         waveform, no register, no rect, no pixel and not a line of the
+#         display driver, so the round 3c held-slot guard is neither spent
+#         nor moved: it stays at 0039, where the withdrawal of the round 14p
+#         patch left it.
+#
+#         The default path is NOT bit-identical, deliberately and only for
+#         the case it is about: a pairing this device initiated as a
+#         dedicated bond now states that requirement to the end instead of
+#         adopting the remote's. Nothing about a remote-initiated pairing, a
+#         general bond, the MITM bit or the LE path changes. The retreat is
+#         one line in this file.
+# 0041: the Mega/Fast mix, nearly every peripheral on the 6SLL, powers down
+#       with the ARM core in a suspend to mem when no wake source lives in it,
+#       as NXP's tree and stock's 4.1.15 do; the console UART is saved and
+#       restored around it. Round 83, docs/plans/round-83-mega-fast-mix-in-
+#       sleep.md: the sleep cost 60 to 72 mA with the mix at run voltage.
+0041-imx6sll-the-mega-fast-mix-powers-down-in-a-deep-sleep.patch
+# 0042: the EPDC and the PXP lose every register when 0041 powers the mix
+#       down; the system-resume hook reprograms both the way the vendor's
+#       does, the suspend hook takes the panel rails down before the sleep
+#       and refuses updates until the wake, and gpc.c exports a count of
+#       mix power-downs for the log and a cross-check. Round 83.
+0042-drm-mxc-epdc-the-display-comes-back-after-the-mix-was-off.patch
+# 0043: the SDMA loses its registers with the mix too, and mainline's
+#       imx-sdma has no PM ops; an early resume runs the register half of
+#       sdma_init again when H_C0PTR reads zero, so the Bluetooth UART's DMA
+#       works after a wake. From the round 83 audit; not yet bench-proven.
+0043-dma-imx-sdma-the-engine-is-reprogrammed-after-its-domain-was-off.patch
+# 0044: the 2P5 (VDD_HIGH_CAP) is pulled down in a sleep with the mix off
+#       on LPDDR3 as well as LPDDR2, the way NXP's tree does, gated on
+#       0041's mix decision (a USB wake keeps the mix, and the weak
+#       regulator with it); a boot line says which DDR the MMDC reports.
+#       Round 84, docs/plans/round-84-pmic-suspend-state.md: at most
+#       0.3 mA, its own leg r84-anatop-2p5 after the DTS leg, dropped if
+#       the wake fails or the drain rises.
+0044-imx6sll-anatop-the-2p5-is-pulled-down-for-lpddr3-too.patch
+# 0045: a gauge from the BD71828's coulomb counter. CAPACITY comes from
+#       the chip's 28-bit CCNTD pinned at every Full and learned against
+#       the empty anchor, slewed a point a tick, with two guards below
+#       20 percent so powerd's 5 and 2 land on the pack and not on the
+#       learned figure's error; new CAPACITY_LEVEL, CHARGE_NOW,
+#       CHARGE_FULL (writable, the card's restore), CHARGE_FULL_DESIGN,
+#       CHARGE_COUNTER, TIME_TO_EMPTY_AVG. The algorithm is the header
+#       bd71828-gauge.h, driven on the host by tests/gauge through
+#       tests/56b; the sign of ibat_avg is fixed on the way. Revised
+#       16 September after the bench's ceiling event: the IR correction
+#       uses the median of the step samples, the guards read the table
+#       with an allowance for the resistance and hold 60 s, the display
+#       falls no faster than the count; and again that evening after the
+#       review: an engaged ceiling is followed at a point per 5 s, the
+#       allowance covers the estimate's distance from the device tree's
+#       figure, the estimate is held within a factor of two of it until
+#       eight samples agree, the floor forgets only at rest; and a third
+#       time after the second review: the allowance's distance term is
+#       signed per edge of the band, the guard holds count no sleep; and a
+#       fourth, the hold carries through a sleep whose wake still holds
+#       the case, so a run of short sleeps cannot starve a guard. Round
+#       85, docs/plans/round-85-coulomb-gauge.md; the bench proof is a later
+#       step (section 12 there).
+0045-power-supply-bd71828-a-gauge-from-the-coulomb-counter.patch
+# Preload the separate GPR translation before DDR becomes unavailable.
+0046-imx6-preload-gpr-before-ddr-self-refresh.patch
+0047-serial-imx-optional-idle-pins.patch
+0048-imx6sll-opt-in-snvs-suspend-isolation.patch
+0049-hid-i2c-wake-capability-default-disabled.patch
+0050-hid-i2c-elan-active-touch-wake.patch
+0051-fp9931-balance-runtime-power-failures.patch
+# The suspend tier stock has, and the gate that makes sleep pad states safe.
+0052-pm-the-two-suspend-tiers-stock-has.patch
+# Stock's EPD control pads, pulled down in the deep tier only.
+0053-regulator-fp9931-park-epd-pads-in-deep-sleep.patch
+# The one CLPCR bit stock sets on this SoC and mainline does not.
+0054-arm-imx6-bypass-pmic-ready-on-6sll.patch
+# Stock kills both; mainline leaves USB1's alive from reset.
+0055-arm-imx6-disable-both-usb-charger-detectors.patch
+# A failed EPDC power-up released nothing it had taken.
+0056-drm-mxc-epdc-unwind-failed-powerup.patch
+# The stock Libra 2 battery table goes below 0 percent; clamp, do not error.
+0057-power-supply-bd71828-clamp-ocv-lookup.patch
+# Stock drops LDO5 in a deep sleep and keeps it in the shallow tier.
+0058-regulator-bd71828-ldo5-follows-suspend-tier.patch
+# LDO5 feeds the accelerometer; a deep sleep resets it, so put it back.
+0059-iio-accel-kx022a-restore-after-supply-loss.patch
+# Stock holds the touch controller in reset through a deep sleep.
+0060-hid-i2c-hid-elan-powers-down-in-deep-sleep.patch
+# Stock keeps the tilt interrupt as a shallow-sleep wake; so does this.
+0061-iio-accel-kx022a-tilt-wakes-a-shallow-sleep.patch
+# Stock's page keys wake a sleep behind the screen and not an asked-for one.
+0062-input-gpio-keys-shallow-tier-only-wake.patch

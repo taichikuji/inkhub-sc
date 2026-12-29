@@ -1,0 +1,1174 @@
+drm/mxc-epdc: do not submit a build that claimed nothing, and give the EPDC the box it did claim
+
+Round 7k, both deliverables, on the external working-buffer submit path
+and nowhere else.
+
+WHAT THE TRACE SAYS. update_trace=1 on the dev unit, five keystrokes in
+the terminal, 62 submits:
+
+    epdc-trace: damage    rect=0,51 1680x1161      every one, all 62
+    epdc-trace: levels    mask=0xffff wv=257       every one
+    epdc-trace: build-end claimed=1296 ... 1213    a key's worth of pixels
+    epdc-trace: build-end claimed=0               several, still submitted
+    epdc-trace: submit    wv=2 (GC16)             every one, all 62
+    epdc-trace: drive-complete                     about 344 ms later
+
+Three separate things are wrong in those six lines and two of them are
+this patch.
+
+CHANGE 1: A BUILD THAT CLAIMED NOTHING IS NOT SUBMITTED.
+
+claimed=0 means the promote walk gave this update's LUT number to no
+working-buffer entry at all: every pixel in the rect either already
+holds the level being asked for, or belongs to a LUT that is still
+driving. The TCE drives pixels by the LUT their entry names, so a LUT
+owning no entries drives no pixels -- and the panel still spends the
+whole waveform on it, because frame count is waveform-determined and
+not area-determined (DEVIATIONS 231, and section 35's 8x16 cursor at
+~400 ms). The trace measures that directly: about 344 ms of panel time
+per empty update, between the submit line and the drive-complete line,
+with nothing to show for it on the glass.
+
+So the empty ones are dropped before EPDC_UPD_CTRL is written, and the
+resources the submit path took for them are handed back by hand,
+because no interrupt is coming to hand them back: the LUT-complete and
+working-buffer interrupts are disarmed again, lut_update_order is
+cleared, cur_update goes back to NULL, the descriptor is freed and the
+buffer returns to the free list, the interrupt path's own idle check is
+run verbatim so WAIT_FOR_UPDATE_COMPLETE's waiter is completed and the
+power-down is scheduled, and the submit work is queued again so a
+pending update behind this one does not sit until the next damage
+arrives. epdc_drop_empty_update carries all of that, and its comment
+names each waiter and why it cannot hang.
+
+The glass sees no difference, and that is the point rather than a hope:
+the dropped update was driving zero pixels before this patch too.
+
+ONLY WHEN IT COLLIDED WITH NOTHING. An update can also claim nothing
+because every pixel it wanted is still being driven by an earlier LUT.
+That one is not empty, it is blocked, and its route to the collision
+list runs through a real submission and its working-buffer completion.
+Dropping it would lose the pixels the collision machinery exists to
+redraw, so it is submitted exactly as before, with the client's rect.
+The gate is claimed == 0 AND extwb_colliding_luts == 0, which is the
+case the trace actually shows (claimed=0 collisions=0x0).
+
+A FULL update can never be the one dropped: extwb_promote only declines
+a pixel when partial is set, so a non-empty rect with no collisions
+always claims every pixel. The flashing refresh is safe by
+construction, not by policy.
+
+CHANGE 2: THE EPDC GETS THE BOX THE BUILD CLAIMED.
+
+The rect programmed into EPDC_UPD_CORD and EPDC_UPD_SIZE was the rect
+the client damaged. On the terminal that is 1680x1161, the whole page
+below the top bar, for a keystroke that changed 1296 pixels. The build
+already walks every pixel it claims, so the bounding box of those
+pixels costs a compare against the loop variable and nothing else --
+this is NOT patch 0017 coming back, and the difference is the whole
+reason it is affordable. 0017 read the DESTINATION to find out what had
+changed, one uncached read per four pixels of write-combining memory,
+95.7 ms of a 55 ms conversion stage, for a box that was 94 percent of
+the rect (DEVIATIONS 271). Nothing here reads anything the walk was not
+already reading: the update byte is in a register because the promote
+just used it, and the column is the loop variable.
+
+THE ALIGNMENT is grown outward, so the box handed to the EPDC can never
+be smaller than the set of pixels this LUT owns. Two quanta exist in
+this tree and eight satisfies both: the builder's own is four entries
+(epdc_extwb_row's head loop and the (epdc_mem_width & 3) == 0 gate that
+lets the fast walk run), and the only update-region quantum the vendor
+driver names anywhere is eight (EPDC_V2_ROTATION_ALIGNMENT, and every
+ALIGN(region.width, 8) into the PxP, mxc_epdc_v2_fb.c:4096, :4148,
+:4923). Stated plainly because it matters: neither is a hardware
+requirement on those two registers. They are plain 13-bit fields, the
+vendor programs its own adj_update_region into them unaligned, and this
+driver has been handing them unaligned client rects since round 4. The
+alignment is chosen so the TCE's scan starts on the group boundary the
+builder writes in, and it costs at most seven columns a side. Rows
+carry no quantum, so y is exact.
+
+THE HISTOGRAM MOVES WITH THE BOX, and this is where the round's second
+line of the trace gets answered. levels mask=0xffff on every keystroke:
+the conversion gathers its histogram over the whole damage rect, the
+whole page under the top bar is grey text on white, so the mask carries
+every level there is and patch 0013's AUTO rule can never resolve to
+anything but GC16. It is asking about the wrong pixels. The set that
+matters is the set this LUT will DRIVE, which is the set the build
+claimed; everything else in the rect belongs to another LUT or to
+nobody and is not driven at all. On this glass DU drives to=0 and to=15
+and holds every level between (section 25), so a claimed set of 0 and
+15 renders exactly, in half the frames. A two-tone key rect inside a
+grey page picks DU.
+
+THE HISTOGRAM IS COMPUTED BEFORE THE BUILD, in the conversion pass, and
+this patch does NOT move it there -- it asks the question a second time,
+in the build, over the claimed pixels, and it does that instead of
+restructuring the conversion because restructuring the conversion is
+how 0017 died. The conversion's own mask and its own resolution are
+untouched, byte for byte, and no per-pixel compare goes back into that
+pass. The second question can only ever widen the DU case and never
+narrow it: the claimed pixels are a subset of the converted ones, so
+anything the conversion already proved bichrome is bichrome here too
+and has already been resolved to DU before the build runs.
+force_wv_mode and auto_du keep exactly the standing they have in the
+conversion path -- the operator pin wins, auto_du=0 restores "AUTO
+always means GC16" for both.
+
+WHAT IS IDENTICAL WHEN THE BOX IS THE RECT. Every register. update_addr
+recomputes to the same address, EPDC_UPD_CORD and EPDC_UPD_SIZE take
+the same values, the stride is untouched, and epdc_set_update_area
+still zeroes address and stride in external mode as it always has. The
+waveform can still differ in that case, because the claimed pixels are
+a subset of the rect's even when their box fills it, and that is the
+change rather than a side effect of it.
+
+THE SCRUB RECT SHRINKS WITH THE BOX and is more correct for it. Every
+entry that names this LUT is a pixel the walk claimed, so the claimed
+box is exactly the region epdc_extwb_scrub_lut has to sweep at
+completion; it was the whole client rect before. When nothing was
+claimed the rect is empty, which is what that function already treats
+as nothing to retire.
+
+THE COLLISION RECT IS NOT TOUCHED. extwb_coll_rect is gathered from
+collided pixels, which are by definition the ones the walk did not
+claim, so the box and the collision extent are disjoint concerns and
+the interrupt path's resubmission still gets the region it always got.
+
+TRACE. One new line for each change, each on its own line rather than
+appended to an existing one, because the 0010 instrument contract
+requires the five stage lines to stay byte-identical and DEVIATIONS 272
+records 0013 making the same choice for the same reason:
+
+    epdc-trace: skip t=<ns> lut=<n> claimed=0 rect=x,y WxH
+    epdc-trace: box  t=<ns> lut=<n> rect=x,y WxH levels=0x<mask>
+
+Default off means not one new log line, as ever.
+
+PROVEN ON THE BENCH. The box arithmetic is fenced between EXTWB-BOX
+markers and is free of kernel headers, so tests/56-mainline-kernel.sh
+extracts it from this patch text, compiles it natively and runs it over
+synthetic claim maps: empty, a single pixel, both edges of the rect,
+every alignment of both ends, an origin that is not a multiple of the
+quantum, and a randomised sweep against a straightforward reference
+box, asserting on every one of them that the box contains every claimed
+pixel and stays inside the rect. The row walk keeps its EXTWB-ROW fence
+and the two walks are re-proven equal to one another over the new
+fields as well as the old ones -- same buffer, same claimed count, same
+collision mask and extent, and now the same claimed extent and the same
+levels mask.
+
+No ARM compiler on this bench: plain kernel C throughout, the compile
+proof is the Mac build (the standing 0005 arrangement).
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -691,314 +691,504 @@
+ 
+ /*
+  * Round 6a-2: the promote walk was measured, on the golden row of
+  * section 35, at 1028 ms for one full-screen build -- 2,124,720 pixels
+  * at ~484 ns each. The cost is not arithmetic, it is bus transactions:
+  * the round-4 walk spends three per pixel (a 16-bit working-buffer
+  * read, an 8-bit update read, a 16-bit working-buffer write) against
+  * memory the driver allocates uncached for the EPDC's benefit
+  * (dma_alloc_wc for the Y4 update buffer, dma_alloc_coherent for the
+  * working buffer, mxc_epdc_drv.c:196 and :200-201). On an in-order
+  * single-core A9 each of those is a full trip to DRAM that nothing
+  * overlaps.
+  *
+  * The walk below spends five transactions per FOUR pixels instead of
+  * twelve: one 32-bit update-buffer load (four Y4 bytes), two 32-bit
+  * working-buffer loads (two entries each), and up to two 32-bit
+  * working-buffer stores -- elided entirely when the promoted pair is
+  * bit-identical to what is already there, which is the common case for
+  * the untouched majority of a full-screen rect.
+  *
+  * Set extwb_build_v1=1 to restore the round-4 one-pixel-at-a-time walk;
+  * the two are kept side by side, the bench self-test in
+  * tests/56-mainline-kernel.sh compiles both out of this patch and
+  * proves them equal over randomised rows, and the module parameter
+  * makes the A/B a runtime measurement on the device rather than an
+  * argument.
+  */
+ static bool extwb_build_v1;
+ module_param(extwb_build_v1, bool, 0644);
+ MODULE_PARM_DESC(extwb_build_v1,
+ 		 "external-WB: use the round-4 one-pixel-at-a-time promote walk (default off; for A/B measurement)");
+ 
+ /* EXTWB-ROW-BEGIN (bench self-test marker; keep self-contained) */
+ #ifdef CONFIG_CPU_BIG_ENDIAN
+ #error "extwb fast walk packs two little-endian 16-bit entries per 32-bit word"
+ #endif
+ 
+ /* coll_x1 sentinel: no collided pixel seen in this row yet */
+ #define EXTWB_ROW_NO_COLL 0xffffffffu
+ 
++/* claim_x1 sentinel: no claimed pixel seen in this row yet */
++#define EXTWB_ROW_NO_CLAIM 0xffffffffu
++
+ struct extwb_row_stats {
+ 	int claimed;		/* pixels this update won, accumulated */
+ 	u64 coll_luts;		/* LUTs still driving over our pixels */
+ 	u32 coll_x1;		/* [coll_x1, coll_x2) collided columns, */
+ 	u32 coll_x2;		/* this row; empty when coll_x2 <= coll_x1 */
++	u32 claim_x1;		/* [claim_x1, claim_x2) claimed columns, */
++	u32 claim_x2;		/* this row; empty when claim_x2 <= claim_x1 */
++	u32 levels;		/* Y4 levels the claimed pixels head to, */
++				/* one bit per level, over the whole build */
+ };
++
++/*
++ * Round 7k: record a pixel this update won -- its column, for the
++ * bounding box the submitted rect comes from, and its target Y4 level,
++ * for the AUTO waveform choice. Neither costs a memory transaction: the
++ * column is the loop variable and the update byte is already in a
++ * register because the promote above just used it.
++ */
++static inline void extwb_note_claim(struct extwb_row_stats *st, u32 x,
++				    u8 upd_byte)
++{
++	if (x < st->claim_x1)
++		st->claim_x1 = x;
++	if (x + 1 > st->claim_x2)
++		st->claim_x2 = x + 1;
++	st->levels |= 1u << (upd_byte >> 4);
++}
+ 
+ /*
+  * Promote one pixel. Returns the entry to store, or old_entry itself
+  * when a partial update must leave the pixel out -- the caller elides
+  * the store on equality, which is value-identical to the round-4 walk
+  * (it wrote back entries that could equal what was already there) and
+  * saves the transaction.
+  */
+ static inline u16 extwb_promote(u16 old, u8 upd_byte, u32 lut_num,
+ 				int partial, int *claimed)
+ {
+ 	u16 entry = epdc_extwb_entry(old, upd_byte, lut_num);
+ 
+ 	if (partial && (entry & 0xf) == ((entry >> 4) & 0xf))
+ 		return old;		/* unchanged pixel stays out */
+ 	(*claimed)++;
+ 	return entry;
+ }
+ 
+ /*
+  * One pixel, collision test included. active_luts arrives with bit 0
+  * already cleared by the caller, which is the hoisted form of the
+  * round-4 walk's "old_lut != 0 &&" guard: LUT 0 is the reserved,
+  * never-assigned number, so masking it once per build is exactly
+  * equivalent to testing it once per pixel.
+  */
+ static inline void extwb_one(u16 *wb, const u8 *upd, u32 x, u32 lut_num,
+ 			     int partial, u64 active_luts,
+ 			     struct extwb_row_stats *st)
+ {
+ 	u16 old = wb[x];
+ 	u32 old_lut = (old >> 10) & 0x3f;
++	u8 upd_byte;
++	int won;
+ 	u16 entry;
+ 
+ 	if ((active_luts >> old_lut) & 1) {
+ 		/* still driving: this pixel is a collision */
+ 		st->coll_luts |= 1ULL << old_lut;
+ 		if (x < st->coll_x1)
+ 			st->coll_x1 = x;
+ 		if (x + 1 > st->coll_x2)
+ 			st->coll_x2 = x + 1;
+ 		return;
+ 	}
+ 
+-	entry = extwb_promote(old, upd[x], lut_num, partial, &st->claimed);
++	/* one read: upd is uncached DMA memory, and nothing may reload it */
++	upd_byte = upd[x];
++	won = st->claimed;
++	entry = extwb_promote(old, upd_byte, lut_num, partial, &st->claimed);
++	if (st->claimed != won)
++		extwb_note_claim(st, x, upd_byte);
+ 	if (entry != old)
+ 		wb[x] = entry;
+ }
+ 
+-/* two entries packed in one 32-bit word, low half first */
+-static inline u32 extwb_pair(u32 old2, u32 upd2, u32 lut_num, int partial,
+-			     int *claimed)
++/*
++ * Two entries packed in one 32-bit word, low half first. x is the column
++ * the low half sits at, so the claim recorder can name a column without
++ * extwb_promote having to learn about one: whether a pixel was claimed
++ * is read off the counter the promote already keeps.
++ */
++static inline u32 extwb_pair(u32 old2, u32 upd2, u32 x, u32 lut_num,
++			     int partial, struct extwb_row_stats *st)
+ {
+-	u16 e0 = extwb_promote((u16)old2, (u8)upd2, lut_num, partial, claimed);
+-	u16 e1 = extwb_promote((u16)(old2 >> 16), (u8)(upd2 >> 8), lut_num,
+-			       partial, claimed);
++	u8 b0 = (u8)upd2, b1 = (u8)(upd2 >> 8);
++	int won = st->claimed;
++	u16 e0, e1;
+ 
++	e0 = extwb_promote((u16)old2, b0, lut_num, partial, &st->claimed);
++	if (st->claimed != won)
++		extwb_note_claim(st, x, b0);
++
++	won = st->claimed;
++	e1 = extwb_promote((u16)(old2 >> 16), b1, lut_num, partial,
++			   &st->claimed);
++	if (st->claimed != won)
++		extwb_note_claim(st, x + 1, b1);
++
+ 	return (u32)e0 | ((u32)e1 << 16);
+ }
+ 
+ /* does either entry of the pair name a LUT that is still driving? */
+ static inline int extwb_pair_hit(u32 old2, u64 active_luts)
+ {
+ 	return ((active_luts >> ((old2 >> 10) & 0x3f)) & 1) ||
+ 	       ((active_luts >> ((old2 >> 26) & 0x3f)) & 1);
+ }
+ 
+ /* the round-4 walk, one pixel at a time: the reference implementation */
+ static void epdc_extwb_row_v1(u16 *wb, const u8 *upd, u32 x1, u32 x2,
+ 			      u32 lut_num, int partial, u64 active_luts,
+ 			      struct extwb_row_stats *st)
+ {
+ 	u32 x;
+ 
+ 	for (x = x1; x < x2; x++)
+ 		extwb_one(wb, upd, x, lut_num, partial, active_luts, st);
+ }
+ 
+ /*
+  * The round-6a-2 walk: four pixels per iteration. The head loop aligns
+  * x to a multiple of four, which -- given a row stride that is itself a
+  * multiple of four, checked by the caller -- makes every wide access
+  * naturally aligned, so no unaligned 32-bit access is ever issued
+  * against the uncached DMA mappings.
+  *
+  * Any collision inside a quad drops that quad to the reference walk, so
+  * the collision bookkeeping stays pixel-exact. Collisions are not rare
+  * (back-to-back updates -- a page turn, the golden row's paired
+  * submissions -- routinely overlap), which is why the fast loop tests
+  * for them inline rather than abandoning the whole row.
+  */
+ static void epdc_extwb_row(u16 *wb, const u8 *upd, u32 x1, u32 x2,
+ 			   u32 lut_num, int partial, u64 active_luts,
+ 			   struct extwb_row_stats *st)
+ {
+ 	u32 x = x1;
+ 
+ 	while (x < x2 && (x & 3))
+ 		extwb_one(wb, upd, x++, lut_num, partial, active_luts, st);
+ 
+ 	for (; x + 4 <= x2; x += 4) {
+ 		u32 uw = *(const u32 *)(upd + x);
+ 		u32 *wp = (u32 *)(wb + x);
+ 		u32 p0 = wp[0], p1 = wp[1], n0, n1;
+ 
+ 		if (active_luts &&
+ 		    (extwb_pair_hit(p0, active_luts) ||
+ 		     extwb_pair_hit(p1, active_luts))) {
+ 			extwb_one(wb, upd, x, lut_num, partial,
+ 				  active_luts, st);
+ 			extwb_one(wb, upd, x + 1, lut_num, partial,
+ 				  active_luts, st);
+ 			extwb_one(wb, upd, x + 2, lut_num, partial,
+ 				  active_luts, st);
+ 			extwb_one(wb, upd, x + 3, lut_num, partial,
+ 				  active_luts, st);
+ 			continue;
+ 		}
+ 
+-		n0 = extwb_pair(p0, uw, lut_num, partial, &st->claimed);
+-		n1 = extwb_pair(p1, uw >> 16, lut_num, partial, &st->claimed);
++		n0 = extwb_pair(p0, uw, x, lut_num, partial, st);
++		n1 = extwb_pair(p1, uw >> 16, x + 2, lut_num, partial, st);
+ 
+ 		/* a 32-bit aligned store is single-copy atomic on ARMv7, so
+ 		 * the TCE never observes half an entry pair */
+ 		if (n0 != p0)
+ 			wp[0] = n0;
+ 		if (n1 != p1)
+ 			wp[1] = n1;
+ 	}
+ 
+ 	while (x < x2)
+ 		extwb_one(wb, upd, x++, lut_num, partial, active_luts, st);
+ }
+ /* EXTWB-ROW-END */
+ 
+ /*
++ * Round 7k: the bounding box of the pixels the build claimed, which is
++ * the rect the EPDC is programmed with.
++ *
++ * Pure arithmetic over half-open spans, deliberately free of kernel
++ * headers so the bench self-test in tests/56-mainline-kernel.sh can
++ * extract, compile and run it the way it already does the entry builder
++ * and both conversion walks.
++ *
++ * THE ALIGNMENT, and it is grown OUTWARD, never inward, so the box the
++ * EPDC gets can never be smaller than the pixels this update owns. Two
++ * quanta exist in this tree and eight satisfies both: the builder's own
++ * is four entries (epdc_extwb_row's head loop, and the
++ * (priv->epdc_mem_width & 3) == 0 gate that lets it run at all), and
++ * the only update-region quantum the vendor driver names anywhere is
++ * eight (EPDC_V2_ROTATION_ALIGNMENT, and every ALIGN(region.width, 8)
++ * on the way into the PxP, mxc_epdc_v2_fb.c:4096, :4148, :4923).
++ * Neither is a hardware requirement on EPDC_UPD_CORD/EPDC_UPD_SIZE
++ * themselves -- those are plain 13-bit fields and this driver has been
++ * handing them unaligned client rects since round 4 -- so the alignment
++ * is chosen to keep the TCE's scan starting on the same group boundary
++ * the builder writes in, at a cost of at most seven columns a side.
++ */
++/* EXTWB-BOX-BEGIN (bench self-test marker; keep self-contained) */
++#define EXTWB_BOX_ALIGN 8
++
++/* x1/y1 sentinel: no claimed pixel folded into this box yet. Its own
++ * name rather than the row walk's, so the fence stays self-contained
++ * and the bench compiles it without dragging the walk in. */
++#define EXTWB_BOX_NONE 0xffffffffu
++
++struct extwb_box {
++	u32 x1, y1;	/* inclusive */
++	u32 x2, y2;	/* exclusive; empty when x2 <= x1 or y2 <= y1 */
++};
++
++static inline void extwb_box_reset(struct extwb_box *b)
++{
++	b->x1 = EXTWB_BOX_NONE;
++	b->y1 = EXTWB_BOX_NONE;
++	b->x2 = 0;
++	b->y2 = 0;
++}
++
++static inline int extwb_box_empty(const struct extwb_box *b)
++{
++	return (b->x2 <= b->x1) || (b->y2 <= b->y1);
++}
++
++/* fold one row's claimed span [rx1, rx2) at row y into the box */
++static inline void extwb_box_add(struct extwb_box *b, u32 y, u32 rx1, u32 rx2)
++{
++	if (rx2 <= rx1)		/* nothing claimed in this row */
++		return;
++
++	if (rx1 < b->x1)
++		b->x1 = rx1;
++	if (rx2 > b->x2)
++		b->x2 = rx2;
++	if (y < b->y1)
++		b->y1 = y;
++	if (y + 1 > b->y2)
++		b->y2 = y + 1;
++}
++
++/*
++ * Grow the box out to EXTWB_BOX_ALIGN in x, then clamp it back inside
++ * the rect the build was given: an origin that is not itself a multiple
++ * of the quantum must not push the box off the left of the region the
++ * client asked for. Rows carry no quantum, so y is left exact.
++ *
++ * Returns 0 and leaves *out alone when nothing was claimed.
++ */
++static int extwb_box_align(const struct extwb_box *b, u32 cx1, u32 cx2,
++			   struct extwb_box *out)
++{
++	u32 x1, x2;
++
++	if (extwb_box_empty(b))
++		return 0;
++
++	x1 = b->x1 & ~(u32)(EXTWB_BOX_ALIGN - 1);
++	x2 = (b->x2 + EXTWB_BOX_ALIGN - 1) & ~(u32)(EXTWB_BOX_ALIGN - 1);
++
++	if (x1 < cx1)
++		x1 = cx1;
++	if (x2 > cx2)
++		x2 = cx2;
++
++	out->x1 = x1;
++	out->x2 = x2;
++	out->y1 = b->y1;
++	out->y2 = b->y2;
++	return 1;
++}
++/* EXTWB-BOX-END */
++
++/* what one build tells its caller */
++struct extwb_build {
++	struct drm_rect box;	/* the claimed pixels' aligned bounding box */
++	int claimed;		/* pixels this update won */
++	u32 levels;		/* the Y4 levels those pixels head to */
++};
++
++/*
+  * Rebuild the external working-buffer entries for one update region:
+  * the CPU replacement for the vendor's per-update pxp_wfe_a_process
+  * pass (fetch update buffer + old WB, store new WB). Runs under
+  * queue_mutex, strictly serialised against the scrub below. Reads and
+  * writes the DMA working buffer in place; entries are 16-bit and the
+  * TCE may be scanning other regions concurrently, exactly as it does
+  * under the vendor's WFE-A.
+  *
+  * Collision policy, the vendor's: a pixel whose old entry names a LUT
+  * that is still driving (EPDC_STATUS_LUTS, the same status the vendor
+  * hands its engine, mxc_epdc_v2_fb.c:9848-9850) is left untouched and
+  * its LUT recorded; the update still submits for the pixels it won,
+  * and the driver's existing collision machinery resubmits the region
+  * when the victims complete.
++ *
++ * Round 7k: the walk also reports what it claimed -- how many pixels,
++ * where they were, and which Y4 levels they head to. All three fall out
++ * of the walk it was already doing; none of them reads anything the
++ * walk was not reading anyway, which is the whole difference between
++ * this and the reverted patch 0017 (DEVIATIONS 271).
+  */
+ static void epdc_extwb_build(struct mxc_epdc *priv, struct drm_rect *rect,
+-			     u32 lut_num, u32 update_mode)
++			     u32 lut_num, u32 update_mode,
++			     struct extwb_build *out)
+ {
+ 	u16 *wb = (u16 *)priv->working_buffer_virt;
+ 	u8 *upd = (u8 *)priv->epdc_mem_virt;
+ 	struct extwb_row_stats st = { 0 };
+ 	int partial = (update_mode == UPDATE_MODE_PARTIAL);
+ 	u32 cx1 = EXTWB_ROW_NO_COLL, cx2 = 0, cy1 = 0, cy2 = 0;
++	struct extwb_box box, aligned;
+ 	u64 active_luts;
+ 	bool fast;
+ 	u32 y;
+ 
++	extwb_box_reset(&box);
++
+ 	/* Round 6a-1 trace: the rect logged is the rect BUILT -- the
+ 	 * partial-vs-full-screen answer reads straight off this line. */
+ 	if (update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: build-start t=%llu lut=%u rect=%d,%d %dx%d\n",
+ 			 ktime_get_ns(), lut_num, rect->x1, rect->y1,
+ 			 drm_rect_width(rect), drm_rect_height(rect));
+ 
+ 	active_luts = (u64)epdc_read(priv, EPDC_STATUS_LUTS) |
+ 		      ((u64)epdc_read(priv, EPDC_STATUS_LUTS2) << 32);
+ 	/* LUT 0 is reserved and never assigned: clearing it here is the
+ 	 * hoisted form of the per-pixel "old_lut != 0" guard, and it lets
+ 	 * the common quiet case be a single test against zero. */
+ 	active_luts &= ~1ULL;
+ 
+ 	priv->extwb_colliding_luts = 0;
+ 	drm_rect_init(&priv->extwb_coll_rect, 0, 0, 0, 0);
+ 
+ 	/* the four-at-a-time walk needs each row to start 4-entry aligned */
+ 	fast = !extwb_build_v1 && (priv->epdc_mem_width & 3) == 0;
+ 
+ 	for (y = rect->y1; y < rect->y2; y++) {
+ 		u32 row = y * priv->epdc_mem_width;
+ 
+ 		st.coll_x1 = EXTWB_ROW_NO_COLL;
+ 		st.coll_x2 = 0;
++		st.claim_x1 = EXTWB_ROW_NO_CLAIM;
++		st.claim_x2 = 0;
+ 
+ 		if (fast)
+ 			epdc_extwb_row(wb + row, upd + row,
+ 				       rect->x1, rect->x2, lut_num,
+ 				       partial, active_luts, &st);
+ 		else
+ 			epdc_extwb_row_v1(wb + row, upd + row,
+ 					  rect->x1, rect->x2, lut_num,
+ 					  partial, active_luts, &st);
+ 
+ 		if (st.coll_x2 > st.coll_x1) {
+ 			if (cx2 == 0)		/* first collided row */
+ 				cy1 = y;
+ 			cx1 = min_t(u32, cx1, st.coll_x1);
+ 			cx2 = max_t(u32, cx2, st.coll_x2);
+ 			cy2 = y + 1;
+ 		}
++
++		extwb_box_add(&box, y, st.claim_x1, st.claim_x2);
+ 	}
+ 
+ 	priv->extwb_colliding_luts = st.coll_luts;
+ 	if (cx2 > cx1)
+ 		drm_rect_init(&priv->extwb_coll_rect, cx1, cy1,
+ 			      cx2 - cx1, cy2 - cy1);
+ 
+-	/* the region this LUT's entries live in, for scrub-on-complete */
+-	priv->extwb_lut_rect[lut_num & 0x3f] = *rect;
++	out->claimed = st.claimed;
++	out->levels = st.levels;
++	if (extwb_box_align(&box, rect->x1, rect->x2, &aligned))
++		drm_rect_init(&out->box, aligned.x1, aligned.y1,
++			      aligned.x2 - aligned.x1, aligned.y2 - aligned.y1);
++	else
++		drm_rect_init(&out->box, 0, 0, 0, 0);
+ 
++	/*
++	 * The region this LUT's entries live in, for scrub-on-complete.
++	 * Every entry naming this LUT is a pixel the walk claimed, so the
++	 * claimed box is exactly that region and the scrub gets shorter
++	 * for free; when nothing was claimed it is empty, which is what
++	 * epdc_extwb_scrub_lut already treats as "nothing to retire".
++	 */
++	priv->extwb_lut_rect[lut_num & 0x3f] = out->box;
++
+ 	/* entries must be in DRAM before EPDC_UPD_CTRL is written */
+ 	wmb();
+ 
+ 	dev_dbg(priv->drm.dev,
+ 		"extwb build: lut %u, %d claimed, collisions 0x%llx\n",
+ 		lut_num, st.claimed, priv->extwb_colliding_luts);
+ 
+ 	if (update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: build-end t=%llu lut=%u claimed=%d collisions=0x%llx\n",
+ 			 ktime_get_ns(), lut_num, st.claimed,
+ 			 priv->extwb_colliding_luts);
++
++	/*
++	 * Round 7k trace: the claimed box and its histogram, on their own
++	 * line the way 0013's levels line is, so the five stage lines the
++	 * 0010 instrument contract names stay byte-identical.
++	 */
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: box t=%llu lut=%u rect=%d,%d %dx%d levels=0x%04x\n",
++			 ktime_get_ns(), lut_num, out->box.x1, out->box.y1,
++			 drm_rect_width(&out->box), drm_rect_height(&out->box),
++			 out->levels);
+ }
+ 
+ /*
+  * Retire a completed LUT's entries: clear the LUT field (to reserved
+  * LUT 0) so the number can be reassigned without stale pixels tagging
+  * along, keeping CP/NP intact for the next promote. The vendor does
+  * this with WFE cleanup passes (the "lut_clean" stage tables,
+  * pxp_dma_v3.c:4097-4146, and pxp_clear_wb_work_func on exhaustion,
+  * mxc_epdc_v2_fb.c:2190-2199); doing it eagerly at completion keeps
+  * the invariant simple: entries only ever name an active LUT or LUT 0.
+  * Runs from the interrupt workqueue under queue_mutex, serialised
+  * against the builder.
+  */
+ static void epdc_extwb_scrub_lut(struct mxc_epdc *priv, u32 lut_num)
+ {
+ 	u16 *wb = (u16 *)priv->working_buffer_virt;
+ 	struct drm_rect *rect = &priv->extwb_lut_rect[lut_num & 0x3f];
+ 	u32 x, y;
+ 
+ 	if (lut_num == 0 || drm_rect_width(rect) <= 0)
+ 		return;
+ 
+ 	for (y = rect->y1; y < rect->y2; y++) {
+ 		u32 row = y * priv->epdc_mem_width;
+ 
+ 		for (x = rect->x1; x < rect->x2; x++) {
+ 			u16 old = wb[row + x];
+ 
+ 			if (((old >> 10) & 0x3f) == (lut_num & 0x3f))
+ 				wb[row + x] = old & 0x03ff;
+ 		}
+ 	}
+ 
+ 	drm_rect_init(rect, 0, 0, 0, 0);
+ 	wmb();
+ }
+ 
+ /*
+  * Waveform-mode pin (libra2 grayscale experiment, round 3e).
+  * -1 = keep today's behaviour bit-for-bit: updates carrying
+@@ -1218,94 +1408,203 @@
+ 	 * and the one-shot INIT own it -- see the entry-format comment
+ 	 * above; the vendor's standard-mode chooser pins it the same way,
+ 	 * "do not use LUT0", mxc_epdc_v2_fb.c:226, :2199), so it is
+ 	 * always "used" here. Everything else is the driver's normal
+ 	 * rev >= 30 selection.
+ 	 */
+ 	if (priv->wb_external)
+ 		used_luts |= 0x1;
+ 
+ 	/*
+ 	 * Selecting a LUT to minimize incidence of TCE Underrun Error
+ 	 * --------------------------------------------------------
+ 	 * We want to find the lowest order LUT that is of greater
+ 	 * order than all other active LUTs.  If highest order LUT
+ 	 * is active, then we want to choose the lowest order
+ 	 * available LUT.
+ 	 *
+ 	 * NOTE: For EPDC version 2.0 and later, TCE Underrun error
+ 	 *       bug is fixed, so it doesn't matter which LUT is used.
+ 	 */
+ 
+ 	if ((priv->rev < 20) || format_p5n) {
+ 		*next_lut = fls64(used_luts);
+ 		if (*next_lut > 15)
+ 			*next_lut = ffz(used_luts);
+ 	} else {
+ 		if ((u32)used_luts != ~0UL)
+ 			*next_lut = ffz((u32)used_luts);
+ 		else if ((u32)(used_luts >> 32) != ~0UL)
+ 			*next_lut = ffz((u32)(used_luts >> 32)) + 32;
+ 		else
+ 			*next_lut = INVALID_LUT;
+ 	}
+ 
+ 	if (used_luts & 0x8000)
+ 		return 1;
+ 	else
+ 		return 0;
+ }
+ 
++/*
++ * Round 7k: patch 0013's AUTO rule, asked again over the pixels the
++ * build claimed. Defined down beside 0013's own use of it, because it
++ * is one rule and it belongs in one place; declared here because this
++ * is where the answer is needed.
++ */
++static u32 epdc_extwb_auto_waveform(struct mxc_epdc *priv, u32 waveform_mode,
++				    u32 levels);
+ 
++/*
++ * Round 7k: retire an update that claimed no pixels, without ever
++ * writing EPDC_UPD_CTRL for it.
++ *
++ * Called with queue_mutex held, from epdc_submit_work_func only, at the
++ * one point where the update owns a LUT and the working buffer but the
++ * EPDC has not been told anything. Everything that function took for
++ * this update is handed back here, because no interrupt will arrive to
++ * hand it back later: there is no submission, so there is no
++ * working-buffer completion and no LUT completion.
++ *
++ * What that means for each of the three things that could otherwise
++ * wait forever:
++ *
++ *   WAIT_FOR_UPDATE_COMPLETE (epdc_ioctl.c's mxcfb_wait_for_update_
++ *   complete -> mxc_epdc_flush_updates) blocks on priv->updates_done
++ *   while the pending list is non-empty, the free list is short of a
++ *   buffer, or updates_active is set. The buffer goes back on the free
++ *   list below and the idle check that follows is the same one the
++ *   interrupt path runs, completion included.
++ *
++ *   The deferred-io flush never blocks on this driver at all -- it
++ *   queues and returns -- but its next update needs the submit work to
++ *   run again, and nothing is going to queue it, so this does.
++ *
++ *   The collision bookkeeping is not in play: this path is only reached
++ *   when the build reported no colliding LUTs, so no other update is
++ *   holding a mask bit for ours and ours is not owed a resubmission.
++ *
++ * waiting_for_wb and waiting_for_lut are deliberately not signalled.
++ * The only code that sets either is epdc_submit_work_func, on the
++ * single-threaded submit workqueue, and it clears its own wait before
++ * reaching the build, so neither can be set while this runs.
++ */
++static void epdc_drop_empty_update(struct mxc_epdc *priv,
++				   struct update_data_list *upd_data_list,
++				   struct drm_rect *rect)
++{
++	u32 lut_num = upd_data_list->lut_num;
+ 
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: skip t=%llu lut=%u claimed=0 rect=%d,%d %dx%d\n",
++			 ktime_get_ns(), lut_num, rect->x1, rect->y1,
++			 drm_rect_width(rect), drm_rect_height(rect));
++
++	dev_dbg(priv->drm.dev,
++		"extwb build claimed 0 pixels and collided with none: lut %u released, nothing submitted\n",
++		lut_num);
++
++	/* The interrupts this update armed, disarmed again. Neither can
++	 * have fired: the EPDC was never told to process anything. */
++	epdc_working_buf_intr(priv, false);
++	epdc_lut_complete_intr(priv, lut_num, false);
++
++	priv->lut_update_order[lut_num] = 0;
++	priv->cur_update = NULL;
++
++	/* Free update descriptor, and return the buffer to the free list */
++	kfree(upd_data_list->update_desc);
++	upd_data_list->update_desc = NULL;
++	list_add_tail(&upd_data_list->list, &priv->upd_buf_free_list);
++
++	/* Check to see if all updates have completed -- the interrupt
++	 * path's own idle check, verbatim, because this is the same
++	 * transition and the same waiters are behind it. */
++	if (list_empty(&priv->upd_pending_list) &&
++		is_free_list_full(priv) &&
++		!epdc_any_luts_active(priv)) {
++
++		priv->updates_active = false;
++
++		if (priv->pwrdown_delay != FB_POWERDOWN_DISABLE) {
++			/*
++			 * Set variable to prevent overlapping
++			 * enable/disable requests
++			 */
++			priv->powering_down = true;
++
++			/* Schedule EPDC disable */
++			schedule_delayed_work(&priv->epdc_done_work,
++				msecs_to_jiffies(priv->pwrdown_delay));
++
++			/* Reset counter to reduce chance of overflow */
++			priv->order_cnt = 0;
++		}
++
++		if (priv->waiting_for_idle)
++			complete(&priv->updates_done);
++	}
++
++	/*
++	 * Nothing will interrupt to say "go again", so say it here: any
++	 * update still pending, or a collision that cleared while this one
++	 * was being built, would otherwise sit until the next damage
++	 * arrives.
++	 */
++	if (!priv->powering_down)
++		queue_work(priv->epdc_submit_workqueue,
++			&priv->epdc_submit_work);
++}
+ 
+ static void epdc_submit_work_func(struct work_struct *work)
+ {
+ 	struct update_data_list *next_update, *temp_update;
+ 	struct update_desc_list *next_desc, *temp_desc;
+ 	struct mxc_epdc *priv =
+ 		container_of(work, struct mxc_epdc, epdc_submit_work);
+ 	struct update_data_list *upd_data_list = NULL;
+ 	struct drm_rect adj_update_region, *upd_region;
+ 	bool end_merge = false;
+ 	u32 update_addr;
+ 	uint8_t *update_addr_virt;
++	u32 waveform_mode;
+ 	int ret;
+ 
+ 	/* Protect access to buffer queues and to update HW */
+ 	mutex_lock(&priv->queue_mutex);
+ 
+ 	/*
+ 	 * Are any of our collision updates able to go now?
+ 	 * Go through all updates in the collision list and check to see
+ 	 * if the collision mask has been fully cleared
+ 	 */
+ 	list_for_each_entry_safe(next_update, temp_update,
+ 				&priv->upd_buf_collision_list, list) {
+ 
+ 		if (next_update->collision_mask != 0)
+ 			continue;
+ 
+ 		dev_dbg(priv->drm.dev, "A collision update is ready to go!\n");
+ 
+ 		/* Force waveform mode to auto for resubmitted collisions */
+ 		next_update->update_desc->upd_data.waveform_mode =
+ 			WAVEFORM_MODE_AUTO;
+ 
+ 		/*
+ 		 * We have a collision cleared, so select it for resubmission.
+ 		 * If an update is already selected, attempt to merge.
+ 		 */
+ 		if (!upd_data_list) {
+ 			upd_data_list = next_update;
+ 			list_del_init(&next_update->list);
+ 		} else {
+ 			switch (epdc_submit_merge(upd_data_list->update_desc,
+ 						next_update->update_desc,
+ 						priv)) {
+ 			case MERGE_OK:
+ 				dev_dbg(priv->drm.dev,
+ 					"Update merged [collision]\n");
+ 				list_del_init(&next_update->update_desc->list);
+ 				kfree(next_update->update_desc);
+ 				next_update->update_desc = NULL;
+ 				list_del_init(&next_update->list);
+@@ -1431,109 +1730,164 @@
+ 	/*
+ 	 * If there are no LUTs available,
+ 	 * then we must wait for the resource to become free.
+ 	 * The IST will signal this event.
+ 	 */
+ 	if (!epdc_any_luts_available(priv)) {
+ 		dev_dbg(priv->drm.dev, "no luts available!\n");
+ 
+ 		/* Initialize event signalling an update resource is free */
+ 		init_completion(&priv->update_res_free);
+ 
+ 		priv->waiting_for_lut = true;
+ 
+ 		/* Leave spinlock while waiting for LUT to free up */
+ 		mutex_unlock(&priv->queue_mutex);
+ 		wait_for_completion(&priv->update_res_free);
+ 		mutex_lock(&priv->queue_mutex);
+ 	}
+ 
+ 	ret = epdc_choose_next_lut(priv, &upd_data_list->lut_num);
+ 
+ 	/* LUTs are available, so we get one here */
+ 	priv->cur_update = upd_data_list;
+ 
+ 	/* Reset mask for LUTS that have completed during WB processing */
+ 	priv->luts_complete_wb = 0;
+ 
+ 	/* Mark LUT with order */
+ 	priv->lut_update_order[upd_data_list->lut_num] =
+ 			upd_data_list->update_desc->update_order;
+ 
+ 	epdc_lut_complete_intr(priv, upd_data_list->lut_num,
+ 				       true);
+ 
+ 	/* Enable Collision and WB complete IRQs */
+ 	epdc_working_buf_intr(priv, true);
+ 
+ 	epdc_write(priv, EPDC_TEMP,
+ 		   mxc_epdc_fb_get_temp_index(priv, TEMP_USE_AMBIENT));
+ 
++	waveform_mode = upd_data_list->update_desc->upd_data.waveform_mode;
++
+ 	/*
+ 	 * External working buffer: build the region's entries on the CPU
+ 	 * before the EPDC is told anything -- the vendor sequence, where
+ 	 * the WFE-A pass completes before the EPDC submission
+ 	 * (mxc_epdc_v2_fb.c:5045-5071). Any collisions found are held in
+ 	 * priv->extwb_colliding_luts for the IRQ path.
+ 	 */
+-	if (priv->wb_external)
++	if (priv->wb_external) {
++		struct extwb_build build;
++
+ 		epdc_extwb_build(priv, &adj_update_region,
+ 				 upd_data_list->lut_num,
+-				 upd_data_list->update_desc->upd_data.update_mode);
++				 upd_data_list->update_desc->upd_data.update_mode,
++				 &build);
++
++		/*
++		 * Round 7k change 1: a build that claimed no pixels owns
++		 * no working-buffer entries, so this LUT has nothing to
++		 * drive -- and the panel drives it anyway, for a full
++		 * waveform. Measured on the dev unit, five keystrokes in
++		 * the terminal: 62 submits, several with claimed=0, about
++		 * 344 ms of panel time each, and nothing on the glass to
++		 * show for any of them. So it is not submitted.
++		 *
++		 * ONLY when the build also found no collisions. An update
++		 * that claimed nothing because every pixel it wanted is
++		 * still being driven by an earlier LUT is not empty, it is
++		 * blocked, and the only route it has to the collision list
++		 * is a real submission and its working-buffer completion.
++		 * That one still goes, with the client's rect, exactly as
++		 * before.
++		 *
++		 * A FULL update cannot reach here with an empty claim: the
++		 * promote walk only declines a pixel when partial is set
++		 * (extwb_promote above), so the flashing refresh is never
++		 * the update this drops.
++		 */
++		if (build.claimed == 0 && priv->extwb_colliding_luts == 0) {
++			epdc_drop_empty_update(priv, upd_data_list,
++					       &adj_update_region);
++			mutex_unlock(&priv->queue_mutex);
++			return;
++		}
++
++		if (build.claimed > 0) {
++			/*
++			 * Round 7k change 2: the EPDC is given the box the
++			 * build actually claimed instead of the rect the
++			 * client damaged, and the AUTO waveform is resolved
++			 * from that box's own histogram rather than the
++			 * whole clip's -- which is what lets a two-tone key
++			 * rect inside a grey page pick DU. When the box is
++			 * the rect, every register written below takes the
++			 * same value it took before.
++			 */
++			adj_update_region = build.box;
++			update_addr = priv->epdc_mem_phys +
++				((adj_update_region.y1 * priv->epdc_mem_width) +
++				adj_update_region.x1);
++			waveform_mode = epdc_extwb_auto_waveform(priv,
++								waveform_mode,
++								build.levels);
++		}
++	}
+ 
+ 	/* Program EPDC update to process buffer */
+ 
+ 	epdc_set_update_area(priv, update_addr,
+ 			     adj_update_region.x1, adj_update_region.y1,
+ 			     drm_rect_width(&adj_update_region),
+ 			     drm_rect_height(&adj_update_region),
+ 			     upd_data_list->update_desc->epdc_stride);
+ 
+ 	if (priv->wv_modes_update &&
+ 		(upd_data_list->update_desc->upd_data.waveform_mode
+ 			== WAVEFORM_MODE_AUTO)) {
+ 		mxc_epdc_set_update_waveform(priv, &priv->wv_modes);
+ 		priv->wv_modes_update = false;
+ 	}
+ 
+ 	epdc_submit_update(priv, upd_data_list->lut_num,
+-			   upd_data_list->update_desc->upd_data.waveform_mode,
++			   waveform_mode,
+ 			   upd_data_list->update_desc->upd_data.update_mode,
+ 			   false,
+ 			   false, 0);
+ 
+ 	/* Release buffer queues */
+ 	mutex_unlock(&priv->queue_mutex);
+ }
+ 
+ void mxc_epdc_flush_updates(struct mxc_epdc *priv)
+ {
+ 	int ret;
+ 
+ 	if (priv->in_init)
+ 		return;
+ 
+ 	/* Grab queue lock to prevent any new updates from being submitted */
+ 	mutex_lock(&priv->queue_mutex);
+ 
+ 	/*
+ 	 * 3 places to check for updates that are active or pending:
+ 	 *   1) Updates in the pending list
+ 	 *   2) Update buffers in use (e.g., PxP processing)
+ 	 *   3) Active updates to panel - We can key off of EPDC
+ 	 *      power state to know if we have active updates.
+ 	 */
+ 	if (!list_empty(&priv->upd_pending_list) ||
+ 		!is_free_list_full(priv) ||
+ 		(priv->updates_active == true)) {
+ 		/* Initialize event signalling updates are done */
+ 		init_completion(&priv->updates_done);
+ 		priv->waiting_for_idle = true;
+ 
+ 		mutex_unlock(&priv->queue_mutex);
+ 		/* Wait for any currently active updates to complete */
+ 		ret = wait_for_completion_timeout(&priv->updates_done,
+ 						msecs_to_jiffies(8000));
+ 		if (!ret)
+ 			dev_err(priv->drm.dev,
+ 				"Flush updates timeout! ret = 0x%x\n", ret);
+ 
+@@ -1700,80 +2054,118 @@
+ /*
+  * Round 6a-2: resolve AUTO from the content, the way the vendor stack
+  * does and for the same reason.
+  *
+  * AUTO means "you pick". Before this, external mode picked GC16 every
+  * time, and GC16 costs a measured 402 ms of panel drive whatever the
+  * rectangle (section 35: even an 8x16 cursor blink cost ~400 ms --
+  * drive time is waveform-determined, not area-determined). DU costs
+  * roughly half, and on this glass DU is EXACT for two-level content:
+  * the photographed (from,to) matrix says to=0 drives black, to=15
+  * drives white, and to=1..14 hold (section 25).
+  *
+  * So: if every Y4 level the conversion just wrote into the update
+  * region is either 0 or 15, DU renders that region exactly, in half
+  * the time. If any intermediate level appears, DU would HOLD those
+  * pixels -- visibly wrong -- and GC16 is the answer. That is the whole
+  * rule, and it is the same decision the vendor stack derives from a
+  * PXP histogram of the update region; this derives it from the
+  * quantiser output it already had in hand, for the cost of a shift and
+  * an OR per pixel inside a loop that was already touching every one.
+  *
+  * This is the ONE place a waveform is chosen without a client saying
+  * so, which is why it is its own patch and its own knob: auto_du=0
+  * restores "AUTO always means GC16" exactly.
+  *
+  * It benefits ioctl-less clients too -- the launcher's menu redraws
+  * and fbink's text are bichrome by construction -- which is the reason
+  * it is not folded into the ioctl patch.
+  */
+ static bool auto_du = true;
+ module_param(auto_du, bool, 0644);
+ MODULE_PARM_DESC(auto_du,
+ 		 "Resolve AUTO updates to DU when the region is two-level (default on; 0 restores AUTO=GC16 always)");
+ 
+ static bool epdc_levels_bichrome(u32 levels)
+ {
+ 	/* level 0 (black) and level 15 (white), and nothing else */
+ 	return levels && !(levels & ~(BIT(0) | BIT(15)));
+ }
+ 
++/*
++ * Round 7k: the same rule as the one epdc_send_update applies below,
++ * asked a second time over the pixels the external working-buffer build
++ * actually claimed.
++ *
++ * The histogram below is the conversion's, over the whole damage rect,
++ * and the terminal is what shows why that is the wrong set: every
++ * keystroke damages the entire page under the top bar, so the mask
++ * carries every grey in the page and AUTO can never resolve to
++ * anything but GC16. The pixels this update will DRIVE are the ones
++ * the build claimed -- the key rect, two-tone -- and the rest are not
++ * this LUT's and are not driven at all, which is exactly the set DU has
++ * to be exact over. On this glass DU drives to=0 and to=15 and holds
++ * everything between (section 25), so a claimed set of 0 and 15 renders
++ * exactly, in half the frames.
++ *
++ * It can only ever widen the DU case, never narrow it: the claimed
++ * pixels are a subset of the converted ones, so anything the
++ * conversion's mask already proved bichrome is bichrome here too, and
++ * the resolution below has already turned those into DU before this
++ * runs. force_wv_mode and auto_du keep the same standing they have
++ * there -- the operator pin wins, and auto_du=0 restores "AUTO always
++ * means GC16" for this path as well.
++ */
++static u32 epdc_extwb_auto_waveform(struct mxc_epdc *priv, u32 waveform_mode,
++				    u32 levels)
++{
++	if (waveform_mode != WAVEFORM_MODE_AUTO || !auto_du ||
++	    force_wv_mode >= 0 || !epdc_levels_bichrome(levels))
++		return waveform_mode;
++
++	dev_dbg(priv->drm.dev,
++		"extwb: claimed box is two-level (0x%04x), AUTO -> DU\n",
++		levels);
++
++	return 1;	/* DU: exact over the claimed pixels, half the drive */
++}
++
+ static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
+ 			    struct mxc_epdc *priv, u32 waveform_mode,
+ 			    u32 update_mode)
+ {
+ 	struct update_desc_list *upd_desc;
+ 	u32 levels;
+ 
+ 	/*
+ 	 * Round 6a-1 trace, damage: the entry point where fb damage --
+ 	 * fbdev deferred-io flushes and native DRM damage clips alike --
+ 	 * reaches this driver (mxc_epdc_pipe_update iterates the damage
+ 	 * clips into here; pipe_enable sends the one full-screen clip).
+ 	 * Logged BEFORE the RGB->Y4 conversion below, so damage->submit
+ 	 * includes the conversion cost.
+ 	 */
+ 	if (update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: damage t=%llu rect=%d,%d %dx%d\n",
+ 			 ktime_get_ns(), clip->x1, clip->y1,
+ 			 drm_rect_width(clip), drm_rect_height(clip));
+ 
+ 	/*
+ 	 * External mode always converts with the Y4-in-the-high-nibble
+ 	 * quantizer: the intermediate buffer plays the vendor's Y4
+ 	 * update-buffer role (the WFE-A reads the byte's high nibble,
+ 	 * pxp_dma_v3.c:2062-2070; the vendor quantizer is "gcPix & 0xf0",
+ 	 * mxc_epdc_v2_fb.c:10275), whatever the header selected.
+ 	 */
+ 	if (priv->wb_external ||
+ 	    (priv->rev < 30) || (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N))
+ 		levels = epdc_from_rgb_y4(clip, vaddr, pitch,
+ 					  (u8 *)priv->epdc_mem_virt,
+ 					  priv->epdc_mem_width);
+ 	else {
+ 		epdc_from_rgb_shift(clip, vaddr, pitch,
+ 				    (u8 *)priv->epdc_mem_virt,
+ 				    priv->epdc_mem_width);
+ 		/* the 6-bit quantizer's output is not a Y4 histogram */
+ 		levels = EPDC_LEVELS_UNKNOWN;
+ 	}

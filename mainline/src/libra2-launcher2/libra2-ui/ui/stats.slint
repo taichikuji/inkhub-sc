@@ -1,0 +1,589 @@
+// THE READING STATS APP (round 63, docs/round-63-stats-app-note.md).
+//
+// THIS IS A COMPILATION ROOT OF ITS OWN, the way ui/calculator.slint and
+// ui/notes.slint are (libra2-stats/build.rs, libra2-stats/src/statsui.rs).
+// The launcher carries not one byte of it.
+//
+// Ruled on 7 September 2026: "we need a separate stats app feeding the widget,
+// not each book's individual reading stats page." So the figures that were a
+// sheet inside a book are two pages of their own, and the Home card opens
+// them. The reader's in-book sheet is untouched and keeps its own route.
+//
+// WHAT IT SHARES RATHER THAN COPIES: the theme, the status strip of round 48,
+// the page head, the section band, the frontlight sheet and the ring the Home
+// card's book form is drawn with. A stats app that drew its own band or its
+// own ring would be a second answer to what those are on this device.
+//
+// WHAT IT DECIDES: nothing. Every word - the three bands, the nine labels, the
+// weekday initials, every figure and every caps line - is composed in
+// libra2-stats/src/statsmodel.rs out of the reader's own records and arrives
+// finished. This file places what it is handed, which is the division every
+// screen in this tree keeps.
+//
+// THE BOOKS ARE INFORMATION IN ROUND ONE. There is no `row-opened` callback in
+// this file and no touch area on a row: the brief says the rows open nothing,
+// and a row with a target that answered nothing would be the fault round 48
+// exists to fix.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { Band } from "chrome.slint";
+import { AppHeader } from "app-header.slint";
+import { IcRing, IcBook } from "icons.slint";
+
+// One day of the week band: how tall its bar is, the weekday's initial, and
+// whether it is today. Composed in Rust, because a week is a measurement.
+export struct StatDay {
+    bar: float,
+    initial: string,
+    today: bool,
+}
+
+// One rich book row, mockup B2: the plate, the title and the author, the
+// progress rule, the caps line under it, and the right-hand column.
+export struct StatBook {
+    title: string,
+    author: string,
+    caps: string,
+    hours: string,
+    left: string,
+    sittings: string,
+    bar: float,
+    cover: image,
+    has-cover: bool,
+}
+
+// A figure and its label, which is the block both bands are built out of: a
+// serif figure at the page's headline size over a sans label.
+//
+// `compact` is the week's three cells and nothing else (round 63b). THREE
+// HEADLINE BLOCKS STACKED DO NOT FIT BESIDE THE BARS: at the top row's figure
+// and pitch the column ran to 1328, under the BOOKS band and into the first
+// book row, which is what DEVIATIONS 523 saw on the glass. The compact block
+// is the body serif on the week's own pitch, which is the mockup's own tighter
+// register - and its ink is exactly its pitch, so no block reaches the one
+// under it and nothing of THIS WEEK is overlapped.
+//
+// THE TWO SIZES ARE A TERNARY OVER TWO LITERAL THEME SIZES, which is
+// chrome.slint's own pattern for a text that has two registers, and it is a
+// deliberate choice: `font-size` bound to an `in property` folds to nothing,
+// EmbedForSoftwareRenderer bakes no glyph set at that size, and the text draws
+// at a silent fallback (theme.slint's own note at the top of the file). Both
+// arms of a ternary are literal, so both sets are baked. NEITHER SIZE IS NEW:
+// `size-head` and `size-body` are both already set in the serif on this page.
+component FigureBlock inherits Rectangle {
+    in property <string> figure;
+    in property <string> label;
+    in property <bool> compact: false;
+    property <length> figure-h: root.compact
+        ? Theme.stats-week-fig-h : Theme.stats-fig-figure-h;
+    property <length> label-y: root.compact
+        ? Theme.stats-week-label-y : Theme.stats-fig-label-y;
+    property <length> label-h: root.compact
+        ? Theme.stats-week-label-h : Theme.stats-fig-label-h;
+    background: transparent;
+
+    // A VALUE that stays on one line.
+    Text {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: root.figure-h;
+        text: root.figure;
+        font-family: Theme.face-serif;
+        font-size: root.compact ? Theme.size-body : Theme.size-head;
+        color: Theme.ink;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    // A RUNNING LINE, on the block's own column: two of the nine labels take
+    // two lines at this width and the block reserves the room for them. The
+    // week's own three are one line each on a column that wide.
+    Text {
+        x: 0;
+        y: root.label-y;
+        width: parent.width;
+        height: root.label-h;
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+}
+
+// One row of the Books band.
+component BookRow inherits Rectangle {
+    in property <StatBook> book;
+    background: transparent;
+
+    // The plate the launcher already caches, in My Library's own box and its
+    // own hairline frame. A book with no artwork draws the book glyph, which
+    // is what every other plate on this device does.
+    Rectangle {
+        x: Theme.lib-plate-x;
+        y: Theme.lib-plate-dy;
+        width: Theme.lib-plate-w;
+        height: Theme.lib-plate-h;
+        background: Theme.paper;
+        border-color: Theme.lib-plate-frame;
+        border-width: Theme.hairline;
+        clip: true;
+        if root.book.has-cover: Image {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            source: root.book.cover;
+            image-fit: contain;
+            image-rendering: pixelated;
+        }
+        if !root.book.has-cover: IcBook {
+            x: (parent.width - parent.height / 2) / 2;
+            y: parent.height / 4;
+            size: parent.height / 2;
+            tone: Theme.ink;
+        }
+    }
+
+    // A VALUE: the title in the serif, elided to the room the right-hand
+    // column leaves.
+    Text {
+        x: Theme.lib-row-text-x;
+        y: Theme.stats-row-title-y;
+        width: Theme.stats-row-right-x - Theme.lib-row-text-x - Theme.margin;
+        height: Theme.stats-row-title-h;
+        text: root.book.title;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    // And the author under it. A book whose record carries none draws no line
+    // at all rather than a placeholder.
+    if root.book.author != "": Text {
+        x: Theme.lib-row-text-x;
+        y: Theme.stats-row-author-y;
+        width: Theme.stats-row-right-x - Theme.lib-row-text-x - Theme.margin;
+        height: Theme.stats-row-author-h;
+        text: root.book.author;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    Text {
+        x: Theme.stats-row-right-x; y: Theme.stats-row-caps-y;
+        width: Theme.stats-row-right-w; height: Theme.stats-row-caps-h;
+        text: root.book.sittings; font-family: Theme.face-sans; font-size: Theme.home-caps;
+        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+    }
+    // The progress rule: the sliders' own track with ink to the position.
+    Rectangle {
+        x: Theme.lib-row-text-x;
+        y: Theme.stats-row-rule-y;
+        width: Theme.stats-row-rule-w;
+        height: Theme.stats-row-rule-h;
+        background: Theme.grey-rule;
+    }
+    Rectangle {
+        x: Theme.lib-row-text-x;
+        y: Theme.stats-row-rule-y;
+        width: Theme.stats-row-rule-w * Math.clamp(root.book.bar, 0.0, 1.0);
+        height: Theme.stats-row-rule-h;
+        background: Theme.ink;
+    }
+
+    // `5% READ · 46 PAGES AN HOUR`, in the caps register every caps line on
+    // this device is set in.
+    Text {
+        x: Theme.lib-row-text-x;
+        y: Theme.stats-row-caps-y;
+        width: Theme.stats-row-right-x - Theme.lib-row-text-x - Theme.margin;
+        height: Theme.stats-row-caps-h;
+        text: root.book.caps;
+        font-family: Theme.face-sans;
+        font-size: Theme.home-caps;
+        color: Theme.grey-mid;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // The right-hand column: the book's hours over what is left of it.
+    Text {
+        x: Theme.stats-row-right-x;
+        y: Theme.stats-row-title-y;
+        width: Theme.stats-row-right-w;
+        height: Theme.stats-row-title-h;
+        text: root.book.hours;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    Text {
+        x: Theme.stats-row-right-x;
+        y: Theme.stats-row-left-y;
+        width: Theme.stats-row-right-w;
+        height: Theme.stats-row-left-h;
+        text: root.book.left;
+        font-family: Theme.face-sans;
+        font-size: Theme.home-caps;
+        color: Theme.grey-mid;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // The separator under the row, which is My Library's own.
+    Rectangle {
+        x: Theme.lib-edge;
+        y: parent.height - Theme.hairline;
+        width: Theme.lib-edge-right - Theme.lib-edge;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+}
+
+export component StatsWindow inherits Window {
+    // --- the status strip of round 48 ---------------------------------------
+    //
+    // An app owns the panel while it runs, so a bar only the launcher drew
+    // would leave this app the one screen on the device with no clock on it.
+    // src/strip.rs decides which of the six answer here, and `light` is the
+    // one that does.
+    // --- the page's own words, every one composed in Rust --------------------
+    //
+    // `head-title` and not `title`, because `Window` already has one of those
+    // and it means the thing a window manager draws - which this device has
+    // none of. The name on the glass is the head's.
+    in property <[int]> history-days;
+    in property <[string]> history-months;
+    in property <string> history-month;
+    in property <string> history-longest;
+    in property <string> history-range;
+    in property <string> head-title;
+    in property <string> back-label: "My Apps";
+    in property <string> band-all;
+    in property <string> band-week;
+    in property <string> band-books;
+
+    /// The three device figures and their labels.
+    in property <[string]> figures;
+    in property <[string]> figure-labels;
+    /// The donut, its sentence, and the two figure blocks beside it.
+    in property <float> donut;
+    in property <string> donut-figure;
+    in property <string> donut-label;
+    in property <[string]> donut-cells;
+    in property <[string]> donut-cell-labels;
+    /// The week: seven days, and the three figure blocks beside them.
+    in property <[StatDay]> week;
+    in property <[string]> week-cells;
+    in property <[string]> week-cell-labels;
+    /// The rows THIS PAGE draws, already cut to the page by Rust exactly as My
+    /// Library's are, and the sentence a device with no record at all says.
+    in property <[StatBook]> books;
+    in property <string> empty-line;
+
+    /// Which page is showing, and how many there are. One page draws no dots.
+    in property <int> page: 0;
+    in property <int> pages: 1;
+    callback paged(int);
+    callback back();
+    out property <bool> overlay-open: false;
+
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader { x: 0; y: 0; width: parent.width; heading: root.head-title; back-label: root.back-label; back => { root.back(); } }
+
+    // === PAGE ONE: the overview ==============================================
+
+    // The three device figure blocks the reader's own sheet has: total hours,
+    // average sitting, pages a minute.
+    if root.page == 0: Rectangle {
+        x: Theme.margin;
+        y: Theme.stats-figs-y - 40px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: Theme.stats-figs-h;
+        background: transparent;
+        for cell[i] in root.figures: FigureBlock {
+            x: i * Theme.stats-fig-w;
+            y: 0;
+            width: Theme.stats-fig-w - Theme.margin / 2;
+            height: parent.height;
+            figure: cell;
+            label: root.figure-labels[i];
+        }
+        // A hairline between the cells, which is the sheet's own separator.
+        for cell[i] in root.figures: Rectangle {
+            x: i * Theme.stats-fig-w - Theme.margin / 4;
+            y: 8px;
+            width: i == 0 ? 0px : Theme.hairline;
+            height: parent.height - 40px;
+            background: Theme.grey-mid;
+        }
+    }
+
+    if root.page == 0: Band { y: Theme.stats-all-y - 40px; label: root.band-all; }
+
+    // The finished donut, at the ring the Home card's book form is drawn with.
+    if root.page == 0: IcRing {
+        x: Theme.stats-donut-x;
+        y: Theme.stats-donut-y - 40px;
+        size: Theme.stats-donut;
+        pen: Theme.stats-donut-pen;
+        at: root.donut;
+    }
+    if root.page == 0: Text {
+        x: Theme.stats-donut-x;
+        y: Theme.stats-donut-y - 40px;
+        width: Theme.stats-donut;
+        height: Theme.stats-donut;
+        text: root.donut-figure;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    // A RUNNING LINE beside it, on its own column.
+    if root.page == 0: Text {
+        x: Theme.stats-donut-label-x;
+        y: Theme.stats-donut-label-y - 40px;
+        width: Theme.stats-donut-label-w;
+        height: 120px;
+        text: root.donut-label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+    if root.page == 0: Rectangle {
+        x: Theme.stats-cell-x;
+        y: Theme.stats-donut-y - 40px;
+        width: 2 * Theme.stats-cell-w;
+        height: Theme.stats-donut;
+        background: transparent;
+        for cell[i] in root.donut-cells: FigureBlock {
+            x: i * Theme.stats-cell-w;
+            y: 0;
+            width: Theme.stats-cell-w - Theme.margin / 2;
+            height: parent.height;
+            figure: cell;
+            label: root.donut-cell-labels[i];
+        }
+        for cell[i] in root.donut-cells: Rectangle {
+            x: i * Theme.stats-cell-w - Theme.margin / 4;
+            y: 8px;
+            width: Theme.hairline;
+            height: parent.height - 40px;
+            background: Theme.grey-mid;
+        }
+    }
+
+    if root.page == 0: Band { y: Theme.stats-week-y - 40px; label: root.band-week; }
+
+    // THE WEEK, DRAWN LARGE (mockup R1): the track grey for the days behind
+    // today and ink for today, with the weekday initials under them and
+    // today's initial in ink.
+    if root.page == 0: Rectangle {
+        x: Theme.margin;
+        y: Theme.stats-bars-y - 40px;
+        width: 7 * Theme.stats-bar-pitch;
+        height: Theme.stats-bars-h;
+        background: transparent;
+        for day[i] in root.week: Rectangle {
+            x: i * Theme.stats-bar-pitch;
+            width: Theme.stats-bar-w;
+            // A DAY WITH NO READING IS A HAIRLINE and not a gap: a missing bar
+            // in a row of seven is not readable as a day.
+            height: max(parent.height * day.bar, Theme.stats-row-rule-h);
+            y: parent.height - self.height;
+            background: day.today ? Theme.ink : Theme.grey-rule;
+        }
+    }
+    if root.page == 0: Rectangle {
+        x: Theme.margin;
+        y: Theme.stats-bars-label-y - 40px;
+        width: 7 * Theme.stats-bar-pitch;
+        height: Theme.stats-bars-label-h;
+        background: transparent;
+        for day[i] in root.week: Text {
+            x: i * Theme.stats-bar-pitch;
+            y: 0;
+            width: Theme.stats-bar-w;
+            height: parent.height;
+            text: day.initial;
+            font-family: Theme.face-sans;
+            font-size: Theme.home-caps;
+            color: day.today ? Theme.ink : Theme.grey-mid;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+    // And the three figure blocks beside them, in the compact register: three
+    // blocks on one pitch, and THE COLUMN'S FOOT IS THE BOOKS BAND'S HEAD.
+    // `statsmodel::the_books_band_begins_where_the_week_column_ends` reads
+    // ui/theme.slint and holds that true, because a column that outgrows its
+    // own band is the fault this arrangement was rebuilt to fix.
+    if root.page == 0: Rectangle {
+        x: Theme.stats-week-cell-x;
+        y: Theme.stats-week-cell-y - 40px;
+        width: Theme.page-w - Theme.margin - Theme.stats-week-cell-x;
+        height: 3 * Theme.stats-week-cell-h;
+        background: transparent;
+        for cell[i] in root.week-cells: FigureBlock {
+            x: 0;
+            y: i * Theme.stats-week-cell-h;
+            width: parent.width;
+            height: Theme.stats-week-cell-h;
+            figure: cell;
+            label: root.week-cell-labels[i];
+            compact: true;
+        }
+    }
+
+    if root.page == 1: Rectangle {
+        width: parent.width; height: parent.height; background: transparent;
+        Band { y: 270px; label: "Days You Read"; }
+        for month[m] in root.history-months: Rectangle {
+            x: Theme.margin + m * 402px; y: 344px; width: 332px; height: 290px;
+            Text { x: 0; y: 0; width: parent.width; height: 52px;
+                text: month; font-family: Theme.face-serif; font-size: 32px;
+                vertical-alignment: center; overflow: elide; }
+            for day[d] in ["M", "T", "W", "T", "F", "S", "S"]: Text {
+                x: d * 47.4px; y: 62px; width: 47.4px; height: 32px;
+                wrap: no-wrap; text: day; font-family: Theme.face-sans; font-size: 22px;
+                color: Theme.grey-mid; horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        for day[i] in root.history-days: Rectangle {
+            x: Theme.margin + floor(i / 42) * 402px + mod(i,7) * 47.4px + (47.4px - self.width) / 2;
+            y: 454px + floor(mod(i,42) / 7) * 32px + (16px - self.height) / 2;
+            width: day == 1 ? 16px : 12px; height: self.width;
+            border-radius: self.width / 2;
+            background: day < 0 ? transparent : day == 1 ? Theme.ink : Theme.grey-rule;
+        }
+        Text {
+            x: Theme.margin; y: 650px; width: Theme.page-w - 2 * Theme.margin; height: 40px;
+            text: "Black dots mark reading days · " + root.history-range;
+            font-family: Theme.face-sans; font-size: 25px;
+            vertical-alignment: center; color: Theme.grey-mid; overflow: elide;
+        }
+        FigureBlock { x: Theme.margin; y: 740px; width: 530px; height: 150px;
+            figure: root.history-month; label: "Reading this month"; }
+        Rectangle { x: 632px; y: 740px; width: 1px; height: 138px; background: Theme.grey-rule; }
+        FigureBlock { x: 668px; y: 740px; width: 532px; height: 150px;
+            figure: root.history-longest; label: "Longest sitting"; }
+    }
+
+    // === THE BOOKS BAND, on both kinds of page ===============================
+
+    Band {
+        y: root.page == 1 ? 920px : (root.page == 0 ? Theme.stats-books-y : Theme.stats-books-two-y) - 40px;
+        label: root.band-books;
+    }
+
+    for book[i] in root.books: BookRow {
+        x: 0;
+        y: (root.page == 1 ? 970px : (root.page == 0 ? Theme.stats-list-top : Theme.stats-page-two-top) - 40px) + i * Theme.stats-row;
+        width: Theme.page-w;
+        height: Theme.stats-row;
+        book: book;
+    }
+
+    // A RUNNING LINE, said where the first row would go, on a device whose
+    // reader has no record at all.
+    if root.books.length == 0: Text {
+        x: Theme.margin;
+        y: (root.page == 1 ? 970px : (root.page == 0 ? Theme.stats-list-top : Theme.stats-page-two-top) - 40px) + 24px;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: 120px;
+        text: root.empty-line;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+
+    // === THE PAGER ===========================================================
+    //
+    // Centred dots at the foot, one per page: the page you are on is a filled
+    // disc and the others are rings of the same size. BOTH ARE IN INK - a
+    // ring is where you are not, not a control that has been turned off, and
+    // this device does not grey a control out.
+    //
+    // THE ROW IS RESERVED whenever it exists: `statsmodel::flow` takes
+    // `stats-pager-clear` off every page's floor before it counts a row, so
+    // nothing is ever drawn under or over these.
+    if root.pages > 1: Rectangle {
+        x: (Theme.page-w - root.pages * Theme.stats-pager-pitch) / 2;
+        y: Theme.stats-pager-y;
+        width: root.pages * Theme.stats-pager-pitch;
+        height: Theme.stats-pager-dot;
+        background: transparent;
+        for dot[i] in root.pages: Rectangle {
+            x: i * Theme.stats-pager-pitch
+                + (Theme.stats-pager-pitch - Theme.stats-pager-dot) / 2;
+            y: 0;
+            width: Theme.stats-pager-dot;
+            height: Theme.stats-pager-dot;
+            border-radius: Theme.stats-pager-dot / 2;
+            border-width: Theme.hairline;
+            border-color: Theme.ink;
+            background: i == root.page ? Theme.ink : Theme.paper;
+        }
+    }
+    // The whole foot takes the press, in two halves, which is how every other
+    // paged surface on this device is turned. A tap on the half you are
+    // already at the end of does nothing, and Rust says so.
+    if root.pages > 1: TouchArea {
+        x: 0;
+        y: Theme.stats-pager-y - Theme.stats-pager-touch-h / 2;
+        width: Theme.page-w / 2;
+        height: Theme.stats-pager-touch-h;
+        clicked => { root.paged(-1); }
+    }
+    if root.pages > 1: TouchArea {
+        x: Theme.page-w / 2;
+        y: Theme.stats-pager-y - Theme.stats-pager-touch-h / 2;
+        width: Theme.page-w / 2;
+        height: Theme.stats-pager-touch-h;
+        clicked => { root.paged(1); }
+    }
+
+    // --- glyph coverage --------------------------------------------------------
+    //
+    // ui/app.slint's own rule on this root: Slint's software-renderer font
+    // embedding bakes only the characters it can SEE in a string literal in
+    // this compilation unit, plus ASCII. Runtime titles and author names
+    // need Latin-1 accents and typographic punctuation in this separate root.
+    Text {
+        visible: false;
+        text: "·–‘’“”—…ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ";
+        font-family: Theme.face-sans;
+        font-size: Theme.home-caps;
+    }
+
+}

@@ -1,0 +1,98 @@
+input: gpio-keys: a key that wakes the shallow suspend tier only
+
+The Kobo Libra 2's page keys wake stock's sleep behind the screen and do
+not wake a sleep somebody asked for. Stock's device tree (Libra 2 GPL
+drop, arch/arm/boot/dts/imx6sll-e70k14-base.dts) marks both page keys
+gpio-key,wakeup and gpio-key,do-not-wakeup-hibernation, and stock's
+gpio_keys.c arms such a key in its suspend only while gSleep_Mode_Suspend
+is clear: the shallow tier.
+
+Mainline reads gpio-key,wakeup as the legacy name of wakeup-source and
+knows nothing of the second property, so a page key could either wake
+every sleep or none. This reads stock's property under stock's name and
+arms such a key only in the shallow tier (patch 0052's flag). A key
+skipped for the deep tier is not marked suspended either, so a press of
+it during a deep sleep is not replayed as a wake press after something
+else ended that sleep. Keys without the property are untouched, and so is
+every board that does not use it.
+
+--- a/drivers/input/keyboard/gpio_keys.c
++++ b/drivers/input/keyboard/gpio_keys.c
+@@ -819,6 +819,17 @@
+ 			/* legacy name */
+ 			fwnode_property_read_bool(child, "gpio-key,wakeup");
+ 
++		/*
++		 * Stock's own property, under stock's own name (Libra 2 GPL
++		 * drop, arch/arm/boot/dts/imx6sll-e70k14-base.dts, both page
++		 * keys, read by its gpio_keys.c into
++		 * do_not_wakeup_in_hibernation): the key wakes a sleep taken
++		 * behind the screen and not a sleep somebody asked for.
++		 */
++		button->wakeup_shallow_only = button->wakeup &&
++			fwnode_property_read_bool(child,
++				"gpio-key,do-not-wakeup-hibernation");
++
+ 		fwnode_property_read_u32(child, "wakeup-event-action",
+ 					 &button->wakeup_event_action);
+ 
+@@ -1002,6 +1013,21 @@
+ 			 bdata->irq, error);
+ }
+ 
++/*
++ * THE TWO SUSPEND TIERS (patch 0052), as stock's gpio_keys_suspend reads
++ * them: a key marked gpio-key,do-not-wakeup-hibernation is armed only when
++ * gSleep_Mode_Suspend is clear. It is also not marked suspended, so a
++ * press of it during a deep sleep is not replayed as a wake press after a
++ * different source ended that sleep.
++ */
++extern int gSleep_Mode_Suspend;
++
++static bool gpio_keys_button_wakes_now(const struct gpio_keys_button *button)
++{
++	return button->wakeup &&
++	       !(button->wakeup_shallow_only && gSleep_Mode_Suspend);
++}
++
+ static int __maybe_unused
+ gpio_keys_enable_wakeup(struct gpio_keys_drvdata *ddata)
+ {
+@@ -1011,6 +1037,9 @@
+ 
+ 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
+ 		bdata = &ddata->data[i];
++		if (bdata->button->wakeup &&
++		    !gpio_keys_button_wakes_now(bdata->button))
++			continue;
+ 		if (bdata->button->wakeup) {
+ 			error = gpio_keys_button_enable_wakeup(bdata);
+ 			if (error)
+@@ -1024,7 +1053,7 @@
+ err_out:
+ 	while (i--) {
+ 		bdata = &ddata->data[i];
+-		if (bdata->button->wakeup)
++		if (gpio_keys_button_wakes_now(bdata->button))
+ 			gpio_keys_button_disable_wakeup(bdata);
+ 		bdata->suspended = false;
+ 	}
+--- a/include/linux/gpio_keys.h
++++ b/include/linux/gpio_keys.h
+@@ -15,6 +15,8 @@
+  * @desc:		label that will be attached to button's gpio
+  * @type:		input event type (%EV_KEY, %EV_SW, %EV_ABS)
+  * @wakeup:		configure the button as a wake-up source
++ * @wakeup_shallow_only:	wake from the shallow suspend tier only, never
++ *			from the deep one (gSleep_Mode_Suspend set)
+  * @wakeup_event_action:	event action to trigger wakeup
+  * @debounce_interval:	debounce ticks interval in msecs
+  * @can_disable:	%true indicates that userspace is allowed to
+@@ -30,6 +32,7 @@
+ 	const char *desc;
+ 	unsigned int type;
+ 	int wakeup;
++	bool wakeup_shallow_only;
+ 	int wakeup_event_action;
+ 	int debounce_interval;
+ 	bool can_disable;

@@ -1,0 +1,128 @@
+imx6sll: anatop: the 2P5 is pulled down for LPDDR3 too, when the mix is off
+
+Mainline's imx_anatop_pre_suspend pulls the 2P5 (VDD_HIGH_CAP) down for
+the sleep on LPDDR2 only and keeps the weak regulator on for anything
+else. NXP's 4.1.15 does it for LPDDR2 and LPDDR3 alike, and only when no
+USB or ENET wake is armed, because the USB PHY needs the 2P5 to see VBUS.
+On the i.MX6SLL that condition is patch 0041's own: a wake source in the
+Mega/Fast mix keeps the mix, and the USB in it, powered; with the mix off
+nothing in it can wake the SoC and the 2P5 may go. That is how the Kobo
+Libra 2 sleeps under its stock kernel.
+
+The record disagrees on the DDR: LPDDR3 by stock's compatible and patch
+0041 (the MMDC's MDMISC DDR_TYPE field reads 3, the vendor's
+IMX_MMDC_DDR_TYPE_LPDDR3, added to mxc.h), LPDDR2 by U-Boot's board name
+and our DTS comment. A late_initcall prints what the MMDC reports so the
+record can be corrected; on LPDDR2 the pull-down was already mainline's
+choice and this patch only adds the mix gate to it.
+
+Not copied: the vendor's VDD_HIGH to VDD_SNVS disconnect on the 6SLL
+(MISC0 bit 0x1000 there, which is the bit mainline's weak-2P5 path reads
+as STOP_MODE_CONFIG on this SoC); it changes the USB-wake path and needs
+its own look. Other SoCs keep mainline's rule.
+
+Expected gain at most 0.3 mA, the whole STANDBY to DSM difference of
+VDD_HIGH_IN in IMX6SLLCEC Table 12 (0.30 against 0.03 mA, which includes
+the 1P1 as well), unattributed. Round 84,
+docs/plans/round-84-pmic-suspend-state.md: its own bench leg
+r84-anatop-2p5 after the DTS leg; dropped if the wake fails or the drain
+is higher than the DTS leg's.
+
+diff -ruN a/arch/arm/mach-imx/anatop.c b/arch/arm/mach-imx/anatop.c
+--- a/arch/arm/mach-imx/anatop.c	2026-09-15 22:40:55
++++ b/arch/arm/mach-imx/anatop.c	2026-09-15 22:40:55
+@@ -65,9 +65,35 @@
+ 		BM_ANADIG_ANA_MISC0_DISCON_HIGH_SNVS);
+ }
+ 
++/*
++ * Whether the 2P5 (VDD_HIGH_CAP) may be pulled down for the coming sleep
++ * instead of being held up by the weak regulator. DDR3 IO needs it, LPDDR2
++ * and LPDDR3 do not, and mainline asks about LPDDR2 only. NXP's 4.1.15
++ * anatop.c asks about both and adds "no USB or ENET wake armed", because
++ * the USB PHY needs the 2P5 to see VBUS. On the i.MX6SLL that question is
++ * answered by the GPC's Mega/Fast mix decision (patch 0041): a wake source
++ * in the mix keeps the mix, and the USB in it, powered and the weak
++ * regulator stays; with the mix off nothing in it can wake the SoC and the
++ * 2P5 may go, which is how the Kobo Libra 2 sleeps under its stock kernel.
++ * Other SoCs keep mainline's rule. The vendor also disconnects VDD_HIGH from
++ * VDD_SNVS on the 6SLL (its MISC0 bit 0x1000, the very bit the weak-2P5
++ * path above reads as STOP_MODE_CONFIG on this SoC); that is NOT copied
++ * here, it changes the USB-wake path and is a separate item.
++ */
++static bool imx_anatop_2p5_pulldown_wanted(void)
++{
++	int ddr = imx_mmdc_get_ddr_type();
++
++	if (cpu_is_imx6sll())
++		return (ddr == IMX_DDR_TYPE_LPDDR2 ||
++			ddr == IMX_MMDC_DDR_TYPE_LPDDR3) &&
++		       imx_gpc_is_mf_mix_off();
++	return ddr == IMX_DDR_TYPE_LPDDR2;
++}
++
+ void imx_anatop_pre_suspend(void)
+ {
+-	if (imx_mmdc_get_ddr_type() == IMX_DDR_TYPE_LPDDR2)
++	if (imx_anatop_2p5_pulldown_wanted())
+ 		imx_anatop_enable_2p5_pulldown(true);
+ 	else
+ 		imx_anatop_enable_weak2p5(true);
+@@ -78,9 +104,11 @@
+ 		imx_anatop_disconnect_high_snvs(true);
+ }
+ 
++/* GPC_PGC_MF_PDN still holds the sleep's decision here; the GPC's own
++ * post-resume, which clears it, runs after this one (pm-imx6.c). */
+ void imx_anatop_post_resume(void)
+ {
+-	if (imx_mmdc_get_ddr_type() == IMX_DDR_TYPE_LPDDR2)
++	if (imx_anatop_2p5_pulldown_wanted())
+ 		imx_anatop_enable_2p5_pulldown(false);
+ 	else
+ 		imx_anatop_enable_weak2p5(false);
+@@ -154,6 +182,29 @@
+ 	mxc_set_cpu_type(digprog >> 16 & 0xff);
+ 	imx_set_soc_revision(revision);
+ }
++
++/*
++ * Which DDR the MMDC reports, once at boot, because the record disagrees:
++ * U-Boot's board name (lpddr2_512m) and our DTS comment say LPDDR2, stock's
++ * compatible and patch 0041 say LPDDR3. A late_initcall so that the MMDC,
++ * a platform driver, has read MDMISC first.
++ */
++static int __init imx_anatop_ddr_readout(void)
++{
++	int ddr;
++
++	if (!cpu_is_imx6sll())
++		return 0;
++	ddr = imx_mmdc_get_ddr_type();
++	pr_info("anatop: the MMDC says DDR type %d (%s), so a sleep with the M/F mix off %s the 2P5\n",
++		ddr,
++		ddr == IMX_DDR_TYPE_LPDDR2 ? "LPDDR2" :
++		ddr == IMX_MMDC_DDR_TYPE_LPDDR3 ? "LPDDR3" : "DDR3 or unread",
++		(ddr == IMX_DDR_TYPE_LPDDR2 || ddr == IMX_MMDC_DDR_TYPE_LPDDR3) ?
++		"pulls down" : "keeps the weak regulator on");
++	return 0;
++}
++late_initcall(imx_anatop_ddr_readout);
+ 
+ void __init imx_anatop_init(void)
+ {
+diff -ruN a/arch/arm/mach-imx/mxc.h b/arch/arm/mach-imx/mxc.h
+--- a/arch/arm/mach-imx/mxc.h	2026-09-15 22:40:55
++++ b/arch/arm/mach-imx/mxc.h	2026-09-15 22:40:55
+@@ -15,6 +15,11 @@
+ #endif
+ 
+ #define IMX_DDR_TYPE_LPDDR2		1
++/*
++ * What the MMDC's MDMISC DDR_TYPE field reads on an i.MX6SLL with LPDDR3
++ * (NXP's tree names it the same); LPDDR2 reads 1 above, DDR3 reads 0.
++ */
++#define IMX_MMDC_DDR_TYPE_LPDDR3	3
+ 
+ #ifndef __ASSEMBLY__
+ 

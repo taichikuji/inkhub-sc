@@ -1,0 +1,2 @@
+libra2-update: Reading a release from a folder rather than asking the network. (/tmp/rec/fake-release)
+libra2-update: This release is not genuine, so nothing has been kept. (the signature does not verify against any key in /tmp/rec/etc-inkhub)

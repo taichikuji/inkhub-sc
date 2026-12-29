@@ -1,0 +1,36 @@
+--- a/crengine/src/lvtinydom/ldomdoccacheimpl.cpp
++++ b/crengine/src/lvtinydom/ldomdoccacheimpl.cpp
+@@ -180,6 +180,12 @@
+     lvsize_t dirsize = allocSize;
+     for (int i = 0; i < _files.length();) {
+         if (LVFileExists(_cacheDir + _files[i]->filename)) {
++            // Source EPUB bytes are not cache bytes. Refresh persisted estimates
++            // before enforcing the budget, including indexes from older builds.
++            LVStreamRef actual = LVOpenFileStream((_cacheDir + _files[i]->filename).c_str(), LVOM_READ);
++            if (!actual.isNull())
++                _files[i]->size = (lUInt32)actual->GetSize();
++            actual.Clear();
+             if ((i > 0 || allocSize > 0) && dirsize + _files[i]->size > _maxSize) {
+                 if (LVDeleteFile(_cacheDir + _files[i]->filename)) {
+                     _files.erase(i, 1);
+@@ -355,7 +361,11 @@
+     }
+     if (findFileIndex(pathname) >= 0)
+         LVDeleteFile(pathname);
+-    reserve(fileSize / 10);
++    // Images stay in the EPUB. Its size cannot predict this layout's cache.
++    // Enforce the budget using completed cache files, retaining the existing
++    // policy that the newest entry can exceed the budget by itself.
++    (void)fileSize;
++    reserve(0);
+     //res = LVMapFileStream( (_cacheDir+fn).c_str(), LVOM_APPEND, fileSize );
+     LVDeleteFile(pathname); // try to delete, ignore errors
+     res = LVOpenFileStream(pathname.c_str(), LVOM_APPEND | LVOM_FLAG_SYNC);
+@@ -375,6 +385,6 @@
+     res = LVCreateCompareTestStream(res, stream2);
+ #endif
+ #endif
+-    moveFileToTop(fn, fileSize);
++    moveFileToTop(fn, (lUInt32)res->GetSize());
+     return res;
+ }

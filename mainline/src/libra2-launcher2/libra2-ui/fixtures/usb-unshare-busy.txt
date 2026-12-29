@@ -1,0 +1,2 @@
+/repo/mainline/rootfs/usr/sbin/libra2-usb: 421: cannot create /tmp/libra2-usb-record/refuse_eject/sys/config/usb_gadget/libra2/functions/mass_storage.0/lun.0/file: Permission denied
+libra2-usb: The computer has not finished with the drive. Eject it there first. (the host is holding the medium)

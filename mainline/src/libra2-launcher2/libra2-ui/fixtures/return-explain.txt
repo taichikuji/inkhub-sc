@@ -1,0 +1,8 @@
+libra2-return-to-kobo: This puts Kobo's own software back on the device.
+libra2-return-to-kobo: It copies Kobo's own start-up files out of the recovery area this device has always carried, and puts them back where the device looks for them. (the kernel and the device tree, out of /upgrade on the recovery partition)
+libra2-return-to-kobo: Then it tells the device to start Kobo's restore instead of this system, and restarts. (Kobo's own u-boot.recovery blob, written over the start-up settings exactly as Kobo's own scripts write it)
+libra2-return-to-kobo: Kobo's restore does the rest on its own: it puts Kobo's software back and turns the device off when it has finished.
+libra2-return-to-kobo: Everything on the device is erased. Your books, your settings and this system all go. (the restore reformats both the system partition and the book partition with no prompt of any kind)
+libra2-return-to-kobo: Nothing here is our own idea of how to undo an install: every step is one Kobo's own recovery already does.
+libra2-return-to-kobo: Nothing is written until every file has been found and read, and every write is read back afterwards.
+libra2-return-to-kobo: Run it with --dry-run to make every check and every read without writing one byte.

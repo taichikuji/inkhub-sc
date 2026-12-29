@@ -1,0 +1,679 @@
+#!/bin/sh
+#
+# Power management: start libra2-powerd.
+#
+# After S40 (WiFi), because powerd tears the radio down before a suspend and
+# there is no point starting it before the thing it will be tearing down. Well
+# before S99, because the splash is the last word and this must not delay it.
+#
+# Nothing here may block or fail the boot. powerd is started in the background
+# and this script does not wait for it; if it will not start, that is a device
+# that drains its battery in a day, which is bad, and not a device with no way
+# in, which is worse. Every path out of start() is success.
+#
+# THIS SCRIPT SHIPS ON THE MAINLINE IMAGE FROM ROUND 14f (DEVIATIONS 376).
+# From round 5a' to round 16a the p1 build laid a stub over it, because no
+# suspend had been run on the mainline kernel. One has now: build 283 on the
+# dev unit, 2026-09-02, cable out, a full mem cycle in and back out on the
+# power button with the frontlight levels and the USB link intact. The stub is
+# deleted and the only thing between this script and the daemon is the
+# capability scan below, which had to be written because the node numbers in
+# layout.conf are the stock kernel's.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+DAEMON=/usr/sbin/libra2-powerd
+PM=/usr/sbin/pm
+POWEROFF=/sbin/poweroff
+FINDER=libra2-input
+
+# The charger's wakeup switch, as a GLOB (round 14h). The instance number is
+# the MFD cell's auto id and it is not stable across kernels: it moves when the
+# cell list in drivers/mfd/rohm-bd71828.c moves. apply_cable_wakes has the rest
+# of the argument.
+CHARGER_WAKEUP_GLOB="/sys/bus/platform/devices/bd71828-power.*/power/wakeup"
+
+
+# How long the capability scan below is given before it gives up, in one-second
+# tries. S46libra2-powerkey's number, for the same reason: the input drivers
+# probe at about four seconds and this script runs well after that, so the
+# normal case costs nothing and this is only the margin.
+FIND_TRIES=10
+
+# The stock Kobo rootfs has no /run, only /var/run, and these scripts get run
+# by hand on the stock system during pre-flash testing. Same choice
+# S40libra2-wifi makes. See DEVIATIONS.md item 28.
+if [ -d /run ]; then
+	RUN_DIR=/run
+else
+	RUN_DIR=/var/run
+fi
+PIDFILE="${RUN_DIR}/libra2-powerd.pid"
+# The capability scan runs in the background (see find_inputs), so the thing
+# that has to be stopped between "start" and the daemon existing is the scan,
+# not the daemon. Without this, a stop in that window kills nothing and the
+# scan starts a daemon behind it.
+FINDER_PIDFILE="${RUN_DIR}/libra2-powerd-find.pid"
+INHIBIT_FILE="${RUN_DIR}/${POWER_INHIBIT_NAME}"
+LOW_BATTERY_FILE="${RUN_DIR}/${POWER_LOW_BATTERY_NAME}"
+SLEEP_CARD_FILE="${RUN_DIR}/${POWER_SLEEP_CARD_NAME}"
+SLEEP_CARD_ACK="${RUN_DIR}/${POWER_SLEEP_CARD_ACK_NAME}"
+FRONTLIGHT_STATE="${RUN_DIR}/${POWER_FRONTLIGHT_STATE_NAME}"
+# The lock one sleep holds while it is running (round 14q). pm takes it and
+# removes it; the daemon only reads it, and is handed it with -k so there is
+# still one source of truth for where it lives.
+PM_LOCK_FILE="${RUN_DIR}/${POWER_PM_LOCK_NAME}"
+
+# The marker libra2-usb leaves while the card is a drive on a computer. Joined
+# here from that helper's own two keys rather than written out again, so a
+# rename there reaches the daemon. Not under RUN_DIR: this one is a mainline
+# helper's file and its directory is absolute in layout.conf, where the two
+# names above are joined at run time for the stock rootfs that has no /run.
+USB_SHARE_MARKER="${USB_SHARE_RUN_DIR}/${USB_SHARE_SYSLOG_MARKER}"
+
+BASE_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}"
+LOG_DIR="${BASE_DIR}/log"
+LOG_FILE="${LOG_DIR}/${POWER_LOG_NAME}"
+POWER_CONF="${BASE_DIR}/${POWER_CONF_NAME}"
+# Round 85: the card's copy of the kernel's learned battery capacity, beside
+# power.conf. powerd writes it; the fence below puts it back at boot.
+GAUGE_STATE="${BASE_DIR}/${POWER_GAUGE_STATE_NAME}"
+
+# Always returns 0: this is called in condition position all over the script.
+say() {
+	printf 'libra2-power: %s\n' "$*"
+	logger -t libra2-power "$*" 2>/dev/null || true
+	if [ -d "${LOG_DIR}" ]; then
+		printf '%s libra2-power: %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" \
+			>>"${LOG_FILE}" 2>/dev/null || true
+	fi
+	return 0
+}
+
+pid_alive() {
+	[ -f "$1" ] || return 1
+	pid="$(cat "$1" 2>/dev/null)"
+	[ -n "${pid}" ] || return 1
+	[ -d "/proc/${pid}" ]
+}
+
+# The evdev nodes powerd watches, FOUND BY CAPABILITY and not by number.
+#
+# THIS IS THE ONE THING ROUND 14f HAD TO CHANGE BEFORE THIS SCRIPT COULD SHIP
+# (DEVIATIONS 376). layout.conf's POWER_INPUT_DEVICES is event0, event3 and
+# event4, and that list was MEASURED ON THE STOCK 4.1.15 KERNEL. Under
+# mainline the numbering is different, and it is not even stable between
+# mainline boots: captured on the dev unit at
+# docs/display-perf/round7k-pt-flown-b199/koreader.log:51-60, event0 is
+# gpio-keys, event1 is bd71828-pwrkey, event2 is the Elan touchscreen and
+# event3 to event8 are further HID interfaces of the same touch controller,
+# while backups/recon/touch-trace-2026-08-31.tar's input-devices.txt has
+# gpio-keys on event3 and the power key on event8 from the same kernel.
+#
+# So the stock list under mainline would have watched gpio-keys and two HID
+# UNKNOWN nodes: NO POWER KEY, and NO TOUCHSCREEN. The daemon would have
+# opened three nodes, passed its own "not one could be opened" check, and then
+# slept the device in front of a reader turning pages by tapping the glass.
+# Every other consumer in this system already found its nodes by capability
+# (DEVIATIONS 175); this was the last one reading numbers.
+#
+# Sets "inputs" to powerd's -i arguments and "watching" to the paths alone.
+find_inputs() {
+	inputs=""
+	watching=""
+
+	if ! command -v "${FINDER}" >/dev/null 2>&1; then
+		# The stock rootfs, run by hand before a flash: no helper, and
+		# the numbers in layout.conf are that kernel's own measured
+		# ones, so there they are right. Said out loud rather than
+		# fallen back to quietly, because on the mainline image a
+		# missing helper means this list is wrong.
+		for d in ${POWER_INPUT_DEVICES}; do
+			[ -e "${d}" ] || continue
+			watching="${watching} ${d}"
+			inputs="${inputs} -i ${d}"
+		done
+		say "no ${FINDER} here, so the nodes come from layout.conf's POWER_INPUT_DEVICES:${watching:- none of them exist}"
+		say "those numbers are the STOCK kernel's and are wrong under mainline - this path is the pre-flash stock rootfs, not the image"
+		return 0
+	fi
+
+	i=0
+	while [ -z "${watching}" ] && [ "${i}" -lt "${FIND_TRIES}" ]; do
+		# touch and pagekeys are what a reader does; powerkey is the
+		# button, and the sleep cover rides in on the pagekeys node
+		# because key-cover is a child of the same gpio-keys node
+		# (mainline/dts/imx6sll-kobo-libra2.dts), so its SW_LID events
+		# arrive on a device this list already holds.
+		for what in touch pagekeys powerkey; do
+			d="$("${FINDER}" find "${what}" 2>/dev/null)" || d=""
+			[ -n "${d}" ] || continue
+			# The same node can answer to two of those words. Two
+			# -i on one path would be two open file descriptors on
+			# one device and every event counted twice.
+			case " ${watching} " in
+			*" ${d} "*) continue ;;
+			esac
+			watching="${watching} ${d}"
+			inputs="${inputs} -i ${d}"
+		done
+		[ -n "${watching}" ] || sleep 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# cable_wakes: whether moving the USB cable wakes a sleeping device
+# (round 14h, DEVIATIONS 387).
+#
+# THE MECHANISM, because the setting reads oddly without it. The BD71828's
+# children all sit behind ONE interrupt line, and that line is a wake source
+# because the power key needs it to be. So any child left unmasked across a
+# suspend ends the sleep, and two of the charger's children are the cable
+# arriving and the cable leaving. MEASURED on the dev unit, build 300,
+# 2026-09-03: pulling the USB cable out of a sleeping device woke it at once,
+# /sys/power/pm_wakeup_irq read 148 (the PMIC's line), bd71828-pwr-dcin-out
+# went 2 to 3, and the power key's own child never moved. Pushing the cable
+# back in woke it again.
+#
+# YES IS THE DEFAULT, AND THE REASON IS PARITY. Justin's stock Libra 2 was
+# tested on the same bench and does exactly the same thing: it wakes on the
+# plug and on the unplug. So a cable wake is what this hardware does and what
+# its owner expects, not a fault, and this OS follows it.
+#
+# WHAT THE SETTING IS FOR. A reader who would rather a device in a bag stayed
+# dark when a cable moves sets cable_wakes = no, and this writes "disabled"
+# into the charger's own wakeup switch at boot. What that costs is one thing: a
+# cable that arrived while the device slept is noticed the next time it wakes
+# rather than at the moment it happens. Charging is unaffected either way,
+# because charging is the PMIC's job and the PMIC does not sleep.
+#
+# MAINLINE PATCH 0032 IS WHAT MAKES THE WRITE MEAN ANYTHING. Before it the
+# driver set the wakeup flag at probe and never read it back, so this same
+# write succeeded, read back "disabled" and changed nothing at all. The two
+# halves ship in one image.
+#
+# THE RTC, THE POWER KEY AND THE SLEEP COVER STAY WAKE SOURCES either way. They
+# are other devices with wakeup switches of their own and this touches none of
+# them.
+#
+# Nothing here is fatal, like everything else in this script. A device whose
+# charger can still wake it is a device that wakes as stock does; a boot that
+# stopped here would be a device with no way in.
+
+# --- CABLE-WAKES BEGIN ---
+#
+# The one key this script reads for itself. Everything between these two
+# markers is self-contained: it needs POWER_CONF set and nothing else, no other
+# function in this script and no external command but tr. tests/47-power.sh
+# lifts it out and runs it against fixture config files, the way it lifts pm's
+# wake attribution out of pm.
+#
+# PARSED AND NEVER SOURCED. power.conf sits on a FAT partition that anyone can
+# write from any computer, so sourcing it would hand this script to whoever
+# last plugged the device in. Same rule pm follows, and the same handling: CRLF
+# endings are expected rather than an error because the file is edited on other
+# people's computers, and tr gets literal characters and never a POSIX class,
+# because Kobo's busybox 1.31 tr emits nothing at all for a class.
+#
+# It is read here rather than by libra2-powerd because the daemon has nothing
+# to do with it: the write happens once, at boot, and nothing later changes it.
+#
+# YES is the default because that is what stock does.
+CFG_cable_wakes=yes
+# What a bad value has to say for itself, set here and said by the caller, so
+# that this half needs nothing but the file.
+CABLE_WAKES_COMPLAINT=""
+CABLE_WAKES_TAB="$(printf '\t')"
+
+cable_wakes_strip() {
+	_s="$1"
+	while :; do
+		case "${_s}" in
+		' '*) _s="${_s#?}" ;;
+		"${CABLE_WAKES_TAB}"*) _s="${_s#?}" ;;
+		*) break ;;
+		esac
+	done
+	while :; do
+		case "${_s}" in
+		*' ') _s="${_s%?}" ;;
+		*"${CABLE_WAKES_TAB}") _s="${_s%?}" ;;
+		*) break ;;
+		esac
+	done
+	printf '%s' "${_s}"
+}
+
+read_cable_wakes() {
+	[ -f "${POWER_CONF}" ] || return 0
+	while IFS= read -r raw || [ -n "${raw}" ]; do
+		line="$(printf '%s' "${raw}" | tr -d '\r')"
+		line="$(cable_wakes_strip "${line}")"
+		# A commented-out line is the example file's whole shape, so
+		# this has to skip them before anything else looks at the key.
+		case "${line}" in
+		'' | '#'*) continue ;;
+		*=*) ;;
+		*) continue ;;
+		esac
+		key="$(cable_wakes_strip "${line%%=*}")"
+		[ "${key}" = "cable_wakes" ] || continue
+		val="$(cable_wakes_strip "${line#*=}")"
+		# The same spellings pm and the daemon take for a boolean, so a
+		# reader who writes "off" here is not told it means nothing.
+		case "${val}" in
+		yes | true | on | 1) CFG_cable_wakes=yes ;;
+		no | false | off | 0) CFG_cable_wakes=no ;;
+		*)
+			CABLE_WAKES_COMPLAINT="power.conf: cable_wakes wants yes or no, got \"${val}\" - keeping yes"
+			;;
+		esac
+	done <"${POWER_CONF}"
+	return 0
+}
+# --- CABLE-WAKES END ---
+
+# --- GAUGE-RESTORE BEGIN ---
+#
+# Round 85: the card's copy of the kernel's learned battery capacity, put back
+# into the battery node's charge_full at boot. Self-contained like the
+# CABLE-WAKES fence above: it needs GAUGE_STATE (the file) and
+# POWER_SUPPLY_DIR set and nothing else, no other function in this script and
+# no external command but tr and cat, so tests/47-power.sh lifts it out and
+# runs it against a fake tree.
+#
+# The line is "libra2-gauge 1 <uAh> <stamp> <check>", check being 9999999
+# less the uAh, which a torn vfat rename cannot produce by accident; the
+# arithmetic is $(( )), which every shell involved has. The file is
+# PARSED AND NEVER SOURCED, like power.conf, and for the same reason: the
+# card is a FAT partition anyone can write from any computer. The kernel accepts the
+# value only while it holds nothing it learned itself (mainline patch 0045),
+# so this can never overwrite a figure the chip has; a refused write is
+# reported as that, with what the chip holds. Every path returns 0.
+GAUGE_RESTORE_MESSAGE=""
+GAUGE_RESTORE_CR="$(printf '\r')"
+
+restore_gauge_state() {
+	GAUGE_RESTORE_MESSAGE=""
+	if [ ! -f "${GAUGE_STATE}" ]; then
+		GAUGE_RESTORE_MESSAGE="gauge: gauge.state is absent, so the gauge starts from the design figure until it learns"
+		return 0
+	fi
+	_line=""
+	IFS= read -r _line <"${GAUGE_STATE}" || true
+	_line="$(printf '%s' "${_line}" | tr -d "${GAUGE_RESTORE_CR}")"
+	_reason=""
+	# Word splitting is the point: five fields, or it is not the line.
+	# shellcheck disable=SC2086
+	set -- ${_line}
+	if [ "$#" -ne 5 ]; then
+		_reason="$# fields, not five"
+	elif [ "$1" != "libra2-gauge" ]; then
+		_reason="not a libra2-gauge line"
+	elif [ "$2" != "1" ]; then
+		_reason="version $2"
+	else
+		case "$3" in
+		'' | *[!0-9]*) _reason="charge_full is not a number" ;;
+		*)
+			if [ "$3" -lt 750000 ] || [ "$3" -gt 1950000 ]; then
+				_reason="charge_full $3 is outside 750000..1950000"
+			else
+				case "$5" in
+				'' | *[!0-9]*) _reason="the check is not a number" ;;
+				*)
+					if [ "$5" -ne "$((9999999 - $3))" ]; then
+						_reason="the check does not match"
+					fi
+					;;
+				esac
+			fi
+			;;
+		esac
+	fi
+	if [ -n "${_reason}" ]; then
+		GAUGE_RESTORE_MESSAGE="gauge: gauge.state is unreadable (${_reason}), ignored"
+		return 0
+	fi
+	_uah="$3"
+	_node=""
+	for _d in "${POWER_SUPPLY_DIR}"/*; do
+		[ -f "${_d}/type" ] || continue
+		if [ "$(cat "${_d}/type" 2>/dev/null)" = "Battery" ]; then
+			_node="${_d}"
+			break
+		fi
+	done
+	if [ -z "${_node}" ] || [ ! -e "${_node}/charge_full" ]; then
+		GAUGE_RESTORE_MESSAGE="gauge: this kernel has no charge_full, nothing to restore"
+		return 0
+	fi
+	# stderr first, so the shell's own complaint about a redirect it
+	# cannot open is silenced as well as the command's.
+	if echo "${_uah}" 2>/dev/null >"${_node}/charge_full"; then
+		GAUGE_RESTORE_MESSAGE="gauge: restored charge_full ${_uah} uAh from gauge.state"
+	else
+		_have="$(cat "${_node}/charge_full" 2>/dev/null)"
+		GAUGE_RESTORE_MESSAGE="gauge: the chip already holds a learned figure (${_have:-unreadable} uAh), so gauge.state was not applied"
+	fi
+	return 0
+}
+# --- GAUGE-RESTORE END ---
+
+# Non-fatal, like everything else here: a figure that was not restored is a
+# gauge that learns it again over the next full cycle.
+# --- PMIC-STOCK-PARITY BEGIN ---
+#
+# Put the BD71828's fourteen rail-enable registers back to the values stock's
+# own firmware leaves them at. Ruled 22 September 2026: stock is the reference
+# authority for this board, and every Libra 2 we use is identical hardware, so
+# stock's table is the right table without guesswork.
+#
+# WHY THIS CANNOT BE DONE IN THE DEVICE TREE. These registers SURVIVE A
+# REBOOT. Measured on the bench, 22 September 2026: forcing BUCK2_EN to 0x0e
+# and rebooting left it at 0x0e. Removing a rohm,dvs-* property stops us
+# writing a value, it does not undo one already written, so any unit that has
+# ever run our round-84 firmware keeps the stale bit for good. The device tree
+# has no lever for it either: rohm,dvs-suspend-voltage = <0> clears the enable
+# bits on an LDO, where the driver's oreg IS the enable register, but on a
+# BUCK it is inert (tested: neither BUCK2_EN 0x12 nor BUCK2_SUSP_VOLT 0x16
+# moved). So the one write that heals it is this one.
+#
+# The value that matters is BUCK2_EN. Ours read 0x0e against stock's 0x0a:
+# SUSP_EN set, holding VDD_SOC up through a suspend that stock lets it drop.
+# Worth a measured 0.8 mA of a 5.15 mA sleep, confirmed by a matched repeat
+# (rounds 88 and 89), and proven safe first by a one-minute on-cable sleep
+# with 64 MB of DRAM hashed identically either side.
+#
+# Non-fatal like everything else in this file: a register that will not read
+# or write is said once and the boot goes on.
+PMIC_I2C_BUS=2
+PMIC_I2C_ADDR=0x4b
+# reg=value, the stock Libra 2's own, read off a running N418 on 2026-09-22
+# and confirmed against stock's kernel binary, whose PMIC driver writes these
+# at probe and at every suspend. BUCK1..7 then LDO1..7 in register order, then
+# 0x4b, the PMIC's 32 kHz clock output.
+#
+# Two corrections the same evening, both from stock's binary and its live
+# registers: LDO3's enable register is 0x00, not the 0x10 an earlier read
+# gave (bit 4 is not a rail enable, so no current rides on it, but stock
+# writes 0x00); and 0x4b is 0x00, clock output OFF. Stock's driver writes
+# that at probe; nothing in this tree consumes the clock, so it was simply
+# left running.
+#
+# LDO5 (0x41) is 0x0e here, which is stock's IDLE image. In an explicit sleep
+# stock writes 0x0a instead, dropping LDO5 in the PMIC's suspend state; that
+# depends on the suspend tier and so is done in the kernel's suspend path,
+# not at boot (patch 0058).
+PMIC_STOCK_ENABLES="0x08=0x0e 0x12=0x0a 0x1c=0x0e 0x1f=0x0e 0x22=0x0e 0x25=0x00 0x2f=0x00 0x39=0x00 0x3b=0x00 0x3d=0x00 0x3f=0x00 0x41=0x0e 0x44=0x00 0x45=0x0e 0x4b=0x00"
+
+apply_pmic_stock_enables() {
+	command -v i2cget >/dev/null 2>&1 && command -v i2cset >/dev/null 2>&1 || {
+		say "no i2cget/i2cset here, so the PMIC rail enables are left as they are"
+		return 0
+	}
+	changed=0
+	for pair in ${PMIC_STOCK_ENABLES}; do
+		reg="${pair%%=*}"
+		want="${pair#*=}"
+		have="$(i2cget -f -y "${PMIC_I2C_BUS}" "${PMIC_I2C_ADDR}" "${reg}" 2>/dev/null)" || have=""
+		if [ -z "${have}" ]; then
+			say "PMIC register ${reg} would not read, so it is left alone"
+			continue
+		fi
+		[ "${have}" = "${want}" ] && continue
+		if i2cset -f -y "${PMIC_I2C_BUS}" "${PMIC_I2C_ADDR}" "${reg}" "${want}" 2>/dev/null; then
+			back="$(i2cget -f -y "${PMIC_I2C_BUS}" "${PMIC_I2C_ADDR}" "${reg}" 2>/dev/null)" || back=""
+			if [ "${back}" = "${want}" ]; then
+				changed=$((changed + 1))
+				say "PMIC ${reg} was ${have}, set to stock's ${want}"
+			else
+				say "PMIC ${reg} was ${have}, wrote ${want}, reads ${back:-nothing} - left as it is"
+			fi
+		else
+			say "PMIC ${reg} is ${have} and would not take stock's ${want}"
+		fi
+	done
+	if [ "${changed}" -eq 0 ]; then
+		say "the PMIC's rail enables already match stock's"
+	fi
+	return 0
+}
+# --- PMIC-STOCK-PARITY END ---
+
+apply_gauge_restore() {
+	restore_gauge_state
+	say "${GAUGE_RESTORE_MESSAGE}"
+	return 0
+}
+
+apply_cable_wakes() {
+	read_cable_wakes
+	[ -z "${CABLE_WAKES_COMPLAINT}" ] || say "${CABLE_WAKES_COMPLAINT}"
+
+	if [ "${CFG_cable_wakes}" = "yes" ]; then
+		say "cable_wakes is yes, so moving the USB cable wakes a sleeping device, which is what stock does"
+		return 0
+	fi
+
+	found=0
+	# Deliberately unquoted: this is a glob, and the whole point of the
+	# comment above it is that the instance number is not ours to name.
+	# shellcheck disable=SC2086
+	for w in ${CHARGER_WAKEUP_GLOB}; do
+		[ -e "${w}" ] || continue
+		found=1
+		if printf 'disabled\n' >"${w}" 2>/dev/null; then
+			say "cable_wakes is no, so the charger's wake is off (${w}) and moving the cable will not wake a sleeping device"
+		else
+			say "could not write ${w} - moving the cable may still wake this device out of sleep"
+		fi
+	done
+	if [ "${found}" -eq 0 ]; then
+		say "cable_wakes is no, but there is no ${CHARGER_WAKEUP_GLOB} on this kernel, so the charger's wake was left as the driver set it"
+	fi
+	return 0
+}
+
+clear_stale_inhibit() {
+	[ -e "${INHIBIT_FILE}" ] || return 0
+	holder="$(cat "${INHIBIT_FILE}" 2>/dev/null)"
+	# SDK holders name a PID; empty/manual hooks are intentionally unowned.
+	# /run is cleared by boot, not by a service restart under a live reader.
+	# The pid is the first word: the reader's hook says "<pid>
+	# transparent-idle" since round 97, and it is the pid that is stale.
+	holder="${holder%%[[:space:]]*}"
+	case "${holder}" in
+	'' | *[!0-9]* | 0) return 0 ;;
+	esac
+	[ ! -d "${POWER_PROC_DIR:-/proc}/${holder}" ] || return 0
+	rm -f "${INHIBIT_FILE}" && say "cleared ${INHIBIT_FILE} left by exited holder ${holder}"
+}
+
+apply_console_sleep() {
+	# Bootloader debug arguments can retain the UART during every suspend.
+	# Normal operation suspends it; explicit bench tools may opt out briefly.
+	_console=/sys/module/printk/parameters/console_suspend
+	_model=/proc/device-tree/model
+	[ -r "${_model}" ] || return 0
+	[ "$(tr -d '\000' < "${_model}")" = 'Kobo Libra 2' ] || return 0
+	[ -w "${_console}" ] || return 0
+	if printf 'Y\n' > "${_console}" && [ "$(cat "${_console}")" = Y ]; then
+		say 'serial console will suspend with the device'
+	else
+		say 'could not enable serial console suspend; low-power validation required'
+	fi
+}
+
+start() {
+	apply_console_sleep
+	if [ ! -x "${DAEMON}" ]; then
+		say "${DAEMON} is missing - no power management this boot"
+		say "the device will still work, it will just never sleep"
+		return 0
+	fi
+
+	if pid_alive "${PIDFILE}"; then
+		say "already running (pid $(cat "${PIDFILE}"))"
+		return 0
+	fi
+	rm -f "${PIDFILE}"
+
+	clear_stale_inhibit
+
+	# And the same for the low-battery hook, for the same reason: it says
+	# "the battery is low right now", and one left behind by a session that
+	# ended badly would have the launcher showing a warning about a
+	# measurement nobody has taken yet.
+	if [ -e "${LOW_BATTERY_FILE}" ]; then
+		rm -f "${LOW_BATTERY_FILE}" &&
+			say "cleared a leftover ${LOW_BATTERY_FILE} from before the reboot"
+	fi
+
+	# The two files a sleep cycle can leave behind. Same reasoning as the
+	# two above: a request left by a session that ended badly would have the
+	# launcher drawing a sleep card at a device that is wide awake, and a
+	# parked frontlight level would be put back over whatever the reader has
+	# since chosen.
+	for stale in "${SLEEP_CARD_FILE}" "${SLEEP_CARD_ACK}" "${FRONTLIGHT_STATE}" \
+		"${PM_LOCK_FILE}"; do
+		if [ -e "${stale}" ]; then
+			rm -f "${stale}" &&
+				say "cleared a leftover ${stale} from before the reboot"
+		fi
+	done
+
+	# state-extended is the NTX/Kobo gSleep_Mode_Suspend flag, and it is an
+	# out-of-tree sysfs node: the mainline kernel does not create it and is
+	# not expected to. Its absence stops nothing. pm requires only that
+	# /sys/power/state offers the state it is about to write, and the flag is
+	# off by default anyway, because setting it is what made the stock kernel
+	# refuse the following mem write (DEVIATIONS item 50). Said here as a
+	# fact about the kernel, not as a warning, because the line that used to
+	# be here claimed pm would refuse to sleep and that has not been true
+	# since round 2b.
+	if [ ! -e "${POWER_STATE_EXTENDED}" ]; then
+		say "${POWER_STATE_EXTENDED} does not exist on this kernel, which costs nothing: use_state_extended is off by default"
+	fi
+
+	mkdir -p "${LOG_DIR}" 2>/dev/null || true
+
+	# Before the daemon, because from here on the device can be asked to
+	# sleep and the setting has to be in force by the first one.
+	apply_pmic_stock_enables
+	apply_cable_wakes
+
+	# Round 85: also before the daemon, and before any consumer, so the
+	# kernel's charge_full is the card's figure by the first poll.
+	apply_gauge_restore
+
+	# The scan and the start, off the boot's critical path. find_inputs
+	# waits up to FIND_TRIES seconds in the case where the nodes are not
+	# there yet, and the house rule is that nothing here may hold the boot
+	# up, so it is not waited for. S46libra2-powerkey backgrounds its own
+	# find for the same reason and that shape has run on the device.
+	launch &
+	echo $! >"${FINDER_PIDFILE}" 2>/dev/null || true
+	return 0
+}
+
+# The scan, then the daemon. Runs in the background; every path returns 0 for
+# the same reason start() does, and nothing here is waited for.
+launch() {
+	find_inputs
+
+	if [ -z "${inputs}" ]; then
+		# Loud, and it does NOT start the daemon. A powerd watching
+		# nothing is a device that sleeps ten minutes after boot with a
+		# reader looking at it and no way to say "I am here" but the
+		# power button. Not starting is the old behaviour, which is a
+		# device that never sleeps, and that is the safe direction.
+		say "no input device could be found by capability, so libra2-powerd has NOT been started"
+		say "nothing would have told it a person was there, and it would have slept the device out from under one"
+		return 0
+	fi
+
+	# Every other path comes from layout.conf, so there is still one source
+	# of truth for where things live; powerd's compiled-in defaults are
+	# only for running it by hand.
+	#
+	# Deliberately unquoted: ${inputs} is a list of arguments, not one.
+	# shellcheck disable=SC2086
+	if "${DAEMON}" -B -p "${PIDFILE}" \
+		-c "${POWER_CONF}" \
+		-l "${LOG_FILE}" \
+		-I "${INHIBIT_FILE}" \
+		-U "${USB_SHARE_MARKER}" \
+		-k "${PM_LOCK_FILE}" \
+		-P "${POWER_SUPPLY_DIR}" \
+		-b "${POWER_SUPPLY_BATTERY}" \
+		-a "${POWER_SUPPLY_AC}" \
+		-u "${POWER_SUPPLY_USB}" \
+		-m "${PM}" \
+		-O "${POWEROFF}" \
+		-w "${LOW_BATTERY_FILE}" \
+		-L "${POWER_LAUNCHER_PROCESS}" \
+		-G "${GAUGE_STATE}" \
+		${inputs}; then
+		say "libra2-powerd started, watching${watching}"
+		say "settings: ${POWER_CONF} (absent means defaults); log: ${LOG_FILE}"
+		# The sleep cover is not a node of its own. key-cover is a child
+		# of the same gpio-keys node as the page buttons
+		# (mainline/dts/imx6sll-kobo-libra2.dts), so its SW_LID events
+		# arrive on a device already in the list above and there is
+		# nothing extra to find or to open.
+		say "a short power press, or shutting the sleep cover, sleeps the device; 'libra2-powerd sleep' asks for the same thing"
+		say "it sleeps after ${POWER_SLEEP_AFTER_MINUTES} minutes with nobody using it and switches off after ${POWER_POWEROFF_AFTER_MINUTES}, unless ${POWER_CONF} says otherwise"
+		say "neither timer runs while ${USB_SHARE_MARKER} is there, which is while the card is a drive on a computer"
+	else
+		say "libra2-powerd would not start - continuing to boot without power management"
+		say "the device will not sleep on its own; 'pm suspend' by hand still works"
+	fi
+	return 0
+}
+
+stop() {
+	# The scan first. Between "start" and the daemon existing there is a
+	# background shell holding the only thing that will start one, and
+	# killing the daemon that does not exist yet leaves it to arrive a
+	# second later.
+	if pid_alive "${FINDER_PIDFILE}"; then
+		kill "$(cat "${FINDER_PIDFILE}")" 2>/dev/null &&
+			say "stopped the input scan before it started a daemon"
+	fi
+	rm -f "${FINDER_PIDFILE}"
+
+	if pid_alive "${PIDFILE}"; then
+		pid="$(cat "${PIDFILE}")"
+		if kill "${pid}" 2>/dev/null; then
+			# It closes its input devices and its log on the way out,
+			# so give it a moment before anything else claims them.
+			i=0
+			while [ -d "/proc/${pid}" ] && [ "${i}" -lt 5 ]; do
+				sleep 1
+				i=$((i + 1))
+			done
+			say "stopped libra2-powerd (pid ${pid})"
+		else
+			say "could not signal libra2-powerd (pid ${pid})"
+		fi
+	fi
+	killall -q libra2-powerd 2>/dev/null || true
+	rm -f "${PIDFILE}"
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

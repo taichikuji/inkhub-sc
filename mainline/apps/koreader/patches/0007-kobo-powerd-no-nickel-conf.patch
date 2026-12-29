@@ -1,0 +1,107 @@
+Keep the frontlight away from Nickel's config file: there is none here.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree; upstream file
+frontend/device/kobo/powerd.lua. Two hunks, both environment-gated
+like patches 0001 and 0004, so that outside our wrapper the file
+behaves byte-for-byte like upstream.
+
+It exists because patch 0002 turns hasFrontlight back on, and both
+of these paths are reachable only from inside the
+`if self.device:hasFrontlight()` guards. With the frontlight off
+they were dead code; with it on they are the first thing KOReader
+does with the light and the last.
+
+WHAT THEY DO ON A REAL KOBO. Nickel keeps the frontlight level, its
+on/off state and the colour temperature in
+/mnt/onboard/.kobo/Kobo/Kobo eReader.conf
+(frontend/device/kobo/nickel_conf.lua:13). The shipped defaults ask
+KOReader to start from that file (KOBO_LIGHT_ON_START = -2,
+defaults.lua:185) and to write back to it on exit
+(KOBO_SYNC_BRIGHTNESS_WITH_NICKEL = true, :188), so a reader's light
+survives a hop between the two userlands.
+
+WHAT THEY DO HERE. There is no Nickel on this rootfs and no such
+file, and /mnt/onboard is the FAT partition that holds the reader's
+books and this project's logs (layout.conf:45); nothing in this tree
+creates a .kobo directory on it, which is deliberate - patch 0001
+already refused to plant a stock-Kobo fingerprint on a system that
+is not stock Kobo.
+
+And a missing file is NOT the quiet no-op it looks like.
+NickelConf.frontLightLevel.get() treats "no value found" as "write a
+default first": it calls assert(NickelConf.frontLightLevel.set(1))
+(nickel_conf.lua:60-71), which reaches
+assert(io.open(kobo_conf_path, "w")) (:155). io.open on a path whose
+parent directories do not exist returns nil, the assert raises, and
+it raises inside KoboPowerD:init, which runs inside Device
+construction with nothing above it to catch it. On the shipped
+default of -2 that is not a degraded frontlight; it is KOReader
+refusing to start, which the wrapper would report as three fast
+crashes and a return to the launcher.
+
+So hunk 1 reads -2 as -1 on this platform. -1 is upstream's own
+"use the values KOReader saved", and on a first run, where it has
+saved none, KoboPowerD:init's defaults stand: 20% and on
+(powerd.lua:132-133). KOReader's own settings live in the state
+directory the app contract gives us (KO_HOME, koreader-launch.sh),
+so the level does persist across launches - just in our state
+directory rather than in a Kobo file.
+
+Hunk 2 skips the write-back for the same reason, in the same
+direction. It is not only the crash: the setter would put a
+[PowerOptions] section and a FrontLightLevel line on the reader's
+books partition, a Kobo config invented by a system that is not
+Kobo, for a Nickel that will never read it.
+
+Note what is NOT changed. The frontlight level KOReader restores is
+its own, so the level S20libra2-display writes at boot and the level
+the launcher was last showing are both overwritten when KOReader
+starts. That is the honest behaviour for two independent apps
+driving one lamp, it is what the launcher does when it adopts the
+live state on its own start
+(adopt_frontlight, mainline/src/libra2-launcher2/src/main.rs), and
+sharing a single persisted level between them would be a round of
+its own rather than a line in this patch.
+
+--- a/frontend/device/kobo/powerd.lua
++++ b/frontend/device/kobo/powerd.lua
+@@ -27,6 +27,22 @@
+     local new_warmth = nil
+     local kobo_light_on_start = tonumber(G_defaults:readSetting("KOBO_LIGHT_ON_START"))
+ 
++    -- libra2-linux: -2 means "start at the level Nickel left behind", which
++    -- is read out of /mnt/onboard/.kobo/Kobo/Kobo eReader.conf
++    -- (frontend/device/kobo/nickel_conf.lua:13). There is no Nickel on this
++    -- platform and no such file, and the getter does not simply return nil
++    -- when it is missing: frontLightLevel.get() falls back to
++    -- assert(frontLightLevel.set(1)) (:60-71), which ends in
++    -- assert(io.open(kobo_conf_path, "w")) (:155) against a directory that
++    -- is not there. That is an uncaught error inside Device init, on the
++    -- shipped default of -2 (defaults.lua:185). Read -2 as -1 here: the
++    -- level KOReader itself saved, and its own 20% on a first run.
++    -- Environment-gated like patches 0001 and 0004 - outside our wrapper
++    -- this file behaves byte-for-byte like upstream.
++    if kobo_light_on_start == -2 and os.getenv("LIBRA2_PLATFORM") then
++        kobo_light_on_start = -1
++    end
++
+     if kobo_light_on_start then
+         if kobo_light_on_start > 0 then
+             new_intensity = math.min(kobo_light_on_start, 100)
+@@ -215,7 +231,14 @@
+             G_reader_settings:saveSetting("frontlight_warmth", cur_warmth)
+         end
+         -- And to "Kobo eReader.conf" if needed
+-        if G_defaults:readSetting("KOBO_SYNC_BRIGHTNESS_WITH_NICKEL") then
++        -- libra2-linux: never, for the reason above. The setting is on by
++        -- default (defaults.lua:188) and every branch below reaches
++        -- NickelConf, whose getter creates the file when it is missing
++        -- (nickel_conf.lua:60-71) and whose writer asserts on io.open
++        -- (:155). There is nothing to sync with here, and the FAT partition
++        -- holds the reader's books, not a Kobo config for us to invent.
++        if G_defaults:readSetting("KOBO_SYNC_BRIGHTNESS_WITH_NICKEL")
++                and not os.getenv("LIBRA2_PLATFORM") then
+             if NickelConf.frontLightState.get() ~= nil then
+                 if NickelConf.frontLightState.get() ~= cur_is_fl_on then
+                     NickelConf.frontLightState.set(cur_is_fl_on)

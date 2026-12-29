@@ -1,0 +1,249 @@
+// 2048 (round 41b, docs/round-41b-games.md).
+//
+// A SEVENTH COMPILATION ROOT (build.rs, src/tiles/ui.rs). The shipped launcher
+// carries not one byte of it, for ui/calculator.slint's own reason.
+//
+// WHAT IT SHARES RATHER THAN COPIES. The theme, the status strip, the page
+// head and the KEY CAPS, which draw the one control this app has.
+//
+// WHAT IT DECIDES: nothing. Every rectangle, every number and every word
+// arrives as a model from src/tiles/layout.rs and src/tiles/view.rs.
+//
+// THERE IS NO TOUCH AREA ON A TILE, and that is the difference from the other
+// two games in this round. Nothing here is tapped: the whole page under the
+// title is one swipe area, `src/bin/2048.rs` takes the finger down and the
+// finger up off /dev/input and `src/tiles/board.rs::swipe_of` turns the
+// difference into a direction. Sixteen touch areas would be sixteen ways to
+// do nothing.
+//
+// THE BIG TILES ARE REVERSED, and that is what this panel has instead of the
+// original's colours. 2048 tells its tiles apart by a colour that gets darker
+// as the number gets bigger; there is ink and there is paper here and nothing
+// between them, so the same idea at two values is a tile from 128 up drawn as
+// ink with a paper number on it (src/tiles/board.rs::REVERSED_FROM). Two
+// levels also keeps every move on the panel's fast waveform, which is what
+// makes one swipe one update.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { LightSheet } from "chrome.slint";
+import { AppHeader } from "app-header.slint";
+import { KeyCaps, KeyCap } from "keyboard.slint";
+
+// One tile, as src/tiles/layout.rs lays it out and src/tiles/view.rs fills it
+// in.
+export struct Tile {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    // The number on it, or nothing at all for an empty cell.
+    value: string,
+    // Ink ground, paper number: a tile of 128 or more.
+    reversed: bool,
+    // Four digits or more, so the number is set smaller to fit the tile.
+    // A BOOLEAN AND NOT A SIZE, because the software renderer bakes glyphs at
+    // the sizes it can FOLD out of a font-size binding and a size arriving as
+    // a property folds to nothing at all (round 41a's own measurement).
+    small: bool,
+}
+
+export component TilesWindow inherits Window {
+    in property <string> back-label: "My Apps";
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    in property <[Tile]> tiles;
+    /// The board's own frame.
+    in property <length> board-x;
+    in property <length> board-y;
+    in property <length> board-side;
+
+    /// The one control.
+    in property <[KeyCap]> caps;
+
+    in property <string> score: "";
+    in property <length> score-x;
+    in property <length> score-y;
+    in property <length> score-w;
+    in property <length> score-h;
+
+    in property <string> best: "";
+    in property <length> best-x;
+    in property <length> best-y;
+    in property <length> best-w;
+    in property <length> best-h;
+
+    in property <string> message: "";
+    in property <length> message-x;
+    in property <length> message-y;
+    in property <length> message-w;
+    in property <length> message-h;
+
+    callback cap-pressed(int);
+    callback back();
+
+    title: "2048";
+    width: root.surface-w;
+    height: root.surface-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0;
+        heading: "2048";
+        back-label: root.back-label;
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // --- the two scores ------------------------------------------------------
+    //
+    // Composed in Rust, so this file has no opinion about the word in front of
+    // the number and there is no second place for it to be spelled.
+    Text {
+        x: root.score-x;
+        y: root.score-y;
+        width: root.score-w;
+        height: root.score-h;
+        text: root.score;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    Text {
+        x: root.best-x;
+        y: root.best-y;
+        width: root.best-w;
+        height: root.best-h;
+        text: root.best;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // --- the board -----------------------------------------------------------
+    //
+    // One ink rule round the whole of it. Ink and not the hairline grey the
+    // rest of this UI frames things with, for the waveform reason at the head
+    // of this file.
+    Rectangle {
+        x: root.board-x - 3px;
+        y: root.board-y - 3px;
+        width: root.board-side + 6px;
+        height: root.board-side + 6px;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 3px;
+    }
+
+    for t[i] in root.tiles: Rectangle {
+        x: t.x;
+        y: t.y;
+        width: t.w;
+        height: t.h;
+        background: t.reversed ? Theme.ink : Theme.paper;
+        // A REVERSED TILE TAKES A PAPER EDGE, and it is the same inversion the
+        // number takes rather than a second rule. Without it two big tiles
+        // side by side are one black block with two numbers in it, which the
+        // first render of this board showed at 512, 1024 and 2048 in a row.
+        border-color: t.reversed ? Theme.paper : Theme.ink;
+        border-width: 2px;
+
+        property <color> mark: t.reversed ? Theme.paper : Theme.ink;
+
+        if t.value != "" && !t.small: Text {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            text: t.value;
+            font-family: Theme.face-sans;
+            font-size: 88px;
+            color: parent.mark;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if t.value != "" && t.small: Text {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            text: t.value;
+            font-family: Theme.face-sans;
+            font-size: 56px;
+            color: parent.mark;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // --- the sentence --------------------------------------------------------
+    Text {
+        x: root.message-x;
+        y: root.message-y;
+        width: root.message-w;
+        height: root.message-h;
+        text: root.message;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // --- the one control -----------------------------------------------------
+    KeyCaps {
+        keys: root.caps;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.cap-pressed(i); }
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open && root.has-frontlight: LightSheet {
+        x: 0;
+        y: 0;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: root.surface-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

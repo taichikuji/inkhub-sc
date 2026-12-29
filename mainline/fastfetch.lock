@@ -1,0 +1,32 @@
+# The fastfetch the reMarkable payload carries, pinned the way rclone is.
+#
+# WHICH BINARY, AND WHY. This is the UPSTREAM release asset for
+# linux-armv7l, not the Kobo's own static musl build out of the container.
+# The Kobo's exists because that image is static musl with no dynamic loader
+# at all; this tablet is glibc 2.39 with /lib/ld-linux-armhf.so.3, and the
+# upstream ELF asks for exactly three things it has:
+#
+#   NEEDED     libm.so.6, libc.so.6, ld-linux-armhf.so.3
+#   GLIBC      2.4, 2.7, 2.8, 2.9, 2.15, 2.34 - the highest is 2.34
+#   ARM        Tag_CPU_arch v7, profile Application, VFPv3-D16, VFP registers
+#
+# The board is an i.MX7D, two Cortex-A7 with neon and vfpv4, glibc 2.39
+# (read on the unit, 17 September 2026). So the release runs as shipped, it
+# is the same 2.68.1 the Kobo image pins, and both boards therefore report
+# through the same detection code. 10,301,836 bytes, into a private tree
+# with 4.1 GB free; the 96 percent full rootfs is never written to.
+#
+# Three values, in mainline/rclone.lock's shape:
+#
+#   FASTFETCH_VERSION         the release
+#   FASTFETCH_SHA256          the official archive's checksum
+#   FASTFETCH_BINARY_SHA256   the binary inside it, which is what the payload
+#                             carries as bin/fastfetch and what
+#                             tools/remarkable2-deploy.sh weighs at stage and
+#                             again at install
+#
+# NOTHING FETCHED IS COMMITTED. The archive is cached under out/downloads and
+# the binary lands in out/, both of which are ignored.
+FASTFETCH_VERSION=2.68.1
+FASTFETCH_SHA256=f7e61d6653b5c261fccb663178a0181fbc4858cc8dab41d652f32009d9c21318
+FASTFETCH_BINARY_SHA256=a9432dbff799efc5968e465d953b39ade5bab6feee9302cf32fd0836e84dc71f

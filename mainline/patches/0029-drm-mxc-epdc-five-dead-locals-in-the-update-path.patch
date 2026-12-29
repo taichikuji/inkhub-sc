@@ -1,0 +1,175 @@
+drm/mxc-epdc: five dead locals in epdc_update.c, and the two reads that stay
+
+The mainline EPDC build prints five -Wunused-but-set-variable warnings
+and has printed them since round 2c. This removes the five locals and
+nothing else. No register write, no control flow, no allocation and no
+pixel differs; the only thing that leaves the module is five stores
+whose values were never loaded.
+
+    epdc_update.c:1835  update_addr_virt   epdc_submit_work_func
+    epdc_update.c:1837  ret                epdc_submit_work_func
+    epdc_update.c:2169  upd_buf_ptr        mxc_epdc_draw_mode0
+    epdc_update.c:2607  wb_lut_done        epdc_intr_work_func
+    epdc_update.c:2609  epdc_luts_avail    epdc_intr_work_func
+
+WHERE THEY CAME FROM, and it is not where the brief for this round
+supposed. The brief reads at least two of them as residue: DEVIATIONS
+271 reverted patch 0017 and deleted the EPDC_Y4_WHITE memset, and
+upd_buf_ptr and update_addr_virt were taken to be that revert's
+leftovers. They are not. All five are already set and never read in the
+pinned tree itself, at the commit mainline/sources.lock names
+(8c68d420f2a3, Andreas Kemnade's kobo/drm-merged-7.1), before a single
+patch in this series is applied: in
+"git show HEAD:drivers/gpu/drm/mxc-epdc/epdc_update.c" update_addr_virt
+is declared at :546 and assigned at :681 and read nowhere, upd_buf_ptr
+is declared at :812 and assigned at :816 and read nowhere, and the same
+holds for the other three.
+
+Nor did the series ever make them live and then dead again. 0017's
+memset wrote priv->epdc_mem_virt directly, in mxc_epdc_drv.c, and never
+named either pointer; searching every revision of mainline/patches this
+repository has ever held finds these five names only as diff context,
+never on an added line that reads one. So there is no patch and no
+DEVIATIONS item to credit: this is upstream dead code that our build
+happens to compile with warnings turned on, which is the whole point of
+scripts/in-container/build-mainline.sh refusing to add a -Wno- wall.
+
+WHAT IS REMOVED, one at a time.
+
+  update_addr_virt is the virtual twin of update_addr, computed from
+  epdc_mem_virt with the identical offset arithmetic and then dropped.
+  update_addr itself is live: it is what epdc_set_update_area is given.
+
+  ret in epdc_submit_work_func caught epdc_choose_next_lut's return
+  value and then dropped it, so nothing acted on the failure it can
+  report. The CALL STAYS: it is what fills in upd_data_list->lut_num,
+  which the next four statements use, and it reads EPDC_STATUS_LUTS and
+  the IRQ registers on the way. Only the assignment goes. Whether that
+  return value ought to be CHECKED is a separate change with a separate
+  argument, and it is not a warning cleanup's to make.
+
+  upd_buf_ptr in mxc_epdc_draw_mode0 is a u32 * onto the update buffer
+  that the function never dereferences. Mode 0 submits with
+  use_test_mode true and np_val 0xFF, which is the register's FIXNP
+  path: the panel is driven to a fixed value rather than from the
+  buffer's contents, so there was never anything for this pointer to
+  read.
+
+  wb_lut_done was set inside the LUT-completion loop and read by
+  nobody. The three-line "if" that set it goes with it, along with the
+  comment describing what it was for. The condition it tested has no
+  side effects: epdc_waiting_on_wb is a plain local, still read twice
+  below, and priv->cur_update->lut_num is an ordinary struct field.
+
+  epdc_luts_avail was the third of the three status captures at the top
+  of epdc_intr_work_func. THE READ STAYS, for the same reason the
+  epdc_choose_next_lut call does and a stronger one:
+  epdc_any_luts_available reads EPDC_STATUS_LUTS and EPDC_STATUS_LUTS2
+  in external mode and EPDC_STATUS_NEXTLUT in internal mode, through
+  readl, and a warning cleanup is not the change that gets to decide
+  this driver stops touching the panel controller at a point where it
+  has touched it since round 2c. Whether those reads are worth making
+  is a real question with a measurement behind it; it is not this
+  patch's question. The local is dropped and the call is left standing,
+  with a comment saying so, so that the next reader does not delete it
+  as an accident.
+
+NOT A RENDERING CHANGE, and the round 3c held-for-review guard should
+move on rather than be spent. A rendering change is one that can put a
+different byte on the glass: a waveform, a register, a rect, the memory
+the pixels pass through. This one deletes stores that no load ever
+observed, in functions whose every other statement is untouched. The
+guard goes from 0029 to 0030, the same way it went past 0023's battery
+patch and 0025's power sequencing. tests/56-mainline-kernel.sh carries
+the guard and the assertions for this patch.
+
+Proof is the build itself: the five warnings are gone from
+./mainline/build.sh and no new warning appears anywhere in the tree.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -1832,9 +1832,7 @@
+ 	struct drm_rect adj_update_region, *upd_region;
+ 	bool end_merge = false;
+ 	u32 update_addr;
+-	uint8_t *update_addr_virt;
+ 	u32 waveform_mode;
+-	int ret;
+ 
+ 	/* Protect access to buffer queues and to update HW */
+ 	mutex_lock(&priv->queue_mutex);
+@@ -1968,9 +1966,6 @@
+ 	update_addr = priv->epdc_mem_phys +
+ 		((upd_region->y1 * priv->epdc_mem_width) +
+ 		upd_region->x1);
+-	update_addr_virt = (u8 *)(priv->epdc_mem_virt) +
+-		((upd_region->y1 * priv->epdc_mem_width) +
+-		upd_region->x1);
+ 	upd_data_list->update_desc->epdc_stride = priv->epdc_mem_width;
+ 
+ 	adj_update_region = upd_data_list->update_desc->upd_data.update_region;
+@@ -2012,7 +2007,7 @@
+ 		mutex_lock(&priv->queue_mutex);
+ 	}
+ 
+-	ret = epdc_choose_next_lut(priv, &upd_data_list->lut_num);
++	epdc_choose_next_lut(priv, &upd_data_list->lut_num);
+ 
+ 	/* LUTs are available, so we get one here */
+ 	priv->cur_update = upd_data_list;
+@@ -2166,12 +2161,9 @@
+ 
+ void mxc_epdc_draw_mode0(struct mxc_epdc *priv)
+ {
+-	u32 *upd_buf_ptr;
+ 	int i;
+ 	u32 xres, yres;
+ 
+-	upd_buf_ptr = (u32 *)priv->epdc_mem_virt;
+-
+ 	epdc_working_buf_intr(priv, true);
+ 	epdc_lut_complete_intr(priv, 0, true);
+ 
+@@ -2604,9 +2596,8 @@
+ 	u32 lut;
+ 	bool ignore_collision = false;
+ 	int i;
+-	bool wb_lut_done = false;
+ 	bool free_update = true;
+-	u32 epdc_luts_active, epdc_wb_busy, epdc_luts_avail, epdc_lut_cancelled;
++	u32 epdc_luts_active, epdc_wb_busy, epdc_lut_cancelled;
+ 	u32 epdc_collision;
+ 	u64 epdc_irq_stat;
+ 	bool epdc_waiting_on_wb;
+@@ -2618,7 +2609,15 @@
+ 	/* Capture EPDC status one time to limit exposure to race conditions */
+ 	epdc_luts_active = epdc_any_luts_active(priv);
+ 	epdc_wb_busy = epdc_is_working_buffer_busy(priv);
+-	epdc_luts_avail = epdc_any_luts_available(priv);
++	/*
++	 * The available-LUT status has had no reader here for as long as
++	 * this tree has existed. The READ is kept and only the dead local
++	 * removed: epdc_any_luts_available reaches EPDC_STATUS_LUTS and
++	 * EPDC_STATUS_LUTS2 (EPDC_STATUS_NEXTLUT in internal mode), and a
++	 * warning cleanup is not the change that gets to decide the driver
++	 * touches the panel controller one bus read less often.
++	 */
++	epdc_any_luts_available(priv);
+ 
+ 	/*
+ 	 * External mode: cancel and collision status come from the CPU
+@@ -2680,14 +2679,6 @@
+ 			complete(&priv->update_res_free);
+ 			priv->waiting_for_lut = false;
+ 		}
+-
+-		/*
+-		 * Detect race condition where WB and its LUT complete
+-		 * (i.e. full update completes) in one swoop
+-		 */
+-		if (epdc_waiting_on_wb &&
+-			(i == priv->cur_update->lut_num))
+-			wb_lut_done = true;
+ 	}
+ 
+ 	/* Check to see if all updates have completed */

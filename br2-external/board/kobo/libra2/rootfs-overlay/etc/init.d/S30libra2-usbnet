@@ -1,0 +1,424 @@
+#!/bin/sh
+#
+# USB gadget ethernet: the debug lifeline. There is no serial console on the
+# Libra 2 without soldering, so if this does not come up the only remaining
+# evidence is the FAT log partition.
+#
+# Round 2b added the DHCP server on this link: the host is leased its address
+# rather than being expected to have one typed into it, which is what makes the
+# device work on a computer nobody has prepared, and what makes it keep working
+# after a suspend, when the gadget re-enumerates and the host forgets.
+#
+# Round 1 boots the STOCK kernel, so we do not know at build time which gadget
+# drivers it has. Kobo's own defconfig (arch/arm/configs/imx_v7_kobo_defconfig)
+# builds CONFIG_USB_ETH=m, CONFIG_USB_CONFIGFS=m and CONFIG_USB_F_ECM=m, so we
+# try g_ether first and fall back to a configfs CDC ECM gadget. Whatever
+# /lib/modules the running kernel came with is what we use.
+#
+# The two overrides below do not exist on the device, and they are here for
+# the reason S05libra2-usbgadget's block gives: they are what lets
+# tests/86b-usbnet-dhcpd.sh run this exact script, three times over, against a
+# layout and a run directory it built itself, and then count the DHCP servers
+# that came out of it.
+#
+# shellcheck source=/dev/null
+. "${LIBRA2_USBNET_LAYOUT:-/etc/libra2-linux/layout.conf}"
+
+GADGET_NAME=libra2
+CONFIGFS=/sys/kernel/config
+WAIT_SECONDS=10
+
+# The stock Kobo rootfs has no /run, only /var/run. See DEVIATIONS.md item 28.
+if [ -n "${LIBRA2_USBNET_RUN_DIR:-}" ]; then
+	RUN_DIR="${LIBRA2_USBNET_RUN_DIR}"
+elif [ -d /run ]; then
+	RUN_DIR=/run
+else
+	RUN_DIR=/var/run
+fi
+DHCPD_PIDFILE="${RUN_DIR}/udhcpd.usb0.pid"
+
+# How long the bring-up waits for the DHCP server it is replacing to go, a
+# fifth of a second at a time. Two seconds is far longer than a udhcpd needs
+# to write its leases out and exit, and short enough that a resume nobody is
+# watching stays a resume nobody is watching. Where the usleep applet is
+# missing the same count runs on whole seconds, which is the worst case this
+# loop has: it still ends.
+DHCPD_STOP_TRIES=10
+
+# Field-verified on the device, and it explains itself from the stock kernel
+# config in backups/recon/config.gz:
+#
+#   CONFIG_USB_LIBCOMPOSITE=y   CONFIG_USB_F_ECM=y
+#   CONFIG_CONFIGFS_FS=y        CONFIG_USB_CONFIGFS=y
+#   CONFIG_USB_ETH=m
+#
+# Everything except g_ether is BUILT INTO the stock kernel, and Kobo ships
+# 0-byte placeholder .ko files for the builtin ones. So g_ether.ko is the only
+# real module in the gadget stack and it loads standalone. The chain below is
+# still walked in link order for a kernel that does build them as modules, but
+# an empty file is recognised for what it is and skipped rather than failing
+# noisily.
+#
+# The stock modules also carry an EMPTY "depends=" field - every one of them -
+# so modules.dep comes out with no dependencies and modprobe cannot follow a
+# chain that was never recorded. That is why this is done by hand.
+GADGET_CHAIN="configfs libcomposite u_ether usb_f_ecm usb_f_ecm_subset usb_f_rndis g_ether"
+
+# Where Kobo actually keeps modules, as opposed to where depmod looks.
+STOCK_MODULE_DIRS="/drivers/mx6sll-ntx/usb/gadget /drivers/mx6sll-ntx/misc"
+
+say() {
+	printf 'libra2-usbnet: %s\n' "$*"
+	logger -t libra2-usbnet "$*" 2>/dev/null || true
+}
+
+iface_exists() {
+	[ -e "/sys/class/net/${USB_NET_IFACE}" ]
+}
+
+# The stock rootfs ships a depmod'ed /lib/modules; a grafted one might not.
+ensure_modules_dep() {
+	moddir="/lib/modules/$(uname -r)"
+	if [ ! -d "${moddir}" ]; then
+		say "no ${moddir} - the running kernel has no modules directory"
+		return 1
+	fi
+	if [ ! -f "${moddir}/modules.dep" ]; then
+		say "generating ${moddir}/modules.dep"
+		depmod -a || say "depmod failed"
+	fi
+	return 0
+}
+
+try_g_ether() {
+	modprobe g_ether \
+		"dev_addr=${USB_NET_DEV_MAC}" \
+		"host_addr=${USB_NET_HOST_MAC}" 2>/dev/null
+}
+
+# find_module NAME - print the path of NAME.ko, wherever this device keeps it.
+find_module() {
+	name="$1"
+	for d in "/lib/modules/$(uname -r)" ${STOCK_MODULE_DIRS}; do
+		[ -d "${d}" ] || continue
+		found="$(find "${d}" -name "${name}.ko" 2>/dev/null | head -n 1)"
+		if [ -n "${found}" ]; then
+			printf '%s\n' "${found}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# module_loaded NAME - true if NAME is already in /proc/modules.
+module_loaded() {
+	[ -r /proc/modules ] || return 1
+	cut -d' ' -f1 /proc/modules | grep -qx "$1"
+}
+
+# Load the gadget stack by hand, in dependency order, because the stock
+# modules declare no dependencies for modprobe to follow.
+try_insmod_chain() {
+	loaded_any=0
+	for m in ${GADGET_CHAIN}; do
+		if module_loaded "${m}"; then
+			say "  ${m} already loaded"
+			loaded_any=1
+			continue
+		fi
+		path="$(find_module "${m}")" || {
+			say "  ${m} not found on this device, skipping"
+			continue
+		}
+		# Kobo ships a 0-byte placeholder where a module is built into the
+		# kernel. Not an error, and nothing to load.
+		if [ ! -s "${path}" ]; then
+			say "  ${m} is a 0-byte stub, so it is builtin - nothing to load"
+			loaded_any=1
+			continue
+		fi
+		# The last one is the one that matters, so give it the fixed MACs.
+		if [ "${m}" = "g_ether" ]; then
+			if insmod "${path}" \
+				"dev_addr=${USB_NET_DEV_MAC}" \
+				"host_addr=${USB_NET_HOST_MAC}" 2>/dev/null; then
+				say "  insmod ${m} (fixed MACs)"
+				loaded_any=1
+			else
+				say "  insmod ${m} FAILED"
+			fi
+		elif insmod "${path}" 2>/dev/null; then
+			say "  insmod ${m}"
+			loaded_any=1
+		else
+			say "  insmod ${m} FAILED"
+		fi
+	done
+	[ "${loaded_any}" -eq 1 ]
+}
+
+try_configfs_ecm() {
+	modprobe usb_f_ecm 2>/dev/null || modprobe libcomposite 2>/dev/null || true
+
+	if ! mountpoint -q "${CONFIGFS}" 2>/dev/null; then
+		mkdir -p "${CONFIGFS}"
+		mount -t configfs none "${CONFIGFS}" 2>/dev/null || {
+			say "configfs not available"
+			return 1
+		}
+	fi
+
+	g="${CONFIGFS}/usb_gadget/${GADGET_NAME}"
+	[ -d "${CONFIGFS}/usb_gadget" ] || {
+		say "no usb_gadget in configfs - libcomposite missing"
+		return 1
+	}
+
+	mkdir -p "${g}" || return 1
+	# 0x1d6b/0x0104 is the Linux Foundation multifunction composite gadget,
+	# the pair the in-tree gadget drivers use themselves.
+	echo 0x1d6b >"${g}/idVendor"
+	echo 0x0104 >"${g}/idProduct"
+	mkdir -p "${g}/strings/0x409"
+	echo "libra2-linux" >"${g}/strings/0x409/manufacturer"
+	echo "Kobo Libra 2" >"${g}/strings/0x409/product"
+	echo "0001" >"${g}/strings/0x409/serialnumber"
+
+	mkdir -p "${g}/functions/ecm.usb0"
+	echo "${USB_NET_DEV_MAC}" >"${g}/functions/ecm.usb0/dev_addr" 2>/dev/null || true
+	echo "${USB_NET_HOST_MAC}" >"${g}/functions/ecm.usb0/host_addr" 2>/dev/null || true
+
+	mkdir -p "${g}/configs/c.1/strings/0x409"
+	echo "CDC ECM" >"${g}/configs/c.1/strings/0x409/configuration"
+	ln -sf "${g}/functions/ecm.usb0" "${g}/configs/c.1/" 2>/dev/null || true
+
+	udc=""
+	for u in /sys/class/udc/*; do
+		[ -e "${u}" ] || continue
+		udc="$(basename "${u}")"
+		break
+	done
+	if [ -z "${udc}" ]; then
+		say "no USB device controller in /sys/class/udc"
+		return 1
+	fi
+	echo "${udc}" >"${g}/UDC" || return 1
+	say "bound configfs gadget to UDC ${udc}"
+	return 0
+}
+
+wait_for_iface() {
+	i=0
+	while [ "${i}" -lt "${WAIT_SECONDS}" ]; do
+		iface_exists && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+start() {
+	if iface_exists; then
+		say "${USB_NET_IFACE} already present, no module load needed"
+	else
+		ensure_modules_dep || true
+
+		# Three attempts, cheapest first. None of them may hang the boot: each
+		# waits a bounded number of seconds and then moves on, because a device
+		# stuck here has no console to tell anyone about it.
+		if try_g_ether && wait_for_iface; then
+			say "modprobe g_ether brought up ${USB_NET_IFACE}"
+		elif say "modprobe did not do it, loading the gadget stack by hand" &&
+			try_insmod_chain && wait_for_iface; then
+			say "the explicit module chain brought up ${USB_NET_IFACE}"
+		elif try_configfs_ecm && wait_for_iface; then
+			say "configfs CDC ECM brought up ${USB_NET_IFACE}"
+		else
+			say "FAILED to bring up ${USB_NET_IFACE} - no SSH lifeline this boot"
+			say "loaded modules: $(cut -d' ' -f1 /proc/modules 2>/dev/null | tr '\n' ' ')"
+			for d in "/lib/modules/$(uname -r)" ${STOCK_MODULE_DIRS}; do
+				[ -d "${d}" ] || continue
+				say "modules in ${d}: $(find "${d}" -name '*.ko' -printf '%f ' 2>/dev/null)"
+			done
+			say "continuing to boot anyway - read this log from the FAT partition"
+			return 0
+		fi
+	fi
+
+	if ! ifconfig "${USB_NET_IFACE}" "${USB_NET_ADDR}" netmask "${USB_NET_MASK}" up; then
+		say "FAILED to configure ${USB_NET_IFACE} - continuing to boot anyway"
+		return 0
+	fi
+	say "${USB_NET_IFACE} is ${USB_NET_ADDR}/${USB_NET_PREFIX}, host expected at ${USB_NET_HOST}"
+
+	start_dhcpd
+}
+
+# pid_running PID - true when PID is a process that is still running.
+#
+# A directory in /proc is not enough. A process that has been signalled and
+# has gone but has not been reaped yet still has one, and is not running. On
+# the device its parent is init, which reaps at once, so the directory goes
+# with it; anywhere else, including the test that drives this file, the parent
+# is the shell that started it and may never reap it at all. Those read Z in
+# the State line of /proc/PID/status, and nothing else does.
+pid_running() {
+	[ -n "$1" ] || return 1
+	[ -d "/proc/$1" ] || return 1
+	pid_state="$(awk '$1 == "State:" { print $2; exit }' \
+		"/proc/$1/status" 2>/dev/null || true)"
+	[ "${pid_state}" != "Z" ]
+}
+
+# pid_alive PIDFILE - true when the file names a process that still exists.
+pid_alive() {
+	[ -f "$1" ] || return 1
+	pid="$(cat "$1" 2>/dev/null)"
+	[ -n "${pid}" ] || return 1
+	pid_running "${pid}"
+}
+
+# A fifth of a second where busybox carries the applet and a whole one where it
+# does not. Both are bounded by DHCPD_STOP_TRIES.
+dhcpd_nap() {
+	usleep 200000 2>/dev/null || sleep 1
+}
+
+# Hand the host its address rather than expecting someone to have typed it in.
+#
+# This is what turns "plug it in and configure your computer" into "plug it
+# in". It leases exactly USB_NET_HOST and nothing else, serves no route and no
+# DNS, and like everything else in this script it must not be able to hold up
+# a boot or fail one: a device with a gadget but no DHCP server is still
+# reachable by anyone willing to set an address by hand, which is where round 1
+# already was.
+#
+# THIS BRING-UP OWNS EXACTLY ONE udhcpd, AND ROUND 14i-3 IS WHY.
+#
+# MEASURED on the dev unit after five sleep and resume cycles: five udhcpd
+# processes, all serving usb0, one per resume. pm calls this script's `start`
+# on every deep resume before it rebinds the gadget, and every one of those
+# calls started another server, because the guard that was here asked whether
+# a pidfile named a live process and the pidfile was never written.
+#
+# It was never written because busybox is built without FEATURE_PIDFILE. The
+# config this image's busybox 1.37.0 is built from carries
+# "# CONFIG_FEATURE_PIDFILE is not set" and CONFIG_PID_FILE_PATH="", and libbb
+# compiles write_pidfile away to nothing when it is off. udhcpd still reads the
+# pidfile line in /etc/udhcpd.usb0.conf and still keeps the path, and then
+# writes no file at all. So the guard asked about a path that was never going
+# to be there, concluded nothing was running, and started a second server on
+# top of the first. Every resume, one more.
+#
+# Hence: the script writes the pidfile itself. -f keeps udhcpd in the
+# foreground so that the shell's own $! is the real pid rather than the pid of
+# a process that has already forked and gone; -S keeps the log
+# going to syslog exactly as before, and the descriptors go to /dev/null
+# because with -f they would otherwise land in the boot log twice.
+#
+# AND IT REPLACES THE SERVER RATHER THAN LEAVING IT. A bring-up that finds one
+# running stops it, waits for it to go, and starts a fresh one, so that "one
+# server on this link" is true whatever state the last one was left in. The
+# resume can afford it: pm asks for this BEFORE it rebinds the gadget, and the
+# host cannot ask for a lease until the rebind has made it re-enumerate, so
+# the gap is closed long before there is anybody to answer.
+start_dhcpd() {
+	if ! command -v udhcpd >/dev/null 2>&1; then
+		say "no udhcpd applet in this busybox - the host will need a static ${USB_NET_HOST}"
+		return 0
+	fi
+	if [ ! -f "${USB_NET_DHCPD_CONF}" ]; then
+		say "no ${USB_NET_DHCPD_CONF} - the host will need a static ${USB_NET_HOST}"
+		return 0
+	fi
+	stop_dhcpd
+
+	# /var/lib/misc is a symlink to /tmp on our rootfs, but this script also
+	# gets run by hand on the stock system, where it may not be.
+	leasedir="$(dirname "${USB_NET_DHCPD_LEASES}")"
+	[ -d "${leasedir}" ] || mkdir -p "${leasedir}" 2>/dev/null || true
+	# And the directory the pidfile goes in, for the same reason: without a
+	# pidfile the next bring-up cannot know this server is here, which is
+	# the whole of the leak above.
+	[ -d "${RUN_DIR}" ] || mkdir -p "${RUN_DIR}" 2>/dev/null || true
+
+	udhcpd -f -S "${USB_NET_DHCPD_CONF}" </dev/null >/dev/null 2>&1 &
+	dhcpd_pid=$!
+	printf '%s\n' "${dhcpd_pid}" >"${DHCPD_PIDFILE}" 2>/dev/null ||
+		say "could not write ${DHCPD_PIDFILE}, so the next bring-up will not know about this server"
+
+	# One look after a moment, because a backgrounded command reports that
+	# the fork worked and nothing else. A udhcpd that refused its config or
+	# could not open its socket is gone by now, and that is worth a line: a
+	# device with a link and no lease is a device nobody can reach.
+	dhcpd_nap
+	if pid_running "${dhcpd_pid}"; then
+		say "udhcpd is leasing ${USB_NET_HOST} to whatever plugs in (pid ${dhcpd_pid})"
+	else
+		rm -f "${DHCPD_PIDFILE}"
+		say "udhcpd FAILED to start - the host will need a static ${USB_NET_HOST}"
+	fi
+	return 0
+}
+
+# stop_dhcpd - the server this script started, by the pidfile this script
+# wrote, and nothing else.
+#
+# BY THE PIDFILE AND NEVER BY NAME. The killall that used to be here would
+# take out a udhcpd serving some other interface, which is not this script's
+# to stop, and it papered over the leak above rather than fixing it: on the
+# way down it looked like it worked.
+#
+# Waited for, not just signalled. udhcpd writes its leases out on the way and
+# holds a raw socket on usb0 until it does, and a fresh server started under
+# the old one is the state this round exists to end.
+stop_dhcpd() {
+	if ! pid_alive "${DHCPD_PIDFILE}"; then
+		rm -f "${DHCPD_PIDFILE}"
+		return 0
+	fi
+	dhcpd_old="$(cat "${DHCPD_PIDFILE}" 2>/dev/null)"
+	kill "${dhcpd_old}" 2>/dev/null || true
+
+	dhcpd_waited=0
+	while [ "${dhcpd_waited}" -lt "${DHCPD_STOP_TRIES}" ]; do
+		pid_running "${dhcpd_old}" || break
+		dhcpd_nap
+		dhcpd_waited=$((dhcpd_waited + 1))
+	done
+
+	if pid_running "${dhcpd_old}"; then
+		say "udhcpd ${dhcpd_old} would not go, so it is being taken down hard"
+		kill -9 "${dhcpd_old}" 2>/dev/null || true
+		dhcpd_nap
+	else
+		say "stopped the udhcpd that was serving ${USB_NET_IFACE} (pid ${dhcpd_old})"
+	fi
+	rm -f "${DHCPD_PIDFILE}"
+	return 0
+}
+
+stop() {
+	stop_dhcpd
+	iface_exists && ifconfig "${USB_NET_IFACE}" down
+	g="${CONFIGFS}/usb_gadget/${GADGET_NAME}"
+	if [ -d "${g}" ]; then
+		: >"${g}/UDC" 2>/dev/null || true
+	fi
+	modprobe -r g_ether 2>/dev/null || true
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

@@ -1,0 +1,4 @@
+switch	on
+daemon	running
+adapter	02:00:00:00:00:01
+powered	yes

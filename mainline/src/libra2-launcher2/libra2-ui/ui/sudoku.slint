@@ -1,0 +1,304 @@
+// THE SUDOKU GRID (round 41b, docs/round-41b-games.md).
+//
+// A SIXTH COMPILATION ROOT (build.rs, src/sudoku/ui.rs). The shipped launcher
+// carries not one byte of it, for ui/calculator.slint's own reason.
+//
+// WHAT IT SHARES RATHER THAN COPIES. The theme, the status strip, the page
+// head and the KEY CAPS. The nine digits and the five controls are drawn by
+// `KeyCaps`, which round 41b lifted out of `Keyboard`: they are this device's
+// own keys, in round 7's register, with no border, no background, a press that
+// reverses the ink and exactly one that may be emphasised.
+//
+// WHAT IT DECIDES: nothing. Every rectangle, every digit, every pencil mark
+// and every word arrives as a model from src/sudoku/layout.rs and
+// src/sudoku/view.rs.
+//
+// NOTHING HERE IS GREY. The grid repaints on every digit, and round 6a-2
+// resolves an update to the fast two-level waveform only where the damaged
+// rectangle is pure ink and paper: one intermediate grey in it forces the
+// 402 ms full waveform on every press. So the rules are ink, the clues are
+// ink, the reader's own answers are ink and the pencil marks are ink; what
+// tells them apart is FACE and SIZE rather than tone.
+//
+// AND THAT IS THE ONE DESIGN DECISION WORTH STATING. A printed sudoku tells
+// its clues from your pencil by weight: the clues are set in the printer's
+// type and what you write is thinner and smaller. That is exactly what two
+// levels can do, so the clues are the bold sans and the reader's answers are
+// the body serif at the same size, and nothing on this page is greyed to say
+// "you cannot change this".
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { AppHeader } from "app-header.slint";
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { LightSheet } from "chrome.slint";
+import { KeyCaps, KeyCap } from "keyboard.slint";
+
+// One cell of the grid, as src/sudoku/layout.rs lays it out and
+// src/sudoku/view.rs fills it in.
+export struct GridCell {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    hx: length,
+    hy: length,
+    hw: length,
+    hh: length,
+    // The digit in it, or nothing.
+    digit: string,
+    // One of the puzzle's own clues, which never move.
+    given: bool,
+    // Chosen by a finger.
+    selected: bool,
+    // Marked wrong by the last Check.
+    wrong: bool,
+    // The pencil marks. NINE BOOLEANS AND NOT A MASK, because a .slint reads a
+    // model field and does no arithmetic on it: nine names is the honest way
+    // to say nine independent marks, and each one draws in its own corner of
+    // the cell so the marks line up across the grid the way they do on paper.
+    m1: bool,
+    m2: bool,
+    m3: bool,
+    m4: bool,
+    m5: bool,
+    m6: bool,
+    m7: bool,
+    m8: bool,
+    m9: bool,
+}
+
+export component SudokuWindow inherits Window {
+    in property <string> back-label: "My Apps";
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    in property <[GridCell]> cells;
+    /// The grid's own frame, from src/sudoku/layout.rs.
+    in property <length> grid-x;
+    in property <length> grid-y;
+    in property <length> grid-cell;
+
+    /// The nine digits and the five controls, in one model.
+    in property <[KeyCap]> caps;
+
+    in property <string> message: "";
+    in property <length> message-x;
+    in property <length> message-y;
+    in property <length> message-w;
+    in property <length> message-h;
+
+    callback cell-pressed(int);
+    callback cap-pressed(int);
+    callback back();
+
+    title: "Sudoku";
+    width: root.surface-w;
+    height: root.surface-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0;
+        heading: "Sudoku";
+        back-label: root.back-label;
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // --- the grid ------------------------------------------------------------
+    for s[i] in root.cells: Rectangle {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        background: transparent;
+
+        cell := Rectangle {
+            x: s.x;
+            y: s.y;
+            width: s.w;
+            height: s.h;
+            // The chosen cell is reversed, which is this UI's own mark for
+            // "under a finger" and the same one a key gets. A digit on it is
+            // drawn in paper, so the cell reads as one block either way.
+            background: s.selected ? Theme.ink : Theme.paper;
+            border-color: Theme.ink;
+            border-width: 1px;
+
+            property <color> mark: s.selected ? Theme.paper : Theme.ink;
+
+            // A clue: the bold sans, which is the printer's type in a printed
+            // puzzle.
+            if s.digit != "" && s.given: Text {
+                x: 0;
+                y: 0;
+                width: cell.width;
+                height: cell.height;
+                text: s.digit;
+                font-family: Theme.face-sans-bold;
+                font-size: 64px;
+                color: cell.mark;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // The reader's own answer: the body serif at the same size, which
+            // is what a pencil looks like next to type.
+            if s.digit != "" && !s.given: Text {
+                x: 0;
+                y: 0;
+                width: cell.width;
+                height: cell.height;
+                text: s.digit;
+                font-family: Theme.face-serif;
+                font-size: 64px;
+                color: cell.mark;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // A cell the last Check found wrong: a ring round it, which is the
+            // one mark that can be made on a cell that already has a digit in
+            // it without touching the digit.
+            if s.wrong: Rectangle {
+                x: 4px;
+                y: 4px;
+                width: cell.width - 8px;
+                height: cell.height - 8px;
+                background: transparent;
+                border-color: Theme.ink;
+                border-width: 5px;
+            }
+
+            // The pencil marks, each in its own third of the cell, so a 1 is
+            // always top left and a 9 always bottom right and the reader can
+            // read a column of them down the grid.
+            if s.m1: Text { x: 0; y: 0; width: cell.width / 3; height: cell.height / 3; text: "1"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m2: Text { x: cell.width / 3; y: 0; width: cell.width / 3; height: cell.height / 3; text: "2"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m3: Text { x: 2 * cell.width / 3; y: 0; width: cell.width / 3; height: cell.height / 3; text: "3"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m4: Text { x: 0; y: cell.height / 3; width: cell.width / 3; height: cell.height / 3; text: "4"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m5: Text { x: cell.width / 3; y: cell.height / 3; width: cell.width / 3; height: cell.height / 3; text: "5"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m6: Text { x: 2 * cell.width / 3; y: cell.height / 3; width: cell.width / 3; height: cell.height / 3; text: "6"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m7: Text { x: 0; y: 2 * cell.height / 3; width: cell.width / 3; height: cell.height / 3; text: "7"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m8: Text { x: cell.width / 3; y: 2 * cell.height / 3; width: cell.width / 3; height: cell.height / 3; text: "8"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+            if s.m9: Text { x: 2 * cell.width / 3; y: 2 * cell.height / 3; width: cell.width / 3; height: cell.height / 3; text: "9"; font-family: Theme.face-sans; font-size: 24px; color: cell.mark; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+        }
+
+        TouchArea {
+            x: s.hx;
+            y: s.hy;
+            width: s.hw;
+            height: s.hh;
+            clicked => { root.cell-pressed(i); }
+        }
+    }
+
+    // The heavier rules between the boxes, and the frame round the whole grid.
+    // Drawn from the grid's own three numbers rather than typed in, so a grid
+    // that moves takes them with it. Declared after the cells so they are over
+    // the hairlines they replace.
+    //
+    // FIVE PIXELS AGAINST A CELL'S ONE, which is a measurement rather than a
+    // taste: two neighbouring cells put two 1 px borders side by side, so an
+    // ordinary rule on this grid is 2 px wide and a box rule at 3 would have
+    // been half a pixel of difference at arm's length. The first render of
+    // this screen had it at 3 and the nine boxes could not be seen at all.
+    Rectangle {
+        x: root.grid-x - 4px;
+        y: root.grid-y - 4px;
+        width: 9 * root.grid-cell + 8px;
+        height: 9 * root.grid-cell + 8px;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 4px;
+    }
+    Rectangle {
+        x: root.grid-x + 3 * root.grid-cell - 2px;
+        y: root.grid-y;
+        width: 5px;
+        height: 9 * root.grid-cell;
+        background: Theme.ink;
+    }
+    Rectangle {
+        x: root.grid-x + 6 * root.grid-cell - 2px;
+        y: root.grid-y;
+        width: 5px;
+        height: 9 * root.grid-cell;
+        background: Theme.ink;
+    }
+    Rectangle {
+        x: root.grid-x;
+        y: root.grid-y + 3 * root.grid-cell - 2px;
+        width: 9 * root.grid-cell;
+        height: 5px;
+        background: Theme.ink;
+    }
+    Rectangle {
+        x: root.grid-x;
+        y: root.grid-y + 6 * root.grid-cell - 2px;
+        width: 9 * root.grid-cell;
+        height: 5px;
+        background: Theme.ink;
+    }
+
+    // --- the sentence --------------------------------------------------------
+    Text {
+        x: root.message-x;
+        y: root.message-y;
+        width: root.message-w;
+        height: root.message-h;
+        text: root.message;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // --- the nine digits and the five controls -------------------------------
+    KeyCaps {
+        keys: root.caps;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.cap-pressed(i); }
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open && root.has-frontlight: LightSheet {
+        x: 0;
+        y: 0;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: root.surface-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

@@ -1,0 +1,7 @@
+# Computed from the release tarball GitHub serves for tag 2.68.1, on
+# 2026-09-01. Locally computed rather than taken from upstream: fastfetch
+# publishes no checksum file for the source archive, so the hash is this
+# tree's own pin and a changed byte fails the build rather than shipping a
+# different program under the same version.
+sha256  c268cfcd230cc7ed5447fb34ed21bf4977315c7104356a39388b6ba784ad11b0  fastfetch-2.68.1.tar.gz
+sha256  f30fab2451411172d78522346e91eae63ef1ea11c3487bc9acd0a68acd8c9571  LICENSE

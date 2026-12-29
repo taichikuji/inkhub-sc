@@ -1,0 +1,15 @@
+  1 This fixture is a hand written excerpt in WordNet's own database file  
+  2 format. Every gloss in it was written for this test. None of them is  
+  3 WordNet's, and the words are the ones a book is made of so that a  
+  4 failure reads like something rather than like a hash.  
+  5   
+  6 A WordNet database file opens with its licence, one numbered line at a  
+  7 time, and the converter lifts that header out and writes it beside the  
+  8 dictionary as LICENSE. This text is what tests/89d asserts it copied.  
+allure v 1 2 @ + 1 0 00001210  
+dog_ear v 1 1 @ 1 0 00000803  
+light v 1 2 @ + 1 1 00000896  
+read v 1 3 @ ~ + 1 6 00000520  
+skim v 1 1 @ 1 0 00000995  
+thumb v 1 1 @ 1 0 00001120  
+turn v 1 2 @ ~ 1 4 00000673  

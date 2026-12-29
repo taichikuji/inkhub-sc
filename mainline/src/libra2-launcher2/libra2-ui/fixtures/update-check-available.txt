@@ -1,0 +1,10 @@
+installed_version	0.7.0
+installed_build	200
+checked	1788342060
+available	yes
+version	0.8.0
+build	201
+size	2201600
+error	
+reason	
+phase	available

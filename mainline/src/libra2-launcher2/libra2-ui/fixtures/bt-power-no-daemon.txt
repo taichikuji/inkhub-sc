@@ -1,0 +1,4 @@
+libra2-bt: the switch is on but bluetoothd is not answering.
+Look at the Bluetooth log on the card for the reason; the usual one is the
+missing Realtek firmware pair, which the installer harvests from the stock
+rootfs.

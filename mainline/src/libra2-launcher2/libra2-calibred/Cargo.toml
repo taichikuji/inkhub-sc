@@ -1,0 +1,15 @@
+[package]
+name = "libra2-calibred"
+description = "libra2-linux calibre wireless daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libra2-ui = { path = "../libra2-ui" }
+serde_json.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "libra2-calibred"
+path = "src/main.rs"

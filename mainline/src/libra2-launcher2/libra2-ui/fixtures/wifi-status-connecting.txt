@@ -1,0 +1,6 @@
+switch	on
+radio	loaded
+supplicant	running
+state	4WAY_HANDSHAKE
+ssid	guest
+ip	-

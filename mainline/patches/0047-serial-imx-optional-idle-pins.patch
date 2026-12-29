@@ -1,0 +1,67 @@
+Subject: serial: imx: select optional idle pins when a port is powered down
+
+Kobo Libra 2's stock driver remuxes the Bluetooth UART on radio shutdown.
+Mainline closes the port and gates its clocks but leaves its active pad state.
+Use the standard optional idle state at serial-core power transitions. Boards
+without an idle state keep their existing behavior. Restore it after system
+resume too when the port stayed closed. No voltage or GPIO-level writes.
+
+--- a/drivers/tty/serial/imx.c
++++ b/drivers/tty/serial/imx.c
+@@ -2055,6 +2055,28 @@
+ 	return 0;
+ }
+ 
++static void imx_uart_pin_pm(struct uart_port *port, unsigned int state,
++			    unsigned int oldstate)
++{
++	struct pinctrl *p;
++	struct pinctrl_state *idle;
++	int ret;
++
++	/* Only opt-in boards change behavior, including on resume. */
++	p = pinctrl_get(port->dev);
++	if (IS_ERR(p))
++		return;
++	idle = pinctrl_lookup_state(p, PINCTRL_STATE_IDLE);
++	if (!IS_ERR(idle)) {
++		ret = state == UART_PM_STATE_ON ?
++			pinctrl_pm_select_default_state(port->dev) :
++			pinctrl_select_state(p, idle);
++		if (ret)
++			dev_warn(port->dev, "UART pin power state failed: %d\n", ret);
++	}
++	pinctrl_put(p);
++}
++
+ static const struct uart_ops imx_uart_pops = {
+ 	.tx_empty	= imx_uart_tx_empty,
+ 	.set_mctrl	= imx_uart_set_mctrl,
+@@ -2066,6 +2088,7 @@
+ 	.break_ctl	= imx_uart_break_ctl,
+ 	.startup	= imx_uart_startup,
+ 	.shutdown	= imx_uart_shutdown,
++	.pm		= imx_uart_pin_pm,
+ 	.flush_buffer	= imx_uart_flush_buffer,
+ 	.set_termios	= imx_uart_set_termios,
+ 	.type		= imx_uart_type,
+@@ -2800,6 +2823,9 @@
+ 	imx_uart_enable_wakeup(sport, false);
+ 
+ 	uart_resume_port(&imx_uart_uart_driver, &sport->port);
++	if (sport->port.state)
++		imx_uart_pin_pm(&sport->port, sport->port.state->pm_state,
++				UART_PM_STATE_UNDEFINED);
+ 	enable_irq(sport->port.irq);
+ 
+ 	clk_disable_unprepare(sport->clk_ipg);
+@@ -2822,6 +2848,9 @@
+ 	struct imx_port *sport = dev_get_drvdata(dev);
+ 
+ 	uart_resume_port(&imx_uart_uart_driver, &sport->port);
++	if (sport->port.state)
++		imx_uart_pin_pm(&sport->port, sport->port.state->pm_state,
++				UART_PM_STATE_UNDEFINED);
+ 
+ 	clk_disable_unprepare(sport->clk_ipg);
+ 

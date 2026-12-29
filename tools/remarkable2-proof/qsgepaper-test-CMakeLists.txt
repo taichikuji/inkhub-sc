@@ -1,0 +1,14 @@
+# Builds rM2-stuff's qsgepaper-test (tools/swtcon-test/main.cpp) against its
+# libs/swtcon without the rest of the rM2-stuff tree (rMlib, rm2fb, the apps
+# and the vendored libraries are not needed for the display proof).
+# RM2_STUFF is the path of the rM2-stuff checkout.
+cmake_minimum_required(VERSION 3.19)
+project(inkhub-qsgepaper-test CXX ASM)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT DEFINED RM2_STUFF)
+  message(FATAL_ERROR "pass -DRM2_STUFF=/path/to/rM2-stuff")
+endif()
+add_subdirectory(${RM2_STUFF}/libs/swtcon swtcon)
+add_executable(qsgepaper-test ${RM2_STUFF}/tools/swtcon-test/main.cpp)
+target_link_libraries(qsgepaper-test PRIVATE swtcon)

@@ -1,0 +1,87 @@
+Take suspend off the Libra 2: canSuspend = no on KoboIo.
+
+SUPERSEDED BY 0018 (round 17a, DEVIATIONS 377), AND KEPT ON PURPOSE. This
+patch still applies, and 0018 applies after it and turns this line back to
+yes. The premise below is the one thing that changed: suspend on this kernel
+was unvalidated when this was written, and it is not any more - the device
+has suspended to RAM and woken on the power key since build 284 (DEVIATIONS
+376). The file stays in the series because a series is a record: what this
+patch closed, and what it cost, is the argument 0018 has to answer, and
+deleting it would leave 0018 answering nothing. Read this one first, then
+0018.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree; upstream file
+frontend/device/kobo/device.lua. Round 7j-2, after round 7j bundled
+the SimpleUI plugin and the review of it found this.
+
+WHAT THE PROBLEM WAS. SimpleUI's power tab is one of the five tabs
+in its default navigation bar, and the dialog behind it draws a
+Sleep button whenever Device:canSuspend() is true. Kobo sets that
+true for every model (:105), so the button appeared, and it calls
+UIManager:suspend() for real. Suspend on this kernel is item 172's
+parked round: unvalidated, and a suspend that does not wake means
+opening the case to get the device back. Patch 0002 had already
+taken the power key out of KOReader's input scan for exactly that
+reason, and DEVIATIONS 242 records the same ruling applied to our
+own launcher, whose Sleep button is drawn in full ink and does
+nothing. The plugin re-opened the door by accident, one tap from
+the home screen.
+
+WHY THE DEVICE TABLE AND NOT THE PLUGIN. Editing SimpleUI's
+sui_quickactions.lua would fix the one button and leave the
+Dispatcher route open: `suspend` is a registered action gated on
+the same predicate (dispatcher.lua:87), so any gesture, profile or
+hotkey binding could still reach it, and so could the Sleep entry
+KOReader's own Exit menu adds at common_exit_menu_table.lua:32.
+One line on the device says it once, for every caller, in the file
+that is supposed to be the answer to "what can this hardware do".
+It is also the smaller change to carry across a KOReader bump.
+
+WHAT IT COSTS. Nothing that works today. The frontlight, the
+battery, the page keys and the cover are untouched; canStandby is a
+separate flag set by checkStandby() and is not affected; the
+statistics and systemstat plugins only read the predicate to decide
+what to display. When power management is unparked, deleting this
+patch is the whole of the revert.
+
+SAID PRECISELY. This guards REACHABILITY, not the mechanism.
+UIManager:suspend() is not itself gated on canSuspend (uimanager.lua
+:1601 runs event_handlers.Suspend unconditionally), so a plugin that
+called it directly would still get there. Nothing in this payload
+does, and the four things that used to are all closed: the power key
+(patch 0002), autosuspend.koplugin (pruned at assembly), SW_LID
+(unmapped), and now every menu that offered it.
+
+--- a/frontend/device/kobo/device.lua
++++ b/frontend/device/kobo/device.lua
+@@ -505,6 +505,29 @@
+         -- dead one gets read by mistake.
+         frontlight_table = require("device/kobo/frontlight_table_e70k14"),
+     },
++    -- libra2-linux: suspend is not offered, because it is not validated.
++    --
++    -- The base class already defaults this to no (generic/device.lua:133);
++    -- Kobo turns it on for every model at :105 and this puts one model back.
++    -- What it removes is every CONTROL that offers a sleep: the Dispatcher
++    -- action and its gesture/profile bindings (dispatcher.lua:87), the Sleep
++    -- entry in the Exit menu (common_exit_menu_table.lua:32), and the Sleep
++    -- button in the SimpleUI power dialog. The power key was already taken
++    -- away from KOReader by patch 0002's scan mask, autosuspend.koplugin is
++    -- pruned at assembly, and SW_LID falls through unmapped, so with this
++    -- line there is no reachable route from KOReader into /sys/power/state.
++    --
++    -- Said precisely: this is a guard on REACHABILITY, not on the mechanism.
++    -- UIManager:suspend() is not itself gated on canSuspend (uimanager.lua
++    -- :1601 just runs event_handlers.Suspend), so a future plugin that calls
++    -- it directly would still get there. Nothing shipped does.
++    --
++    -- DEVIATIONS 172 parks suspend as unvalidated on the mainline kernel;
++    -- DEVIATIONS 242 records that our own launcher's Sleep button is drawn
++    -- in full ink and does nothing, on the argument that a suspend which
++    -- does not wake means opening the case. This line is the same ruling
++    -- applied to the reader.
++    canSuspend = no,
+     -- It would appear that the Libra 2 inherited its ancestor's quirks, and more...
+     -- c.f., https://github.com/koreader/koreader/issues/8414 & https://github.com/koreader/koreader/issues/8664
+     hasReliableMxcWaitFor = no,

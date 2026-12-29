@@ -1,0 +1,137 @@
+From: libra2-linux round 7i
+Subject: [PATCH] build against the 4.1 kernel headers this image pins
+
+kobo_libra2_defconfig pins the toolchain's kernel headers to Kobo's own
+4.1.15 tree, so that nothing this image builds can use a uapi struct the
+stock kernel does not have. fastfetch assumes a modern uapi, and this is
+the smallest set of changes that lets it build against a 2015 one.
+
+Three of them are the DRM guards. `#if FF_HAVE_DRM || __has_include(<drm/
+drm.h>)` compiles the libdrm ioctl paths whenever the sysroot happens to
+carry the kernel's drm headers, ENABLE_DRM notwithstanding - which on a
+distribution is a fair default and here is a build failure:
+DRM_MODE_CONNECTOR_DPI (4.7), DRM_MODE_CONNECTOR_WRITEBACK (4.19) and
+drm/amdgpu_drm.h (4.2) all postdate these headers. The guard becomes
+ENABLE_DRM alone, and gpu.h grows the stubs that gpu_linux.c needs when
+the answer is no - it calls ffDrmDetect* unguarded, and an error string
+saying the support was not built is what every other unavailable path in
+that file returns. Nothing is lost that this device has: no discrete GPU,
+no libdrm in the image. The sysfs display reader in drm.c sits OUTSIDE
+the guard and keeps working, which is where the panel's mode comes from.
+
+The fourth is the keyboard module's include. linux/input-event-codes.h
+was split out of linux/input.h in 4.4; before that the codes are in
+linux/input.h, and after it linux/input.h includes the new header, so
+asking for the new one and falling back to the old is right on both
+sides of that split.
+
+Not offered upstream: upstream would want a version test on the headers
+rather than an option, and this tree needs the option to mean what it
+says.
+
+--- a/src/detection/displayserver/linux/drm.c
++++ b/src/detection/displayserver/linux/drm.c
+@@ -109,7 +109,7 @@
+ }
+ #endif
+ 
+-#if FF_HAVE_DRM || __has_include(<drm/drm.h>)
++#if FF_HAVE_DRM
+ 
+     #include <fcntl.h>
+     #include <sys/ioctl.h>
+--- a/src/detection/gpu/gpu.h
++++ b/src/detection/gpu/gpu.h
+@@ -83,7 +83,7 @@
+ void ffGPUFillVendorAndName(uint8_t subclass, uint16_t vendor, uint16_t device, FFGPUResult* gpu);
+ void ffGPUQueryAmdGpuName(uint16_t deviceId, uint8_t revisionId, FFGPUResult* gpu);
+ 
+-    #if FF_HAVE_DRM || __has_include(<drm/drm.h>)
++    #if FF_HAVE_DRM
+ const char* ffDrmDetectRadeon(const FFGPUOptions* options, FFGPUResult* gpu, const char* renderPath);
+ const char* ffDrmDetectAmdgpu(const FFGPUOptions* options, FFGPUResult* gpu, const char* renderPath);
+ const char* ffDrmDetectI915(FFGPUResult* gpu, int fd);
+@@ -93,7 +93,21 @@
+         #if __FreeBSD__ || __OpenBSD__ // DRM is not available on NetBSD
+ const char* ffGPUDetectByDrmBSD(const FFGPUOptions* options, FFlist* gpus);
+         #endif
+-    #endif // FF_HAVE_DRM || __has_include(<drm/drm.h>)
++    #else
++        #define FF_DRM_NOT_BUILT "fastfetch was built without drm support"
++static inline const char* ffDrmDetectRadeon(const FFGPUOptions* options, FFGPUResult* gpu, const char* renderPath)
++{ (void) options; (void) gpu; (void) renderPath; return FF_DRM_NOT_BUILT; }
++static inline const char* ffDrmDetectAmdgpu(const FFGPUOptions* options, FFGPUResult* gpu, const char* renderPath)
++{ (void) options; (void) gpu; (void) renderPath; return FF_DRM_NOT_BUILT; }
++static inline const char* ffDrmDetectI915(FFGPUResult* gpu, int fd)
++{ (void) gpu; (void) fd; return FF_DRM_NOT_BUILT; }
++static inline const char* ffDrmDetectXe(FFGPUResult* gpu, int fd)
++{ (void) gpu; (void) fd; return FF_DRM_NOT_BUILT; }
++static inline const char* ffDrmDetectAsahi(FFGPUResult* gpu, int fd)
++{ (void) gpu; (void) fd; return FF_DRM_NOT_BUILT; }
++static inline const char* ffDrmDetectNouveau(FFGPUResult* gpu, int fd)
++{ (void) gpu; (void) fd; return FF_DRM_NOT_BUILT; }
++    #endif // FF_HAVE_DRM
+ 
+ const char* ffGPUDetectDriverSpecific(const FFGPUOptions* options, FFGPUResult* gpu, FFGpuDriverPciBusId pciBusId);
+ #endif // defined(XXX)
+--- a/src/detection/gpu/gpu_drm.c
++++ b/src/detection/gpu/gpu_drm.c
+@@ -1,6 +1,6 @@
+ #include "gpu.h"
+ 
+-#if FF_HAVE_DRM || __has_include(<drm/drm.h>)
++#if FF_HAVE_DRM
+     #include <fcntl.h>
+     #include <sys/ioctl.h>
+ 
+--- a/src/detection/keyboard/keyboard_linux.c
++++ b/src/detection/keyboard/keyboard_linux.c
+@@ -2,7 +2,13 @@
+ #include "common/io.h"
+ #include "common/strutil.h"
+ 
+-#include <linux/input-event-codes.h>
++#if __has_include(<linux/input-event-codes.h>)
++    #include <linux/input-event-codes.h>
++#else
++    // Before 4.4 the codes had not been split out of this header yet, and
++    // after it this header includes that one, so it is right either way.
++    #include <linux/input.h>
++#endif
+ 
+ const char* ffDetectKeyboard(FFlist* devices /* List of FFKeyboardDevice */) {
+     // Parse /proc/bus/input/devices to find keyboards with a "kbd" handler.
+--- a/src/detection/localip/localip_linux.c
++++ b/src/detection/localip/localip_linux.c
+@@ -18,7 +18,10 @@
+ #ifdef __linux__
+     #include <linux/ethtool.h>
+     #include <linux/sockios.h>
+-    #include <linux/if.h>
++    // NOT linux/if.h: musl's own net/if.h above already declares struct
++    // ifreq, struct ifmap, struct ifconf and the IFF_* set, and the kernel
++    // header this toolchain has predates the __UAPI_DEF_IF_* guards that let
++    // the two coexist, so including both is a hundred redefinitions.
+     #include <linux/if_addr.h>
+ #endif
+ 
+--- a/src/detection/wifi/wifi_linux.c
++++ b/src/detection/wifi/wifi_linux.c
+@@ -9,6 +9,17 @@
+ #include <sys/ioctl.h>
+ #include <sys/types.h>
+ #include <net/if.h>
++// linux/wireless.h includes linux/if.h, which on a 4.1 kernel header set
++// redefines every struct net/if.h has just defined and then, at line 92,
++// says `#define IFF_UP IFF_UP` - so the libc's own IFF_UP macro stops
++// expanding to a number and the flags below become undeclared identifiers.
++// The guards that let the two headers coexist arrived in 4.12. Setting the
++// include guard here keeps the kernel's copy out; net/if.h supplies the
++// structs and the flags, and IFNAMSIZ is the one name it spells differently.
++#define _LINUX_IF_H
++#ifndef IFNAMSIZ
++    #define IFNAMSIZ IF_NAMESIZE
++#endif
+ #include <linux/wireless.h>
+ #include <unistd.h>
+ 

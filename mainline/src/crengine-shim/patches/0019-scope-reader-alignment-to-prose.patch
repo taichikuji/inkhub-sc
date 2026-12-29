@@ -1,0 +1,86 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0019] Scope the reader alignment override to prose
+
+Private :-libra-prose matches p/li outside header, hgroup and table content,
+and outside whitespace-delimited EPUB verse, poem, poetry or bridgehead types.
+The shim uses it only for its generated alignment override. Publisher styles
+remain in their original cascade for structural content; no alignment value is
+invented or restored by a later override. Ordinary prose still accepts the
+reader's explicit Left/Justified preference, including over inline alignment.
+
+No general CSS feature, persistent style state or descendant cache is added.
+The changed shim stylesheet invalidates cached styles through its existing hash.
+
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -297,6 +297,7 @@
+     csspc_only_of_type,     // :only-of-type
+     csspc_empty,            // :empty
+     csspc_has_type,         // :has(type), one unqualified type selector only
++    csspc_libra_prose,      // private reader alignment override eligibility
+ };
+ 
+ static const char* css_pseudo_classes[] = {
+@@ -314,6 +315,7 @@
+     "only-of-type",
+     "empty",
+     "has",
++    "-libra-prose",
+     NULL
+ };
+ 
+@@ -3793,6 +3795,40 @@
+                     // The '!important' is needed because :root has a higher
+                     // specificity that a simple body {}.
+                 } break;
++                case csspc_libra_prose: {
++                    // This private predicate scopes the reader's alignment
++                    // control; it must not rewrite publisher heading, table,
++                    // verse or bridgehead alignment. Ancestors and semantic
++                    // types are known during parsing; no descendant/cache state.
++                    if (node->getNodeId() != el_p && node->getNodeId() != el_li)
++                        return false;
++                    for (const ldomNode* ancestor = node; ancestor; ancestor = ancestor->getParentNode()) {
++                        if (!ancestor->isElement())
++                            continue;
++                        lUInt16 id = ancestor->getNodeId();
++                        if (id == el_header || id == el_hgroup || id == el_table)
++                            return false;
++                        // Match whitespace-delimited EPUB semantics exactly,
++                        // using the same namespace-agnostic attribute lookup
++                        // as the engine's EPUB type selectors.
++                        lString32 types = ancestor->getAttributeValue(attr_type);
++                        for (int start = 0; start < types.length();) {
++                            while (start < types.length() && types[start] <= ' ')
++                                ++start;
++                            int end = start;
++                            while (end < types.length() && types[end] > ' ')
++                                ++end;
++                            lString32 type = types.substr(start, end - start);
++                            if (type == "verse" || type == "z3998:verse"
++                                    || type == "poem" || type == "z3998:poem"
++                                    || type == "poetry" || type == "z3998:poetry"
++                                    || type == "bridgehead" || type == "se:bridgehead")
++                                return false;
++                            start = end;
++                        }
++                    }
++                    return true;
++                } break;
+                 case csspc_has_type: {
+                     // Descendants, not the subject itself. Traverse the DOM
+                     // without recursion or per-node caches: :has(h3) and
+@@ -4139,6 +4175,13 @@
+             // Parent styles are first assigned before their children exist.
+             // Recheck with the completed DOM, as for :last-child and :empty.
+             doc->setNodeStylesInvalidIfLoading();
++            return rule;
++        }
++        if (n == csspc_libra_prose) {
++            if (*str == '(')
++                return NULL;
++            LVCssSelectorRule* rule = new LVCssSelectorRule(cssrt_pseudoclass);
++            rule->setAttr(n, lString32());
+             return rule;
+         }
+         attrvalue[0] = 0;

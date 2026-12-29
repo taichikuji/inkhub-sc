@@ -1,0 +1,2300 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Device tree for the Kobo Libra 2 (N418, codename "io").
+ *
+ * Netronix board E70K14E00, PCB revision level 5, i.MX6SLL, 512 MB
+ * LPDDR2, 1264x1680 E Ink panel.
+ *
+ * TWO CODES, BOTH READ OFF THIS DEVICE, AND THEY ARE NOT THE SAME CODE.
+ * The board family is E70K14E00: that is the NTX firmware item name in
+ * the frontlight table taken from this unit's own image
+ * ("E70K14E00_2fl_tab_220110_1"). The AUTHORITY for this board's values is
+ * stock's own booted device tree, read off this Libra 2's card at sector 1286
+ * (docs/mainline.md has the dd), never a GPL drop: the Libra 2's own drop
+ * predates this hardware revision, and no other product's drop applies
+ * (ruled 22 September 2026: Libra 2 devices only). The
+ * PCB assembly code is separate: hwconfig bPCB=101, bPCB_LVL=5, and
+ * index 101 of HWCFG_PCB_NAMES is E70K10, not E70K14 (E70K14 is not in
+ * that table at all). Earlier revisions of this header ran the two
+ * together and read as though bPCB=101 meant E70K14; it does not. Both
+ * are correct, they name different things, and tests/83-return-to-kobo.sh
+ * pins the E70K10 side.
+ *
+ * Copyright 2026 libra2-linux
+ * based on works
+ * Copyright 2021-2024 Andreas Kemnade
+ * Copyright 2016 Freescale Semiconductor, Inc.
+ *
+ * ---------------------------------------------------------------------------
+ * PROVENANCE DISCIPLINE
+ *
+ * Nothing in this file is a guess. Every node group carries a PROVENANCE
+ * comment that is exactly one of:
+ *
+ *   PROVENANCE: copied-from-sibling <file>
+ *       Taken from an upstream device tree for a related Netronix board,
+ *       named in the comment. Those boards are not this board, so a copied
+ *       node is only as good as the claim that the wiring is shared, and the
+ *       comment says what backs that claim.
+ *
+ *   PROVENANCE: derived-from-measurement <source>
+ *       Read off this exact device. The sources, in descending order of
+ *       authority:
+ *         - device.dtb: the device tree the machine actually boots, extracted
+ *           from sector 1286 of the internal card in
+ *           backups/libra2-dev-system-regions.img. This is the oracle: it
+ *           describes the hardware revision that shipped, which is NOT the
+ *           revision Kobo's published GPL device trees describe.
+ *         - backups/recon/dmesg.txt: the stock kernel's own boot log.
+ *         - the vendor kernel source in the GPL drop, where a value is
+ *           compiled in rather than in the device tree (the panel timings).
+ *         - docs/plans/round-1.md Addendum A and round-2b.md Addendum B, the
+ *           project's own field measurements.
+ *
+ *   PROVENANCE: UNVERIFIED <what is unknown>
+ *       Present because something needs it, with no measurement behind it.
+ *       Read these before trusting anything downstream of them.
+ *
+ * tests/57-mainline-dts.sh fails the build if any node group at the top two
+ * levels lacks one of those three markers.
+ *
+ * Where a Libra 2 specific wiring is unknown, the node is LEFT OUT rather than
+ * invented. What is deliberately absent, and why, is listed at the bottom.
+ * ---------------------------------------------------------------------------
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
+#include "imx6sll.dtsi"
+
+/ {
+	model = "Kobo Libra 2";
+	compatible = "kobo,libra2", "fsl,imx6sll";
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * The internal microSD is on usdhc2 and the WiFi SDIO card is on
+	 * usdhc3. device.dtb's aliases say mmc0 = usdhc@02194000 (usdhc2) and
+	 * mmc1 = usdhc@02198000 (usdhc3); backups/recon/dmesg.txt agrees
+	 * ("mmc0: SDHCI controller on 2194000.usdhc", then "mmcblk0: p1 p2 p3"
+	 * on mmc0, and "2198000.usdhc: assigned as wifi host").
+	 *
+	 * This ordering is load bearing: the rootfs is root=/dev/mmcblk0p1.
+	 * It differs from e70k02.dtsi, where mmc0 is usdhc1.
+	 *
+	 * All three are overridden, not two. imx6sll.dtsi declares
+	 * mmc0 = &usdhc1, mmc1 = &usdhc2, mmc2 = &usdhc3, and overriding only
+	 * the first two would leave mmc2 still pointing at usdhc3, so usdhc3
+	 * would carry two aliases and usdhc1 none. of_alias_get_id() takes
+	 * whichever it finds first, which is not a thing to leave to chance
+	 * when root= depends on the answer. device.dtb overrides all three the
+	 * same way, mmc2 included.
+	 */
+	aliases {
+		mmc0 = &usdhc2;
+		mmc1 = &usdhc3;
+		mmc2 = &usdhc1;
+
+		/*
+		 * RTC NUMBERING IS NOT LEFT TO PROBE ORDER, because rtc0 is
+		 * what CONFIG_RTC_HCTOSYS_DEVICE reads at boot and it has to
+		 * be the clock that survives a power off. Without these two
+		 * lines the number is whoever registered first, which on this
+		 * kernel is the built-in SNVS driver, and the SNVS counter on
+		 * this board reads seconds since boot (layout.conf:285-288),
+		 * so the system clock would start at 1970 plus uptime every
+		 * time. The BD71828's RTC runs off the cell and was still
+		 * reading real wall time on the boot that came back from a
+		 * genuine HBNT power off (docs/power/sleep.md 10.3, decoded
+		 * from the raw i2cget dumps in docs/power/).
+		 *
+		 * rtc0 points at the PMIC's i2c node and not at an RTC node,
+		 * because there is no RTC node to point at: the bd71828-rtc
+		 * MFD cell has no of_compatible, so it gets no of_node, and
+		 * rtc_device_get_id() then takes the alias off its parent
+		 * (drivers/rtc/class.c). That parent is pmic@4b, which is why
+		 * it now carries a label.
+		 *
+		 * Round 15 wrote these; the bench settles whether the clock
+		 * they choose really does hold across sixty dark minutes
+		 * (docs/power/sleep.md 10.6).
+		 */
+		rtc0 = &pmic;
+		rtc1 = &snvs_rtc;
+	};
+
+	/*
+	 * PROVENANCE: read-from-stock: the stock Libra 2 kernel's own command line
+	 * names console=ttymxc0,115200.
+	 * uart1 is the same debug UART on every i.MX6SLL Netronix board and the
+	 * stock kernel is given console=ttymxc0,115200 (round-1 Addendum A).
+	 * There is no serial header exposed on the Libra 2's case, so this
+	 * console goes nowhere until somebody solders one on. It costs nothing.
+	 */
+	chosen {
+		stdout-path = &uart1;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement backups/recon/dmesg.txt
+	 * The stock Libra 2's bd71827-power driver loads a table of EXACTLY
+	 * ELEVEN points, and prints it at boot ("new table", ocv_table 0 to
+	 * 10, backups/recon/dmesg.txt:127-138): 4200, 4166, 4114, 4072, 4031,
+	 * 3995, 3963, 3935, 3910, 3883, 3845 mV. Stock defines nothing below
+	 * 3845 mV. It keeps the curve in its driver, not in its device tree,
+	 * which declares no battery node at all.
+	 *
+	 * That print is only the first eleven. The FULL table is in stock's
+	 * kernel binary, 23 points, and the table below is it: see the note
+	 * at ocv-capacity-table-0.
+	 *
+	 * constant-charge-current-max-microamp is deliberately ABSENT: this
+	 * project has not measured it on this cell, and a charge current
+	 * copied from a different device's battery is not the kind of thing to
+	 * guess at. The pinned tree's bd71828-power driver read no
+	 * simple-battery property at all until patch 0023 (the MFD cell has no
+	 * node of its own, so the core's monitored-battery lookup missed the
+	 * PMIC node one level up); patch 0045's gauge reads the two below.
+	 *
+	 * charge-full-design-microamp-hours is STOCK'S figure, 1,430,000,
+	 * read from its own driver on 22 September 2026 and adopted under the
+	 * ruling that stock is the reference authority. Sellers quote 1,420 to
+	 * 1,500 mAh for this pack, so it sits at the low end of the range but
+	 * inside it. This line previously said 1,500,000 with no source.
+	 *
+	 * The old derivation from stock's dcap is RETIRED and should not be
+	 * repeated: dcap 1906 units was read as 1906 x 65,536 counts, giving
+	 * 1,961 mAh at 27 mOhm or 1,765 at 30, and neither is what stock's
+	 * driver actually reports. It reports 1,430,000, which makes a dcap
+	 * unit 750.26 uAh, so those units are not 65,536 counts and that
+	 * arithmetic never meant anything. Design capacity is a declared
+	 * constant either way: it does not fall as a pack wears, so a
+	 * difference between two units is a difference of pack or of
+	 * declaration, never of age.
+	 *
+	 * The gauge starts from this figure and learns the real one at the
+	 * first counted cycle; the same number is built into the driver, so a
+	 * tree without this line behaves the same.
+	 *
+	 * factory-internal-resistance-micro-ohms is derived from measurement,
+	 * not from a datasheet: 50 to 60 mV of terminal-voltage lift at
+	 * +399 mA on the cable on 15 September 2026
+	 * (docs/power/kobo-sleep-drain-2026-09-14.md, the gauge jump), so
+	 * 125 to 150 mOhm, taken as 130. It corrects the terminal voltage
+	 * towards the open-circuit one before the table is consulted.
+	 */
+	/*
+	 * ---------------------------------------------------------------------
+	 * A WATCHDOG RESET THAT WAS NEVER EXPLAINED, 22 September 2026
+	 *
+	 * For about an hour this unit RESET ITSELF every two to three minutes:
+	 * a clean restart, no panic, no oops, the kernel log simply stopping,
+	 * which is what the BD71828's hardware watchdog does when nothing feeds
+	 * it. It began after the first device tree carrying stock's values was
+	 * deployed and stopped when the previous tree was restored.
+	 *
+	 * SO THE FOUR VALUES WERE BISECTED, AND NONE OF THEM DOES IT. Stock's
+	 * sense resistor and pack design went back together and ran clean for
+	 * five minutes; the BUCK and LDO half went on top and ran clean for
+	 * eleven, against a loop that had been firing every two to three. All
+	 * four are shipped and none is suspect. An earlier revision of this
+	 * comment said they were blocked; they are not.
+	 *
+	 * WHAT DID CAUSE IT IS NOT KNOWN. The device has been stable since,
+	 * across many reboots and several off-cable legs. A board that resets
+	 * itself for an hour and then stops is not understood, and this note
+	 * stays until it is. If it returns, suspect the watchdog feed rather
+	 * than these values, and read the note above about the PMIC interrupt
+	 * pin doubling as the watchdog kick line.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		voltage-max-design-microvolt = <4200000>;
+		voltage-min-design-microvolt = <3200000>;
+		/*
+		 * PROVENANCE: read-from-stock. Stock's own driver reports
+		 * charge_full_design 1,430,000 uAh (dcap 1906 internal units at
+		 * 750.26 uAh each), with charge_full 1,429,000 beside it. Design
+		 * capacity is a declared constant and does not move as a pack
+		 * wears, so the difference from the 1,500,000 this tree used to
+		 * declare is not ageing: that figure had no source recorded
+		 * anywhere and is withdrawn under the ruling of 22 September 2026
+		 * that stock is the reference authority.
+		 *
+		 * CONFIRMED 22 September 2026: the stock unit this was read from
+		 * reports N418 in /mnt/onboard/.kobo/version, firmware 4.1.15.
+		 * N418 is the Kobo Libra 2, the same model as this one, so this is
+		 * this board's own pack figure and not a sibling's.
+		 */
+		charge-full-design-microamp-hours = <1430000>;
+		factory-internal-resistance-micro-ohms = <130000>;
+		ocv-capacity-celsius = <28>;
+		/*
+		 * THE STOCK LIBRA 2 TABLE, point for point, read out of stock's
+		 * own kernel binary (4.1.15-00868-g58a2758be07 #106, the version
+		 * the running stock unit reports), which is where stock keeps it:
+		 * its device tree declares no battery node at all.
+		 *
+		 * Voltages: a 23-entry int32 array in microvolts at offset
+		 * 9040636 of the decompressed image. Its first eleven are exactly
+		 * the eleven stock prints at boot ("new table", ocv_table 0-10,
+		 * backups/recon/dmesg.txt:127-138), which is how it was found.
+		 * Percentages: the only matching array in the image, 23 int32
+		 * entries in tenths of a percent at offset 6477224:
+		 * 1000 1000 950 900 ... 50 0 -50. The pairing is index for index,
+		 * which is ROHM's own layout; the binary does not state it, so
+		 * that pairing is an inference, from the equal length and from
+		 * there being no other candidate.
+		 *
+		 * Two things change against the table this replaced: the second
+		 * point is 100 percent, not 99, and the bottom point, 3148394 uV
+		 * at -5 percent, is stock's and was missing. A negative percentage
+		 * is legal here (the kernel holds capacity as a signed int) and
+		 * patch 0057 clamps the lookup to 0..100, which is what stock
+		 * does with the same table.
+		 */
+		ocv-capacity-table-0 = <4200000 100>, <4166349 100>,
+				       <4114949 95>, <4072016 90>,
+				       <4031575 85>, <3995353 80>,
+				       <3963956 75>, <3935650 70>,
+				       <3910161 65>, <3883395 60>,
+				       <3845310 55>, <3817535 50>,
+				       <3801354 45>, <3789708 40>,
+				       <3781393 35>, <3774994 30>,
+				       <3765230 25>, <3749035 20>,
+				       <3726707 15>, <3699147 10>,
+				       <3671953 5>, <3607301 0>,
+				       <3148394 (-5)>;
+		operating-range-celsius = <0 45>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * device.dtb's gpio-keys node has exactly three keys and NO power key:
+	 * hall on gpio4 23, pageup on gpio4 2 (code 0xc1 = KEY_F23) and
+	 * pagedown on gpio4 0 (code 0xc2 = KEY_F24). The power button is the
+	 * PMIC's, not a GPIO, which round-2b confirmed from userspace: event3
+	 * is gpio-keys and event4 is bd71828-pwrkey.
+	 *
+	 * Two deliberate divergences from the siblings, neither of which any
+	 * userspace in this project depends on:
+	 *   - e70k02.dtsi assigns gpio4 0 to PageUp and gpio4 2 to PageDown,
+	 *     the other way round from device.dtb. device.dtb wins because it
+	 *     is this board. Which button is physically which has NOT been
+	 *     checked against a finger; that is a five second phase 2 test.
+	 *   - the keycodes stay KEY_F23/KEY_F24, which is what the stock
+	 *     kernel emits, so one userspace works under both kernels. The
+	 *     siblings use KEY_PAGEUP/KEY_PAGEDOWN.
+	 * The cover switch is SW_LID rather than device.dtb's KEY_H, which is
+	 * what both siblings do and what the input layer means by a lid.
+	 */
+	gpio_keys: gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_gpio_keys>;
+		autorepeat;
+
+		key-cover {
+			label = "Cover";
+			gpios = <&gpio4 23 GPIO_ACTIVE_LOW>;
+			linux,code = <SW_LID>;
+			linux,input-type = <EV_SW>;
+			wakeup-source;
+		};
+
+		/*
+		 * PROVENANCE: read-from-stock, the Libra 2 GPL drop
+		 * Both page keys wake a sleep taken behind the screen and not a
+		 * sleep somebody asked for. Stock's own tree (Libra 2 GPL drop,
+		 * arch/arm/boot/dts/imx6sll-e70k14-base.dts, pageup and pagedown)
+		 * marks each gpio-key,wakeup and gpio-key,do-not-wakeup-hibernation,
+		 * and its gpio_keys.c arms such a key only while gSleep_Mode_Suspend
+		 * is clear. Patch 0062 reads the second property under the same
+		 * name, so a page press ends a transparent idle and still turns
+		 * the page, and never wakes an explicit (deep tier) sleep.
+		 */
+		key-pageup {
+			label = "PageUp";
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_F23>;
+			wakeup-source;
+			gpio-key,do-not-wakeup-hibernation;
+		};
+
+		key-pagedown {
+			label = "PageDown";
+			gpios = <&gpio4 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_F24>;
+			wakeup-source;
+			gpio-key,do-not-wakeup-hibernation;
+		};
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * One LED, gpio4 17, active low. device.dtb labels it "GLED" and
+	 * dmesg registers "led_cdev->name=GLED". The colour and function
+	 * properties are the modern spelling, copied in form from
+	 * imx6sll-kobo-clara2e-common.dtsi. Preserve the vendor boot-time
+	 * indication; S16libra2-led clears the timer during userspace startup
+	 * so it cannot continue blinking throughout normal operation.
+	 */
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_led>;
+
+		led {
+			color = <LED_COLOR_ID_WHITE>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio4 17 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "timer";
+		};
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement round-1.md Addendum A
+	 * 512 MB LPDDR2. device.dtb declares 0x80000000 bytes, which is wrong
+	 * and harmless there because U-Boot appends mem=509M to the command
+	 * line (ntx_comm.c:757, and the measured cmdline in
+	 * docs/boot-chain.md section 7). The siblings declare the real size
+	 * and so does this.
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x20000000>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb + dmesg
+	 * The EPD PMIC's input rail, switched by gpio2 14. device.dtb's
+	 * jd9930@18 has gpio_pmic_pwrall = <&gpio2 14> and dmesg prints
+	 * "jd9930_i2c_parse_dt_pdata():gpio_pmic_pwrall=46" (global GPIO 46 is
+	 * bank 2 pin 14). Modelled as a fixed regulator because that is how
+	 * imx6sll-kobo-clara2e-b.dts models the identical pin, which is what
+	 * the mainline fp9931 driver expects as vin-supply.
+	 */
+	epd_pmic_supply: regulator-epd-pmic-in {
+		compatible = "regulator-fixed";
+		/* The switch pad, EPDC_PWR_WAKE, belongs to the JD9930's own
+		 * groups, as in stock's tree; see pinctrl_jd9930_gpio. */
+		regulator-name = "epd_pmic_supply";
+		gpio = <&gpio2 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <20000>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement dmesg
+	 * The frontlight controller's power rail, gpio5 13. dmesg prints
+	 * "aw99703_get_dt_data drvdata->pwron --<141>", and global GPIO 141 is
+	 * bank 5 pin 13. Same pin as the Clara 2E's reg_bl and same pin the
+	 * vendor tree calls FL_POWER_ON in pinctrl_lm3630a_bl_gpio.
+	 */
+	reg_bl: regulator-backlight {
+		compatible = "regulator-fixed";
+		regulator-name = "bl_power";
+		gpio = <&gpio5 13 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <20000>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * device.dtb's wifi_regulator has wifipwr-gpio = <&gpio4 29>. Both
+	 * e70k02.dtsi and imx6sll-kobo-clara2e-common.dtsi use the same pin
+	 * for the same rail, under the same regulator-name "SD3_SPWR".
+	 */
+	reg_wifi: regulator-wifi {
+		compatible = "regulator-fixed";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_wifi_power>;
+		regulator-name = "SD3_SPWR";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		gpio = <&gpio4 29 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree for the pin (usdhc3_pwr_grp, verified pad for pad and value for value); the pwrseq wrapper is mainline's own, stock has none.
+	 * The WiFi reset line, gpio5 0. device.dtb's wifi_regulator names the
+	 * same pin as wifidis-gpio = <&gpio5 0>, and the vendor pinctrl group
+	 * usdhc3_pwr_grp comments it "WIFI_RST, WIFI_DIS". e70k02.dtsi models
+	 * it as an mmc-pwrseq-simple reset line, which is what the mmc core
+	 * needs in order to power cycle the card; the 20 ms post-power-on
+	 * delay is its number, not a measured one.
+	 */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_wifi_reset>;
+		post-power-on-delay-ms = <20>;
+		reset-gpios = <&gpio5 0 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * PROVENANCE: ours. Stock's booted tree declares no thermal zone at all.
+	 * The EPDC driver reads the panel temperature through a thermal zone
+	 * named by its epd-thermal-zone property, and the JD9930 is the sensor.
+	 * Identical chip, identical driver, so the plumbing is identical.
+	 */
+	thermal-zones {
+		/*
+		 * NOT POLLED. Both delays are 0, which in the thermal core
+		 * means "read on demand, never on a timer".
+		 *
+		 * It used to poll every 10 seconds, and on the bench on 22
+		 * September 2026 that was visible as the EPD power chip
+		 * cycling runtime_status suspended -> active -> suspended
+		 * every ten seconds for as long as the device was awake, with
+		 * no users held. Each cycle brings the JD9930's own VIN up
+		 * (fp9931_runtime_resume enables vin_reg and then sleeps 10 to
+		 * 15 ms waiting for one ADC conversion), reads a temperature
+		 * nobody asked for, and lets it autosuspend again four
+		 * seconds later.
+		 *
+		 * Nothing consumed it: the trips node below is EMPTY, so there
+		 * is no trip point for the poll to act on. Stock does not have
+		 * this zone at all; its booted device tree declares no thermal
+		 * zone, and it reads panel temperature inside the update path,
+		 * which is the only place the number is actually wanted.
+		 *
+		 * The zone stays so that anything asking for the panel
+		 * temperature still gets it, including the waveform selection
+		 * that has a real use for it. It is the TIMER that goes.
+		 */
+		epd-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&jd9930>;
+
+			trips {
+			};
+		};
+	};
+};
+
+/*
+ * PROVENANCE: derived-from-measurement device.dtb
+ * device.dtb sets assigned-clock-rates = <393216000> on PLL4_AUDIO_DIV, and
+ * both siblings set the same. Nothing on this board uses audio, but leaving
+ * the PLL at a different rate to the one the hardware was validated with is
+ * not a change worth making blind.
+ */
+&clks {
+	assigned-clocks = <&clks IMX6SLL_CLK_PLL4_AUDIO_DIV>;
+	assigned-clock-rates = <393216000>;
+};
+
+/*
+ * PROVENANCE: derived-from-measurement device.dtb
+ * device.dtb's cpu@0 has arm-supply pointing at phandle 0x03 and soc-supply at
+ * 0x04, and those phandles resolve to the bd71828's BUCK1 and BUCK2 nodes.
+ * The Clara 2E, which has the same PMIC, wires them the same way.
+ */
+&cpu0 {
+	arm-supply = <&buck1>;
+	soc-supply = <&buck2>;
+};
+
+/*
+ * PROVENANCE: derived-from-measurement the vendor kernel's own panel table
+ *
+ * The vendor EPDC driver does not take panel timings from the device tree at
+ * all; it selects a compiled-in entry from hwconfig.bDisplayResolution
+ * (drivers/video/fbdev/mxc/mxc_epdc_v2_fb.c:8256-8260). This device measures
+ * bDisplayResolution = 16 (round-1 Addendum A), which selects
+ * panel_modes[16], and the running kernel confirms the selection by printing
+ * the entry's name: dmesg has
+ *   epdc_init_settings_ex():epdc_mode="20210422_ED070KH3"
+ * which is exactly ed070kh3_mode.name in the vendor source. So this is the
+ * right table entry, not a plausible one.
+ *
+ * ed070kh3_mode (mxc_epdc_v2_fb.c:853-867) and panel_modes[16]
+ * (mxc_epdc_v2_fb.c:1147-1159), translated into the display-timing bindings
+ * the DRM driver parses (fbdev left_margin is the back porch and right_margin
+ * the front porch):
+ *
+ *   xres 1680  yres 1264  pixclock 120000000
+ *   left_margin 24  right_margin 200  hsync_len 36
+ *   upper_margin 4  lower_margin 14   vsync_len 1
+ *   vscan_holdoff 4  sdoed 10/20  sdoez 10/20
+ *   GDCLK_HP 912  GDSP_OFF 611  GDOE_OFF 0  gdclk_offs 59  num_ce 1
+ *
+ * safe-ticks-turnoff-ep3v3 is dwSafeTicksEP3V3, set to 900 alongside the mode
+ * selection at mxc_epdc_v2_fb.c:8259. NOTE: the pinned tree's mxc-epdc driver
+ * reads no such property (nothing in drivers/gpu/drm/mxc-epdc/ references it;
+ * only sibling DTS files like e60k02.dtsi:96 carry it). It stays because it is
+ * a measured vendor number the siblings also record, and because a future
+ * driver that grows the property should start from 900, not 800.
+ *
+ * status went "disabled" -> "okay" in round 3 (docs/plans/round-3-epdc.md):
+ * phase 1 kept the first experimental boot at "mmc and USB gadget only", and
+ * section 16 of docs/kernel-boot-experiments.md has that kernel running from
+ * RAM. Round 3 is the display round. Every number above was re-verified
+ * against the vendor source for the flip: the timing block against
+ * ed070kh3_mode (mxc_epdc_v2_fb.c:854-868) and the offsets/num-ce against
+ * panel_modes[16] (mxc_epdc_v2_fb.c:1136-1148), digit for digit.
+ * No 7 inch EPDC node exists anywhere upstream or in Kemnade's tree to check
+ * these numbers against: see docs/mainline.md section 6.
+ */
+&epdc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_epdc0>;
+
+	V3P3-supply = <&v3p3_reg>;
+	VCOM-supply = <&vcom_reg>;
+	DISPLAY-supply = <&vposneg_reg>;
+	epd-thermal-zone = "epd-thermal";
+
+	safe-ticks-turnoff-ep3v3 = <900>;
+	vscan-holdoff = <4>;
+	sdoed-width = <10>;
+	sdoed-delay = <20>;
+	sdoez-width = <10>;
+	sdoez-delay = <20>;
+	gdclk-hp-offs = <912>;
+	gdsp-offs = <611>;
+	gdoe-offs = <0>;
+	gdclk-offs = <59>;
+	num-ce = <1>;
+
+	/*
+	 * PROVENANCE: derived-from-measurement out/recon/hwcfg.bin +
+	 * vendor mxc_epdc_v2_fb.c. Round 4c (docs/plans/
+	 * round-4c-line-drive.md): the panel's source-driver bus is 16
+	 * bits wide. The device's own NTX hardware config carries
+	 * bDisplayBusWidth = 1 ("16 bits") at hwcfg.bin byte offset 51
+	 * (struct NTXHWCFG_VAL, vendor ntx_hwconfig.h:60; the layout is
+	 * cross-validated by the same dump's bDisplayResolution = 16 at
+	 * offset 47, the round-1 value). The vendor driver maps that to
+	 * EPDC_BUS_TYPE_16BITS (mxc_epdc_v2_fb.c:2364-2380) and programs
+	 * EPDC_TCE_CTRL = SDDO_WIDTH_16BIT | PIXELS_PER_SDCLK_8
+	 * (:2485-2491). Driven 8 bits wide instead, half of every
+	 * 8-pixel latch group never drives: the measured 8.0-fb-px
+	 * 50%-duty stripe lattice of sections 17-23 (DEVIATIONS 142).
+	 * Read by the 0006 patch; absent means 8-bit, the old behaviour.
+	 */
+	/*
+	 * PROVENANCE: derived-from-measurement backups/recon/dmesg.txt +
+	 * the running stock kernel's clk_summary, docs/display-perf/
+	 * stock-libra2-display-snapshot.txt
+	 *
+	 * Round 7d deliverable 2: the pixel clock, at last, at the 120 MHz
+	 * the timing block above has always asked for.
+	 *
+	 * WHAT IT RUNS AT WITHOUT THIS, and why the driver cannot fix it
+	 * itself. epdc_pix is a gate on epdc_podf, a 3-bit divider on
+	 * epdc_pre_sel, a 6-way mux (clk-imx6sll.c:53, :211, :239, :297).
+	 * The mux comes out of the boot loader on pll3_pfd2_508m and the
+	 * divider on 5, so the panel is scanned at 508235294/5 =
+	 * 101,647,059 Hz - the number in section 17's warning, reproduced
+	 * on the dev unit's own clk_summary this round. mxc_epdc_init_sequence
+	 * (epdc_hw.c:547-580) tries to correct it and cannot: epdc_pix is
+	 * registered by imx_clk_hw_gate2 with flags 0, so it carries no
+	 * CLK_SET_RATE_PARENT and no .set_rate, which makes both the
+	 * clk_round_rate and the clk_set_rate in that function no-ops that
+	 * return the rate the clock already has. The "Unable to get an
+	 * accurate EPDC pix clk: desired = 120000000, actual = 101647059"
+	 * line is that dead end reporting itself.
+	 *
+	 * WHAT STOCK DOES, in one line of its own probe:
+	 * "mxc_epdc_fb_probe():changing the epdc_pre_sel parent clock to
+	 * 480MHz" (the snapshot's dmesg), after which its clk_summary reads
+	 * epdc_pre_sel 480000000, epdc_podf 120000000, epdc_pix 120000000.
+	 * 480 MHz is pll3_usb_otg, the second entry of epdc_pre_sels[], and
+	 * it is already running and already enabled for USB, so selecting it
+	 * powers nothing up that was not up.
+	 *
+	 * BOTH LINES ARE NEEDED, and the second is the one that is easy to
+	 * miss. Assigning only the parent would leave the divider on 5 and
+	 * give 480/5 = 96 MHz, WORSE than today, because nothing downstream
+	 * ever sets the divider: the driver's clk_set_rate cannot reach it
+	 * through the flagless gate. So the rate is assigned on epdc_podf
+	 * itself, where the divider lives. 480/4 = 120,000,000 exactly, and
+	 * exactly is what stops the driver's 1%-tolerance check from
+	 * entering the reparent path at all.
+	 *
+	 * The 0 in assigned-clock-rates is the "no rate for this one" entry
+	 * the binding defines: the mux's rate is its parent's and is not
+	 * ours to set. of_clk_set_defaults applies parents before rates
+	 * (drivers/clk/clk-conf.c) and platform_probe calls it before the
+	 * driver's probe (drivers/base/platform.c:1422), so the tree is
+	 * already correct the first time the EPDC looks at it.
+	 *
+	 * WHAT THIS DOES NOT CHANGE. Item 146 parked the 101.6-vs-120
+	 * question with a full argument that 101.6 MHz is SUFFICIENT, and
+	 * that argument still stands: nothing here was broken at 101.6 MHz
+	 * and no artifact was ever attributed to it. What changes is speed.
+	 * Every waveform frame is scanned 18% faster, which DEVIATIONS 231
+	 * priced at the whole of the drive stage: 405 ms of GC16 at 101.6
+	 * becomes an expected ~345 ms at 120. SDCLK moves with it, from
+	 * 12.7 MHz to the vendor's own 15 MHz (120/8 at PIXELS_PER_SDCLK_8),
+	 * which is the rate item 146 measured the vendor latching this panel
+	 * at rather than a new regime.
+	 */
+	assigned-clocks = <&clks IMX6SLL_CLK_EPDC_PRE_SEL>,
+			  <&clks IMX6SLL_CLK_EPDC_PODF>;
+	assigned-clock-parents = <&clks IMX6SLL_CLK_PLL3_USB_OTG>;
+	assigned-clock-rates = <0>, <120000000>;
+
+	sddo-width = <16>;
+
+	status = "okay";
+
+	timing {
+		clock-frequency = <120000000>;
+		hactive = <1680>;
+		hback-porch = <24>;
+		hfront-porch = <200>;
+		hsync-len = <36>;
+		vactive = <1264>;
+		vback-porch = <4>;
+		vfront-porch = <14>;
+		vsync-len = <1>;
+	};
+};
+
+/*
+ * PROVENANCE: derived-from-measurement device.dtb + dmesg
+ * i2c1 is the bus dmesg calls i2c-0 (21a0000.i2c). On it: the first
+ * frontlight channel at 0x36 and the accelerometer at 0x1e.
+ */
+&i2c1 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&pinctrl_i2c1>;
+	pinctrl-1 = <&pinctrl_i2c1_sleep>;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * device.dtb has aw99703-bl@36 with aw99703,label = "FL1" here and a
+	 * second identical one on i2c2 labelled "FL2"; dmesg registers both
+	 * (aw99703-bl_FL1, aw99703-bl_FL2). This is an Awinic AW99703, NOT
+	 * the TI LM3630A that e70k02.dtsi and Kobo's own published E70K14
+	 * device trees describe: another way this hardware revision differs
+	 * from the published sources. The Clara 2E has the same part in the
+	 * same two-channel arrangement, so the node shape is copied from
+	 * imx6sll-kobo-clara2e-common.dtsi and the values are device.dtb's.
+	 *
+	 * ROUND 6 FRONTLIGHT FIX. The panel never lit under mainline until
+	 * this change, and every value below was reproduced on the live device
+	 * before being written down.
+	 *
+	 * THE ROOT CAUSE IS A DRIVER MISMATCH. Our aw99703.c is a LATER Awinic
+	 * revision than the v1.0.3 Kobo shipped, and device.dtb was written
+	 * for v1.0.3. Where v1.0.3 hardcoded a setting, it needed no property,
+	 * so device.dtb has none, so our revision reads nothing and writes a
+	 * zero into that field instead. Copying device.dtb faithfully is
+	 * therefore exactly what broke it. The five properties below put the
+	 * settings back. The reference is a running stock Libra 2's own
+	 * registers, read off it on 22 September 2026 with the light off:
+	 * both channels, 0-0036 and 1-0036, read 0x03=0x01 0x04=0x2f
+	 * 0x05=0x40 0x09=0x00 0x0a=0x07, identical to the steady state these
+	 * five properties produce here. 0x02 read 0x14 on stock against our
+	 * 0x15 at brightness 200; the low bit is the chip enable. Ours with
+	 * the light off, read on 22 September 2026, is 0x14 on both channels,
+	 * stock's own value, so the chip is off at brightness 0 here as it is
+	 * on stock. The Libra 2 GPL drop carries no aw99703
+	 * driver (it predates this part).
+	 *
+	 * 1. aw99703,pwm-mode = <1>, not device.dtb's 0. This one is a genuine
+	 *    polarity inversion between the two driver revisions, so the value
+	 *    has to be flipped to keep the REGISTER the same. Kobo's log at
+	 *    backups/recon/dmesg.txt:340 prints "pwm_mode is disable" for
+	 *    pwm_mode=0; ours prints "pwm_mode is enable" for the same 0 and
+	 *    takes the other branch, writing PDIS_ENABLE (0 << 4) and leaving
+	 *    PWM dimming ON. The part then applies its PWM timeout, which
+	 *    turns the boost off when no pulses arrive, and nothing on this
+	 *    board drives the PWM pin. So the boost started and died about
+	 *    0.68ms later, forever. That is the split-second flash seen during
+	 *    this investigation, and it is why FLAGS stayed clean throughout:
+	 *    open-LED detection keys off the OVP flag's rising edge, and a
+	 *    boost that never sustains never raises it. Setting 1 writes
+	 *    PDIS_DISABLE (1 << 4) and the string stays lit.
+	 *
+	 * 2. aw99703,map-type = <1> selects the LINEAR brightness curve, which
+	 *    Kobo hardcodes. Without it the part uses its exponential default,
+	 *    where current is I_FS x 1.002931237^code / 400. At the minimum
+	 *    full scale that is sub-milliamp for most of the slider: code 512
+	 *    gives 1.20mA linear against 0.054mA exponential. The channel is
+	 *    then technically lit and practically invisible, which showed up
+	 *    here as a panel that looked WARMER AND DIMMER when the warm
+	 *    channel was added. It was not a sagging rail. It was a channel
+	 *    contributing tint and almost no light.
+	 *
+	 * 3. aw99703,ovp-level = <3> sets over-voltage protection to 38V.
+	 *    Without it the field lands on 0, which is 17.5V, the lowest of
+	 *    the five. The string needs more, so the boost hit its ceiling and
+	 *    the part protected. Measured on FL1 at brightness 200, stepping
+	 *    OVP alone with the output gated between steps and FLAGS read once
+	 *    per step because they are read-to-clear:
+	 *      17.5V (level 0)  FLAGS1 0x80 FLAGS2 0x80  fault
+	 *      24V   (level 1)  FLAGS1 0x80 FLAGS2 0x80  fault
+	 *      31V   (level 2)  FLAGS1 0x00 FLAGS2 0x80  fault
+	 *      38V   (level 3)  FLAGS1 0x00 FLAGS2 0x00  clean, and lit
+	 *    So the string's forward voltage sits between 31V and 38V. 38V is
+	 *    both the lowest step that works and Kobo's own value.
+	 *
+	 * 4. aw99703,switch-freq = <1> gives the 1MHz boost switching Kobo
+	 *    uses. 5. aw99703,ocp-level = <3> gives their 3.3A over-current
+	 *    limit. Both are protection and timing settings rather than drive
+	 *    levels, and the LED current stays set by the full-scale field and
+	 *    the brightness code. 500kHz with a 0.7A limit also ran clean here
+	 *    at brightness 200, but only at brightness 200, and an OCP that
+	 *    folds back at the top of the slider would be a nasty thing to
+	 *    find later. Kobo's values are proven across the whole range.
+	 *
+	 * aw99703,bl-fscal-led stays 0, matching device.dtb and Kobo. That is
+	 * 4.8mA, the LOWEST full scale the part can produce, not zero and not
+	 * a disabled channel: the field is I_FS = 4.8mA + code x 0.8mA.
+	 *
+	 * ONE SETTING CANNOT BE EXPRESSED HERE AT ALL. Kobo also writes
+	 * BSTCTR2 = 0x40, selecting the 10uH inductor this board is built
+	 * around, against the part's 4.7uH default. Our aw99703.c never writes
+	 * BSTCTR2 and has no property for it, so the boost runs with the wrong
+	 * inductor assumed. It lights and holds without faults regardless, but
+	 * this is a real remaining gap and it needs a driver patch, not a
+	 * device tree one. Same for AFHIGH and AFLOW, which our revision
+	 * clears to 0 where Kobo leaves the defaults 0x80 and 0x10; those are
+	 * inert while auto-frequency is off, which it is.
+	 *
+	 * FL1 is the WARM channel. See FL2's node for how that was settled.
+	 *
+	 * Verified before writing this: both chips driven to Kobo's exact
+	 * steady state, 0x02=0x15 0x03=0x01 0x04=0x2f 0x05=0x40 0x09=0x00
+	 * 0x0a=0x07, at brightness 200, FLAGS clean on both.
+	 */
+	backlight@36 {
+		compatible = "awinic,aw99703";
+		reg = <0x36>;
+		enable-gpios = <&gpio2 10 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&reg_bl>;
+
+		aw99703,pwron = <&gpio5 13 0>;
+		aw99703,pwm-mode = <1>;
+		aw99703,map-type = <1>;
+		aw99703,ovp-level = <3>;
+		aw99703,ocp-level = <3>;
+		aw99703,switch-freq = <1>;
+		aw99703,using-lsb;
+		aw99703,bl-fscal-led = <0>;
+		aw99703,turn-on-ramp = <0>;
+		aw99703,turn-off-ramp = <0>;
+		aw99703,pwm-trans-dim = <0>;
+		aw99703,i2c-trans-dim = <0x07>;
+		aw99703,bl-channel = <1>;
+		aw99703,bl-map = <3>;
+		aw99703,label = "FL1";
+	};
+
+	/*
+	 * The Kionix KX122 accelerometer sits at 0x1e on this bus (device.dtb
+	 * kx122@1e, dmesg "kx122 0-001e", round-2b saw it as evdev event1) and
+	 * is not instantiated until round 8d; see accelerometer@1e: mainline has no KX122 driver.
+	 * drivers/iio/accel/kionix-kx022a-i2c.c matches kionix,kx022a,
+	 * kionix,kx132-1211, kionix,kx134-1211 and two ROHM parts, and
+	 * kxcjk-1013.c matches five other Kionix parts, none of them a KX122.
+	 * e70k02.dtsi leaves the same chip as a bare comment for the same
+	 * reason. Its interrupt lines, for whoever writes that driver, are
+	 * gpio3 27 (INT1) and gpio3 25 (INT2), muxed by pinctrl_gs_gpio.
+	 */
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb + dmesg + i2cget
+	 * device.dtb kx122@1e; stock dmesg "kx122 0-001e", WHO_AM_I 0x1b
+	 * (backups/recon/dmesg.txt:270); i2cget -y 0 0x1e 0x0f reads 0x1b on the
+	 * dev unit. The KX122 register map is the KX022A's
+	 * (docs/orientation-survey.md section 2.1), so the kx022a driver binds
+	 * through the fallback compatible on an unpatched kernel, with one
+	 * "unknown device 0x1b" warning, and through the first compatible with
+	 * mainline/patches/0021-iio-accel-kx022a-kx122-name.patch.
+	 *
+	 * THE NODE MUST CARRY AN INTERRUPT. kx022a_probe_internal fails with
+	 * "No suitable IRQ" if neither INT1 nor INT2 is named
+	 * (kionix-kx022a.c:1361-1368). INT1 is gpio3 27, the KEY_ROW1 pad,
+	 * device.dtb kionix,gpio-int1 = <gpio3 27 1>; the driver programs the
+	 * pin active low and level itself.
+	 *
+	 * NO SUPPLIES. The vendor DTB names no rail for this part and the
+	 * driver accepts -ENODEV from devm_regulator_bulk_get_enable
+	 * (kionix-kx022a.c:1349-1352), so io-vdd and vdd are left out rather
+	 * than invented.
+	 *
+	 * The mount matrix is derived from the vendor driver's bPCB=101 tilt
+	 * table (vendor kx122.c:668-758) and confirmed by the six-position
+	 * probe; its determinant is +1, which is the sanity check a sign error
+	 * would fail. The kernel does not apply it: it exports it as
+	 * in_accel_mount_matrix and libra2-orientd applies it
+	 * (kionix-kx022a.c:311-332).
+	 *
+	 * PROVENANCE: read-from-stock, for wakeup-source: the Libra 2 GPL drop
+	 * Stock keeps this part's tilt position interrupt as a wake source in
+	 * its shallow sleep, so a turn of the device rotates the page while
+	 * it sleeps behind the screen: Libra 2 GPL drop,
+	 * drivers/input/touchscreen/kx122.c, whose probe writes INC4 = TPI1,
+	 * CNTL1 = TPE | GSEL_2G and TILT_ANGLE_LL = 0x11, and whose
+	 * kx122_suspend enables the interrupt's wake when gSleep_Mode_Suspend
+	 * is clear and frees it when it is set. Patch 0061 does the same when
+	 * this property is here. Wake starts disabled and libra2-powerd turns
+	 * it on for a transparent idle only.
+	 */
+	accelerometer@1e {
+		compatible = "kionix,kx122", "kionix,kx022a";
+		reg = <0x1e>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_gs_gpio>;
+		interrupt-parent = <&gpio3>;
+		interrupts = <27 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "INT1";
+		wakeup-source;
+		mount-matrix = "0", "-1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "-1";
+	};
+};
+
+/*
+ * PROVENANCE: derived-from-measurement device.dtb + dmesg
+ * i2c2 is the bus dmesg calls i2c-1 (21a4000.i2c). On it: the Elan touch
+ * controller at 0x10, the EPD PMIC at 0x18 and the second frontlight channel
+ * at 0x36.
+ */
+&i2c2 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&pinctrl_i2c2>;
+	pinctrl-1 = <&pinctrl_i2c2_sleep>;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb + dmesg + sections 16
+	 * and 26 of docs/kernel-boot-experiments.md
+	 *
+	 * ROUND 5B RETYPE: the elants node this used to be is RETIRED. It was
+	 * a straight translation of device.dtb's elan_ts@10 (compatible string
+	 * elan,ekth3500, interrupt gpio4 24, reset gpio4 18), and section 16
+	 * field-proved every electrical fact in it: a finger on the glass
+	 * produced "elants_i2c 1-0010: unknown packet 3f 00 01 07" in dmesg in
+	 * real time, INT line, I2C link, address, reset polarity and pinmux
+	 * all correct, and zero input events, because mainline's elants_i2c
+	 * does not speak this controller's dialect. The vendor's own driver
+	 * names that dialect: HID_I2C_FINGER_HEADER 0x3F (vendor
+	 * elants_i2c.c:123, consumed at :2450), ELAN_HID_I2C compiled in
+	 * (:66), and its init path skips the hello packet outright ("HID I2C
+	 * doesn't have hello packet", :1225-1226), which is why the section
+	 * 16 hello read ff ff ff ff. The vendor's ekth3500 driver is a
+	 * heavily patched HID-over-I2C hybrid that mainline's namesake is
+	 * not, so the compatible string was never evidence of the part.
+	 *
+	 * The typing is mainline's generic HID-over-I2C transport
+	 * (drivers/hid/i2c-hid/i2c-hid-of.c), NOT i2c-hid-of-elan. Section 26
+	 * proved the vendor half of the identity, the controller self-reports
+	 * 04F3:0732, Elan Microelectronics, but no source names the PART, and
+	 * every compatible in i2c-hid-of-elan.c names one (elan,ekth6915,
+	 * elan,ekth6a12nay); claiming either would still invent an identity,
+	 * and the ekth6915 chip data drags in a panel-follower power quirk
+	 * (power_after_backlight) this board has no evidence for. Round 5b'
+	 * re-litigated the vcc33 half honestly: the DRIVER would survive an
+	 * absent vcc33-supply via the dummy-regulator route (regulator
+	 * core.c:2430-2441 on any DT boot), so only the binding requires it , 
+	 * but the part-name invention alone still decides against. DEVIATIONS
+	 * items 153 and 158 carry the argument.
+	 *
+	 * hid-descr-addr 0x0001 is the Elan-standard register map, and is now
+	 * FIELD-VERIFIED: section 26's boot fetched the HID descriptor at
+	 * 0x0001 and got the controller's own 04F3:0732 answer back.
+	 *
+	 * ROUND 5B' (the section 26 fix): post-reset-deassert-delay-ms 300.
+	 * The generic transport otherwise runs its whole probe conversation , 
+	 * address ping, descriptor fetch, then SET_POWER + the HID RESET
+	 * command, within ~70 ms of releasing TP_RST, inside this
+	 * controller's firmware boot window: section 26 shows the result
+	 * (descriptor served from early boot, then a 3436-interrupt 0xFF
+	 * storm, then eternal silence, the report engine never started).
+	 * Elan's own i2c-hid driver waits 300 ms between reset deassert and
+	 * first I2C traffic for EVERY Elan part it knows
+	 * (i2c-hid-of-elan.c:157,:165), and the vendor driver's own number
+	 * for a controller booting to runnable firmware is also 300 ms
+	 * (vendor elants_i2c.c:1408-1409); its famous 20 ms post-reset wait
+	 * (:155,:2754) is only I2C-front-end ACK readiness, the vendor never
+	 * needs the long wait because it commands the firmware up explicitly
+	 * (sw-reset + fastboot "Main", :1211,:1218), a move the HID transport
+	 * does not have. The property reaches the driver through our 0009
+	 * patch, which sanctions it for devicetree use (the parse and the
+	 * msleep already existed, i2c-hid-of.c:113-114,:62-63). DEVIATIONS
+	 * items 157-160.
+	 *
+	 * Electrical facts preserved bit-for-bit from the retired node: reg
+	 * 0x10, INT gpio4 24 active low, reset gpio4 18 active low, both
+	 * pinctrl groups. Two protocol-level translations, argued in
+	 * DEVIATIONS item 154: the IRQ becomes LEVEL_LOW (HID-over-I2C
+	 * devices hold INT asserted while a report is pending; the low
+	 * polarity is the field-proven part, edge-vs-level is host sampling
+	 * discipline, and elan,ekth6915.yaml's own example writes LEVEL_LOW),
+	 * and post-power-on-delay-ms 5 reproduces the 5 ms reset-assert
+	 * pulse of the sequence that field-proved the wiring (mainline
+	 * elants_i2c.c ELAN_POWERON_DELAY_USEC, :118 and :1337; i2c-hid-of.c
+	 * sleeps this delay between power-on and reset release, :58-61).
+	 *
+	 * No vdd-supply, unchanged reasoning: which bd71828 rail feeds the
+	 * controller is not known (and packets fired in every session without
+	 * this kernel touching any rail, the supply is on before we boot),
+	 * so i2c-hid-of's vdd/vddl resolve to dummy regulators rather than a
+	 * plausible rail being invented.
+	 *
+	 * ROUND 14O PART C: keep-power-in-suspend. The 300 ms above was being
+	 * paid on every wake as well as at probe, and it was almost the whole
+	 * of the resume. Measured on the working reader with pm_print_times
+	 * at 1, the cycle at 7148: "PM: resume devices took 0.410 seconds",
+	 * of which i2c_hid_core_pm_resume on this node was 399,063 us, the
+	 * two frontlight channels 58,109 and 58,082 us in parallel, gpio-keys
+	 * 6,188, ci_hdrc.0 2,993 and rtc0 1,369. i2c_hid_core_suspend powers
+	 * a controller down whenever it is not a wakeup source, which asserts
+	 * TP_RST, and the power_up on the way back releases reset and sleeps
+	 * the property above before a byte of I2C, so each wake rebooted the
+	 * touch firmware and waited for it. With this property the core keeps
+	 * the controller powered and out of reset and puts it in HID SLEEP
+	 * instead, which is what it already does for a wakeup source: one
+	 * SET_POWER on the way in, one on the way out. Expected "resume
+	 * devices" under 70 ms, the frontlight becoming the ceiling. The
+	 * property reaches the driver through our 0038 patch.
+	 *
+	 * Wake capability is exposed for transparent reading idle. Patch 0049
+	 * leaves its boot policy disabled, so explicit sleep still cannot be
+	 * ended by a bag pressing the glass. The idle coordinator must enable
+	 * power/wakeup only for its own cycle and restore it on every exit.
+	 *
+	 * THE OPEN QUESTION IS SLEEP CURRENT, and on this board it is a small
+	 * one. With no vdd-supply and no vddl-supply, power_down removes no
+	 * power at all: both resolve to dummy regulators and the only thing
+	 * it did here was assert TP_RST. So what changes for a sleeping
+	 * device is that the controller sits in HID SLEEP rather than in
+	 * reset, on rails that were up either way. That difference is
+	 * UNMEASURED: the bench cable charges, so no sleep current can be
+	 * read on it, and no datasheet can be quoted for it because no source
+	 * names the part (04F3:0732 is a self-report and nothing more,
+	 * DEVIATIONS item 153). The second pinctrl state below is inert in
+	 * this and does not enter into it: it is named "suspend" rather than
+	 * the pinctrl core's "sleep", and i2c-hid-of never selects a sleep
+	 * state, so no pad moves across a suspend either way.
+	 */
+	touchscreen@10 {
+		compatible = "hid-over-i2c";
+		reg = <0x10>;
+		hid-descr-addr = <0x0001>;
+		post-power-on-delay-ms = <5>;
+		post-reset-deassert-delay-ms = <300>;
+		keep-power-in-suspend;
+		wakeup-source;
+		wakeup-disabled-on-boot;
+		elan,active-touch-wakeup;
+		pinctrl-names = "default", "suspend";
+		pinctrl-0 = <&pinctrl_touch_gpio>;
+		pinctrl-1 = <&pinctrl_touch_gpio_sleep>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <24 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpio4 18 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb + dmesg
+	 *
+	 * The EPD PMIC is a FitiPower JD9930 at 0x18. device.dtb has
+	 * jd9930@18 with compatible "Fiti,jd9930" and dmesg says
+	 * "jd9930 1-0018: PMIC JD9930 for eInk display". Kobo's PUBLISHED
+	 * device trees for this board describe a TI TPS6518x and a Silergy
+	 * SY7636 instead and contain no JD9930 at all, which is the same kind
+	 * of gap as the missing bd71828: the GPL drop predates this hardware
+	 * revision. device.dtb is the oracle, not the drop.
+	 *
+	 * The mainline binding is fitipower,fp9931 with fitipower,jd9930 as
+	 * the more specific first string, exactly as
+	 * imx6sll-kobo-clara2e-b.dts writes it; the driver's match table only
+	 * lists the fp9931 fallback (drivers/regulator/fp9931.c).
+	 *
+	 * Pins, all from device.dtb's jd9930@18 and confirmed by dmesg's
+	 * gpio_pmic_* lines: pwrgood gpio2 7, powerup gpio2 8, ts_en gpio2 9,
+	 * pwrall gpio2 14 (the vin-supply above). The Clara 2E rev B uses the
+	 * same four pins for the same four functions.
+	 *
+	 * fitipower,tdly-ms is the on_delay1..4 fields, which device.dtb sets
+	 * to 0x01 each and dmesg echoes as on_delay1..4=0x1. The mainline
+	 * driver takes these in milliseconds and accepts 0, 1, 2 or 4
+	 * (fp9931.c setup_timings), so 0x01 is 1 ms.
+	 *
+	 * VCOM is PER PANEL, and this node therefore carries a RANGE and not
+	 * a value. Round 8a, DEVIATIONS 277.
+	 *
+	 * What used to be here was a pinned 1235241 uV, justified by dmesg
+	 * reading back "_jd9930_vcom_get_voltage() : vcom=-1235000uV". That
+	 * readback was real and the conclusion drawn from it was wrong: it
+	 * is the value the VENDOR'S OWN DRIVER STARTS AT, printed at
+	 * backups/recon/dmesg.txt:181 as
+	 * "jd9930_regulator_probe():initial vcom=-1250000uV" and quantised
+	 * to -1235000 five lines later. 256 lines further down, the same
+	 * capture has the vendor reading this unit's real calibration out of
+	 * the NTX hwconfig record:
+	 *   fake_s1d13522_initEx3:VCOM from HWCONFIG 0xff72=>-142 10mV,-1420000 uV
+	 * and then running the panel at -1411 mV. We pinned the placeholder
+	 * and shipped 176 mV of DC bias.
+	 *
+	 * The calibration is per individual panel, so no number belongs in
+	 * this file: our two units read -1420000 and -1310000 uV on
+	 * identical boards. What belongs here is the window a VCOM has to
+	 * fall inside, and that window is the vendor's own range check
+	 * (mxc_epdc_v2_fb.c:2796): -3050000 to -500000 uV, expressed here as
+	 * the positive magnitude the mainline regulator uses, in steps of
+	 * 5000000/255 = 19607 uV (fp9931.c).
+	 *
+	 * The unit's own value is read off its hwconfig record at boot by
+	 * mainline/rootfs/usr/sbin/libra2-vcom and programmed by the EPDC
+	 * driver's vcom_uv parameter (mainline/patches/0019). With min and
+	 * max no longer equal, the regulator core no longer applies a
+	 * voltage of its own at fp9931 probe; the EPDC driver sets one
+	 * before anything enables the rail, and refuses to bring the display
+	 * up at all if it has not got one.
+	 *
+	 * vposneg is 15060000 uV in both device.dtb (VPOSNEG_JD9930, min and
+	 * max both 0xe5cc20) and in the Clara 2E, so those agree exactly.
+	 *
+	 * device.dtb also carries vgh_ext, vgl_ext, vghnm_ext, vghnm,
+	 * disa_delay, xon_delay and xon_len. The mainline driver parses none
+	 * of them, so they are not transcribed; whether its defaults match
+	 * what the vendor programmes is UNTESTED and is a phase 2 question
+	 * for when the display is turned on.
+	 */
+	jd9930: pmic@18 {
+		compatible = "fitipower,jd9930", "fitipower,fp9931";
+		reg = <0x18>;
+		/* "sleep" parks the seven control lines, and patch 0053 is what
+		 * selects it: this chip's runtime suspend takes its own VIN
+		 * away, so those lines would otherwise sit floating or pulled
+		 * up into a rail that is gone. Applied in the deep tier only,
+		 * by the gate in patch 0052. */
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&pinctrl_jd9930_gpio>;
+		pinctrl-1 = <&pinctrl_jd9930_sleep>;
+		vin-supply = <&epd_pmic_supply>;
+		pg-gpios = <&gpio2 7 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&gpio2 8 GPIO_ACTIVE_HIGH>;
+		en-ts-gpios = <&gpio2 9 GPIO_ACTIVE_HIGH>;
+		fitipower,tdly-ms = <1 1 1 1>;
+		#thermal-sensor-cells = <0>;
+
+		regulators {
+			vcom_reg: vcom {
+				regulator-name = "vcom";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <3050000>;
+			};
+
+			vposneg_reg: vposneg {
+				regulator-name = "vposneg";
+				regulator-min-microvolt = <15060000>;
+				regulator-max-microvolt = <15060000>;
+			};
+
+			v3p3_reg: v3p3 {
+				regulator-name = "v3p3";
+				/* The EPDC consumer owns this rail for each update. */
+			};
+		};
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * The second frontlight channel. Same part, same GPIOs, same settings
+	 * as the one on i2c1; device.dtb labels this one "FL2" and dmesg
+	 * registers aw99703-bl_FL2 from i2c-1.
+	 *
+	 * FL2 is the COOL channel, and FL1 is the WARM one. This had been open
+	 * since 29 August as DEVIATIONS 214, and the frontlight UI dropped its
+	 * warmth slider because nobody could say which way round it went. It
+	 * is now settled by direct observation: with both chips configured and
+	 * only one ungated at a time, the device owner watching the panel saw
+	 * FL2 alone as the plain colour and called the panel "super warm" the
+	 * moment FL1 was brought up alongside it. A warmth control can now be
+	 * built honestly, mixing FL1 against FL2.
+	 *
+	 * The five round 6 frontlight properties, aw99703,pwm-mode, map-type,
+	 * ovp-level, ocp-level and switch-freq, must match FL1 exactly. The
+	 * reasoning and the measurements are all on the FL1 node above. This
+	 * is the same part on the same rail driving the same kind of string,
+	 * so it takes the same values, and Kobo gives both nodes identical
+	 * properties too.
+	 *
+	 * On the shared rail: both channels were run together at brightness
+	 * 200 through three on and off cycles with FLAGS read on both chips,
+	 * clean every time, and the pair then held Kobo's steady state
+	 * together without faults. The bl_power rail carries both. The
+	 * "dimmer with both channels on" effect seen during this work was the
+	 * exponential brightness curve, not the supply, and map-type fixes it.
+	 */
+	backlight@36 {
+		compatible = "awinic,aw99703";
+		reg = <0x36>;
+		/*
+		 * enable-gpios is DELIBERATELY ABSENT here, and declared on the
+		 * i2c1/FL1 node alone. There is ONE physical hwen (gpio2 10) and it
+		 * powers both chips. With two nodes referencing it, this kernel's
+		 * gpiolib-shared.c scans firmware, finds the line has more than one
+		 * consumer, sets GPIOD_FLAG_SHARED and claims it itself with
+		 * gpiod_request_commit(desc, "shared") at :571 - deliberately, to
+		 * make it "inaccessible to anyone" - expecting consumers to arrive
+		 * through the auxiliary proxy devices the same file creates.
+		 * aw99703.c does not: it calls plain devm_gpiod_get_optional(dev,
+		 * "enable", GPIOD_OUT_HIGH) at :666, so BOTH instances are refused
+		 * and NEITHER frontlight channel binds - the fault field-diagnosed
+		 * in DEVIATIONS 215.
+		 *
+		 * With a single consumer the line is never marked shared: FL1 (which
+		 * probes first, 0-0036 before 1-0036 in dmesg) takes it exclusively
+		 * and asserts the pin that powers both chips, while this instance's
+		 * _optional get returns NULL - which gpiolib's VALIDATE_DESC treats
+		 * as a no-op, so this probe continues and FL2 still registers.
+		 */
+		vin-supply = <&reg_bl>;
+
+		aw99703,pwron = <&gpio5 13 0>;
+		aw99703,pwm-mode = <1>;
+		aw99703,map-type = <1>;
+		aw99703,ovp-level = <3>;
+		aw99703,ocp-level = <3>;
+		aw99703,switch-freq = <1>;
+		aw99703,using-lsb;
+		aw99703,bl-fscal-led = <0>;
+		aw99703,turn-on-ramp = <0>;
+		aw99703,turn-off-ramp = <0>;
+		aw99703,pwm-trans-dim = <0>;
+		aw99703,i2c-trans-dim = <0x07>;
+		aw99703,bl-channel = <1>;
+		aw99703,bl-map = <3>;
+		aw99703,label = "FL2";
+	};
+};
+
+/*
+ * PROVENANCE: derived-from-measurement device.dtb + dmesg
+ * i2c3 is the bus dmesg calls i2c-2 (21a8000.i2c). On it: the main PMIC at
+ * 0x4b and, at 0x1d, a P15USB30216C USB-C configuration channel controller
+ * which is deliberately not instantiated (see the bottom of this file).
+ */
+&i2c3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c3>;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb + dmesg
+	 *
+	 * ROHM BD71828 at 0x4b, interrupt on gpio4 19, active low.
+	 * device.dtb's bd71828-i2c@4b has compatible "rohm,bd71828",
+	 * gpio_int = <&gpio4 19 GPIO_ACTIVE_LOW>, and dmesg reports
+	 * "bd71828 2-004b: PMIC ROHM_CHIP_TYPE_BD71828 IRQ ID :93" with
+	 * "bd71828 irq gpio 115" (global GPIO 115 is bank 4 pin 19). This is
+	 * the PMIC hwconfig bPMIC=6 names and that Kobo's published sources
+	 * know nothing about; see DEVIATIONS.md item 10.
+	 *
+	 * The regulator ranges are device.dtb's own, and every one of them is
+	 * identical to imx6sll-kobo-clara2e-common.dtsi's, which is the
+	 * strongest cross-check available: the same PMIC on the same SoC with
+	 * the same rails.
+	 *
+	 * The bd71828's interrupt pin doubles as the watchdog kick line on
+	 * this board; device.dtb has gpio_wdogb = <&gpio3 24>, and the
+	 * pinctrl group muxes it. Mainline's binding has nowhere to put that,
+	 * so it is muxed and left alone. dmesg's "PMIC != RC5T619, need to
+	 * feed watchdog / watchdog feeding_interval = 57000 ms" says the stock
+	 * system kicks it from software every 57 seconds. Whether the mainline
+	 * driver's own handling is enough is UNTESTED and is on the phase 2
+	 * list: a device that resets itself after a minute would look exactly
+	 * like a kernel hang.
+	 *
+	 * THE PER-STATE PROGRAMME IS STOCK'S, NOT OURS. Ruled 22 September
+	 * 2026: stock is the reference authority for this board. Stock's
+	 * own booted tree programmes no suspend or idle voltage on any of its
+	 * fourteen rails, and the enables below are matched to the registers
+	 * read off a running stock Libra 2. Stock's driver DOES run a suspend
+	 * hook of its own (its dmesg prints bd71828_regulator_suspend with an
+	 * MX6SLL branch); what that hook writes is not yet known, because its
+	 * source is not in the Libra 2 GPL drop, which predates this PMIC. Round 84 had this tree write suspend
+	 * voltages on BUCK1 and BUCK2 through rohm,dvs-*-voltage; both are
+	 * withdrawn, and all fourteen enable registers now read what stock's
+	 * read: 0x08 0x0e, 0x12 0x0a, 0x1c 0x0e, 0x1f 0x0e, 0x22 0x0e, 0x25
+	 * 0x00, 0x2f 0x00, 0x39 0x00, 0x3b 0x00, 0x3d 0x10, 0x3f 0x00, 0x41
+	 * 0x0e, 0x44 0x00, 0x45 0x0e.
+	 *
+	 * STOCK'S REGISTERS ARE THE AUTHORITY, NOT STOCK'S DTS TEXT. The two
+	 * do not agree: stock's booted tree marks all fourteen rails
+	 * regulator-always-on,
+	 * yet five of them read off. Its regulator core and mainline's behave
+	 * differently, so copying the text would move LDO1, LDO2 and LDO4
+	 * AWAY from stock's hardware. Where the two conflict, match the
+	 * register, and say so at the rail.
+	 *
+	 * The remaining rohm,dvs-* properties (LDO1, LDO2, LDO4, all <0>) are
+	 * there for exactly that reason: they are how this kernel reaches the
+	 * 0x00 stock shows, not a programme of our own. regulator-state-mem
+	 * stays absent, being a no-op that would only lie in sysfs. Whether
+	 * this board wires the SoC's PMIC_STBY_REQ (ball AD16) to the PMIC's
+	 * standby input is still unmeasured; the round 84 legs read flat,
+	 * which is consistent with it not being wired. The BD71828 datasheet
+	 * is not on hand; its state mapping and transition times are
+	 * unverified.
+	 */
+	pmic: pmic@4b {
+		compatible = "rohm,bd71828";
+		reg = <0x4b>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_bd71828>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <19 IRQ_TYPE_LEVEL_LOW>;
+		system-power-controller;
+		clocks = <&clks 0>;
+		#clock-cells = <0>;
+		clock-output-names = "bd71828-32k-out";
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-reserved-ranges = <0 1>, <2 1>;
+		/*
+		 * PROVENANCE: read-from-stock, stock's own booted device tree, read off this Libra 2's card at sector 1286.
+		 *
+		 * Its node bd71828-i2c@4b carries rohm,charger-sense-resistor-ohms
+		 * = <27000000> (the unit is nOhm, so 27 mOhm), and that overrides the
+		 * 10 mOhm its pmic@4b child inherits from the shared include. Stock
+		 * is the reference authority: ruled 22 September 2026.
+		 *
+		 * OUR BENCH DISAGREES AND IS RECORDED, NOT SHIPPED. Criterion 3 of
+		 * docs/power/kobo-gauge.md favours 30 mOhm: the learned, trusted
+		 * charge_full of 103.94 M counts reads 1,468,506 uAh at 30, which
+		 * is 103 percent of stock's 1,430,000 design, and 1,631,673 uAh
+		 * at 27, which is 114 percent of it. A learned capacity a few
+		 * percent over nameplate is ordinary; 14 percent over is not.
+		 * That conflict
+		 * stands unresolved and is written up in the gauge doc. It does
+		 * not change any comparison against stock, because both sides
+		 * convert through the same constant and the ratio is immune; it
+		 * shifts only the absolute uAh and mA this tree reports.
+		 */
+		rohm,charger-sense-resistor-micro-ohms = <27000>;
+		monitored-battery = <&battery>;
+
+		regulators {
+			LDO1 {
+				regulator-name = "ldo1";
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <3300000>;
+				/*
+				 * Round 84: off in SUSPEND and IDLE, as it is in RUN.
+				 * The OTP enables LDO1 (1.8 V) in every state (0x0e)
+				 * and stock keeps it always-on; this tree names no
+				 * consumer, so regulator_late_cleanup switches the
+				 * RUN bit off at boot and LDO1_EN (0x39) reads 0x06,
+				 * SUSP_EN and IDLE_EN. A rail that is off while the
+				 * SoC runs is not brought up while it sleeps: <0>
+				 * clears those two bits at probe (rohm-regulator.c
+				 * set_dvs_level, oreg = the enable register) and
+				 * touches no voltage. What LDO1 feeds on this board
+				 * is unrecorded (stock powers it, we do not); this
+				 * only makes the sleep consistent with RUN. Bench
+				 * legs r84-susp-ldo12-nosusp and -noidle (0x02, 0x04)
+				 * come first. The dt-schema allows rohm,dvs-* on
+				 * BUCK nodes only; the driver honours them on LDO
+				 * nodes too (of_parse_cb = buck_set_hw_dvs_levels).
+				 */
+				rohm,dvs-suspend-voltage = <0>;
+				rohm,dvs-idle-voltage = <0>;
+			};
+
+			LDO2 {
+				regulator-name = "ldo2";
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <3300000>;
+				/*
+				 * Round 84: as LDO1 (1.2 V, LDO2_EN 0x3b reads 0x06
+				 * for the same reason), off in SUSPEND and IDLE.
+				 */
+				rohm,dvs-suspend-voltage = <0>;
+				rohm,dvs-idle-voltage = <0>;
+			};
+
+			LDO3 {
+				regulator-name = "ldo3";
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			ldo4: LDO4 {
+				regulator-name = "ldo4";
+				regulator-min-microvolt = <1100000>;
+				regulator-max-microvolt = <1100000>;
+				/*
+				 * MATCHES STOCK'S REGISTER, which is what the ruling of
+				 * 22 September 2026 makes authoritative. Stock's
+				 * LDO4_EN (0x3f) reads 0x00: the rail is off in RUN,
+				 * SUSPEND and IDLE alike. Here it read 0x06, because
+				 * this tree names no consumer, so regulator_late_cleanup
+				 * clears the RUN bit at boot and leaves SUSP_EN and
+				 * IDLE_EN standing: a rail powered only while the SoC
+				 * sleeps. <0> clears those two at probe
+				 * (rohm-regulator.c set_dvs_level, oreg = the enable
+				 * register) and touches no voltage, giving 0x00.
+				 *
+				 * Copying stock's DTS TEXT would do the opposite. Stock
+				 * marks LDO4 regulator-always-on, which on this kernel
+				 * would stop late_cleanup and leave 0x0e, further from
+				 * stock's hardware than what we had. The vendor's core
+				 * and mainline's behave differently, so stock's
+				 * REGISTERS are the authority, not its text.
+				 */
+				/* S45libra2-power writes this rail's enable register to
+				 * stock's value at every boot, because the register
+				 * survives a reboot and the device tree cannot heal one
+				 * an earlier firmware wrote. See the note at the PMIC. */
+				rohm,dvs-suspend-voltage = <0>;
+				rohm,dvs-idle-voltage = <0>;
+			};
+
+			LDO5 {
+				regulator-name = "ldo5";
+				regulator-always-on;
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			LDO6 {
+				regulator-name = "ldo6";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			LDO7 {
+				regulator-name = "ldo7";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			buck1: BUCK1 {
+				regulator-name = "buck1";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <1400000>;
+				/*
+				 * NO PER-STATE PROGRAMME, as stock. Stock's own booted
+				 * tree marks every rail regulator-always-on and programmes
+				 * no suspend or idle voltage on any of them. Round 84 had this tree write one through
+				 * rohm,dvs-suspend-voltage; that was our judgement, not the
+				 * vendor's, and it is withdrawn under the ruling of 22
+				 * September 2026 that stock is the reference authority.
+				 * BUCK1_EN (0x08) already reads 0x0e on both, and BUCK1_SUSP_VOLT
+				 * (0x0c) already holds the OTP's 0x40, so removing this changes
+				 * no register: it removes a divergence in intent, not in state.
+				 */
+				/* S45libra2-power writes this rail's enable register to
+				 * stock's value at every boot, because the register
+				 * survives a reboot and the device tree cannot heal one
+				 * an earlier firmware wrote. See the note at the PMIC. */
+			};
+
+			buck2: BUCK2 {
+				regulator-name = "buck2";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <2000000>;
+				/*
+				 * NO PER-STATE PROGRAMME, as stock. Stock's own booted
+				 * tree marks every rail regulator-always-on and programmes
+				 * no suspend or idle voltage on any of them. Round 84 had this tree write one through
+				 * rohm,dvs-suspend-voltage; that was our judgement, not the
+				 * vendor's, and it is withdrawn under the ruling of 22
+				 * September 2026 that stock is the reference authority.
+				 * This is the one that MOVED. Writing a suspend voltage also sets
+				 * SUSP_EN, so BUCK2_EN (0x12) read 0x0e here against stock's
+				 * 0x0a: we were holding VDD_SOC up in the PMIC's suspend state
+				 * where stock lets it go. Removing the property restores the
+				 * OTP's 0x0a and matches stock register for register.
+				 */
+				/*
+				 * AND THE DEVICE TREE CANNOT FINISH THE JOB. Two facts,
+				 * both measured on the bench on 22 September 2026.
+				 *
+				 * One: these enable registers SURVIVE A REBOOT. Forcing
+				 * BUCK2_EN (0x12) to 0x0e and rebooting left it at 0x0e.
+				 * Removing the old rohm,dvs-suspend-voltage = <950000>
+				 * stops us writing it; it does not undo what earlier
+				 * firmware already wrote, here or on any unit in the field.
+				 *
+				 * Two: there is no DT lever for it. <0> clears the enable
+				 * bits on an LDO, where the driver's oreg IS the enable
+				 * register, and LDO1, LDO2 and LDO4 reach stock's 0x00 that
+				 * way. On a BUCK the same property is inert: it was tried
+				 * here and neither 0x12 nor BUCK2_SUSP_VOLT (0x16) moved.
+				 *
+				 * So the one write that reaches stock's 0x0a lives in
+				 * S45libra2-power (apply_pmic_stock_enables), which
+				 * reconciles all fourteen enables against stock's table at
+				 * every boot. Worth a measured 0.8 mA of a 5.15 mA sleep,
+				 * confirmed by matched repeat in rounds 88 and 89. Nothing
+				 * is programmed from this node.
+				 */
+				/* S45libra2-power writes this rail's enable register to
+				 * stock's value at every boot, because the register
+				 * survives a reboot and the device tree cannot heal one
+				 * an earlier firmware wrote. See the note at the PMIC. */
+			};
+
+			BUCK3 {
+				regulator-name = "buck3";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			BUCK4 {
+				regulator-name = "buck4";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1200000>;
+			};
+
+			BUCK5 {
+				regulator-name = "buck5";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <2500000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			BUCK6 {
+				regulator-name = "buck6";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <2000000>;
+			};
+
+			BUCK7 {
+				regulator-name = "buck7";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <2000000>;
+			};
+		};
+	};
+};
+
+/*
+ * PROVENANCE: derived-from-measurement device.dtb
+ * Every group in this node was decoded out of device.dtb's own iomuxc node by
+ * the method described on the first group below, so these are the pads the
+ * device really muxes.
+ */
+&iomuxc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_hog>;
+
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, group
+	 * hoggrp, copied pad for pad and value for value on 22 September 2026.
+	 * The live stock unit's pinmux-pins lists all 28 as (HOG) under
+	 * 20e0000.iomuxc, so this is what the Libra 2 runs, whatever NXP
+	 * reference board the group's parent node is named after.
+	 *
+	 * Pads nothing on this board drives are set as GPIO inputs with no pull
+	 * and no keeper (0x79), so no pad bias can fight whatever level the
+	 * board holds on them, awake or asleep. None of them appears in any
+	 * other group here. The hog holds only the mux; no GPIO line is
+	 * requested, so a driver that later wants one of these pads can still
+	 * take it after moving the pad out of this group.
+	 *
+	 * UNMEASURED on ours: the pad registers these start from before the hog
+	 * are read on the bench when it is next free.
+	 */
+	pinctrl_hog: hoggrp {
+		fsl,pins = <
+			MX6SLL_PAD_LCD_DATA01__GPIO2_IO21	0x79
+			MX6SLL_PAD_LCD_DATA04__GPIO2_IO24	0x79
+			MX6SLL_PAD_LCD_DATA05__GPIO2_IO25	0x79
+			MX6SLL_PAD_LCD_DATA06__GPIO2_IO26	0x79
+			MX6SLL_PAD_LCD_DATA07__GPIO2_IO27	0x79
+			MX6SLL_PAD_LCD_DATA08__GPIO2_IO28	0x79
+			MX6SLL_PAD_LCD_DATA09__GPIO2_IO29	0x79
+			MX6SLL_PAD_LCD_DATA10__GPIO2_IO30	0x79
+			MX6SLL_PAD_LCD_DATA11__GPIO2_IO31	0x79
+			MX6SLL_PAD_LCD_DATA12__GPIO3_IO00	0x79
+			MX6SLL_PAD_LCD_DATA13__GPIO3_IO01	0x79
+			MX6SLL_PAD_LCD_DATA14__GPIO3_IO02	0x79
+			MX6SLL_PAD_LCD_DATA15__GPIO3_IO03	0x79
+			MX6SLL_PAD_LCD_DATA16__GPIO3_IO04	0x79
+			MX6SLL_PAD_LCD_DATA17__GPIO3_IO05	0x79
+			MX6SLL_PAD_LCD_DATA18__GPIO3_IO06	0x79
+			MX6SLL_PAD_LCD_DATA19__GPIO3_IO07	0x79
+			MX6SLL_PAD_LCD_DATA20__GPIO3_IO08	0x79
+			MX6SLL_PAD_LCD_DATA21__GPIO3_IO09	0x79
+			MX6SLL_PAD_LCD_DATA22__GPIO3_IO10	0x79
+			MX6SLL_PAD_LCD_DATA23__GPIO3_IO11	0x79
+			MX6SLL_PAD_LCD_CLK__GPIO2_IO15		0x79
+			MX6SLL_PAD_GPIO4_IO21__GPIO4_IO21	0x79
+			MX6SLL_PAD_GPIO4_IO26__GPIO4_IO26	0x79
+			MX6SLL_PAD_KEY_COL3__GPIO3_IO30		0x79
+			MX6SLL_PAD_KEY_ROW7__GPIO4_IO07		0x79
+			MX6SLL_PAD_ECSPI2_MOSI__GPIO4_IO13	0x79
+			MX6SLL_PAD_KEY_ROW6__GPIO4_IO05		0x79
+		>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * Every group here was decoded out of device.dtb's own iomuxc node by
+	 * matching each <mux_reg conf_reg input_reg mux_mode input_val> tuple
+	 * against mainline's imx6sll-pinfunc.h, so these are the pads the
+	 * device really muxes, with the pad settings it really uses, not pads
+	 * copied from a related board.
+	 *
+	 * One caveat, honestly labelled: several of device.dtb's groups use
+	 * mux_mode 0x15, which is mode 5 with the SION bit set. Mainline's
+	 * imx6sll-pinfunc.h defines no _SION macro variants, so those pads are
+	 * written here in their plain form. SION forces the input path on
+	 * regardless of direction; on an output-only control line the
+	 * difference is that the driver cannot read back the pin's state.
+	 * Affected: the EPD PMIC control pins. If the JD9930 driver ever needs
+	 * to read one of them back, that is where to look.
+	 */
+	pinctrl_bd71828: bd71828-gpiogrp {
+		fsl,pins = <
+			MX6SLL_PAD_KEY_COL0__GPIO3_IO24		0x1b8b1 /* WDOG_B */
+			MX6SLL_PAD_GPIO4_IO19__GPIO4_IO19	0x1b8b1 /* PMIC_INT */
+		>;
+	};
+
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, group usdhc3_bt_pwr_grp, verified pad for pad and value for value on 22 September 2026.
+	 * The vendor tree's usdhc3_bt_pwr_grp (imx6sll-e70k14-base.dts:273-277)
+	 * verbatim: BT_DIS and BT_INT, both pad setting 0x10059. The pin
+	 * identities are cross-confirmed against this exact device: device.dtb
+	 * muxes the same two pads and its wifi_regulator names them
+	 * btdis-gpio = <&gpio5 11> and btint-gpio = <&gpio5 8>. The pad value
+	 * is the vendor's, not decoded from device.dtb on this bench, but it
+	 * is the same 0x10059 device.dtb itself uses for the neighbouring
+	 * WIFI_RST and WIFI_3V3_ON pads.
+	 *
+	 * THE GROUP MOVED IN ROUND 15, from usdhc3's default state onto the
+	 * bluetooth node under &uart2, where its consumer is: BT_DIS is that
+	 * driver's enable-gpios and BT_INT is its host-wake-gpios. A pad group
+	 * can be claimed by one device or the other and not both, so this is a
+	 * move rather than an addition. The Rock Pi S, which carries the same
+	 * chip, hangs the same pads off the same node
+	 * (rk3308-rock-pi-s.dts:362-371).
+	 *
+	 * What that costs is worth saying plainly: pinctrl states are applied
+	 * at driver bind, so until hci_uart is loaded these two pads are as the
+	 * boot loader left them rather than muxed as GPIOs. That changes
+	 * nothing about the level on BT_DIS. 0x10059 sets neither pull nor
+	 * keeper (PKE clear), so a pad muxed as a GPIO that no driver has
+	 * requested floats exactly as an unmuxed one does; only the former hog
+	 * ever drove it, and a hogged line cannot be handed to a driver
+	 * (gpiolib.c:5119-5127 requests it at chip registration, and the
+	 * driver's own devm_gpiod_get would then fail with -EBUSY).
+	 * DEVIATIONS 228 measured this pin in all three states against the deaf
+	 * radio and found no difference, so there is nothing here to protect.
+	 */
+	pinctrl_bt_gpio: bt-gpiogrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD1_DATA0__GPIO5_IO11	0x10059 /* BT_DIS */
+			MX6SLL_PAD_SD1_DATA1__GPIO5_IO08	0x10059 /* BT_INT */
+		>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * device.dtb's epdcgrp0, exactly: sixteen data lines, SDCLK, SDLE,
+	 * SDOE, SDSHR, SDCE0 and the four gate driver lines. Note that unlike
+	 * the published E70K14 tree, device.dtb does NOT put
+	 * EPDC_PWR_COM/GPIO2_IO11 in this group.
+	 *
+	 * Round 3 cross-check before the node went "okay": the vendor tree's
+	 * own epdcgrp0 (imx6sll-e70k14-base.dts:314-342) lists these same 25
+	 * pads with the same 0x100b1 pad setting, pad for pad; its one extra
+	 * entry is EPDC_PWR_COM as GPIO2_IO11 (0x10059), the XON line, which
+	 * device.dtb claims elsewhere and the mainline driver cannot consume
+	 * (see the absent list at the bottom). So the two authorities agree on
+	 * everything this group contains.
+	 */
+	pinctrl_epdc0: epdcgrp0 {
+		fsl,pins = <
+			MX6SLL_PAD_EPDC_DATA00__EPDC_DATA00	0x100b1
+			MX6SLL_PAD_EPDC_DATA01__EPDC_DATA01	0x100b1
+			MX6SLL_PAD_EPDC_DATA02__EPDC_DATA02	0x100b1
+			MX6SLL_PAD_EPDC_DATA03__EPDC_DATA03	0x100b1
+			MX6SLL_PAD_EPDC_DATA04__EPDC_DATA04	0x100b1
+			MX6SLL_PAD_EPDC_DATA05__EPDC_DATA05	0x100b1
+			MX6SLL_PAD_EPDC_DATA06__EPDC_DATA06	0x100b1
+			MX6SLL_PAD_EPDC_DATA07__EPDC_DATA07	0x100b1
+			MX6SLL_PAD_EPDC_DATA08__EPDC_DATA08	0x100b1
+			MX6SLL_PAD_EPDC_DATA09__EPDC_DATA09	0x100b1
+			MX6SLL_PAD_EPDC_DATA10__EPDC_DATA10	0x100b1
+			MX6SLL_PAD_EPDC_DATA11__EPDC_DATA11	0x100b1
+			MX6SLL_PAD_EPDC_DATA12__EPDC_DATA12	0x100b1
+			MX6SLL_PAD_EPDC_DATA13__EPDC_DATA13	0x100b1
+			MX6SLL_PAD_EPDC_DATA14__EPDC_DATA14	0x100b1
+			MX6SLL_PAD_EPDC_DATA15__EPDC_DATA15	0x100b1
+			MX6SLL_PAD_EPDC_SDCLK__EPDC_SDCLK_P	0x100b1
+			MX6SLL_PAD_EPDC_SDLE__EPDC_SDLE		0x100b1
+			MX6SLL_PAD_EPDC_SDOE__EPDC_SDOE		0x100b1
+			MX6SLL_PAD_EPDC_SDSHR__EPDC_SDSHR	0x100b1
+			MX6SLL_PAD_EPDC_SDCE0__EPDC_SDCE0	0x100b1
+			MX6SLL_PAD_EPDC_GDCLK__EPDC_GDCLK	0x100b1
+			MX6SLL_PAD_EPDC_GDOE__EPDC_GDOE		0x100b1
+			MX6SLL_PAD_EPDC_GDRL__EPDC_GDRL		0x100b1
+			MX6SLL_PAD_EPDC_GDSP__EPDC_GDSP		0x100b1
+		>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * device.dtb's gpio_keys_grp, verbatim. PWR_SW is muxed even though
+	 * device.dtb declares no GPIO power key, because the device muxes it;
+	 * the power button reaches userspace through the PMIC instead.
+	 */
+	pinctrl_gpio_keys: gpio-keysgrp {
+		fsl,pins = <
+			MX6SLL_PAD_GPIO4_IO25__GPIO4_IO25	0x17059 /* PWR_SW */
+			MX6SLL_PAD_GPIO4_IO23__GPIO4_IO23	0x17059 /* HALL_EN */
+			MX6SLL_PAD_KEY_COL4__GPIO4_IO00		0x17059 /* PAGE key */
+			MX6SLL_PAD_KEY_COL5__GPIO4_IO02		0x17059 /* PAGE key */
+		>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb gs_gpio_grp
+	 * fsl,pins = <0x30 0x2f8 0x00 0x05 0x00 0x1b059
+	 *             0x28 0x2f0 0x00 0x05 0x00 0x1b059>;
+	 * 0x0030/0x02F8 mode 5 is MX6SLL_PAD_KEY_ROW1__GPIO3_IO27
+	 * (imx6sll-pinfunc.h:59) and 0x0028/0x02F0 mode 5 is
+	 * MX6SLL_PAD_KEY_ROW0__GPIO3_IO25 (:48). 0x1b059 is a 100k pull-up,
+	 * pull enabled, medium speed, DSE 4, slow slew. The vendor's sleep
+	 * state drops the pull to 0x10059; the driver needs no sleep state, so
+	 * there is not one here.
+	 *
+	 * INT2 is muxed and not used. The driver takes one interrupt and the
+	 * node names INT1; leaving the second pad in its vendor mux costs
+	 * nothing and stops anything else claiming it by accident.
+	 */
+	pinctrl_gs_gpio: gs-gpiogrp {
+		fsl,pins = <
+			MX6SLL_PAD_KEY_ROW1__GPIO3_IO27		0x1b059 /* G_INT1 */
+			MX6SLL_PAD_KEY_ROW0__GPIO3_IO25		0x1b059 /* G_INT2 */
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_i2c1: i2c1grp {
+		fsl,pins = <
+			MX6SLL_PAD_I2C1_SCL__I2C1_SCL		0x4001f8b1
+			MX6SLL_PAD_I2C1_SDA__I2C1_SDA		0x4001f8b1
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_i2c1_sleep: i2c1-sleepgrp {
+		fsl,pins = <
+			MX6SLL_PAD_I2C1_SCL__I2C1_SCL		0x400108b1
+			MX6SLL_PAD_I2C1_SDA__I2C1_SDA		0x400108b1
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_i2c2: i2c2grp {
+		fsl,pins = <
+			MX6SLL_PAD_I2C2_SCL__I2C2_SCL		0x4001f8b1
+			MX6SLL_PAD_I2C2_SDA__I2C2_SDA		0x4001f8b1
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_i2c2_sleep: i2c2-sleepgrp {
+		fsl,pins = <
+			MX6SLL_PAD_I2C2_SCL__I2C2_SCL		0x400108b1
+			MX6SLL_PAD_I2C2_SDA__I2C2_SDA		0x400108b1
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_i2c3: i2c3grp {
+		fsl,pins = <
+			MX6SLL_PAD_REF_CLK_24M__I2C3_SCL	0x4001f8b1
+			MX6SLL_PAD_REF_CLK_32K__I2C3_SDA	0x4001f8b1
+		>;
+	};
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb
+	 * The EPD PMIC control pins. device.dtb muxes PG plain and EN, EN_TS,
+	 * PWRALL and the frontlight enable with SION; see the note on
+	 * pinctrl_bd71828. The pad settings are device.dtb's own, which differ
+	 * from imx6sll-kobo-clara2e-b.dts's for the same three pins.
+	 */
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, group
+	 * jd9930_gpio_grp, pad for pad and value for value, 23 September 2026.
+	 * Stock's jd9930 node owns all seven of the chip's control pads,
+	 * PWRALL (EPDC_PWR_WAKE) among them, in both its running group and its
+	 * sleep group. Ours had PWRALL on the fixed regulator that switches
+	 * the chip's input rail and only three pads here, so the first deep
+	 * sleep that asked for the sleep group was refused whole: "pin
+	 * MX6SLL_PAD_EPDC_PWR_WAKE already requested by regulator-epd-pmic-in;
+	 * cannot claim for 1-0018". The regulator still drives gpio2 14; only
+	 * the pad's mux and settings move here, and they are applied before
+	 * the fp9931 driver probes, which is before anything can switch the
+	 * rail on.
+	 */
+	pinctrl_jd9930_gpio: jd9930-gpiogrp {
+		fsl,pins = <
+			MX6SLL_PAD_EPDC_PWR_WAKE__GPIO2_IO14	0x10059 /* PWRALL */
+			MX6SLL_PAD_EPDC_VCOM0__GPIO2_IO03	0x13059
+			MX6SLL_PAD_EPDC_PWR_CTRL0__GPIO2_IO07	0x17059 /* PG */
+			MX6SLL_PAD_EPDC_PWR_CTRL1__GPIO2_IO08	0x10059 /* EN */
+			MX6SLL_PAD_EPDC_PWR_CTRL2__GPIO2_IO09	0x10059 /* EN_TS */
+			MX6SLL_PAD_EPDC_PWR_STAT__GPIO2_IO13	0x13059
+			MX6SLL_PAD_EPDC_PWR_COM__GPIO2_IO11	0x17059
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_led: ledgrp {
+		fsl,pins = <
+			MX6SLL_PAD_GPIO4_IO17__GPIO4_IO17	0x10059
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_touch_gpio: touch-gpiogrp {
+		fsl,pins = <
+			MX6SLL_PAD_GPIO4_IO24__GPIO4_IO24	0x17059 /* TP_INT */
+			MX6SLL_PAD_GPIO4_IO18__GPIO4_IO18	0x10059 /* TP_RST */
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_touch_gpio_sleep: touch-gpio-sleepgrp {
+		fsl,pins = <
+			MX6SLL_PAD_GPIO4_IO24__GPIO4_IO24	0x10059 /* TP_INT */
+			MX6SLL_PAD_GPIO4_IO18__GPIO4_IO18	0x10059 /* TP_RST */
+		>;
+	};
+
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, group uart1grp, verified pad for pad and value for value on 22 September 2026.
+	 * device.dtb has a uart1grp but does not apply it, because the stock
+	 * kernel's console comes up before pinctrl. Both siblings use these
+	 * two pads for the same UART on the same SoC.
+	 */
+	pinctrl_uart1: uart1grp {
+		fsl,pins = <
+			MX6SLL_PAD_UART1_TXD__UART1_DCE_TX	0x1b0b1
+			MX6SLL_PAD_UART1_RXD__UART1_DCE_RX	0x1b0b1
+		>;
+	};
+
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, group uart2grp, verified pad for pad and value for value on 22 September 2026.
+	 * The four UART2 pads, pad setting and all, as the vendor tree's own
+	 * uart2 default state has them. Cross-checked against
+	 * imx6sll-kobo-clara2e-common.dtsi:494-501, which uses these same four
+	 * pads for that board's own uart2 Bluetooth (an NXP part, at 0x41b0b1).
+	 * Nothing else in this file claims an LCD pad: the LCDIF is off on this
+	 * board and the panel is on the EPDC.
+	 *
+	 * RTS and CTS are muxed because the port is wired four-wire, not
+	 * because anything turns flow control on. The stock Realtek config blob
+	 * says hardware flow control is OFF (entry 0x000c, data[12] bit 2
+	 * clear), hci_h5 opens the port with flow control off and takes the
+	 * setting from that blob afterwards (hci_h5.c:1001-1003, btrtl.c:1457-
+	 * 1523). The vendor's GPIO sleep state is supplied below as idle and
+	 * sleep; patch 0047 selects idle when the H5 driver's port closes.
+	 *
+	 * ONE THING TO KNOW IF RX IS DEAD ON THE BENCH. The RX macro writes no
+	 * input-select register: MX6SLL_PAD_LCD_ENABLE__UART2_DCE_RX is
+	 * <0x0108 0x03D0 0x0000 0x4 0x0>, where the third field would be
+	 * UART2_RX_DATA_SELECT_INPUT at 0x074C. Every other pad that can carry
+	 * this signal writes that register with 1 to 5 (EPDC_DATA12, EPDC_
+	 * DATA13, LCD_HSYNC, SD2_DATA4, SD2_DATA5), which leaves 0 as the
+	 * option nobody writes, and 0 is what the register resets to, so this
+	 * pad is the default and needs no write. The vendor's own copy of the
+	 * header carries the identical macro (vendor imx6sll-pinfunc.h:342),
+	 * and stock ships a working Bluetooth stack through it, so this is how
+	 * the shipping device is muxed and not a shortcut of ours. If hci0
+	 * never syncs at 115200 and TX is measurably leaving the SoC, that
+	 * register is the first thing to read.
+	 */
+	pinctrl_uart2: uart2grp {
+		fsl,pins = <
+			MX6SLL_PAD_LCD_ENABLE__UART2_DCE_RX	0x1b0b1
+			MX6SLL_PAD_LCD_HSYNC__UART2_DCE_TX	0x1b0b1
+			MX6SLL_PAD_LCD_VSYNC__UART2_DCE_RTS	0x1b0b1
+			MX6SLL_PAD_LCD_RESET__UART2_DCE_CTS	0x1b0b1
+		>;
+	};
+
+	/* Stock imx6sll-e70k14-base.dts uart2grp_sleep: disconnect the UART
+	 * drivers from an inactive Bluetooth controller. Used on port close
+	 * as well as system suspend. No additional GPIO consumer owns these.
+	 */
+	pinctrl_uart2_idle: uart2-idlegrp {
+		fsl,pins = <
+			MX6SLL_PAD_LCD_ENABLE__GPIO2_IO16 0x10059
+			MX6SLL_PAD_LCD_HSYNC__GPIO2_IO17 0x10059
+			MX6SLL_PAD_LCD_VSYNC__GPIO2_IO18 0x10059
+			MX6SLL_PAD_LCD_RESET__GPIO2_IO19 0x10059
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_usdhc2: usdhc2grp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_CMD__SD2_CMD		0x1f079
+			MX6SLL_PAD_SD2_CLK__SD2_CLK		0x13079
+			MX6SLL_PAD_SD2_DATA0__SD2_DATA0		0x1f079
+			MX6SLL_PAD_SD2_DATA1__SD2_DATA1		0x1f079
+			MX6SLL_PAD_SD2_DATA2__SD2_DATA2		0x1f079
+			MX6SLL_PAD_SD2_DATA3__SD2_DATA3		0x1f079
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_usdhc2_100mhz: usdhc2-100mhzgrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_CMD__SD2_CMD		0x170b9
+			MX6SLL_PAD_SD2_CLK__SD2_CLK		0x130b9
+			MX6SLL_PAD_SD2_DATA0__SD2_DATA0		0x170b9
+			MX6SLL_PAD_SD2_DATA1__SD2_DATA1		0x170b9
+			MX6SLL_PAD_SD2_DATA2__SD2_DATA2		0x170b9
+			MX6SLL_PAD_SD2_DATA3__SD2_DATA3		0x170b9
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_usdhc2_200mhz: usdhc2-200mhzgrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_CMD__SD2_CMD		0x170f9
+			MX6SLL_PAD_SD2_CLK__SD2_CLK		0x130f9
+			MX6SLL_PAD_SD2_DATA0__SD2_DATA0		0x170f9
+			MX6SLL_PAD_SD2_DATA1__SD2_DATA1		0x170f9
+			MX6SLL_PAD_SD2_DATA2__SD2_DATA2		0x170f9
+			MX6SLL_PAD_SD2_DATA3__SD2_DATA3		0x170f9
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_usdhc3: usdhc3grp {
+		fsl,pins = <
+			MX6SLL_PAD_SD3_CMD__SD3_CMD		0x11059
+			MX6SLL_PAD_SD3_CLK__SD3_CLK		0x11059
+			MX6SLL_PAD_SD3_DATA0__SD3_DATA0		0x11059
+			MX6SLL_PAD_SD3_DATA1__SD3_DATA1		0x11059
+			MX6SLL_PAD_SD3_DATA2__SD3_DATA2		0x11059
+			MX6SLL_PAD_SD3_DATA3__SD3_DATA3		0x11059
+		>;
+	};
+
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, read off this Libra 2's card at sector 1286,
+	 * group usdhc3grp_sleep, identical pad for pad.
+	 * Stock parks the Wi-Fi radio's SDIO pads for every suspend: all six
+	 * muxed away to GPIO at 0x100c1. We left them in SD3 function at
+	 * 0x11059 through the whole sleep, which holds their keepers and pulls
+	 * against a card whose supply is gone. Ruled 22 September 2026 that
+	 * stock is the reference authority and every Libra 2 we use is
+	 * identical hardware, so this is stock's group verbatim, pad for pad.
+	 */
+	/*
+	 * PROVENANCE: read-from-stock, the device's OWN booted device tree.
+	 *
+	 * This group is in NEITHER GPL drop. Both describe a ti,tps6518x for
+	 * EPD power; this hardware revision has a Fiti JD9930, and the only
+	 * place its pad groups exist is the tree the machine actually boots,
+	 * at sector 1286 of the card (docs/mainline.md has the dd). Decoded
+	 * from raw tuples against imx6sll-pinfunc.h, which is how every
+	 * pinctrl group in this file was produced.
+	 *
+	 * What stock does in sleep, against its running values: it clears the
+	 * SION bit on most of these control lines and moves the pad setting
+	 * to 0x13059, which is keeper and pull enabled, a 100K pull-DOWN,
+	 * where running they are 0x10059 (no pull) or 0x17059 (47K pull-up).
+	 * It pulls the display power chip's control lines down rather than
+	 * leaving them floating on a part that still has power.
+	 *
+	 * EPDC_PWR_COM carries SION in stock's group; mainline defines no
+	 * _SION macro, so it is written plain, which is this file's existing
+	 * convention and is explained at the pinctrl header above.
+	 *
+	 * Selected by patch 0053 in a deep sleep, after VIN is gone. It could
+	 * not apply until 23 September 2026: PWRALL was claimed by the input
+	 * rail's regulator, so the whole group was refused; the pads now
+	 * belong to the jd9930 node as in stock's tree (pinctrl_jd9930_gpio).
+	 */
+	pinctrl_jd9930_sleep: jd9930-sleepgrp {
+		fsl,pins = <
+			MX6SLL_PAD_EPDC_PWR_WAKE__GPIO2_IO14	0x13059
+			MX6SLL_PAD_EPDC_VCOM0__GPIO2_IO03	0x13059
+			MX6SLL_PAD_EPDC_PWR_CTRL0__GPIO2_IO07	0x10059
+			MX6SLL_PAD_EPDC_PWR_CTRL1__GPIO2_IO08	0x13059
+			MX6SLL_PAD_EPDC_PWR_CTRL2__GPIO2_IO09	0x13059
+			MX6SLL_PAD_EPDC_PWR_STAT__GPIO2_IO13	0x13059
+			MX6SLL_PAD_EPDC_PWR_COM__GPIO2_IO11	0x13059
+		>;
+	};
+
+	pinctrl_usdhc3_sleep: usdhc3-sleepgrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD3_CMD__GPIO5_IO21		0x100c1
+			MX6SLL_PAD_SD3_CLK__GPIO5_IO18		0x100c1
+			MX6SLL_PAD_SD3_DATA0__GPIO5_IO19	0x100c1
+			MX6SLL_PAD_SD3_DATA1__GPIO5_IO20	0x100c1
+			MX6SLL_PAD_SD3_DATA2__GPIO5_IO16	0x100c1
+			MX6SLL_PAD_SD3_DATA3__GPIO5_IO17	0x100c1
+		>;
+	};
+
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, read off this Libra 2's card at sector 1286,
+	 * group usdhc2grp_sleep, identical pad for pad.
+	 * The eMMC is treated differently from the radio, and stock's
+	 * difference is kept: these pads stay in SD2 function and only the pad
+	 * setting changes, 0x100f9 instead of the running value. Muxing an
+	 * eMMC's clock and command away mid-suspend is not what stock does.
+	 */
+	pinctrl_usdhc2_sleep: usdhc2-sleepgrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_CMD__SD2_CMD		0x100f9
+			MX6SLL_PAD_SD2_CLK__SD2_CLK		0x100f9
+			MX6SLL_PAD_SD2_DATA0__SD2_DATA0		0x100f9
+			MX6SLL_PAD_SD2_DATA1__SD2_DATA1		0x100f9
+			MX6SLL_PAD_SD2_DATA2__SD2_DATA2		0x100f9
+			MX6SLL_PAD_SD2_DATA3__SD2_DATA3		0x100f9
+		>;
+	};
+
+	/* PROVENANCE: read-from-stock, stock's own booted device tree, group usdhc3grp_100mhz, verified pad for pad and value for value on 22 September 2026. */
+	pinctrl_usdhc3_100mhz: usdhc3-100mhzgrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD3_CMD__SD3_CMD		0x170b9
+			MX6SLL_PAD_SD3_CLK__SD3_CLK		0x170b9
+			MX6SLL_PAD_SD3_DATA0__SD3_DATA0		0x170b9
+			MX6SLL_PAD_SD3_DATA1__SD3_DATA1		0x170b9
+			MX6SLL_PAD_SD3_DATA2__SD3_DATA2		0x170b9
+			MX6SLL_PAD_SD3_DATA3__SD3_DATA3		0x170b9
+		>;
+	};
+
+	/* PROVENANCE: read-from-stock, stock's own booted device tree, group usdhc3grp_200mhz, verified pad for pad and value for value on 22 September 2026. */
+	pinctrl_usdhc3_200mhz: usdhc3-200mhzgrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD3_CMD__SD3_CMD		0x170f9
+			MX6SLL_PAD_SD3_CLK__SD3_CLK		0x170f9
+			MX6SLL_PAD_SD3_DATA0__SD3_DATA0		0x170f9
+			MX6SLL_PAD_SD3_DATA1__SD3_DATA1		0x170f9
+			MX6SLL_PAD_SD3_DATA2__SD3_DATA2		0x170f9
+			MX6SLL_PAD_SD3_DATA3__SD3_DATA3		0x170f9
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_wifi_power: wifi-powergrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_DATA6__GPIO4_IO29	0x10059 /* WIFI_3V3_ON */
+		>;
+	};
+
+	/* PROVENANCE: derived-from-measurement device.dtb */
+	pinctrl_wifi_reset: wifi-resetgrp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_DATA7__GPIO5_IO00	0x10059 /* WIFI_RST */
+		>;
+	};
+};
+
+/*
+ * PROVENANCE: derived-from-measurement round-2b.md Addendum B
+ *
+ * DELIBERATELY LEFT ENABLED, against both siblings, which disable it because
+ * they use the PMIC's RTC instead.
+ *
+ * Round 2b measured on this device that a "mem" suspend can only be woken by
+ * the power button, and that "standby" self-wakes on an alarm from the SNVS
+ * RTC and ONLY that one; the PMIC RTC keeps wall time but cannot wake
+ * anything (Addendum B items 1 to 3). That was measured on the stock kernel,
+ * so it is evidence rather than proof for this one, but disabling the only
+ * device known to be able to wake this machine on a timer would throw away
+ * the scheduled-wake path before phase 2 could even test it.
+ */
+&snvs_rtc {
+	status = "okay";
+};
+
+/*
+ * PROVENANCE: read-from-stock, stock's own booted device tree, node serial@02020000: status and pin state identical.
+ * See pinctrl_uart1. Nothing is connected to it on a sealed Libra 2.
+ */
+&uart1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart1>;
+	status = "okay";
+};
+
+/*
+ * PROVENANCE: read-from-stock, stock's own booted device tree, node serial@021e8000, EXCEPT the Bluetooth child and uart-has-rtscts, which are InkHub's one sanctioned difference from stock (Bluetooth without bringing Wi-Fi up).
+ * The Bluetooth half of the RTL8723DS, which is on a UART and not on the
+ * SDIO bus its WiFi half uses. The vendor tree puts it on this port with
+ * fsl,uart-has-rtscts and the Netronix marker fsl,bt-port-host; the vendor
+ * serial driver records the node and prints "assigned as bt port host"
+ * (vendor imx.c:1982-1985), and the stock rootfs runs rtk_hciattach on
+ * ttymxc1, which is what mainline calls uart2 (imx6sll.dtsi:254). Mainline
+ * reads the generic uart-has-rtscts spelling (imx.c:2433-2434), so that is
+ * the one used here.
+ *
+ * WITH A SERDEV CHILD THERE IS NO /dev/ttymxc1. serial_core registers this
+ * port as a serdev controller rather than a tty when the node has an
+ * available child, which is the shape every board with a UART-attached
+ * Bluetooth part has. Nothing on this device wants a second console: uart1
+ * above is the debug port and nothing is connected to it on a sealed unit.
+ */
+&uart2 {
+	pinctrl-names = "default", "idle", "sleep";
+	pinctrl-0 = <&pinctrl_uart2>;
+	pinctrl-1 = <&pinctrl_uart2_idle>;
+	pinctrl-2 = <&pinctrl_uart2_idle>;
+	uart-has-rtscts;
+	status = "okay";
+
+	/*
+	 * PROVENANCE: derived-from-measurement device.dtb + vendor imx_ntx_io.c
+	 * The controller, matched by hci_h5's of table to h5_data_rtl8723bs
+	 * (hci_h5.c:1140-1153), which is the H5 three-wire protocol plus
+	 * H5_INFO_WAKEUP_DISABLE. docs/bluetooth-survey.md is the whole survey
+	 * and DEVIATIONS 366 is the round that wrote this node.
+	 *
+	 * enable-gpios IS BT_DIS, AND IT REPLACES THE HOG THAT USED TO HOLD IT.
+	 * The pin is device.dtb's: its wifi_regulator names
+	 * btdis-gpio = <&gpio5 11>, and the vendor pinctrl group
+	 * usdhc3_bt_pwr_grp comments the pad "BT_DIS"
+	 * (imx6sll-e70k14-base.dts:275). The direction is the vendor driver's,
+	 * compiled in rather than declared: imx_ntx_io.c drives the line to 1
+	 * for "Bluetooth On" (:395), to 0 for "Bluetooth Off" (:400) and to 0
+	 * at power-init (:351). So active high, and the driver agrees with the
+	 * vendor about what each level means: it takes the line low, waits
+	 * 100 ms, raises it and waits 500 ms for the controller
+	 * (h5_btrtl_open, hci_h5.c:1014-1021), and drops it again on close
+	 * (h5_btrtl_close, :1030-1031).
+	 *
+	 * Rounds 2c and 6c argued about the polarity of a hog on this pin
+	 * (DEVIATIONS 96, 224, 227) and DEVIATIONS 228 closed the argument by
+	 * measuring all three states against the deaf WiFi receiver and
+	 * finding no difference: that unit's efuse map reads 0xFF end to end
+	 * and the silicon is dead (docs/wifi-dead-silicon/). So the hog is not
+	 * being traded away for anything, and it could not have stayed
+	 * regardless: gpiod_hog requests the line at chip registration
+	 * (gpiolib.c:5119-5127), and a driver asking for the same line then
+	 * gets -EBUSY and never probes.
+	 *
+	 * host-wake-gpios IS BT_INT, and it is documentation here. device.dtb
+	 * names btint-gpio = <&gpio5 8>, the vendor takes it as an input from
+	 * chip to host (imx_ntx_io.c:354-358), and the binding accepts the
+	 * property, but hci_h5 only maps it on ACPI systems (:1094-1100). It
+	 * is stated so the wiring is in the file rather than in a comment
+	 * somewhere, and so a later round that wants wake-on-Bluetooth knows
+	 * which line it is.
+	 *
+	 * NO device-wake-gpios: no host-to-chip wake line exists anywhere in
+	 * the vendor tree, and inventing one is exactly what the PROVENANCE
+	 * discipline is for. NO clocks and no LPO either: nothing in any
+	 * source says where the chip's 32 kHz reference comes from on this
+	 * board (the SoC's own REF_CLK_32K pad is spent on I2C3_SDA here, see
+	 * DEVIATIONS 97), the binding has no clocks property and the driver
+	 * asks for none. NO max-speed: the baud rate is not a property of this
+	 * node, it is entry 0x000c of rtl_bt/rtl8723ds_config.bin, which says
+	 * 1,500,000 with flow control off, and btrtl switches the port to it
+	 * after the vendor command 0xfc17 (btrtl.c:1457-1523).
+	 *
+	 * THE 3V3 RAIL IS NOT DECLARED HERE BECAUSE IT CANNOT BE. The module's
+	 * WIFI_3V3_ON (gpio4 29) feeds both halves of the chip
+	 * (imx_ntx_io.c:385-387) and is reg_wifi in this file, whose only
+	 * consumer is usdhc3's vmmc-supply. The Realtek binding takes no
+	 * supply property at all (additionalProperties: false, plus the serial
+	 * peripheral props), so Bluetooth depends on the SDIO host holding
+	 * that rail up. With non-removable and the card enumerated it does. If
+	 * rtw88 unload releases the last runtime-PM reference, the slot can
+	 * power down underneath Bluetooth. S47 now uses libra2-radio-power to
+	 * hold the SDIO card's power/control=on while Bluetooth needs it and
+	 * restores the prior setting after controller removal. Measured on
+	 * 12 September: this restores SD3_SPWR and permits Bluetooth startup
+	 * with Wi-Fi unloaded, without an always-on regulator or association.
+	 */
+	bluetooth {
+		compatible = "realtek,rtl8723ds-bt";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_bt_gpio>;
+		enable-gpios = <&gpio5 11 GPIO_ACTIVE_HIGH>;	/* BT_DIS */
+		host-wake-gpios = <&gpio5 8 GPIO_ACTIVE_HIGH>;	/* BT_INT */
+	};
+};
+
+/*
+ * PROVENANCE: UNVERIFIED which end of the USB OTG ID pad this board uses
+ *
+ * The controller settings are device.dtb's: disable-over-current, and SRP,
+ * HNP and ADP all disabled. Both siblings say exactly the same.
+ *
+ * What is NOT copied is the ID pin. Both siblings mux EPDC_PWR_COM as
+ * USB_OTG1_ID. device.dtb defines a usbotg1grp doing the same but never
+ * applies it, and claims the same pad as GPIO2_IO11 for the EPDC's XON
+ * control instead. One of those two is what the pad really does on this
+ * board, and this project cannot tell which without opening the case.
+ *
+ * dr_mode is therefore forced to "peripheral" rather than left to OTG role
+ * detection. That is a PHASE 1 BUILD DECISION, not a hardware fact: the whole
+ * first-boot signal is the USB gadget enumerating on a host
+ * (docs/kernel-boot-experiments.md section 6), and hanging that on an
+ * ambiguous ID pad would be a poor trade for a host port nothing uses.
+ */
+&usbotg1 {
+	dr_mode = "peripheral";
+	disable-over-current;
+	srp-disable;
+	hnp-disable;
+	adp-disable;
+	status = "okay";
+};
+
+/*
+ * PROVENANCE: derived-from-measurement device.dtb
+ * The internal microSD, which holds every partition including the rootfs.
+ * device.dtb marks it no-1-8-v and gives it no card-detect line; it is
+ * physically removable but only after taking the case apart, so
+ * non-removable is right. The 200 MHz pin group is present because the
+ * binding wants the full set of states, and device.dtb defines it, but
+ * no-1-8-v keeps the card at high speed and it is never selected.
+ *
+ * device.dtb also has a usdhc2 sleep state. It is not carried over: its pads
+ * are muxed as GPIOs, and getting a card's pads wrong across suspend is a
+ * corrupted filesystem rather than a failed test. Phase 2 can add it once
+ * suspend is being exercised.
+ */
+&usdhc2 {
+	/* Gated by the suspend tier, as at &usdhc3. */
+	pinctrl-names = "default", "state_100mhz", "state_200mhz", "sleep";
+	pinctrl-0 = <&pinctrl_usdhc2>;
+	pinctrl-1 = <&pinctrl_usdhc2_100mhz>;
+	pinctrl-2 = <&pinctrl_usdhc2_200mhz>;
+	pinctrl-3 = <&pinctrl_usdhc2_sleep>;
+	no-1-8-v;
+	non-removable;
+	status = "okay";
+};
+
+/*
+ * PROVENANCE: read-from-stock, stock's own booted device tree, node usdhc@02198000: its four pinctrl states and vmmc-supply match, and bus-width 4 plus both tuning values come from the SoC include, identical to stock. mmc-pwrseq, cap-power-off-card and non-removable are mainline constructs with no stock equivalent.
+ * The RTL8723DS is an SDIO card on this controller. device.dtb agrees on the
+ * controller (2198000.usdhc, "assigned as wifi host" in dmesg), on the power
+ * rail and on the reset line; the mmc-side properties (mmc-pwrseq,
+ * cap-power-off-card, non-removable) are e70k02.dtsi's way of saying what the
+ * vendor's "wifi-host" property said, since mainline has no such property.
+ *
+ * The BT pad group used to ride in pinctrl-0 here, because that is where the
+ * vendor tree puts it (imx6sll-e70k14-base.dts:798 lists usdhc3_bt_pwr_grp in
+ * usdhc3's default state). Round 15 moved it onto the bluetooth node under
+ * &uart2, which is the device that drives those two pads; the vendor could
+ * leave it here because its Bluetooth was a set of ioctls on a GPIO rather
+ * than a driver with a node of its own. See pinctrl_bt_gpio's comment for
+ * what the move costs, which is nothing that was ever defined.
+ */
+&usdhc3 {
+	/*
+	 * THE "sleep" STATE IS BACK, AND THE GATE IS WHY.
+	 *
+	 * Round 90, 22 September 2026: selecting stock's usdhc2 and usdhc3
+	 * sleep groups took a 20-minute off-cable sleep from 90,296 counts to
+	 * 219,980, 4.25 mA to 10.4 mA, two and a half times WORSE. The pads
+	 * were right and the TIMING was wrong. Stock's own
+	 * pinctrl_pm_select_sleep_state() refuses unless the suspend tier is
+	 * deep, and its sdhci-esdhc-imx never selects this state from suspend
+	 * at all: only from wifi_card_detect(), after mmc_sdio_force_remove()
+	 * has taken the card away. Mainline had no such gate and parked the
+	 * bus pins of a card still enumerated and still powered.
+	 *
+	 * Patch 0052 restores that gate. These pads are now applied only when
+	 * /sys/power/state-extended says 1, which is the tier in which the
+	 * peripherals are genuinely going away, and never in the shallow tier
+	 * a transparent idle uses.
+	 */
+	pinctrl-names = "default", "state_100mhz", "state_200mhz", "sleep";
+	pinctrl-0 = <&pinctrl_usdhc3>;
+	pinctrl-1 = <&pinctrl_usdhc3_100mhz>;
+	pinctrl-2 = <&pinctrl_usdhc3_200mhz>;
+	pinctrl-3 = <&pinctrl_usdhc3_sleep>;
+	vmmc-supply = <&reg_wifi>;
+	mmc-pwrseq = <&wifi_pwrseq>;
+	cap-power-off-card;
+	non-removable;
+	status = "okay";
+};
+
+/*
+ * ---------------------------------------------------------------------------
+ * WHAT IS DELIBERATELY ABSENT
+ *
+ * Each of these is real hardware on this device that this file does not
+ * describe, because describing it would mean inventing something.
+ *
+ *
+ * - P15USB30216C USB-C configuration channel controller, i2c3 0x1d
+ *   (device.dtb's own pinctrl group p15usb_gpio_grp muxes SD1_CMD as
+ *   GPIO5_IO14 for its interrupt; dmesg reports "probe:name =
+ *   p15usb30216c, addr = 29, adapter = 2" and registers it as evdev
+ *   event2). Mainline has no driver for this part and no binding to write a
+ *   node against. Not needed for charging, which the PMIC handles.
+ *
+ * - The WiFi out-of-band interrupt, gpio4 31. device.dtb's wifi_regulator
+ *   names it wifiint-gpio and the vendor muxes it in usdhc3_pwr_grp
+ *   (imx6sll-e70k14-base.dts:268) as an input the vendor stack polls for
+ *   wake. rtw88 uses SDIO in-band interrupts and has no binding for an
+ *   out-of-band line, so there is nothing to wire it to; the pad is left
+ *   unmuxed rather than muxed to nowhere.
+ *
+ * - An ext_clock for the SDIO card. mmc-pwrseq-simple can gate an external
+ *   32 kHz clock into the card at power-on, and the bd71828 node above is a
+ *   32k clock provider (#clock-cells = <0>, as on the Clara 2E). It is NOT
+ *   wired into wifi_pwrseq, because no source shows the BD71828's C32K_OUT
+ *   reaching the 8723DS on this board: neither Kobo sibling in the Kemnade
+ *   tree feeds any pwrseq a clock (the Clara 2E has no pwrseq at all and its
+ *   WiFi is an NXP 88W8987), the vendor tree's wifi_regulator names five
+ *   GPIOs and no clock, and the SoC's own REF_CLK_32K pad is spent on
+ *   I2C3_SDA on this board. DEVIATIONS 228 closed the BT_DIS experiment that
+ *   used to be named here and 229 found the real fault, so this is a suspect
+ *   for nothing any more; wiring it would still be a guess about board
+ *   routing, which this file does not do. The Bluetooth node under &uart2
+ *   needs no clock either: the binding has none and hci_h5 asks for none.
+ *
+ * - The EPDC's XON control, gpio2 11. device.dtb's epdc node has
+ *   gpio_xon = <&gpio2 11> with three delay values, which the vendor driver
+ *   uses to hold the panel's XON line during night mode. The mainline DRM
+ *   driver has no such property and no way to accept one.
+ *
+ * - The watchdog kick line, gpio3 24. Muxed, not described: see the note in
+ *   &i2c3.
+ *
+ * - LCDIF, CSI, audio, ecspi1, usbotg2. Present on the SoC, disabled or
+ *   unused on this board, and imx6sll.dtsi already leaves them disabled.
+ * ---------------------------------------------------------------------------
+ */

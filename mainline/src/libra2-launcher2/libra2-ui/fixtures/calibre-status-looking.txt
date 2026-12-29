@@ -1,0 +1,4 @@
+daemon	running
+wifi	up
+note	Looking for calibre on this network.
+dir	/mnt/onboard/books

@@ -1,0 +1,1165 @@
+drm/mxc-epdc: the fbdev shadow is contiguous and still cached, so the explicit door reaches the PXP
+
+Round 19c of docs/plans/round-19c-contiguous-shadow.md, and it is the line
+patch 0034's own header said it was waiting for: "the day the ioctl path has
+a physically contiguous source, this patch serves it without another line".
+This is that day. pxp_convert is UNTOUCHED and still defaults off, so with
+it unset not one PXP register is written by any update and every byte of
+every buffer is what it was.
+
+WHAT WAS WRONG, AND IT WAS THE BUFFER RATHER THAN THE CODE. 0034 converts on
+the PXP wherever the source has a DMA address, and only the deferred-io door
+had one. The explicit-ioctl door -- KOReader's page turns (DEVIATIONS 334)
+and, since round 16a, every launcher paint (DEVIATIONS 374) -- is served from
+info->screen_buffer, the fbdev shadow drm_fbdev_ttm allocates with vzalloc
+(drm_fbdev_ttm.c:200-212). vmalloc memory has no contiguous bus address, and
+the PXP is an AXI master with a linear fetch and no scatter-gather, so the
+engine could not read it; the GEM object beside it is a copy the deferred-io
+worker refreshes up to 50 ms later, and under the explicit latch that blit
+raises no update of its own, so its address names the PREVIOUS frame at ioctl
+time. Neither could be handed over, so 0034 passed 0 there and converted on
+the CPU. DEVIATIONS 389 is the item.
+
+SO THE SHADOW BECOMES THIS DRIVER'S OWN ALLOCATION. epdc_fbdev.c is
+drm_fbdev_ttm.c's probe, copied with that file's MIT SPDX line kept because
+the text is that file's, with three differences and no others: the shadow's
+allocation, its free, and fix.smem_start / fix.smem_len. The client buffer,
+the damage blit that copies shadow to GEM, the fb_ops, the deferred-io setup
+and the client lifetime are the helper's, line for line, so the two can be
+diffed whenever the helper moves. epdc_ioctl.c's graft point calls this probe
+instead of the exported one and is otherwise unchanged, and the four fb_ops
+it replaces still chain to the originals.
+
+IT STAYS CACHED, AND THAT IS THE ONE TRADE THIS ROUND REFUSES TO MAKE.
+DEVIATIONS 272 priced reads of write-combining GEM memory at about 158 ns per
+pixel against about 21 for the cached shadow. A dma_alloc_wc shadow would
+please the PXP and make seven times dearer both the CPU walk that remains the
+fallback -- and is the only path at all on a device whose PXP is down -- and
+every client's read back from its own mmap. So the allocation is
+dma_alloc_pages(dev, size, &dma, DMA_TO_DEVICE, GFP_KERNEL): physically
+contiguous, zeroed as vzalloc's was, with a dma_addr_t, and with a kernel
+mapping that is page_address() of lowmem, which is cached write-back. The
+DMA API's word for this is "noncoherent", which means the memory is NOT
+coherent with the device, which is another way of saying the CPU caches it
+and the driver cleans it by hand.
+
+dma_alloc_pages RATHER THAN dma_alloc_noncoherent, and the reason is
+smem_start. The two are one allocation -- dma_alloc_noncoherent() is
+"dma_alloc_pages() then page_address()", dma-mapping.h:506-511 -- but only
+the page form hands back the struct page, and page_to_phys() of it is the
+PHYSICAL address, which is what fb_defio wants. The bus address is what the
+PXP wants. On imx6sll there is no dma-ranges translation on this bus and the
+two are the same number, so this costs nothing today; it is written this way
+so that the day a board interposes an offset, neither consumer is holding the
+other's address.
+
+THIS IS A CACHED ALLOCATION ON THIS KERNEL, CHECKED IN THE TREE RATHER THAN
+ASSUMED, because a write-combining shadow was the outcome this round was told
+to stop and report rather than ship. arch/arm has no asm/dma-mapping.h in
+this tree and get_arch_dma_ops() is asm-generic's, which returns NULL;
+arch_setup_dma_ops() installs dev->dma_ops only for an IOMMU or for xen
+(arch/arm/mm/dma-mapping.c:1701-1725), and this platform device has neither.
+So dma_alloc_direct() is true, dma_alloc_pages() lands in
+dma_direct_alloc_pages(), and that function takes CMA or the buddy allocator,
+returns page_address(page) with the linear mapping untouched, and calls
+neither arch_dma_prep_coherent() nor any set_memory_* (kernel/dma/direct.c).
+The mapping is what it always was: cached.
+
+WHAT A CLIENT'S mmap GETS, and it is unchanged, which is the other half of
+the same question. fb_mmap() calls info->fbops->fb_mmap() and nothing else
+(fb_chrdev.c:314-329), and FB_DEFAULT_DEFERRED_OPS makes that
+fb_deferred_io_mmap() (fb.h:724-730). That function sets vm_ops,
+VM_DONTEXPAND and VM_DONTDUMP, takes a reference, and touches vm_page_prot
+exactly once: "vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot)"
+(fb_defio.c:365-381), which is the identity on this architecture. There is no
+pgprot_writecombine() and no pgprot_noncached() in it, and VM_IO is set only
+when FBINFO_VIRTFB is clear (fb_defio.c:374-375), which is why this probe
+keeps the flag drm_fbdev_ttm sets. So the pages fb_deferred_io_fault() hands
+back are mapped with the vma's ordinary shared-file protection -- cached,
+write-back -- for this shadow exactly as for a vmalloc one. Nothing in our
+fb_ops fixes a protection, because there was no protection to fix.
+
+DEFERRED I/O KEEPS WORKING, AND fix.smem_start IS WHAT TURNS IT ON.
+fb_deferred_io_get_page() takes a driver's get_page hook if there is one,
+else vmalloc_to_page() when the address is vmalloc'd, else
+"pfn_to_page((info->fix.smem_start + offs) >> PAGE_SHIFT)" when
+fix.smem_start is set (fb_defio.c:125-143). This shadow is lowmem, so
+is_vmalloc_addr() is false for it and the third branch is the one that runs.
+smem_start is therefore set to page_to_phys() of the allocation, the fault
+path finds the same struct pages the allocator gave us, page_mkwrite tracks
+them into the pageref list exactly as before, and the worker blits the
+dirtied rows into the GEM object exactly as before. No get_page hook is
+added, because the branch that already exists is the branch that is wanted.
+smem_start stays at the zero the fb_info was allocated with in the vzalloc
+fallback, which is the case the vmalloc_to_page() branch above it serves.
+
+THE CLEAN, AND IT IS THE WHOLE COST OF THIS DESIGN. A cached source and an
+AXI master that reads it means the clip's rows have to reach the point of
+coherency before the engine fetches them, or it reads whatever DDR held
+before the client's stores drained. epdc_pxp_clean_source() is one
+dma_sync_single_for_device(dev, dma + first_row_offset, rows * pitch,
+DMA_TO_DEVICE) inside 0034's PXP path, guarded by the source being the cached
+shadow, so the deferred-io door -- write-combining GEM, nothing to clean --
+is byte for byte the pass 0034 shipped. Whole rows rather than the clip's
+rectangle, because the clean's unit is an address range and a rectangle is
+not one; bounding it to x1..x2 would mean one call per row. DMA_TO_DEVICE is
+a clean and not an invalidate, which is why an unaligned start or length is
+safe here: arch_sync_dma_for_device() writes the touched lines back and
+discards nothing, so a partial line at either end loses no neighbouring byte.
+
+NO INVALIDATE IS NEEDED AND NONE IS OMITTED, said out loud the way patch 0028
+says its own absence rather than left to be noticed. The PXP READS the shadow
+and never writes it, so no line in the CPU's cache can be stale when the pass
+returns and there is nothing to invalidate. What the PXP writes is the update
+buffer, which is dma_alloc_wc, and 0034's third condition already refuses the
+whole path when 0028's upd_cached has made that buffer cached instead. This
+patch adds exactly one cache-maintenance call to this driver and it is the
+one above.
+
+NO MODULE PARAMETER FOR THE ALLOCATION, deliberately, and it is tests/56's
+own rule for 0024 applied here: the shadow is contiguous cached memory
+unconditionally. The CPU path cannot tell which allocator won, so a knob
+would buy no A/B and would only leave the field photograph ambiguous about
+what it photographed. What there IS is a fallback: an 8.5 MB contiguous
+allocation comes out of CMA, and a CMA that is exhausted or fragmented at
+probe is a real state. It falls back to vzalloc with one dev_warn, and the
+driver is then exactly what it was before this round -- cached vmalloc
+shadow, src_dma 0, the explicit door converting on the CPU, which is the
+zero case 0034 already handles and logs.
+
+THE TRACE GAINS ONE LINE AND CHANGES NONE. "epdc-trace: pxp-clean" carries
+the rows, the bytes cleaned and the microseconds, on the same update_trace
+gate as the five stage lines, so an unarmed kernel prints nothing new. It is
+a line of its own rather than a change to "damage" or "levels", exactly as
+patch 0022 gave its box and its skip lines of their own: the convert stage
+tools/page-turn-probe.sh reads is still the interval between those two, and
+the clean is inside it, which is how the acceptance leg gets to say "under
+25 ms including the clean".
+
+WHAT IT COSTS ON THE DEFAULT PATH, stated as arithmetic rather than argued.
+With pxp_convert unset, nothing calls the clean and nothing calls the PXP.
+What differs is where 8.5 MB of the shadow comes from: CMA instead of
+vmalloc, with the same contents, the same cacheability, the same fb_ops and
+the same deferred-io behaviour. The CPU walk reads it at the same cost, the
+deferred-io blit copies it at the same cost, and a client's mmap of it has
+the same page protection. It is a RENDERING PATCH on the conservative reading
+that patches 0027 and 0028 both took of themselves -- it changes the memory
+the pixels pass through, even though no byte, no register and no waveform
+differs -- so the round 3c held-slot guard is SPENT here rather than moved
+on. The guard goes to 0036.
+
+WHAT TO MEASURE, and unlike round 19a's the instrument can see it. With
+pxp_convert=1 and pxp_diff armed, one KOReader page turn now converts on the
+PXP: maximum Y8 difference at most 2, high-nibble mismatches under 0.5
+percent. tools/page-turn-probe.sh before and after, with the convert stage
+falling from the 45.5 ms of DEVIATIONS 334 to the PXP pass plus the clean,
+and every other stage unchanged. THE PREDICTION, REGISTERED BEFORE THE
+MEASUREMENT: 10 to 20 ms for the pass, 3 to 8 ms for the clean of a full
+page, so under 30 ms in the worst corner of both and comfortably under the
+45.5 ms it replaces. The clean is the number worth reading, because it is the
+one this design added and the one nobody has measured.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+diff -urN a/drivers/gpu/drm/mxc-epdc/Makefile b/drivers/gpu/drm/mxc-epdc/Makefile
+--- a/drivers/gpu/drm/mxc-epdc/Makefile
++++ b/drivers/gpu/drm/mxc-epdc/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ mxc_epdc_drm-y := mxc_epdc_drv.o epdc_hw.o epdc_update.o epdc_waveform.o \
+-		  epdc_ioctl.o epdc_pxp.o
++		  epdc_ioctl.o epdc_pxp.o epdc_fbdev.o
+ 
+ obj-$(CONFIG_DRM_MXC_EPDC) += mxc_epdc_drm.o
+ 
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_fbdev.c b/drivers/gpu/drm/mxc-epdc/epdc_fbdev.c
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/epdc_fbdev.c
+@@ -0,0 +1,429 @@
++// SPDX-License-Identifier: MIT
++/*
++ * The mxc-epdc fbdev shadow, in physically contiguous CACHED memory.
++ * libra2 round 19c, docs/plans/round-19c-contiguous-shadow.md.
++ *
++ * THIS FILE IS A COPY of drivers/gpu/drm/drm_fbdev_ttm.c, which is the
++ * helper this driver used through drm_fbdev_ttm_driver_fbdev_probe() from
++ * round 6a-2 until this patch. It keeps that file's MIT SPDX line because
++ * the text is that file's; the prefixes are renamed and three things are
++ * different, all of them named below. The damage blit, the fb_ops, the
++ * deferred-io setup and the client lifetime are that helper's, line for
++ * line, so the two can be diffed against each other whenever the helper
++ * moves.
++ *
++ * WHAT IS DIFFERENT, AND WHY IT IS WORTH A COPY.
++ *
++ *  1. THE ALLOCATION. drm_fbdev_ttm vzallocs the shadow
++ *     (drm_fbdev_ttm.c:200-212). vmalloc memory has no contiguous bus
++ *     address, so the PXP -- an AXI master with a linear fetch and no
++ *     scatter-gather -- cannot read it, and patch 0034 therefore serves
++ *     only the deferred-io door, which is the door neither KOReader nor
++ *     the launcher uses (DEVIATIONS 334, 374 and 389). Here the shadow is
++ *     dma_alloc_pages(), which is contiguous, has a dma_addr_t, and whose
++ *     kernel mapping is page_address() of lowmem: CACHED.
++ *
++ *  2. THE FREE, on the same path drm_fbdev_ttm vfrees on, by whichever
++ *     allocator made the buffer.
++ *
++ *  3. fix.smem_start AND fix.smem_len. fb_defio finds a non-vmalloc
++ *     shadow's pages through smem_start and nowhere else
++ *     (fb_defio.c:134-137), so setting it is what keeps deferred I/O
++ *     working; see the paragraph on it below.
++ *
++ * IT STAYS CACHED, WHICH IS THE WHOLE POINT AND THE ONE TRADE THIS ROUND
++ * REFUSES TO MAKE. DEVIATIONS 272 priced a read of the write-combining
++ * GEM buffer at about 158 ns per pixel against about 21 for the cached
++ * shadow. A dma_alloc_wc() shadow would please the PXP and make the CPU
++ * walk that remains the fallback -- and the only path at all on a device
++ * whose PXP is down -- seven times slower, and every client that reads
++ * back from its own mmap with it. dma_alloc_pages() is the allocation
++ * that gives a bus address without giving that up: the DMA API's
++ * "noncoherent" means the memory is NOT coherent with the device, which
++ * is another way of saying the CPU caches it and the driver cleans it by
++ * hand. epdc_update.c does the cleaning, over the clip's rows only.
++ *
++ * WHAT A CLIENT'S mmap GETS, read rather than assumed, because a shadow
++ * that came back uncached to userspace would be this round's own
++ * regression. fb_mmap() calls info->fbops->fb_mmap() and nothing else
++ * (fb_chrdev.c:314-329), and FB_DEFAULT_DEFERRED_OPS makes that
++ * fb_deferred_io_mmap() (fb.h:724-730). That function sets vm_ops,
++ * VM_DONTEXPAND and VM_DONTDUMP, takes a reference, and touches
++ * vm_page_prot exactly once: "vma->vm_page_prot =
++ * pgprot_decrypted(vma->vm_page_prot)" (fb_defio.c:365-381), which is the
++ * identity on this architecture. It calls neither pgprot_writecombine()
++ * nor pgprot_noncached(), and VM_IO is set only when FBINFO_VIRTFB is
++ * clear, which is why the flag below is kept exactly as drm_fbdev_ttm
++ * sets it. So the pages fb_deferred_io_fault() hands back are mapped with
++ * the vma's ordinary shared-file protection -- cached, write-back -- for a
++ * vmalloc shadow and for this one alike, and a client's reads of its own
++ * mmap cost what they have always cost. Nothing here fixes a protection,
++ * because there is no protection here to fix.
++ *
++ * DEFERRED I/O KEEPS WORKING, and this is the line it turns on.
++ * fb_deferred_io_get_page() takes the driver's own get_page hook if there
++ * is one, else vmalloc_to_page() when the address is vmalloc'd, else
++ * "pfn_to_page((info->fix.smem_start + offs) >> PAGE_SHIFT)" when
++ * fix.smem_start is set (fb_defio.c:125-143). The shadow this file
++ * allocates is lowmem, so is_vmalloc_addr() is false for it and the third
++ * branch is the one that runs: smem_start is set below, the fault path
++ * finds the same struct pages the buddy allocator gave us, page_mkwrite
++ * tracks them, and the worker blits the dirtied rows into the GEM object
++ * exactly as it does today. No get_page hook is added, because the branch
++ * that exists is the branch that is wanted.
++ *
++ * smem_start IS THE PHYSICAL ADDRESS, NOT THE BUS ADDRESS, and they are
++ * kept apart even though on this SoC they are the same number. fb_defio
++ * feeds smem_start to pfn_to_page(), which is arithmetic on physical
++ * memory; the PXP is given the dma_addr_t. imx6sll has no dma-ranges
++ * translation on this bus, so phys_to_dma() is the identity here and the
++ * two agree, but the day some board interposes an offset the one that
++ * would be wrong is the one that was never asked for separately.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/export.h>
++#include <linux/fb.h>
++#include <linux/mm.h>
++#include <linux/vmalloc.h>
++
++#include <drm/drm_crtc_helper.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_fb_helper.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_print.h>
++
++#include "mxc_epdc.h"
++#include "epdc_fbdev.h"
++
++/* @user: 1=userspace, 0=fbcon */
++static int mxc_epdc_fbdev_fb_open(struct fb_info *info, int user)
++{
++	struct drm_fb_helper *fb_helper = info->par;
++
++	/* No need to take a ref for fbcon because it unbinds on unregister */
++	if (user && !try_module_get(fb_helper->dev->driver->fops->owner))
++		return -ENODEV;
++
++	return 0;
++}
++
++static int mxc_epdc_fbdev_fb_release(struct fb_info *info, int user)
++{
++	struct drm_fb_helper *fb_helper = info->par;
++
++	if (user)
++		module_put(fb_helper->dev->driver->fops->owner);
++
++	return 0;
++}
++
++FB_GEN_DEFAULT_DEFERRED_SYSMEM_OPS(mxc_epdc_fbdev,
++				   drm_fb_helper_damage_range,
++				   drm_fb_helper_damage_area);
++
++/*
++ * The shadow's allocator, and the one place this file departs from the
++ * helper it copies.
++ *
++ * dma_alloc_pages() rather than dma_alloc_noncoherent(), and the reason is
++ * smem_start. The two are the same allocation -- dma_alloc_noncoherent() is
++ * "dma_alloc_pages() then page_address()" (dma-mapping.h:506-511) -- but
++ * only the page form hands back the struct page, and page_to_phys() of it
++ * is the physical address fb_defio needs. Deriving a physical address from
++ * the bus address instead would be assuming the identity this file's header
++ * declines to assume.
++ *
++ * ZEROED, as vzalloc's shadow was: dma_direct_alloc_pages() memsets the
++ * allocation before returning it (kernel/dma/direct.c), so the first frame
++ * a client mmaps is black rather than whatever the page previously held.
++ *
++ * THE FALLBACK IS vzalloc AND IT IS ANNOUNCED. An 8.5 MB contiguous
++ * allocation comes out of CMA, and a CMA that is exhausted or fragmented at
++ * probe time is a real state rather than a hypothetical one. Falling back
++ * gives a driver that behaves exactly as it did before this patch: the
++ * shadow is cached vmalloc memory, mxc_epdc_fbdev_shadow_dma() answers 0,
++ * and the explicit-update path converts on the CPU, which is what patch
++ * 0034 already does with a zero source. There is no module parameter for
++ * this choice and there must not be: the CPU path is indifferent to which
++ * allocator won, so a knob would only make the field photograph ambiguous
++ * about what it photographed.
++ */
++static void *mxc_epdc_fbdev_shadow_alloc(struct mxc_epdc *priv, size_t size)
++{
++	struct device *dev = priv->drm.dev;
++	dma_addr_t dma = 0;
++	phys_addr_t phys;
++	struct page *page;
++	void *shadow;
++
++	priv->fbdev_shadow_page = NULL;
++	priv->fbdev_shadow_virt = NULL;
++	priv->fbdev_shadow_dma = 0;
++	priv->fbdev_shadow_size = 0;
++
++	page = dma_alloc_pages(dev, size, &dma, DMA_TO_DEVICE, GFP_KERNEL);
++	if (page) {
++		phys = page_to_phys(page);
++
++		priv->fbdev_shadow_page = page;
++		priv->fbdev_shadow_virt = page_address(page);
++		priv->fbdev_shadow_dma = dma;
++		priv->fbdev_shadow_size = size;
++
++		dev_info(dev,
++			 "fbdev shadow: %zu bytes of contiguous CACHED memory, phys %pa, bus %pad; the PXP can read it and the CPU still caches it\n",
++			 size, &phys, &dma);
++
++		return priv->fbdev_shadow_virt;
++	}
++
++	shadow = vzalloc(size);
++	if (!shadow)
++		return NULL;
++
++	priv->fbdev_shadow_virt = shadow;
++	priv->fbdev_shadow_size = size;
++
++	dev_warn(dev,
++		 "fbdev shadow: no %zu byte contiguous allocation, falling back to vzalloc; the PXP cannot read this shadow, so the explicit-update path converts on the CPU exactly as it did before round 19c\n",
++		 size);
++
++	return shadow;
++}
++
++/* Freed by whichever allocator made it, with the size it was made with. */
++static void mxc_epdc_fbdev_shadow_free(struct mxc_epdc *priv, void *shadow)
++{
++	if (priv->fbdev_shadow_page)
++		dma_free_pages(priv->drm.dev, priv->fbdev_shadow_size,
++			       priv->fbdev_shadow_page, priv->fbdev_shadow_dma,
++			       DMA_TO_DEVICE);
++	else
++		vfree(shadow);
++
++	priv->fbdev_shadow_page = NULL;
++	priv->fbdev_shadow_virt = NULL;
++	priv->fbdev_shadow_dma = 0;
++	priv->fbdev_shadow_size = 0;
++}
++
++dma_addr_t mxc_epdc_fbdev_shadow_dma(struct mxc_epdc *priv, const void *vaddr)
++{
++	if (!priv->fbdev_shadow_dma || vaddr != priv->fbdev_shadow_virt)
++		return 0;
++
++	return priv->fbdev_shadow_dma;
++}
++
++static void mxc_epdc_fbdev_fb_destroy(struct fb_info *info)
++{
++	struct drm_fb_helper *fb_helper = info->par;
++	void *shadow = info->screen_buffer;
++	struct mxc_epdc *priv;
++
++	if (!fb_helper->dev)
++		return;
++
++	priv = container_of(fb_helper->dev, struct mxc_epdc, drm);
++
++	fb_deferred_io_cleanup(info);
++	drm_fb_helper_fini(fb_helper);
++	mxc_epdc_fbdev_shadow_free(priv, shadow);
++	drm_client_buffer_delete(fb_helper->buffer);
++
++	drm_client_release(&fb_helper->client);
++}
++
++static const struct fb_ops mxc_epdc_fbdev_fb_ops = {
++	.owner		= THIS_MODULE,
++	.fb_open	= mxc_epdc_fbdev_fb_open,
++	.fb_release	= mxc_epdc_fbdev_fb_release,
++	FB_DEFAULT_DEFERRED_OPS(mxc_epdc_fbdev),
++	DRM_FB_HELPER_DEFAULT_OPS,
++	.fb_destroy	= mxc_epdc_fbdev_fb_destroy,
++};
++
++static void mxc_epdc_fbdev_damage_blit_real(struct drm_fb_helper *fb_helper,
++					    struct drm_clip_rect *clip,
++					    struct iosys_map *dst)
++{
++	struct drm_framebuffer *fb = fb_helper->fb;
++	size_t offset = clip->y1 * fb->pitches[0];
++	size_t len = clip->x2 - clip->x1;
++	unsigned int y;
++	void *src;
++
++	switch (drm_format_info_bpp(fb->format, 0)) {
++	case 1:
++		offset += clip->x1 / 8;
++		len = DIV_ROUND_UP(len + clip->x1 % 8, 8);
++		break;
++	case 2:
++		offset += clip->x1 / 4;
++		len = DIV_ROUND_UP(len + clip->x1 % 4, 4);
++		break;
++	case 4:
++		offset += clip->x1 / 2;
++		len = DIV_ROUND_UP(len + clip->x1 % 2, 2);
++		break;
++	default:
++		offset += clip->x1 * fb->format->cpp[0];
++		len *= fb->format->cpp[0];
++		break;
++	}
++
++	src = fb_helper->info->screen_buffer + offset;
++	iosys_map_incr(dst, offset); /* go to first pixel within clip rect */
++
++	for (y = clip->y1; y < clip->y2; y++) {
++		iosys_map_memcpy_to(dst, 0, src, len);
++		iosys_map_incr(dst, fb->pitches[0]);
++		src += fb->pitches[0];
++	}
++}
++
++static int mxc_epdc_fbdev_damage_blit(struct drm_fb_helper *fb_helper,
++				      struct drm_clip_rect *clip)
++{
++	struct drm_client_buffer *buffer = fb_helper->buffer;
++	struct iosys_map map, dst;
++	int ret;
++
++	/*
++	 * We have to pin the client buffer to its current location while
++	 * flushing the shadow buffer. In the general case, concurrent
++	 * modesetting operations could try to move the buffer and would
++	 * fail. The modeset has to be serialized by acquiring the reservation
++	 * object of the underlying BO here.
++	 *
++	 * For fbdev emulation, we only have to protect against fbdev modeset
++	 * operations. Nothing else will involve the client buffer's BO. So it
++	 * is sufficient to acquire struct drm_fb_helper.lock here.
++	 */
++	mutex_lock(&fb_helper->lock);
++
++	ret = drm_client_buffer_vmap_local(buffer, &map);
++	if (ret)
++		goto out;
++
++	dst = map;
++	mxc_epdc_fbdev_damage_blit_real(fb_helper, clip, &dst);
++
++	drm_client_buffer_vunmap_local(buffer);
++
++out:
++	mutex_unlock(&fb_helper->lock);
++
++	return ret;
++}
++
++static int mxc_epdc_fbdev_helper_fb_dirty(struct drm_fb_helper *helper,
++					  struct drm_clip_rect *clip)
++{
++	struct drm_device *dev = helper->dev;
++	int ret;
++
++	/* Call damage handlers only if necessary */
++	if (!(clip->x1 < clip->x2 && clip->y1 < clip->y2))
++		return 0;
++
++	ret = mxc_epdc_fbdev_damage_blit(helper, clip);
++	if (drm_WARN_ONCE(dev, ret, "Damage blitter failed: ret=%d\n", ret))
++		return ret;
++
++	if (helper->fb->funcs->dirty) {
++		ret = helper->fb->funcs->dirty(helper->fb, NULL, 0, 0, clip, 1);
++		if (drm_WARN_ONCE(dev, ret, "Dirty helper failed: ret=%d\n", ret))
++			return ret;
++	}
++
++	return 0;
++}
++
++static const struct drm_fb_helper_funcs mxc_epdc_fbdev_helper_funcs = {
++	.fb_dirty = mxc_epdc_fbdev_helper_fb_dirty,
++};
++
++int mxc_epdc_fbdev_probe_shadow(struct drm_fb_helper *fb_helper,
++				struct drm_fb_helper_surface_size *sizes)
++{
++	struct drm_client_dev *client = &fb_helper->client;
++	struct drm_device *dev = fb_helper->dev;
++	struct mxc_epdc *priv = container_of(dev, struct mxc_epdc, drm);
++	struct fb_info *info = fb_helper->info;
++	struct drm_client_buffer *buffer;
++	size_t screen_size;
++	void *screen_buffer;
++	u32 format;
++	int ret;
++
++	drm_dbg_kms(dev, "surface width(%d), height(%d) and bpp(%d)\n",
++		    sizes->surface_width, sizes->surface_height,
++		    sizes->surface_bpp);
++
++	format = drm_driver_legacy_fb_format(dev, sizes->surface_bpp,
++					     sizes->surface_depth);
++	buffer = drm_client_buffer_create_dumb(client, sizes->surface_width,
++					       sizes->surface_height, format);
++	if (IS_ERR(buffer))
++		return PTR_ERR(buffer);
++
++	fb_helper->funcs = &mxc_epdc_fbdev_helper_funcs;
++	fb_helper->buffer = buffer;
++	fb_helper->fb = buffer->fb;
++
++	screen_size = buffer->gem->size;
++	screen_buffer = mxc_epdc_fbdev_shadow_alloc(priv, screen_size);
++	if (!screen_buffer) {
++		ret = -ENOMEM;
++		goto err_drm_client_buffer_delete;
++	}
++
++	drm_fb_helper_fill_info(info, fb_helper, sizes);
++
++	info->fbops = &mxc_epdc_fbdev_fb_ops;
++
++	/*
++	 * screen. The two flags are drm_fbdev_ttm's own and are kept: the
++	 * shadow is system memory in both allocations, so the sys_ accessors
++	 * are still the right ones, and FBINFO_VIRTFB is what keeps VM_IO
++	 * off the client's mapping in fb_deferred_io_mmap()
++	 * (fb_defio.c:374-375).
++	 */
++	info->flags |= FBINFO_VIRTFB | FBINFO_READS_FAST;
++	info->screen_buffer = screen_buffer;
++	info->fix.smem_len = screen_size;
++	/*
++	 * And the line deferred I/O turns on for a non-vmalloc shadow: with
++	 * it set, fb_deferred_io_get_page() reaches the shadow's pages
++	 * through pfn_to_page((smem_start + offs) >> PAGE_SHIFT)
++	 * (fb_defio.c:136-137); without it, the fault handler returns NULL
++	 * and every write to the mapping is a SIGBUS. It is left at the zero
++	 * the fb_info was allocated with when the vzalloc fallback ran, which
++	 * is the case the vmalloc_to_page() branch above it serves.
++	 */
++	if (priv->fbdev_shadow_page)
++		info->fix.smem_start = page_to_phys(priv->fbdev_shadow_page);
++
++	/* deferred I/O */
++	fb_helper->fbdefio.delay = HZ / 20;
++	fb_helper->fbdefio.deferred_io = drm_fb_helper_deferred_io;
++
++	info->fbdefio = &fb_helper->fbdefio;
++	ret = fb_deferred_io_init(info);
++	if (ret)
++		goto err_shadow_free;
++
++	return 0;
++
++err_shadow_free:
++	mxc_epdc_fbdev_shadow_free(priv, screen_buffer);
++err_drm_client_buffer_delete:
++	fb_helper->fb = NULL;
++	fb_helper->buffer = NULL;
++	drm_client_buffer_delete(buffer);
++	return ret;
++}
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_fbdev.h b/drivers/gpu/drm/mxc-epdc/epdc_fbdev.h
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/epdc_fbdev.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * The fbdev shadow this driver allocates for itself (libra2 round 19c;
++ * see epdc_fbdev.c).
++ */
++#ifndef __EPDC_FBDEV_H__
++#define __EPDC_FBDEV_H__
++
++#include <linux/types.h>
++
++struct drm_fb_helper;
++struct drm_fb_helper_surface_size;
++struct mxc_epdc;
++
++/*
++ * drm_fbdev_ttm_driver_fbdev_probe()'s job, done here so the shadow can be
++ * physically contiguous. Everything else about it -- the client buffer, the
++ * damage blit, the fb_ops, the deferred-io setup and the client lifetime --
++ * is what that helper does, line for line.
++ */
++int mxc_epdc_fbdev_probe_shadow(struct drm_fb_helper *fb_helper,
++				struct drm_fb_helper_surface_size *sizes);
++
++/*
++ * The bus address the PXP may fetch the shadow from, or 0 when there is not
++ * one: the contiguous allocation failed at probe and the shadow is vmalloc'd,
++ * or the caller is holding some other buffer entirely. vaddr is checked
++ * against the shadow this driver allocated rather than assumed, because a
++ * source that is not the shadow must convert on the CPU rather than be
++ * fetched from an address that names something else.
++ */
++dma_addr_t mxc_epdc_fbdev_shadow_dma(struct mxc_epdc *priv, const void *vaddr);
++
++#endif /* __EPDC_FBDEV_H__ */
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
+@@ -66,10 +66,10 @@
+ #include <linux/uaccess.h>
+ 
+ #include <drm/drm_fb_helper.h>
+-#include <drm/drm_fbdev_ttm.h>
+ #include <drm/drm_rect.h>
+ 
+ #include "mxc_epdc.h"
++#include "epdc_fbdev.h"
+ #include "epdc_update.h"
+ #include "epdc_ioctl.h"
+ 
+@@ -170,7 +170,7 @@
+ 				 EPDC_FLAG_FORCE_MONOCHROME | \
+ 				 EPDC_FLAG_USE_CMAP)
+ 
+-static const struct fb_ops *mxc_epdc_fb_ops_ttm;
++static const struct fb_ops *mxc_epdc_fb_ops_base;
+ static struct fb_ops mxc_epdc_fb_ops;
+ 
+ static struct mxc_epdc *fb_info_to_mxc_epdc(struct fb_info *info)
+@@ -196,9 +196,11 @@
+  * queueing anything, so no update reaches the panel from the timer.
+  * The ioctl then converts and drives the client's own rectangle
+  * straight out of the fbdev shadow buffer, which is not merely
+- * equivalent but cheaper: it reads CACHED vmalloc memory instead of
+- * the uncached GEM mapping, and it converts exactly the client's rect
+- * rather than a page-aligned band.
++ * equivalent but cheaper: it reads CACHED memory instead of the
++ * uncached GEM mapping, and it converts exactly the client's rect
++ * rather than a page-aligned band. (Round 19c: the shadow is still
++ * cached and is contiguous as well, so the PXP can read it too;
++ * epdc_fbdev.c.)
+  *
+  * Clients that never issue an ioctl -- the launcher, fbink writing
+  * bytes, the console -- are never latched and behave exactly as they
+@@ -316,19 +318,33 @@
+ 	mxcfb_latch_explicit(priv);
+ 
+ 	/*
+-	 * libra2 round 19a: NO DMA ADDRESS, and it is a fact about this
+-	 * path rather than an omission. info->screen_buffer is the fbdev
+-	 * shadow drm_fbdev_ttm vzallocs (drm_fbdev_ttm.c:200-212): the
+-	 * client writes it through its own mmap and this ioctl is served
+-	 * straight from it, which is the whole reason SEND_UPDATE is fast.
+-	 * It is vmalloc'd, so it has no contiguous physical address the
+-	 * PXP could fetch, and the GEM object beside it is a copy the
+-	 * deferred-io worker refreshes 50 ms later, so its address names
+-	 * last frame. Passing 0 makes epdc_send_update convert on the CPU,
+-	 * which is exactly what it has always done here.
++	 * libra2 round 19c: THE SOURCE NOW HAS AN ADDRESS THE PXP CAN USE,
++	 * and this is the line round 19a could not write.
++	 * info->screen_buffer is the fbdev shadow: the client writes it
++	 * through its own mmap and this ioctl is served straight from it,
++	 * which is the whole reason SEND_UPDATE is fast. Until this round
++	 * that shadow was drm_fbdev_ttm's vzalloc, with no contiguous
++	 * address the engine could fetch, and the GEM object beside it was
++	 * a copy the deferred-io worker refreshes 50 ms later, so its
++	 * address named last frame. epdc_fbdev.c now allocates the shadow
++	 * itself, contiguous and still cached, so this door hands over the
++	 * bytes the client actually wrote.
++	 *
++	 * The accessor answers 0 rather than guessing when the pointer is
++	 * not the shadow it allocated, or when the contiguous allocation
++	 * failed at probe and the shadow is vzalloc'd; 0 is what patch 0034
++	 * already converts on the CPU for.
++	 *
++	 * CACHED, and true is a fact about both allocations rather than
++	 * about one of them: vzalloc memory is cached too. It is what tells
++	 * the PXP path to clean the clip's rows before the engine reads
++	 * them.
+ 	 */
+ 	return mxc_epdc_send_explicit_update(&rect, info->fix.line_length,
+-					     info->screen_buffer, 0, priv,
++					     info->screen_buffer,
++					     mxc_epdc_fbdev_shadow_dma(priv,
++						     info->screen_buffer),
++					     true, priv,
+ 					     u.waveform_mode, u.update_mode);
+ }
+ 
+@@ -424,7 +440,7 @@
+ 	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
+ 	int ret;
+ 
+-	ret = mxc_epdc_fb_ops_ttm->fb_open(info, user);
++	ret = mxc_epdc_fb_ops_base->fb_open(info, user);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -463,7 +479,7 @@
+ 		WRITE_ONCE(priv->mxcfb_explicit, false);
+ 	}
+ 
+-	return mxc_epdc_fb_ops_ttm->fb_release(info, user);
++	return mxc_epdc_fb_ops_base->fb_release(info, user);
+ }
+ 
+ /*
+@@ -471,9 +487,10 @@
+  *
+  * fb_defio batches writes: the first store to a clean page arms a timer
+  * this many ms out, and every store landing before it fires joins the
+- * same damage rectangle. drm_fbdev_ttm hardcodes HZ/20 -- 50 ms --
++ * same damage rectangle. The probe hardcodes HZ/20 -- 50 ms -- which is
++ * drm_fbdev_ttm's own number kept where epdc_fbdev.c copied it from
+  * (drm_fbdev_ttm.c:216), and fb_defio re-reads the field at every arm
+- * (fb_defio.c:328), so writing it here, after the helper has built and
++ * (fb_defio.c:328), so writing it here, after the probe has built and
+  * initialised the deferred-io state, takes effect from the next store
+  * onward. Expressed in ms and converted with msecs_to_jiffies() so the
+  * value means the same thing at any CONFIG_HZ; the true resolution is
+@@ -541,10 +558,11 @@
+ 		 "fbdev deferred-io coalescing window in ms (default 50 = drm_fbdev_ttm's HZ/20; lower trades frame-merging for latency; 0 = none)");
+ 
+ /*
+- * The cached fb_helper above outlives nothing: drm_fbdev_ttm_fb_destroy()
+- * calls drm_fb_helper_fini() and releases the client (drm_fbdev_ttm.c:42-56),
+- * so on unbind the pointer would dangle and a subsequent write to the
+- * sysfs knob would land in freed memory. Drop it first, then chain.
++ * The cached fb_helper above outlives nothing: the probe's own fb_destroy
++ * calls drm_fb_helper_fini() and releases the client (epdc_fbdev.c, and
++ * drm_fbdev_ttm.c:42-56 before it), so on unbind the pointer would dangle
++ * and a subsequent write to the sysfs knob would land in freed memory.
++ * Drop it first, then chain.
+  */
+ static void mxc_epdc_fb_destroy(struct fb_info *info)
+ {
+@@ -553,21 +571,26 @@
+ 	if (READ_ONCE(mxc_epdc_fb_helper) == fb_helper)
+ 		WRITE_ONCE(mxc_epdc_fb_helper, NULL);
+ 
+-	mxc_epdc_fb_ops_ttm->fb_destroy(info);
++	mxc_epdc_fb_ops_base->fb_destroy(info);
+ }
+ 
+ /*
+  * The graft point.
+  *
+- * drm_fbdev_ttm_driver_fbdev_probe() is the shared helper this driver
+- * has always used (it arrived through DRM_FBDEV_TTM_DRIVER_OPS); it is
+- * exported (drm_fbdev_ttm.c:234) and it is still what builds the
+- * fb_info, the vzalloc'd shadow and the deferred-io state. All this
+- * wrapper does is take a copy of the fb_ops it installed, replace four
+- * entries -- each of which chains to the helper's original -- and point
+- * fb_info at the copy. Not one line of shared DRM code is touched, and
+- * every operation not named here -- the deferred write/read/blit
+- * handlers, mmap -- is the helper's own function pointer, unchanged.
++ * mxc_epdc_fbdev_probe_shadow() builds the fb_info, the shadow and the
++ * deferred-io state. Until round 19c that was the shared helper
++ * drm_fbdev_ttm_driver_fbdev_probe(), reached through
++ * DRM_FBDEV_TTM_DRIVER_OPS; epdc_fbdev.c is now that helper's code with
++ * the shadow allocated contiguous and cached instead of vzalloc'd, so the
++ * PXP can read the buffer this ioctl is served from. Everything else about
++ * it is that helper's, line for line.
++ *
++ * All this wrapper does is take a copy of the fb_ops the probe installed,
++ * replace four entries -- each of which chains to the original -- and
++ * point fb_info at the copy. Every operation not named here -- the
++ * deferred write/read/blit handlers, mmap -- is the probe's own function
++ * pointer, unchanged, and mmap in particular is still plain
++ * fb_deferred_io_mmap(), which is what keeps a client's own reads cached.
+  */
+ int mxc_epdc_fbdev_probe(struct drm_fb_helper *fb_helper,
+ 			 struct drm_fb_helper_surface_size *sizes)
+@@ -575,13 +598,13 @@
+ 	struct fb_info *info;
+ 	int ret;
+ 
+-	ret = drm_fbdev_ttm_driver_fbdev_probe(fb_helper, sizes);
++	ret = mxc_epdc_fbdev_probe_shadow(fb_helper, sizes);
+ 	if (ret)
+ 		return ret;
+ 
+ 	info = fb_helper->info;
+ 
+-	mxc_epdc_fb_ops_ttm = info->fbops;
++	mxc_epdc_fb_ops_base = info->fbops;
+ 	mxc_epdc_fb_ops = *info->fbops;
+ 	mxc_epdc_fb_ops.fb_open = mxc_epdc_fb_open;
+ 	mxc_epdc_fb_ops.fb_release = mxc_epdc_fb_release;
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_update.c b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
+ #include <linux/minmax.h>
+@@ -2810,6 +2811,50 @@
+ }
+ 
+ /*
++ * Clean the clip's rows out of the D-cache so the PXP reads what the client
++ * wrote (libra2 round 19c).
++ *
++ * WHOLE ROWS, FROM THE CLIP'S FIRST TO ITS LAST, rather than the clip's own
++ * rectangle: the clean's unit is an address range and a rectangle is not
++ * one, so bounding it to x1..x2 would mean one call per row. A full-screen
++ * clip is the whole 8.5 MB and a UI rect is its own band, which is the
++ * shape the cost should have.
++ *
++ * DMA_TO_DEVICE, AND THAT IS A CLEAN AND NOT AN INVALIDATE, which is why an
++ * unaligned start or length is safe here: arch_sync_dma_for_device writes
++ * back the lines the range touches and discards nothing, so a partial line
++ * at either end loses no neighbouring byte. An invalidate would not have
++ * that property, and this path never needs one -- see the paragraph above
++ * epdc_convert_on_pxp.
++ *
++ * The trace line is one per pass and rides the same update_trace gate as
++ * the five stage lines, so an unarmed kernel prints nothing new. It is a
++ * line of its own rather than a change to "damage" or "levels", exactly as
++ * patch 0022 gave its box and its skip lines of their own: the convert
++ * stage the probe reads is still the interval between those two, and the
++ * clean is inside it.
++ */
++static void epdc_pxp_clean_source(struct mxc_epdc *priv,
++				  const struct drm_rect *clip,
++				  dma_addr_t src_dma, int pitch)
++{
++	size_t offset = (size_t)clip->y1 * pitch;
++	size_t bytes = (size_t)drm_rect_height(clip) * pitch;
++	ktime_t t0, t1;
++
++	t0 = ktime_get();
++	dma_sync_single_for_device(priv->drm.dev, src_dma + offset, bytes,
++				   DMA_TO_DEVICE);
++	t1 = ktime_get();
++
++	if (update_trace)
++		dev_info(priv->drm.dev,
++			 "epdc-trace: pxp-clean t=%llu rows=%d bytes=%zu us=%lld\n",
++			 ktime_get_ns(), drm_rect_height(clip), bytes,
++			 ktime_to_us(ktime_sub(t1, t0)));
++}
++
++/*
+  * Should this update's conversion run on the PXP, and did it? Returns true
+  * only when the PXP has written the whole clip; every false is the caller's
+  * cue to run the CPU walk, and every reason for one is said out loud once.
+@@ -2824,25 +2869,39 @@
+  *     is chosen precisely because no device reads it; the PXP is a device
+  *     and it writes it, so the two are mutually exclusive by construction
+  *     and asking for both is refused rather than resolved.
+- *  4. The SOURCE HAS A DMA ADDRESS, and this is the deviation this round
+- *     carries. The brief expected the mxcfb ioctl path to hand over the
+- *     GEM object's dma_addr; it does not, and cannot. That path is served
+- *     from info->screen_buffer (epdc_ioctl.c), which drm_fbdev_ttm
+- *     vzallocs as the fbdev shadow (drm_fbdev_ttm.c:200-212) and which
+- *     KOReader and the launcher both write through their mmap. It is
+- *     cached, it is not physically contiguous, and the GEM object beside
+- *     it is only brought up to date later, by the deferred-io blit, so its
+- *     dma_addr names a stale frame at the moment the ioctl arrives.
+- *     Handing the PXP either one would be wrong: the vmalloc'd shadow
+- *     because the engine cannot fetch it at all, the GEM because it is
+- *     last frame. So the ioctl path passes 0 here, says so once, and
+- *     converts on the CPU. The deferred-io path passes the GEM object's
+- *     own dma_addr, which is the buffer it is already reading through
+- *     gem->vaddr, and it converts on the PXP.
++ *  4. The SOURCE HAS A DMA ADDRESS. Round 19a could only satisfy this on
++ *     the deferred-io door, where the source really is the GEM object and
++ *     gem->dma_addr names the very bytes the CPU walk reads. The
++ *     explicit-ioctl door is served from info->screen_buffer
++ *     (epdc_ioctl.c), and that shadow was drm_fbdev_ttm's vzalloc: no
++ *     contiguous address for the engine to fetch, and the GEM copy beside
++ *     it trailing by one deferred-io flush, so neither address could be
++ *     handed over. ROUND 19c CLOSED THAT: epdc_fbdev.c allocates the
++ *     shadow itself, contiguous and still cached, so BOTH doors now
++ *     arrive here with a real address and the one this round exists for --
++ *     KOReader's page turn and every launcher paint (DEVIATIONS 334 and
++ *     374) -- is served. Zero still means the CPU, and it still happens:
++ *     a device whose CMA could not give 8.5 MB at probe falls back to
++ *     vzalloc and lands here exactly as before.
+  *  5. The engine is up and has not been stood down by a timeout.
++ *
++ * AND THE ONE THING THE PXP PATH OWES THE CACHE. The GEM object is
++ * write-combining, so round 19a owed nothing and said so. The fbdev shadow
++ * is CACHED, deliberately (DEVIATIONS 272: about 21 ns per pixel against
++ * about 158), so the clip's rows have to be cleaned to the point of
++ * coherency before an AXI master reads them, or the engine fetches
++ * whatever DDR held before the client's stores drained out of the D-cache.
++ * epdc_pxp_clean_source below is that clean and the only cache maintenance
++ * this driver's conversion has. THERE IS NO INVALIDATE TO PAIR WITH IT,
++ * and its absence is stated rather than left to be noticed, the way patch
++ * 0028 states its own: the PXP READS this buffer and never writes it, so
++ * no line in the CPU's cache can be stale afterwards. What the PXP writes
++ * is the update buffer, which is dma_alloc_wc and which condition 3 above
++ * refuses to let 0028 make cached.
+  */
+ static bool epdc_convert_on_pxp(struct mxc_epdc *priv, struct drm_rect *clip,
+-				void *vaddr, int pitch, dma_addr_t src_dma)
++				void *vaddr, int pitch, dma_addr_t src_dma,
++				bool src_cached)
+ {
+ 	ktime_t t0, t1;
+ 
+@@ -2863,13 +2922,22 @@
+ 
+ 	if (!src_dma) {
+ 		dev_warn_once(priv->drm.dev,
+-			      "pxp_convert: this update's source has no DMA address, so the PXP cannot read it; converting on the CPU. The mxcfb ioctl path is served from the fbdev shadow, which is vmalloc'd and which the GEM copy trails by one deferred-io flush, so it always lands here (DEVIATIONS: round 19a)\n");
++			      "pxp_convert: this update's source has no DMA address, so the PXP cannot read it; converting on the CPU. Since round 19c both doors normally have one, so this means the fbdev shadow's contiguous allocation failed at probe and fell back to vzalloc (DEVIATIONS: round 19c)\n");
+ 		return false;
+ 	}
+ 
+ 	if (!mxc_epdc_pxp_ready(priv))
+ 		return false;
+ 
++	/*
++	 * Before the engine, not after: the client's stores may still be
++	 * sitting in the D-cache and the PXP fetches from DDR. Nothing is
++	 * owed for a write-combining source, so the deferred-io door skips
++	 * this entirely and is byte for byte the pass round 19a shipped.
++	 */
++	if (src_cached)
++		epdc_pxp_clean_source(priv, clip, src_dma, pitch);
++
+ 	t0 = ktime_get();
+ 	if (mxc_epdc_pxp_convert(priv, clip, src_dma, pitch))
+ 		return false;
+@@ -2883,7 +2951,8 @@
+ }
+ 
+ static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
+-			    dma_addr_t src_dma, struct mxc_epdc *priv,
++			    dma_addr_t src_dma, bool src_cached,
++			    struct mxc_epdc *priv,
+ 			    u32 waveform_mode, u32 update_mode, bool defio)
+ {
+ 	struct update_desc_list *upd_desc;
+@@ -2919,7 +2988,8 @@
+ 		 * epdc_convert_on_pxp above for the five conditions and
+ 		 * for which of the two doors can meet them.
+ 		 */
+-		if (epdc_convert_on_pxp(priv, clip, vaddr, pitch, src_dma))
++		if (epdc_convert_on_pxp(priv, clip, vaddr, pitch, src_dma,
++					src_cached))
+ 			levels = EPDC_LEVELS_UNKNOWN;
+ 		else
+ 			levels = epdc_from_rgb_y4(clip, vaddr, pitch,
+@@ -3019,12 +3089,13 @@
+  * path resumes.
+  */
+ int mxc_epdc_send_single_update(struct drm_rect *clip, int pitch, void *vaddr,
+-				dma_addr_t src_dma, struct mxc_epdc *priv)
++				dma_addr_t src_dma, bool src_cached,
++				struct mxc_epdc *priv)
+ {
+ 	if (READ_ONCE(priv->mxcfb_explicit))
+ 		return 0;
+ 
+-	return epdc_send_update(clip, pitch, vaddr, src_dma, priv,
++	return epdc_send_update(clip, pitch, vaddr, src_dma, src_cached, priv,
+ 				WAVEFORM_MODE_AUTO, UPDATE_MODE_PARTIAL,
+ 				true);
+ }
+@@ -3032,10 +3103,10 @@
+ /* the explicit path: a client's own region, waveform and update mode */
+ int mxc_epdc_send_explicit_update(struct drm_rect *clip, int pitch,
+ 				  void *vaddr, dma_addr_t src_dma,
+-				  struct mxc_epdc *priv,
++				  bool src_cached, struct mxc_epdc *priv,
+ 				  u32 waveform_mode, u32 update_mode)
+ {
+-	return epdc_send_update(clip, pitch, vaddr, src_dma, priv,
++	return epdc_send_update(clip, pitch, vaddr, src_dma, src_cached, priv,
+ 				epdc_sanitize_waveform(priv, waveform_mode),
+ 				update_mode == UPDATE_MODE_FULL ?
+ 					UPDATE_MODE_FULL : UPDATE_MODE_PARTIAL,
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_update.h b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+@@ -6,9 +6,17 @@
+  * and it is the ONLY thing that decides whether the conversion can run on
+  * the PXP at all, because the PXP fetches over the AXI bus and a virtual
+  * address is not an address it can use.
++ *
++ * libra2 round 19c: src_cached says whether the CPU caches that buffer, and
++ * it is the whole of what decides whether a clean-to-PoC is owed before the
++ * engine reads it. The deferred-io door's source is the write-combining GEM
++ * object and passes false; the explicit-ioctl door's source is the fbdev
++ * shadow, which epdc_fbdev.c now allocates contiguous AND cached, and passes
++ * true. There is no invalidate to pair with it: the PXP only ever reads this
++ * buffer.
+  */
+ int mxc_epdc_send_single_update(struct drm_rect *clip, int pitch,
+-				void *vaddr, dma_addr_t src_dma,
++				void *vaddr, dma_addr_t src_dma, bool src_cached,
+                                 struct mxc_epdc *priv);
+ /*
+  * The same path, with the waveform and update mode chosen by the
+@@ -18,7 +26,7 @@
+  */
+ int mxc_epdc_send_explicit_update(struct drm_rect *clip, int pitch,
+ 				  void *vaddr, dma_addr_t src_dma,
+-				  struct mxc_epdc *priv,
++				  bool src_cached, struct mxc_epdc *priv,
+ 				  u32 waveform_mode, u32 update_mode);
+ void mxc_epdc_draw_mode0(struct mxc_epdc *priv);
+ int mxc_epdc_init_update(struct mxc_epdc *priv);
+diff -urN a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -88,6 +88,7 @@
+ };
+ 
+ struct clk;
++struct page;
+ struct regulator;
+ /*
+  * libra2 round 19a: the i.MX6SLL Pixel Pipeline, opaque to everything but
+@@ -119,6 +120,29 @@
+ 	 * it has always done.
+ 	 */
+ 	struct epdc_pxp *pxp;
++
++	/*
++	 * libra2 round 19c: the fbdev shadow, which is now this driver's own
++	 * allocation rather than drm_fbdev_ttm's vzalloc (epdc_fbdev.c).
++	 *
++	 * It is PHYSICALLY CONTIGUOUS AND CACHED, both deliberately. Contiguous
++	 * because the PXP fetches over the AXI bus and cannot read vmalloc
++	 * memory, which is why patch 0034 could not serve the explicit-update
++	 * door that KOReader's page turns and every launcher paint go through
++	 * (DEVIATIONS 334, 374 and 389). Cached because DEVIATIONS 272 priced
++	 * write-combining reads at about 158 ns per pixel against about 21
++	 * here, and the CPU walk is still the fallback and still the only path
++	 * on a device whose PXP is down.
++	 *
++	 * fbdev_shadow_page is NULL, and fbdev_shadow_dma 0, when the
++	 * contiguous allocation failed at probe and the shadow is vzalloc'd
++	 * instead. Everything then behaves as it did before this round: zero is
++	 * the source address patch 0034 already converts on the CPU for.
++	 */
++	struct page *fbdev_shadow_page;
++	void *fbdev_shadow_virt;
++	dma_addr_t fbdev_shadow_dma;
++	size_t fbdev_shadow_size;
+ 
+ 	dma_addr_t epdc_mem_phys;
+ 	void *epdc_mem_virt;
+diff -urN a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -18,7 +18,6 @@
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fb_dma_helper.h>
+ #include <drm/drm_fb_helper.h>
+-#include <drm/drm_fbdev_ttm.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_format_helper.h>
+ #include <drm/drm_framebuffer.h>
+@@ -353,12 +352,18 @@
+  * libra2 round 19a: the DMA address the PXP would fetch this frame from,
+  * or 0 when there is not one it may use.
+  *
+- * The damage path is the one door in this driver whose source really is
+- * the GEM object: drm_gem_dma_create allocates it with dma_alloc_wc and
+- * the same object is handed on as gem->vaddr, so gem->dma_addr names the
+- * very bytes the CPU walk would read. The mxcfb ioctl path is not, and
+- * epdc_convert_on_pxp's fourth condition says why.
++ * The damage path's source really is the GEM object: drm_gem_dma_create
++ * allocates it with dma_alloc_wc and the same object is handed on as
++ * gem->vaddr, so gem->dma_addr names the very bytes the CPU walk would
++ * read. The mxcfb ioctl path's source is the fbdev shadow instead, and
++ * since round 19c that has an address of its own; epdc_fbdev.c and
++ * epdc_convert_on_pxp's fourth condition are the two halves of it.
+  *
++ * WRITE-COMBINING, WHICH IS WHY THIS DOOR PASSES src_cached FALSE at both
++ * call sites below. dma_alloc_wc memory is not held in any cache, so
++ * there is nothing to clean before the PXP reads it and the pass is byte
++ * for byte the one round 19a shipped.
++ *
+  * THE FORMAT IS CHECKED RATHER THAN ASSUMED, even though this driver
+  * advertises exactly one plane format: the PXP is told RGB888, which is
+  * XRGB8888's byte order and nothing else's, and a second format added to
+@@ -438,7 +443,7 @@
+ 					    mxc_epdc_pxp_src(priv,
+ 							     plane_state->fb,
+ 							     gem),
+-					    priv);
++					    false, priv);
+ 	}
+ 
+ }
+@@ -496,7 +501,7 @@
+ 					    mxc_epdc_pxp_src(priv,
+ 							     old_state->fb,
+ 							     gem),
+-					    priv);
++					    false, priv);
+ 	}
+ 
+ 	return;
+@@ -520,11 +525,15 @@
+ 	.gem_prime_import_sg_table = drm_gem_dma_prime_import_sg_table,
+ 	/*
+ 	 * Round 6a-2: DRM_FBDEV_TTM_DRIVER_OPS spelled out with one
+-	 * substitution. mxc_epdc_fbdev_probe() calls the exported
+-	 * drm_fbdev_ttm_driver_fbdev_probe() that the macro would have
+-	 * named -- the shared helper still builds the fb_info, the
+-	 * shadow and the deferred-io state -- and then grafts the mxcfb
+-	 * ioctl surface onto the fb_ops it installed. See epdc_ioctl.c.
++	 * substitution. mxc_epdc_fbdev_probe() builds the fb_info, the
++	 * shadow and the deferred-io state and then grafts the mxcfb
++	 * ioctl surface onto the fb_ops it installed (epdc_ioctl.c).
++	 *
++	 * Round 19c: that probe is this driver's own now, epdc_fbdev.c,
++	 * because the shadow has to be physically contiguous for the PXP
++	 * to read it and drm_fbdev_ttm_driver_fbdev_probe() vzallocs.
++	 * Nothing else about it moved: epdc_fbdev.c is that helper's code
++	 * with the allocation, the free and fix.smem_start changed.
+ 	 */
+ 	.fbdev_probe = mxc_epdc_fbdev_probe,
+ 

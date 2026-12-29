@@ -1,0 +1,128 @@
+#!/bin/sh
+#
+# ram-boot-gate - refuse to run unless this really is a payload booted into
+# RAM. Runs on the device as the FIRST thing the backup payload's /init does,
+# before the board gate, and on the bench against captured files.
+#
+# WHY THIS GATE EXISTS AND THE OTHER PAYLOADS HAVE NONE. The backup payload
+# mounts the reader's books partition read-write and copies 696 MB onto it,
+# and it does that on the assumption that the root filesystem it is itself
+# running from is in RAM and that nothing on the card is in use. Those scripts
+# running off an installed partition would be reading and writing a filesystem
+# they are living on, on a device whose owner asked for a backup and not for
+# that. The refusal costs nothing; the wrong guess costs somebody's card.
+#
+# WHAT IT READS, and both readings are measured rather than assumed:
+#
+#   1. /proc/cmdline. A stock card boot carries root=/dev/mmcblk0p1: that is
+#      the running command line captured in backups/recon/dmesg.txt. A
+#      fastboot RAM boot carries no root= at all, because NTX's preboot
+#      composes bootargs itself and android_image_get_kernel() then ignores
+#      the boot image header's copy - the whole string was read off the wire
+#      and is in docs/kernel-boot-experiments.md section 15. So a root= here
+#      means a kernel that was told where its filesystem lives, which is not
+#      this payload's boot.
+#
+#   2. /proc/mounts. An initramfs boot has rootfs mounted on /, and a card
+#      boot has a device node there. The two readings are independent: the
+#      first is what the bootloader said, the second is what the kernel did.
+#
+# Usage:
+#   ram-boot-gate                  read /proc
+#   ram-boot-gate --cmdline PATH   read a captured command line instead
+#   ram-boot-gate --mounts PATH    read a captured mount table instead
+#
+# Exit status: 0 the gate passes, 1 the gate refuses, 2 neither reading could
+# be made at all. There is no fourth answer and no default: a gate that
+# guesses is not a gate.
+#
+# POSIX sh, busybox ash and macOS /bin/sh clean. No bashisms, no arrays, no
+# process substitution.
+
+set -u
+
+PROG=ram-boot-gate
+CMDLINE=/proc/cmdline
+MOUNTS=/proc/mounts
+
+say() { printf '%s: %s\n' "${PROG}" "$*"; }
+die() {
+	printf '%s: error: %s\n' "${PROG}" "$*" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--cmdline)
+		shift
+		[ $# -gt 0 ] || die "--cmdline needs a path"
+		CMDLINE="$1"
+		;;
+	--mounts)
+		shift
+		[ $# -gt 0 ] || die "--mounts needs a path"
+		MOUNTS="$1"
+		;;
+	-h | --help)
+		sed -n '2,40p' "$0"
+		exit 0
+		;;
+	*) die "unknown argument: $1" ;;
+	esac
+	shift
+done
+
+[ -r "${CMDLINE}" ] || die "cannot read ${CMDLINE}, so there is nothing to
+decide on. This gate does not pass on an unread file."
+
+cmdline="$(tr '\n' ' ' <"${CMDLINE}")"
+say "command line: ${cmdline}"
+
+# The token, not the substring: rootfstype=ext4 and rootwait both contain
+# "root" and neither of them says where a filesystem is.
+found_root=""
+for word in ${cmdline}; do
+	case "${word}" in
+	root=*) found_root="${word}" ;;
+	esac
+done
+
+if [ -n "${found_root}" ]; then
+	say "REFUSED: this command line names a filesystem to mount as root"
+	say "  ${found_root}"
+	say "  This payload is booted into RAM over fastboot and is written for a"
+	say "  device whose card it has not touched. A kernel that was told where"
+	say "  its root filesystem is was not started that way, so nothing here"
+	say "  runs, nothing is mounted and nothing is copied."
+	exit 1
+fi
+say "no root= on the command line, which is the fastboot RAM boot's signature"
+
+# The second reading. Missing is not passing: if the mount table cannot be
+# read at all the gate has only half its evidence and says so.
+[ -r "${MOUNTS}" ] || die "cannot read ${MOUNTS}, so only half of this gate
+could be read. It does not pass on half."
+
+root_dev=""
+while read -r dev point rest; do
+	[ -n "${rest}" ] || rest=""
+	if [ "${point}" = "/" ]; then
+		root_dev="${dev}"
+		break
+	fi
+done <"${MOUNTS}"
+
+[ -n "${root_dev}" ] || die "${MOUNTS} has no line for /, which is a mount
+table this gate cannot read rather than one it can pass."
+
+case "${root_dev}" in
+/dev/*)
+	say "REFUSED: / is ${root_dev}, a storage device node"
+	say "  An initramfs boot has no device mounted on /. This one has, so the"
+	say "  filesystem these scripts are running from is on the card they were"
+	say "  written to copy. Nothing runs."
+	exit 1
+	;;
+esac
+say "/ is ${root_dev}, which is not a storage device: this is a RAM boot"
+exit 0

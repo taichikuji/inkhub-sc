@@ -1,0 +1,134 @@
+#!/bin/sh
+#
+# /init - the first thing that runs in the wifi test payload.
+#
+# This payload exists to answer one question on somebody else's Libra 2: does
+# OUR kernel and OUR device tree hear WiFi on hardware that is known to be
+# healthy? DEVIATIONS item 228 concluded that our own unit's radio silicon is
+# dead, and the one gap in that argument is that our stack has only ever run on
+# the broken unit.
+#
+# The order below is the whole safety design, and it is deliberate:
+#
+#   1. the board revision gate, before anything else is started;
+#   2. the USB lifeline, because the borrowed device has no serial console;
+#   3. the radio, and only the radio.
+#
+# Nothing here mounts a filesystem off the card, and nothing writes to it. The
+# report lands in the initramfs, which is RAM. The way out is a power cycle,
+# after which the device boots its own stock firmware exactly as before.
+#
+# POSIX sh: busybox ash is the shell.
+
+set -u
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+CONF=/etc/libra2-linux/wifi-test.conf
+
+say() { printf 'libra2-wifi-test: %s\n' "$*"; }
+
+# --- the two mounts this script needs, and no others -------------------------
+#
+# devtmpfs because the gate needs /dev/mmcblk0 to exist to read two sectors out
+# of it, and the kernel does not mount it for us on an initramfs boot
+# (devtmpfs_mount runs from prepare_namespace, which an initramfs skips). proc
+# because everything downstream reads it. Both are kernel filesystems; neither
+# is on the card. Everything else waits for the fstab, which has no card
+# partition in it.
+/bin/mount -t proc proc /proc 2>/dev/null
+/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+if [ ! -f "${CONF}" ]; then
+	say "FATAL: ${CONF} is missing from this payload. The gate has nothing to"
+	say "compare against, so nothing starts. Power the device off."
+	while :; do sleep 3600; done
+fi
+
+# shellcheck source=/dev/null
+. "${CONF}"
+# The addresses the lifeline uses are the p1 system's own, not a second set.
+if [ -f /etc/libra2-linux/layout.conf ]; then
+	# shellcheck source=/dev/null
+	. /etc/libra2-linux/layout.conf
+fi
+
+REPORT="${WIFI_TEST_REPORT}"
+
+# --- 1. the gate -------------------------------------------------------------
+
+{
+	echo "libra2-linux wifi test payload"
+	echo "=============================="
+	echo ""
+	echo "board revision gate"
+	echo "-------------------"
+} >"${REPORT}"
+
+say "reading the hwconfig record before anything else starts"
+/sbin/hwcfg-gate >>"${REPORT}" 2>&1
+gate_status=$?
+
+# To the console, and to the kernel log so it also reaches dmesg over SSH.
+while IFS= read -r line; do
+	printf '%s\n' "${line}"
+	printf '%s\n' "${line}" >/dev/kmsg 2>/dev/null
+done <"${REPORT}"
+
+# --- 2. the lifeline ---------------------------------------------------------
+#
+# Started on both paths. On a FAIL there has to be a way to read the refusal
+# off the device: it has no serial console, and a message nobody can see is not
+# a message. Nothing else starts on that path.
+#
+# THE GADGET IS BUILT HERE NOW. Until round 13 the kernel carried a built-in
+# ethernet gadget (CONFIG_USB_ETH=y) that enumerated before any filesystem
+# existed, so the lifeline was S30 alone. That option is off (DEVIATIONS 359):
+# S05libra2-usbgadget builds the gadget out of configfs in userspace and S30
+# configures the usb0 that appears when it binds. S05 first, or there is no
+# interface for S30 to find and no ssh on the borrowed device at all. On the
+# pass path rc.d runs the same two in the same order, because S05 sorts first.
+#
+# The gadget this payload builds is the network and NO DRIVE:
+# /etc/libra2-linux/gadget.conf says so and S05 reads it. This payload mounts
+# nothing off the card, and a drive a computer could write the card through
+# would be the one thing it says it does not have.
+
+lifeline() {
+	/bin/mkdir -p /dev/pts /dev/shm
+	/bin/mount -a 2>/dev/null
+	/bin/mkdir -p /run/lock/subsys
+	/bin/hostname -F /etc/hostname 2>/dev/null
+	say "building the USB gadget, then the network on it and dropbear"
+	/etc/init.d/S05libra2-usbgadget start
+	/etc/init.d/S30libra2-usbnet start
+	/etc/init.d/S50dropbear start
+}
+
+if [ "${gate_status}" -ne 0 ]; then
+	{
+		echo ""
+		echo "REFUSED. The gate did not pass, so this payload started the USB"
+		echo "network and ssh and nothing else. No radio, no display, no"
+		echo "regulator changes. Nothing has been written to the eMMC."
+		echo "Power the device off; it will boot its own firmware."
+	} >>"${REPORT}"
+	say "GATE FAILED - starting the lifeline only, so the refusal can be read"
+	lifeline
+	say "refused. The report is ${REPORT}, readable over ssh at ${USB_NET_ADDR:-192.168.2.2}"
+	while :; do sleep 3600; done
+fi
+
+say "gate passed"
+
+# --- 3. the rest of the boot -------------------------------------------------
+#
+# busybox init from here, exactly as the p1 system does it, so the lifeline is
+# the field-proven S30libra2-usbnet and S50dropbear rather than a second
+# implementation of them. This payload's own S60libra2-wifi-test brings up the
+# radio and finishes the report. Everything that would touch the card, the
+# frontlight, the panel or power management has been replaced by a no-op in
+# this initramfs.
+
+exec /sbin/init

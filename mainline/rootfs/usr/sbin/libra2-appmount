@@ -1,0 +1,218 @@
+#!/bin/sh
+#
+# libra2-appmount - mount the app images on the card at /apps-user.
+#
+# Round 25's half of the app model (docs/apps.md section 2). An app can arrive
+# on this device two ways now, and both of them are ONE FILE dropped into
+# ${LOG_MOUNTPOINT}/${LOG_SUBDIR}/apps/ on the FAT partition:
+#
+#   <name>.tar.gz   libra2-appsync unpacks it into /apps-user/<name>/ on p1
+#   <name>.img      THIS loop-mounts it read-only at /apps-user/<name>/
+#
+# WHY AN IMAGE AT ALL, when the archive already worked. Because of what an
+# archive costs on the partition it unpacks onto. p1 is a fixed 256 MiB and
+# KOReader is 90 MiB of app: it rode inside the image until this round and left
+# the system partition with about 32 MB free. docs/apps.md, "The install-path
+# decision", argued both shapes in round 5c-1 and named the loop-mounted image
+# as the one that keeps permissions, symlinks and execute bits with no unpack
+# and no cache to reap - uninstall really is deleting the file. It was parked
+# then because the plan wanted squashfs and this kernel has none. It does have
+# CONFIG_BLK_DEV_LOOP and CONFIG_EXT4_FS, so the image is ext4, built with no
+# journal by the p1 build and never mounted anything but read-only.
+#
+# WHEN IT RUNS. /usr/sbin/libra2-session runs it immediately before it execs
+# the launcher, which on this device is both "at boot" and "at every launcher
+# start": init respawns the session wrapper after rcS, so the first run is the
+# boot one and every respawn is another. It is SYNCHRONOUS there on purpose -
+# the launcher scans /apps-user as it starts, and a mount that landed a moment
+# later would be an app that is missing from My Apps until the next restart -
+# and a loop mount is milliseconds. Nothing else on this device waits for it:
+# it is not in rcS, no daemon depends on it, and every failure below is a line
+# in the log and a skipped app rather than a boot that stops.
+#
+# HOUSE RULE, THE SAME ONE libra2-appsync KEEPS: nothing here may fail or stall
+# a boot. A bad image costs that one app, not the launcher.
+#
+#   libra2-appmount            mount what should be mounted, unmount what is gone
+#   libra2-appmount unmount    unmount every app image, and nothing else
+#
+# The second verb exists for one caller and it is not a convenience.
+# /usr/sbin/libra2-usb hands the whole FAT partition to a computer, and it
+# cannot unmount a partition that a loop device is reading an image out of: the
+# kernel refuses, and it refuses with no process to name, so the reader would
+# have met "something is still using the card" about something no reader can
+# close. libra2-usb takes the images down before the umount and puts them back
+# after the mount.
+#
+# shellcheck source=/dev/null
+
+# The three overrides do not exist on the device. They are here for the reason
+# libra2-session's are: they are what lets tests/93 drive this exact script
+# against a layout, a mounts file and a scratch mount root it built itself,
+# rather than asserting about a copy of it.
+layout="${LIBRA2_LAYOUT:-/etc/libra2-linux/layout.conf}"
+if [ -r "${layout}" ]; then
+	. "${layout}"
+fi
+onboard="${LOG_MOUNTPOINT:-/mnt/onboard}"
+machinery="${LOG_SUBDIR:-libra2-linux}"
+
+SRC="${LIBRA2_APPMOUNT_SRC:-${onboard}/${machinery}/apps}"
+DST="${LIBRA2_APPMOUNT_DST:-/apps-user}"
+MOUNTS="${LIBRA2_APPMOUNT_MOUNTS:-/proc/mounts}"
+
+say() {
+	printf 'libra2-appmount: %s\n' "$*"
+	logger -t libra2-appmount "$*" 2>/dev/null || true
+	d="${onboard}/${machinery}/log"
+	if [ -d "${d}" ]; then
+		printf '%s libra2-appmount: %s\n' \
+			"$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null)" "$*" \
+			>>"${d}/launcher.log" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# is_mounted PATH - is PATH the mount point of something, right now.
+#
+# Field 2 of /proc/mounts, asked the way koreader-launch.sh's p3_mounted and
+# libra2-session's card_mounted ask it, because three programs asking one
+# question three ways is how a device comes to disagree with itself.
+is_mounted() {
+	awk -v m="$1" '$2 == m { found = 1 } END { exit !found }' \
+		"${MOUNTS}" 2>/dev/null
+}
+
+# card_mounted - is the FAT partition really there.
+#
+# With p3 unmounted, ${onboard} is an ordinary empty directory on p1, so the
+# glob below would find nothing and the unmount pass would then take down every
+# app image on the device because its file "is gone". The card is checked
+# first and a card that is away means this run does nothing at all: the
+# mounts it made earlier are still perfectly good, because a loop device holds
+# its backing file open whatever happens to the directory it was reached
+# through.
+card_mounted() {
+	awk -v m="${onboard}" '$2 == m { found = 1 } END { exit !found }' \
+		"${MOUNTS}" 2>/dev/null
+}
+
+# mounted_apps - the app images mounted right now, one name a line.
+#
+# Read out of /proc/mounts rather than out of a state file of ours, so that a
+# crash, a kill or a reboot cannot leave this program believing in a mount that
+# is not there or blind to one that is.
+mounted_apps() {
+	awk -v d="${DST}/" '
+		index($2, d) == 1 {
+			rest = substr($2, length(d) + 1)
+			if (rest != "" && index(rest, "/") == 0) print rest
+		}
+	' "${MOUNTS}" 2>/dev/null
+}
+
+# unmount_one NAME - take one app image down. Never fatal.
+unmount_one() {
+	target="${DST}/$1"
+	if ! umount "${target}" 2>/dev/null; then
+		say "could not unmount ${target} - something is still reading it"
+		return 1
+	fi
+	# The directory is ours: this program made it to mount on and nothing
+	# else writes into it. rmdir and not rm -rf, so a directory that somehow
+	# has something in it is left alone and said about rather than deleted.
+	rmdir "${target}" 2>/dev/null ||
+		say "unmounted ${target}, and the empty directory could not be removed"
+	return 0
+}
+
+unmount_all() {
+	any=0
+	for name in $(mounted_apps); do
+		[ -n "${name}" ] || continue
+		any=1
+		if unmount_one "${name}"; then
+			say "unmounted ${name}"
+		fi
+	done
+	[ "${any}" = "1" ] || say "nothing to unmount under ${DST}"
+	return 0
+}
+
+case "${1:-mount}" in
+mount) : ;;
+unmount)
+	unmount_all
+	exit 0
+	;;
+*)
+	say "unknown argument '$1' - this takes 'mount' (the default) or 'unmount'"
+	exit 0
+	;;
+esac
+
+mkdir -p "${DST}" 2>/dev/null || {
+	say "cannot create ${DST} - no app image is mounted this boot"
+	exit 0
+}
+
+if ! card_mounted; then
+	say "${onboard} is not mounted, so no app image was looked for and none was taken down"
+	exit 0
+fi
+
+for image in "${SRC}"/*.img; do
+	[ -f "${image}" ] || continue
+	base="$(basename "${image}" .img)"
+	target="${DST}/${base}"
+
+	if is_mounted "${target}"; then
+		# Already up, from an earlier run of this same script in this
+		# same boot. Nothing is remounted: the image on the card cannot
+		# have changed under a running system, because the only things
+		# that write it are libra2-update and the finisher, and both of
+		# those are followed by a restart.
+		continue
+	fi
+
+	# A directory that is there and is NOT a mount point belongs to
+	# libra2-appsync: it unpacks <name>.tar.gz into exactly this path. Two
+	# artifacts claiming one name is a thing a reader can do by accident,
+	# and mounting over the unpacked one would hide an app they installed
+	# without saying so. So it is named and skipped, and the reader keeps
+	# what they had.
+	if [ -d "${target}" ] && [ -n "$(ls -A "${target}" 2>/dev/null)" ]; then
+		say "${base} is already installed from ${base}.tar.gz, so ${base}.img was not mounted; remove one of the two"
+		continue
+	fi
+
+	mkdir -p "${target}" 2>/dev/null || {
+		say "cannot create ${target} - ${base} is not available this boot"
+		continue
+	}
+	# ro and nothing else about it is optional: the image is built read-only
+	# by the p1 build, the app writes its state to LIBRA2_STATE_DIR and its
+	# library to LIBRA2_DATA_DIR (docs/apps.md section 4), and a writable
+	# mount would be a filesystem the next update replaces wholesale.
+	# noatime because every read would otherwise be a write to the card.
+	if mount -t ext4 -o ro,noatime,loop "${image}" "${target}" 2>/dev/null; then
+		say "mounted ${base} from ${image}"
+	else
+		say "could not mount ${image} at ${target} - ${base} is not available this boot"
+		rmdir "${target}" 2>/dev/null || true
+	fi
+done
+
+# Uninstall: a mount whose image is gone from the card comes down. This is the
+# whole uninstall story for an image app, and it is libra2-appsync's rule for
+# its own cache directories said again: delete the one file on the card, and
+# the next launcher start has no tile for it.
+for name in $(mounted_apps); do
+	[ -n "${name}" ] || continue
+	if [ ! -f "${SRC}/${name}.img" ]; then
+		say "removing ${name} (${SRC}/${name}.img is gone)"
+		unmount_one "${name}" || true
+	fi
+done
+
+exit 0

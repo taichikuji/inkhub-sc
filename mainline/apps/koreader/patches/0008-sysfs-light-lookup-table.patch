@@ -1,0 +1,143 @@
+A third arrangement for SysfsLight: a lookup table.
+
+Round 7b. The launcher and KOReader drive the SAME two backlight nodes,
+0-0036 and 1-0036, and until now they agreed about what a percentage
+means because both were linear in it. Both were wrong. Stock is a lookup
+table shipped as an NTX firmware item at raw sector 1030, and beside a
+stock unit our 20% was 1.4x too bright and our 100% was 30% too dim
+(DEVIATIONS 230). The launcher now looks the pair up in that table
+(mainline/src/libra2-launcher2/src/sysfs.rs). This is how KOReader lands
+on the same numbers rather than near them.
+
+WHY NOT THE OTHER TWO ARRANGEMENTS.
+
+  - The MIXER branch (sysfs_light.lua:70-86) writes a raw percent to one
+    file and a colour index to a second file whose DRIVER does the
+    lookup. That is exactly stock's shape - Nickel writes the percent to
+    mxc_msp430.0 and the colour to the led node, and the vendor kernel
+    holds the table - and it is exactly what this hardware does not
+    have: our aw99703.c is a plain backlight class driver with no colour
+    attribute, and no kernel here has ever seen the table. There is no
+    mixer to point at.
+
+  - The PER-CHANNEL branch (:87-109) is Nickel's fitted curve, gain *
+    (brightness * warmth term)^exponent + offset. Round 7b's brief
+    offered exponent 1.36 with the gains recomputed so that 100% at
+    colour 5 gives 1572 + 1389, and that was tried first. It cannot
+    work, and the reason is in the table rather than in the fit: the
+    formula spells the cool term as (100 - warmth), so at warmth 0 it
+    asks for gain * (100b)^1.36, which is 2.57x its own value at warmth
+    50. Stock's cool channel goes from 1389 at colour 5 to 1853 at
+    colour 10, a factor of 1.33. The power law overshoots by nearly
+    double at the cool end and clamps, and stock's total code FALLS at
+    both extremes (2961 at colour 5, 1721 at colour 0, 1853 at colour
+    10) where any (b * w)^e form must rise. Matching at one colour and
+    diverging by 40% at the ends is not "the same numbers".
+
+So the table it is, and the same table: patch 0009 carries it as a
+generated Lua module, from the same tool and the same image and the same
+run as the launcher's own copy. The two writers of these two files now
+share not a model of the panel but the panel's own numbers.
+
+WHAT THIS BRANCH DOES, and it is deliberately the smallest thing that
+can be correct:
+
+  - brightness 0..100 rounds to a whole percent, which is the table's
+    index, and 0 writes 0 to both channels. Nickel writes a whole
+    percent too.
+  - warmth 0..100 is the WARM channel's share, and the table counts the
+    other way - row 0 is the warm string alone, row 10 the cool one
+    alone. So the colour position is (100 - warmth) / 100 * 10, which is
+    upstream's own nl_inverted relationship for this family with the
+    scale spelled out.
+  - a warmth between two rows interpolates linearly between them, which
+    is what the launcher does and how a 0..100 slider reaches an
+    eleven-row table at all.
+  - no clamp. The table's largest code is 1942 and this part's
+    max_brightness is 2047, so a clamp here could only ever hide a
+    corrupt table. tools/frontlight-table.py refuses to emit a code
+    above 2047 at the point where that would actually mean something.
+
+bl_power still goes out ahead of brightness through _set_light_value,
+unchanged and still inert on this driver (see patch 0002's header).
+
+Applied at assembly by scripts/fetch-koreader.sh, -p1, against
+frontend/device/sysfs_light.lua of koreader-kobo-v2026.07.1.
+
+--- a/frontend/device/sysfs_light.lua
++++ b/frontend/device/sysfs_light.lua
+@@ -10,6 +10,12 @@
+     frontlight_red = nil,
+     frontlight_green = nil,
+     frontlight_mixer = nil,
++    -- libra2-linux: Kobo's own percent-and-colour lookup table, as a Lua
++    -- module (patch 0009). When this is set it is the whole mapping and the
++    -- gains, offsets and exponent below are not consulted. See the header of
++    -- mainline/apps/koreader/patches/0008-sysfs-light-lookup-table.patch for
++    -- why neither of the other two arrangements can reach these numbers.
++    frontlight_table = nil,
+     frontlight_ioctl = nil,
+     nl_min = nil,
+     nl_max = nil,
+@@ -71,8 +77,14 @@
+         warmth = self.current_warmth
+     end
+ 
++    -- libra2-linux: the table arrangement. Two backlight class directories
++    -- and the vendor's own lookup, which is what this board actually is.
++    if self.frontlight_table then
++        local warm, cool = self:_table_codes(brightness, warmth)
++        self:_set_light_value(self.frontlight_white, cool)
++        self:_set_light_value(self.frontlight_red, warm)
+     -- Newer devices use a mixer instead of writing values per color.
+-    if self.frontlight_mixer then
++    elseif self.frontlight_mixer then
+         if set_brightness then
+             -- Prefer the ioctl, as it's much lower latency.
+             if self.frontlight_ioctl then
+@@ -125,6 +137,45 @@
+                      "Wrong warmth value given!")
+           end)
+ 
++-- libra2-linux: percent and warmth to the two channels' codes, straight out
++-- of Kobo's table.
++--
++-- brightness is 0..100 and rounds to the table's whole-percent index; 0 is the
++-- light off rather than a row. warmth is 0..100 and is the WARM channel's
++-- share, so it counts the opposite way to the table's colour rows - row 1 in
++-- Lua terms is the warm string alone and row 11 the cool one - and a warmth
++-- that falls between two rows interpolates between them.
++--
++-- No clamp on the way out. The table's largest code is 1942 against this
++-- part's max_brightness of 2047, so a clamp here could only ever hide a
++-- corrupt table; tools/frontlight-table.py refuses to emit a code above 2047
++-- at the point where that still means something.
++function SysfsLight:_table_codes(brightness, warmth)
++    local t = self.frontlight_table
++    local p = math.floor(brightness + 0.5)
++    if p <= 0 then
++        return 0, 0
++    end
++    if p > t.percents then
++        p = t.percents
++    end
++
++    local colour = (100 - warmth) / 100 * (t.colours - 1)
++    if colour < 0 then colour = 0 end
++    if colour > t.colours - 1 then colour = t.colours - 1 end
++    -- The lower of the two rows, in Lua's 1-based indexing, held one short of
++    -- the end so that lo + 1 is always a row.
++    local lo = math.floor(colour)
++    if lo > t.colours - 2 then lo = t.colours - 2 end
++    local f = colour - lo
++
++    local function mix(rows)
++        local a, b = rows[lo + 1][p], rows[lo + 2][p]
++        return math.floor(a + (b - a) * f + 0.5)
++    end
++    return mix(t.warm), mix(t.cool)
++end
++
+ function SysfsLight:_set_light_value(sysfs_directory, value)
+     if not sysfs_directory then return end
+     -- bl_power is '31' when the light is turned on, '0' otherwise.

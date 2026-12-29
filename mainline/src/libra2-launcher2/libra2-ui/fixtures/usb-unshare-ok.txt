@@ -1,0 +1,1 @@
+The card is back on the device. (checked, and /dev/mmcblk0p3 is mounted on /mnt/onboard)

@@ -1,0 +1,13 @@
+#!/bin/sh
+# End the stock-style boot indication; keep the power LED off in normal use.
+# Only touch the power LED; MMC activity entries are separate class devices.
+set -eu
+case "${1:-}" in
+    start|restart|reload|stop)
+        led=/sys/class/leds/white:power
+        [ -d "$led" ] || exit 0
+        echo none > "$led/trigger"
+        echo 0 > "$led/brightness"
+        ;;
+    *) echo "usage: $0 {start|stop|restart|reload}" >&2; exit 2 ;;
+esac

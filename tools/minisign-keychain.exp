@@ -1,0 +1,24 @@
+#!/usr/bin/expect -f
+# The secret travels from Keychain to minisign's PTY, never argv, env or logs.
+log_user 0
+set timeout 60
+if {$argc != 4} { exit 2 }
+lassign $argv service key manifest signature
+if {$service ni {inkhub-release-primary inkhub-release-reserve}} { exit 2 }
+if {[catch {exec /usr/bin/security find-generic-password -s $service -w} passphrase]} {
+    puts stderr "Could not unlock the existing signing passphrase from Keychain."
+    exit 1
+}
+spawn minisign -Sm $manifest -s $key -x $signature
+expect {
+    -exact "Password: " { send -- "$passphrase\r"; unset passphrase }
+    timeout { puts stderr "Signing prompt timed out."; exit 1 }
+    eof { puts stderr "Signer exited before its password prompt."; exit 1 }
+}
+expect {
+    eof {}
+    timeout { puts stderr "Signing timed out."; exit 1 }
+}
+set outcome [wait]
+if {[lindex $outcome 2] != 0} { exit 1 }
+exit [lindex $outcome 3]

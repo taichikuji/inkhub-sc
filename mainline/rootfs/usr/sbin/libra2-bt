@@ -1,0 +1,876 @@
+#!/bin/sh
+#
+# libra2-bt - the Bluetooth verbs, for the launcher and for a terminal.
+#
+# One process per question, one line per answer, and a plain reason on stderr
+# with a non-zero status whenever the answer is no. That shape is the point:
+# the launcher runs this and reads its output, so anything that is not a
+# machine-readable line has to be on stderr and anything that failed has to
+# say so in the exit status.
+#
+# WHY bluetoothctl AND NOT D-BUS DIRECTLY. BlueZ's whole API is D-Bus and
+# bluetoothctl is the client BlueZ ships for it - the survey's option 2
+# (docs/bluetooth-survey.md section 4). Speaking org.bluez from a shell script
+# would mean reimplementing an agent, and the house rule is not to rebuild what
+# already exists. The launcher can move to in-process zbus later without this
+# file's contract changing, because the contract is the lines below and not the
+# mechanism behind them.
+#
+# WHAT "power" DOES TO THE RADIO. Both directions go through
+# /etc/init.d/S47libra2-bluetooth, and since round 15b that script works the
+# radio through the serdev driver: off stops bluetoothd and then unbinds the
+# node from hci_uart_h5, which drops BT_DIS; on binds it back, which resets the
+# chip and reloads its firmware, waits for the adapter's address and only then
+# starts the daemon. Restarting bluetoothd over a chip that is already running
+# made btrtl download the firmware a second time over an H5 link at its fast
+# rate, and that fails with a tx timeout. DEVIATIONS 384 has the bench log.
+#
+#   libra2-bt power on|off      turn the radio on or off, and persist it
+#   libra2-bt status            switch, daemon, adapter, powered
+#   libra2-bt scan SECONDS      discover, one device per line
+#   libra2-bt pair ADDRESS      pair, and prove it by the keys
+#   libra2-bt connect ADDRESS
+#   libra2-bt trust ADDRESS
+#   libra2-bt forget ADDRESS
+#   libra2-bt paired            paired devices, one per line
+#   libra2-bt volume ADDRESS [PERCENT]   read or set an audio sink's volume
+#
+# ROUND 34a, AND WHY VOLUME IS NOT A bluetoothctl VERB. The level a speaker
+# plays at belongs to the thing that owns the stream, and that is bluealsa
+# rather than bluetoothd: bluealsa writes the sink's level to
+# org.bluez.MediaTransport1's Volume property and BlueZ turns that into an
+# AVRCP SetAbsoluteVolume. Writing the BlueZ property from here instead would
+# be writing behind bluealsa's back on a transport it owns, and the two would
+# drift. So this verb goes through bluealsa-cli, which is BlueALSA's own client
+# for its own D-Bus interface, exactly as every other verb here goes through
+# bluetoothctl.
+#
+# WHAT "pair" MEANS, because round 15c-2 changed it. It succeeds only when
+# bluetoothd holds keys for the device afterwards, read back with
+# `bluetoothctl info`, and a pairing that did not bond is undone before the
+# refusal is printed: no keys, no device entry, nothing in the paired list. A
+# transcript with no complaint in it is not a pairing, which is what the bench
+# unit proved by ending a tap with "Paired: no, Trusted: yes".
+#
+# The device lines from "scan" and "paired" are TAB separated, three fields,
+# in this order:
+#
+#   ADDRESS <TAB> NAME <TAB> RSSI          (scan)
+#   ADDRESS <TAB> NAME <TAB> connected|disconnected   (paired)
+#
+# A name that is not known reads "-", not the dashed address bluetoothctl
+# substitutes for one; an RSSI that was never reported reads "-" as well. Tabs
+# are stripped out of names, so a reader may split on tabs and be right.
+#
+# POSIX sh, busybox ash on the device.
+#
+# shellcheck source=/dev/null
+
+set -u
+
+LAYOUT="${LIBRA2_BT_LAYOUT:-/etc/libra2-linux/layout.conf}"
+CTL="${LIBRA2_BT_CTL:-bluetoothctl}"
+INIT="${LIBRA2_BT_INIT:-/etc/init.d/S47libra2-bluetooth}"
+# BlueALSA's own client for BlueALSA's own D-Bus interface (round 34a).
+BACLI="${LIBRA2_BT_BACLI:-bluealsa-cli}"
+
+die() {
+	printf 'libra2-bt: %s\n' "$*" >&2
+	exit 1
+}
+
+[ -f "${LAYOUT}" ] || die "no layout.conf at ${LAYOUT}"
+. "${LAYOUT}"
+
+SWITCH="${LIBRA2_BT_SWITCH:-${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${BT_CONF_SUBDIR}/${BT_SWITCH_NAME}}"
+
+# The adapter's own address, which is the one fact that says the chip took its
+# firmware. btrtl reads the controller out at the end of setup, so an hci0
+# that is registered with no address is a download that failed, and round 15b
+# is the bench run where that happened and nothing said so plainly. Read here
+# as well as in S47 because "power on" has to answer for what it started.
+#
+# ROUND 15b-2: IT IS IN DEBUGFS, AND IT NEVER WAS IN SYSFS ON THIS KERNEL.
+# Round 15b read /sys/class/bluetooth/hci0/address, which does not exist here:
+# mainline dropped the per-adapter sysfs attributes long ago, and on 7.1.10
+# that directory holds device, power, reset, rfkill2, subsystem and uevent and
+# nothing else. So the read answered nothing on a chip whose firmware had
+# landed perfectly, and "power on" refused every time. The address is the
+# FIRST FIELD of the one line in /sys/kernel/debug/bluetooth/hci0/identity,
+#
+#     58:b0:d4:cc:c2:30 (type 0) <irk> 00:00:00:00:00:00
+#
+# printed as "%pMR (type %u) %*phN %pMR" by identity_show()
+# (net/bluetooth/hci_debugfs.c). S47 is what mounts debugfs, on its way up, so
+# by the time "power on" gets here the mount has already happened.
+HCI_ADDRESS="${LIBRA2_BT_HCI_ADDRESS:-/sys/kernel/debug/bluetooth/${BT_HCI}/identity}"
+
+usage() {
+	cat <<'EOF'
+usage: libra2-bt COMMAND [ARGS]
+
+  power on|off      turn Bluetooth on or off. Writes the switch file that
+                    survives a reboot, then starts or stops the daemons.
+  alias NAME        set the advertised name and verify it from the controller.
+  status            one "key<TAB>value" line each for switch, daemon,
+                    adapter and powered.
+  scan SECONDS      discover for SECONDS, then print one line per device:
+                    address<TAB>name<TAB>rssi. Unknown name or rssi is "-".
+  pair ADDRESS      pair with a device. It has worked only when there are
+                    keys for it afterwards; a pairing that did not bond is
+                    removed again and the reason is printed.
+  connect ADDRESS   connect to a paired device.
+  disconnect ADDRESS disconnect without forgetting the device.
+  trust ADDRESS     mark a device trusted, so it may reconnect by itself.
+  forget ADDRESS    remove a device and its pairing keys.
+  paired            print one line per paired device:
+                    address<TAB>name<TAB>connected|disconnected.
+  volume ADDRESS [PERCENT]
+                    with no PERCENT, print "volume<TAB>0..100" for the
+                    connected audio sink at ADDRESS. With one, set it.
+                    Exits non-zero when that device has no audio stream.
+
+Every command exits non-zero with a reason on stderr when it does not do what
+it was asked.
+EOF
+}
+
+# have_ctl - refuse early and plainly when there is no client to drive.
+have_ctl() {
+	command -v "${CTL}" >/dev/null 2>&1 ||
+		die "no bluetoothctl on this system (looked for \"${CTL}\").
+This image was built without BR2_PACKAGE_BLUEZ5_STATIC, or you are on the
+round-1 stock-kernel rootfs, which has no Bluetooth at all."
+}
+
+# Escape sequences, and why they are stripped here rather than switched off.
+# bluetoothctl colours its output through readline and has no --no-color, so
+# the transcript arrives with SGR sequences in it whether or not anything is a
+# terminal. The ESC byte is built with printf because busybox sed does not
+# understand \x1b in a pattern.
+ESC="$(printf '\033')"
+plain() {
+	sed -e "s/${ESC}\\[[0-9;?]*[a-zA-Z]//g" -e 's/\r//g'
+}
+
+# run_ctl - run bluetoothctl, keeping its exit status AND its words.
+#
+# Through a temporary file rather than a pipeline, because in a pipeline the
+# status a shell hands back is the LAST command's, so
+#     out="$(bluetoothctl pair ... | plain)"; status=$?
+# reports how the escape stripper got on and never how the pairing went. That
+# is a helper which always says 0, and it would have made every failure below
+# look like a success.
+CTL_OUT=""
+CTL_STATUS=0
+# The temporary file, named outside run_ctl so that the trap can reach it.
+#
+# ROUND 15c-2: THIS PROCESS IS SIGNALLED IN ORDINARY USE. The launcher stops a
+# running `scan` the moment the reader taps a device - it kills the process
+# group, because a discovery session belongs to the client that started it and
+# there is no verb that stops another client's - so a scan is routinely killed
+# part way through. Without the trap, every tap on a device row would leave a
+# file behind in /tmp, which on this device is RAM.
+CTL_TMP=""
+
+# on_signal STATUS - clean up and die the way the signal asked.
+#
+# THE EXIT IS THE POINT. A handler that only cleaned up would RETURN into the
+# script: a shell runs the trap and then carries on with the next command, so a
+# scan killed part way through would go on to print an empty device list and
+# exit 0 - a killed run reporting success. 128 plus the signal number is what a
+# shell reports for a death by that signal, and it is what this reports too.
+on_signal() {
+	rm -f "${CTL_TMP}"
+	exit "$1"
+}
+trap 'rm -f "${CTL_TMP}"' EXIT
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
+# Every call to bluetoothctl is BOUNDED. With bluetoothd down, `show` waits on
+# the system bus for a name that never appears, and the launcher's status job
+# waited with it: the Bluetooth page sat on "Scanning" for good after a power
+# off, on the bench, 7 September 2026. scan and pair carry their own
+# --timeout; this outer bound is for the calls that carry none and for a
+# daemon that answers nothing. Generous, because a pair is allowed its whole
+# PAIR_TIMEOUT underneath it.
+CTL_BOUND_SECONDS=45
+
+run_ctl() {
+	CTL_TMP="$(mktemp 2>/dev/null)" || die "could not make a temporary file"
+	# The bound is a watchdog and not `timeout`: this busybox has no timeout
+	# applet (the bench found out by exit 127 from every call, 7 September
+	# 2026). The client runs in the background, a sleeper kills it at the
+	# bound, and wait returns its status; a client that finished in time
+	# leaves the sleeper to run out against a pid that is gone.
+	"${CTL}" "$@" >"${CTL_TMP}" 2>&1 &
+	ctl_pid=$!
+	(
+        trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM INT
+        sleep "${CTL_BOUND_SECONDS}" &
+        sleeper=$!
+        wait "$sleeper"
+        kill "${ctl_pid}" 2>/dev/null
+    ) </dev/null >/dev/null 2>&1 &
+	ctl_watchdog=$!
+	wait "${ctl_pid}"
+	CTL_STATUS=$?
+	kill "${ctl_watchdog}" 2>/dev/null
+	CTL_OUT="$(plain <"${CTL_TMP}")"
+	rm -f "${CTL_TMP}"
+	CTL_TMP=""
+	return 0
+}
+
+# address_ok ADDR - a Bluetooth address and nothing else.
+#
+# Checked before the address reaches a command line: everything below builds
+# argument lists for another program, and "an address" that is really a flag or
+# a shell word is the one input worth refusing by hand.
+address_ok() {
+	case "$1" in
+	[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) return 0 ;;
+	esac
+	return 1
+}
+
+need_address() {
+	[ -n "${1:-}" ] || die "$2 needs a device address, as AA:BB:CC:DD:EE:FF"
+	address_ok "$1" ||
+		die "\"$1\" is not a Bluetooth address. Expected six hex pairs, as AA:BB:CC:DD:EE:FF"
+}
+
+# ---------------------------------------------------------------------------
+# The parser
+# ---------------------------------------------------------------------------
+#
+# bluetoothctl reports a device over several lines and never in one place:
+#
+#   [NEW] Device 11:22:33:44:55:66 Some Keyboard
+#   [CHG] Device 11:22:33:44:55:66 RSSI: -72
+#   [CHG] Device 11:22:33:44:55:66 Name: A Better Name
+#   [DEL] Device 11:22:33:44:55:66 Some Keyboard
+#
+# so the transcript is folded into one line per address. A [DEL] withdraws the
+# device: it went out of range during the scan and is not offered.
+#
+# Property lines are told from a name by two tests together, because a device
+# may legitimately be called "Connected Widget": the text must look like
+# "Word:" or "Word Key:" AND that word must be one of BlueZ's own property
+# names. One test alone gets it wrong in one direction or the other.
+devices_from() {
+	awk '
+	BEGIN {
+		n = split("RSSI Name Alias Class Icon Paired Bonded Trusted \
+			Blocked Connected LegacyPairing UUIDs Modalias Adapter \
+			ManufacturerData ServiceData TxPower AdvertisingFlags \
+			ServicesResolved WakeAllowed AddressType Appearance \
+			Battery", p, /[ \t]+/)
+		for (i = 1; i <= n; i++)
+			if (p[i] != "") prop[p[i]] = 1
+	}
+	{
+		idx = 0
+		for (i = 1; i < NF; i++)
+			if ($i == "Device") { idx = i; break }
+		if (idx == 0) next
+
+		addr = $(idx + 1)
+		if (length(addr) != 17) next
+
+		tag = (idx > 1) ? $(idx - 1) : ""
+		if (tag ~ /DEL/) { gone[addr] = 1; next }
+		seen[addr] = 1
+
+		rest = ""
+		for (i = idx + 2; i <= NF; i++)
+			rest = rest (rest == "" ? "" : " ") $i
+		if (rest == "") next
+
+		if (rest ~ /^RSSI: /) {
+			v = rest; sub(/^RSSI: */, "", v); rssi[addr] = v; next
+		}
+		if (rest ~ /^(Name|Alias): /) {
+			v = rest; sub(/^[^:]*: */, "", v); name[addr] = v; next
+		}
+		if (rest ~ /^(Connected|Paired|Trusted|Bonded): /) {
+			v = rest; sub(/^[^:]*: */, "", v)
+			key = rest; sub(/:.*/, "", key)
+			state[addr "/" key] = v
+			next
+		}
+
+		key = $(idx + 2); sub(/:$/, "", key); sub(/\..*$/, "", key)
+		if (rest ~ /^[A-Za-z][A-Za-z0-9]*([. ](Key|Value))?:/ && (key in prop))
+			next
+
+		# What is left is the name bluetoothctl printed beside the
+		# address. An explicit Name: or Alias: line outranks it.
+		if (!(addr in name)) name[addr] = rest
+	}
+	END {
+		for (a in seen) {
+			if (a in gone) continue
+			nm = (a in name) ? name[a] : "-"
+			# bluetoothctl writes the dashed address where it has no
+			# name. Saying "-" is the same fact without pretending
+			# to be one.
+			dashed = a; gsub(/:/, "-", dashed)
+			if (tolower(nm) == tolower(dashed) || tolower(nm) == tolower(a) || nm == "") nm = "-"
+			gsub(/\t/, " ", nm)
+			rs = (a in rssi) ? rssi[a] : "-"
+			cn = (state[a "/Connected"] == "yes") ? "connected" : "disconnected"
+			printf "%s\t%s\t%s\t%s\n", a, nm, rs, cn
+		}
+	}
+	' | sort
+}
+
+# ---------------------------------------------------------------------------
+# The verbs
+# ---------------------------------------------------------------------------
+
+switch_state() {
+	[ -f "${SWITCH}" ] || {
+		echo off
+		return 0
+	}
+	s="$(head -n 1 "${SWITCH}" 2>/dev/null | tr -d ' \t\r')"
+	case "${s}" in
+	on | off) echo "${s}" ;;
+	*) echo unknown ;;
+	esac
+	return 0
+}
+
+write_switch() {
+	want="$1"
+	dir="$(dirname "${SWITCH}")"
+	mkdir -p "${dir}" || die "could not create ${dir} - is the card mounted?"
+	# Written to a neighbour and renamed, so a reader can never catch it
+	# half written. The card is vfat, where rename over an existing name is
+	# still one operation.
+	printf '%s\n' "${want}" >"${SWITCH}.new" ||
+		die "could not write ${SWITCH}.new - is the card mounted read-only?"
+	mv "${SWITCH}.new" "${SWITCH}" ||
+		die "could not replace ${SWITCH}"
+}
+
+run_init() {
+	action="$1"
+	[ -x "${INIT}" ] ||
+		die "no ${INIT} on this system, so there is nothing to ${action}.
+The switch file has been written and will be read at the next boot of an image
+that has one."
+	"${INIT}" "${action}" >/dev/null 2>&1
+	return 0
+}
+
+daemon_reachable() {
+	"${CTL}" show >/dev/null 2>&1
+}
+
+# adapter_address - the first field of the identity line, or the empty string.
+#
+# 00:00:00:00:00:00 is reported as no address at all, because that is what it
+# is: the kernel prints it for a controller that has never been read out.
+adapter_address() {
+	a="$(head -n 1 "${HCI_ADDRESS}" 2>/dev/null | cut -d' ' -f1 | tr -d ' \t\r')"
+	case "${a}" in
+	00:00:00:00:00:00) printf '' ;;
+	*) printf '%s' "${a}" ;;
+	esac
+	return 0
+}
+
+cmd_power() {
+	want="${1:-}"
+	case "${want}" in
+	on | off) : ;;
+	*) die "power takes on or off, not \"${want}\"" ;;
+	esac
+
+	# The client is checked BEFORE the switch is written, and only for "on".
+	# Writing "on" on an image with no bluetoothctl would persist an intention
+	# nothing can carry out, and every later boot would try. Turning it off,
+	# by contrast, must work anywhere: "off" is the safe word.
+	[ "${want}" = "off" ] || have_ctl
+
+	write_switch "${want}"
+
+	if [ "${want}" = "off" ]; then
+		run_init stop
+		printf 'off\n'
+		return 0
+	fi
+
+	run_init start
+
+	# THE ADAPTER BEFORE THE DAEMON, because the two failures are different
+	# and only one of them is about bluetoothd. S47 binds the serdev node,
+	# which resets the chip and loads its firmware, and it leaves the daemon
+	# down on purpose when the chip will not say who it is afterwards. Asking
+	# about the daemon first would report that silence as a daemon fault and
+	# send the reader to the wrong log.
+	if [ -z "$(adapter_address)" ]; then
+		die "the switch is on but ${BT_HCI} never reported an address.
+The chip did not take its firmware, so bluetoothd was left down rather than
+started over a dead adapter. dmesg will say \"Invalid header checksum\",
+\"command 0xfc20 tx timeout\" and \"RTL: download fw command failed\"; on a
+device that has never had Bluetooth working, the cause is instead the missing
+Realtek firmware pair, which the installer harvests from the stock rootfs.
+Turning Bluetooth off and then on again resets the chip through the driver,
+which is what cleared it on the bench."
+	fi
+
+	if daemon_reachable; then
+		printf 'on\n'
+		return 0
+	fi
+	die "the switch is on but bluetoothd is not answering.
+Look at the Bluetooth log on the card for the reason; the usual one is the
+missing Realtek firmware pair, which the installer harvests from the stock
+rootfs."
+}
+
+# BlueZ persists Adapter1.Alias in its existing controller settings storage.
+read_alias() {
+    printf '%s\n' "$1" | sed -n 's/^[[:blank:]]*Alias:[[:blank:]]*//p' | head -n 1
+}
+cmd_alias() {
+    [ "$#" -eq 1 ] || die "alias needs one name"
+    alias_name="$1"
+    [ -n "${alias_name}" ] || die "enter a Bluetooth name"
+    [ "$(LC_ALL=C printf '%s' "${alias_name}" | wc -c)" -le 64 ] || die "use a shorter Bluetooth name"
+    clean_alias="$(LC_ALL=C printf '%s' "${alias_name}" | tr -d '[:cntrl:]')"
+    [ "${clean_alias}" = "${alias_name}" ] || die "the Bluetooth name cannot contain control characters"
+    printf '%s' "${alias_name}" | grep -q '[^[:space:]]' || die "enter a Bluetooth name"
+    have_ctl
+    CTL_BOUND_SECONDS=8
+    run_ctl system-alias "${alias_name}"
+    [ "${CTL_STATUS}" -eq 0 ] || die "could not change the Bluetooth name"
+    # BlueZ may acknowledge the request before a fresh client sees the name.
+    # Poll briefly rather than turn a successful change into a false refusal.
+    alias_attempt=0
+    while [ "${alias_attempt}" -lt 10 ]; do
+        run_ctl show
+        [ "${CTL_STATUS}" -eq 0 ] || die "could not read back the Bluetooth name"
+        actual_alias="$(read_alias "${CTL_OUT}")"
+        if [ "${actual_alias}" = "${alias_name}" ]; then
+            printf 'alias\t%s\n' "${actual_alias}"
+            return 0
+        fi
+        alias_attempt=$((alias_attempt + 1))
+        sleep 0.2
+    done
+    die "the controller did not accept the Bluetooth name"
+}
+
+cmd_status() {
+	printf 'switch\t%s\n' "$(switch_state)"
+
+	if ! command -v "${CTL}" >/dev/null 2>&1; then
+		printf 'daemon\tno-client\n'
+		printf 'adapter\tnone\n'
+		printf 'powered\tno\n'
+		die "no bluetoothctl on this system (looked for \"${CTL}\")"
+	fi
+
+	# status is the verb the page polls, and with no daemon behind it
+	# `show` waits on the bus for good (the page sat on "Scanning" after a
+	# power off, 7 September 2026). So this one call gets a short bound and
+	# a client that is killed at it reads as a daemon that is stopped, which
+	# is what it is. Everything else status says still comes from `show`,
+	# switch on or off: status reports what is true, not what was asked for.
+	ctl_bound_was="${CTL_BOUND_SECONDS}"
+	CTL_BOUND_SECONDS=8
+	run_ctl show
+	CTL_BOUND_SECONDS="${ctl_bound_was}"
+	show="${CTL_OUT}"
+	if [ "${CTL_STATUS}" -ne 0 ] || [ -z "${show}" ]; then
+		printf 'daemon\tstopped\n'
+		printf 'adapter\tnone\n'
+		printf 'powered\tno\n'
+		return 0
+	fi
+
+	printf 'daemon\trunning\n'
+	adapter="$(printf '%s\n' "${show}" | sed -n 's/^Controller \([0-9A-Fa-f:]*\).*/\1/p' | head -n 1)"
+	printf 'adapter\t%s\n' "${adapter:-none}"
+	# [[:blank:]] and not [ \t]: inside a bracket expression a BRE reads
+	# backslash-t as the two characters, so "[ \t]" matches a space, a
+	# backslash or a letter t and never a tab - and bluetoothctl indents
+	# every property line with a tab. That silent miss reported
+	# "powered no" for an adapter that was powered on.
+	powered="$(printf '%s\n' "${show}" | sed -n 's/^[[:blank:]]*Powered:[[:blank:]]*//p' | head -n 1)"
+	printf 'powered\t%s\n' "${powered:-no}"
+    alias_value="$(read_alias "${show}")"
+    [ -z "${alias_value}" ] || printf 'alias\t%s\n' "${alias_value}"
+	return 0
+}
+
+cmd_scan() {
+	seconds="${1:-}"
+	case "${seconds}" in
+	'' | *[!0-9]*) die "scan takes a whole number of seconds, not \"${seconds}\"" ;;
+	esac
+	[ "${seconds}" -gt 0 ] || die "scan needs at least one second"
+	have_ctl
+
+	# --timeout ends the scan and exits, which is what makes this usable
+	# without a pseudo-terminal. Its stderr is kept out of the transcript:
+	# the parser reads lines and a warning is not one.
+	# The exit status is deliberately not read here. bt_shell's --timeout
+	# ends the run through mainloop_exit_failure() (shared/shell.c:1284),
+	# so a scan that lasted exactly as long as it was asked to always
+	# reports failure. What a scan found is in what it printed.
+	run_ctl --timeout "${seconds}" scan on
+	scan_rows="$(printf '%s\n' "${CTL_OUT}" | devices_from | cut -f1,2,3)"
+    # Enrich only devices seen in this scan. Cached devices are not sightings.
+    run_ctl devices
+    cached_rows="$(printf '%s\n' "${CTL_OUT}" | devices_from | cut -f1,2)"
+    printf '%s\n%s\n%s\n' "$cached_rows" '--SCAN--' "$scan_rows" |
+        awk -F '\t' 'BEGIN { OFS="\t" }
+            $0 == "--SCAN--" { scanning=1; next }
+            !scanning && NF >= 2 { names[$1]=$2; next }
+            scanning && NF >= 3 {
+                if ($2 == "-" && names[$1] != "" && names[$1] != "-") $2=names[$1]
+                print $1, $2, $3
+            }'
+	return 0
+}
+
+# report_result VERB OUTPUT STATUS - one place where "did it work" is decided.
+#
+# bluetoothctl's exit status alone is not enough. It has returned 0 while
+# printing "Failed to pair: org.bluez.Error.AuthenticationCanceled", so the
+# text is read as well and either signal is enough to call it a failure. The
+# reason printed is bluetoothctl's own line, because a reason invented here
+# would be a worse one.
+report_result() {
+	verb="$1"
+	out="$2"
+	status="$3"
+
+	bad="$(printf '%s\n' "${out}" | grep -E 'Failed|Error\.' |
+		head -n 1 | sed 's/^[[:space:]]*//')"
+
+	if [ "${status}" -eq 0 ] && [ -z "${bad}" ]; then
+		printf '%s ok\n' "${verb}"
+		return 0
+	fi
+	if [ -n "${bad}" ]; then
+		die "${verb} failed: ${bad}"
+	fi
+	die "${verb} failed: bluetoothctl exited ${status} and said nothing about why"
+}
+
+# The pairing agent capability.
+#
+# NoInputNoOutput is the honest description of a page-turner remote and of this
+# device during pairing: there is no keypad on the remote and no dialog wired
+# to the launcher yet, so a passkey nobody can enter or confirm would fail the
+# pairing rather than complete it. A keyboard that insists on a displayed
+# passkey therefore will not pair through this helper; that is the launcher
+# page's job, and it is a known limit rather than a hidden one.
+AGENT_CAPABILITY=NoInputNoOutput
+
+# How long a pairing is given. Named because the refusal quotes it.
+PAIR_TIMEOUT=30
+
+# device_paired ADDRESS - does bluetoothd hold pairing keys for it NOW?
+#
+# ROUND 15c-2, AND IT IS THE WHOLE OF WHY THIS FUNCTION EXISTS. `pair` used to
+# be believed: bluetoothctl's exit status and its transcript were read, and a
+# pairing that simply never finished printed no "Failed" line at all, so the
+# helper said "pair ok" and the launcher went on to trust and connect a device
+# it had not paired with. The bench unit ended a tap with `Paired: no`,
+# `Trusted: yes` - a trust granted to a stranger - and a stray address in the
+# paired list. So the bond is READ rather than inferred. Paired or Bonded,
+# either will do: BlueZ reports both and an LE device that bonded without the
+# BR/EDR link is still a device this reader can use.
+device_paired() {
+	run_ctl info "$1"
+	printf '%s\n' "${CTL_OUT}" |
+		grep -qE '^[[:blank:]]*(Paired|Bonded):[[:blank:]]*yes'
+}
+
+cmd_pair() {
+	need_address "${1:-}" pair
+	have_ctl
+	# PAIRABLE FIRST, and said here as well as in main.conf (AlwaysPairable).
+	# With the adapter not bondable the kernel masks our own request down to
+	# No Bonding in the IO Capability Reply and then refuses to keep the key
+	# (hci_io_capa_request_evt, hci_persistent_key): the bench pairing of
+	# 7 September 2026 ran to "Pairing successful" and kept nothing, three
+	# times, until btmon showed the reply going out as 0x00. A page that only
+	# pairs on a tap loses nothing by being pairable whenever it pairs.
+	run_ctl pairable on >/dev/null 2>&1 || true
+	run_ctl --agent "${AGENT_CAPABILITY}" --timeout "${PAIR_TIMEOUT}" pair "$1"
+	pair_out="${CTL_OUT}"
+	pair_status="${CTL_STATUS}"
+
+	# The bond, and not the transcript, is the answer. This also gets the
+	# already-paired case right without a special leg: bluetoothctl refuses a
+	# second pairing with org.bluez.Error.AlreadyExists, and a device that
+	# already has keys is a device the reader can use.
+	if device_paired "$1"; then
+		printf 'pair ok\n'
+		return 0
+	fi
+
+	# A PAIR THAT DID NOT BOND LEAVES NOTHING BEHIND. Anything bluetoothd
+	# recorded on the way through - a device entry, a half-made bond - goes
+	# with it, because the next thing the reader sees is the paired list and a
+	# device they could not pair with has no business in it. Safe by
+	# construction: this leg is only reached when there are no keys to destroy.
+	run_ctl remove "$1"
+
+	bad="$(printf '%s\n' "${pair_out}" | grep -E 'Failed|Error\.' |
+		head -n 1 | sed 's/^[[:space:]]*//')"
+	if [ -n "${bad}" ]; then
+		die "pair failed: ${bad}"
+	fi
+	# Two ways to have no reason at all, and they are different facts. One is
+	# the bench's: thirty seconds went by and bluetoothctl never said why. The
+	# other is a client that announced a pairing that did not last, which is
+	# what a device with no profile this system can serve does - and saying so
+	# sends whoever reads it at the profiles rather than at the pairing.
+	case "${pair_out}" in
+	*"Pairing successful"*)
+		die "pair failed: bluetoothctl paired with it and the keys did not last.
+Its transcript said \"Pairing successful\" and ${BT_HCI} holds no keys for
+${1} now; bluetoothd's log will name the profile it could not
+bring up."
+		;;
+	esac
+	die "pair failed: the pairing did not finish within ${PAIR_TIMEOUT} seconds, and bluetoothctl said nothing about why
+bluetoothctl exited ${pair_status} and its whole transcript was: ${pair_out}"
+}
+
+cmd_connect() {
+	need_address "${1:-}" connect
+	have_ctl
+	run_ctl --timeout 30 connect "$1"
+	report_result connect "${CTL_OUT}" "${CTL_STATUS}"
+}
+
+cmd_disconnect() {
+	need_address "${1:-}" disconnect
+	have_ctl
+	run_ctl --timeout 30 disconnect "$1"
+	report_result disconnect "${CTL_OUT}" "${CTL_STATUS}"
+}
+
+cmd_trust() {
+	need_address "${1:-}" trust
+	have_ctl
+	run_ctl trust "$1"
+	report_result trust "${CTL_OUT}" "${CTL_STATUS}"
+}
+
+cmd_forget() {
+	need_address "${1:-}" forget
+	have_ctl
+	run_ctl remove "$1"
+	report_result forget "${CTL_OUT}" "${CTL_STATUS}"
+}
+
+cmd_paired() {
+	have_ctl
+	# Two listings, one parse. "devices Paired" is the set; "devices
+	# Connected" is which of them is up. bluetoothctl 5.79 dropped the old
+	# paired-devices command, so this is the spelling that exists
+	# (client/main.c:3084, "devices [Paired/Bonded/Trusted/Connected]").
+	run_ctl devices Paired
+	listed="${CTL_OUT}"
+	run_ctl devices Connected
+	up="${CTL_OUT}"
+
+	tab="$(printf '\t')"
+	printf '%s\n' "${listed}" | devices_from |
+		while IFS="${tab}" read -r addr name _ _; do
+			[ -n "${addr}" ] || continue
+			state=disconnected
+			case "${up}" in
+			*"${addr}"*) state=connected ;;
+			esac
+			printf '%s\t%s\t%s\n' "${addr}" "${name}" "${state}"
+		done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The volume, round 34a
+# ---------------------------------------------------------------------------
+
+# have_bacli - refuse early and plainly when there is no BlueALSA client.
+have_bacli() {
+	command -v "${BACLI}" >/dev/null 2>&1 ||
+		die "no bluealsa-cli on this system (looked for \"${BACLI}\").
+This image was built without BR2_PACKAGE_BLUEZ_ALSA_STATIC, so it has BlueZ
+and no encoding half: a speaker would pair, connect, and have nothing to play."
+}
+
+# run_ba - run bluealsa-cli, keeping its exit status AND its words.
+#
+# run_ctl's shape and run_ctl's reason: in a pipeline the status a shell hands
+# back is the last command's, so a helper that read it through "| plain" would
+# report how the escape stripper got on and never how the call went. Its own
+# two variables rather than run_ctl's, so that a leg which asks bluetoothctl
+# something and then asks bluealsa something cannot read one answer for the
+# other.
+BA_OUT=""
+BA_STATUS=0
+run_ba() {
+	CTL_TMP="$(mktemp 2>/dev/null)" || die "could not make a temporary file"
+	"${BACLI}" "$@" >"${CTL_TMP}" 2>&1
+	BA_STATUS=$?
+	BA_OUT="$(plain <"${CTL_TMP}")"
+	rm -f "${CTL_TMP}"
+	CTL_TMP=""
+	return 0
+}
+
+# sink_pcm ADDRESS - the D-Bus path of the audio stream for that device, out of
+# whatever "list-pcms" last printed into ${BA_OUT}.
+#
+# FOUND IN THE LISTING RATHER THAN COMPOSED. The path is
+# /org/bluealsa/hci0/dev_58_B0_D4_CC_C2_30/a2dpsrc/sink today, and all three of
+# those tail segments are bluealsa's to name: the adapter, the transport type
+# and the PCM mode. Composing it here would be this file holding an opinion
+# about another program's object tree, and a rename upstream would give us a
+# path that resolves to nothing while looking exactly right.
+#
+# "sink" IS THE RIGHT END AND IS NOT THE SPEAKER. bluealsa runs as an A2DP
+# SOURCE, so the transport is "a2dpsrc"; the PCM a client WRITES INTO is a sink
+# from the client's side. A device connected as a page turner or a keyboard has
+# no line here at all, which is what the caller reports.
+sink_pcm() {
+	dev="dev_$(printf '%s' "$1" | tr 'a-f:' 'A-F_')"
+	printf '%s\n' "${BA_OUT}" |
+		grep -F "/${dev}/" | grep -E '/a2dp[a-z]*/sink$' | head -n 1
+}
+
+# A2DP's range is 0 to 127 (bluealsa's own check in utils/cli/cmd-volume.c),
+# and the page speaks percent. Both conversions round to nearest rather than
+# truncating, so that a level set to 50 reads back as 50 and not as 49.
+PCM_VOLUME_MAX=127
+
+# cmd_volume ADDRESS [PERCENT] - read the sink's volume, or set it and read it.
+#
+# It always PRINTS what the stream says afterwards, including on a set: the
+# level the page draws is then the level bluealsa holds, not the one it was
+# asked for, and a device that clamped or ignored the write cannot leave a
+# slider showing something untrue.
+cmd_volume() {
+	need_address "${1:-}" volume
+	addr="$1"
+	want="${2:-}"
+	have_bacli
+
+	run_ba list-pcms
+	if [ "${BA_STATUS}" -ne 0 ]; then
+		die "volume failed: bluealsa is not answering.
+$(printf '%s\n' "${BA_OUT}" | head -n 1)
+Bluetooth audio needs the bluealsa daemon, which S47libra2-bluetooth starts
+after bluetoothd; 'logread' will say why it did not."
+	fi
+
+	path="$(sink_pcm "${addr}")"
+	if [ -z "${path}" ]; then
+		die "volume failed: ${addr} has no audio stream.
+It is paired but not connected as an audio device, or it is a device with no
+sound in it at all - a page turner and a keyboard have no volume."
+	fi
+
+	if [ -n "${want}" ]; then
+		case "${want}" in
+		'' | *[!0-9]*) die "volume takes a whole number from 0 to 100, not \"${want}\"" ;;
+		esac
+		[ "${want}" -le 100 ] ||
+			die "volume takes a whole number from 0 to 100, not \"${want}\""
+		level=$(((want * PCM_VOLUME_MAX + 50) / 100))
+		run_ba volume "${path}" "${level}" "${level}"
+		if [ "${BA_STATUS}" -ne 0 ]; then
+			die "volume failed: $(printf '%s\n' "${BA_OUT}" | head -n 1)"
+		fi
+	fi
+
+	run_ba volume "${path}"
+	if [ "${BA_STATUS}" -ne 0 ]; then
+		die "volume failed: $(printf '%s\n' "${BA_OUT}" | head -n 1)"
+	fi
+
+	# bluealsa-cli prints "Volume: L: 96 R: 96" for a stereo stream and
+	# "Volume: 96" for a mono one (utils/cli/cli.c). Every number on that
+	# line is averaged, so both shapes are read by one rule and a future
+	# multichannel spelling would be too.
+	pct="$(printf '%s\n' "${BA_OUT}" | awk -v max="${PCM_VOLUME_MAX}" '
+		/^[[:blank:]]*Volume:/ {
+			n = 0; s = 0
+			for (i = 1; i <= NF; i++)
+				if ($i ~ /^[0-9]+$/) { s += $i; n++ }
+			if (n > 0) { printf "%d\n", (s / n) * 100 / max + 0.5; exit }
+		}')"
+	if [ -z "${pct}" ]; then
+		die "volume failed: bluealsa-cli said no level for ${path}.
+Its whole answer was: ${BA_OUT}"
+	fi
+	printf 'volume\t%s\n' "${pct}"
+	printf 'pcm\t%s\n' "${path}"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+# Deliberate user commands restart the central idle grace. Read-only status
+# polling must not keep Bluetooth awake. This PID also protects long pairing.
+activity="${LIBRA2_BT_ACTIVITY:-/run/libra2-bt-activity}"
+case "${cmd}" in
+power|scan|pair|connect|disconnect|trust|forget)
+ printf '%s\n' "$$" >"${activity}" 2>/dev/null || true ;;
+volume) [ -z "${2:-}" ] || printf '%s\n' "$$" >"${activity}" 2>/dev/null || true ;;
+alias) [ "$#" -eq 0 ] || printf '%s\n' "$$" >"${activity}" 2>/dev/null || true ;;
+esac
+
+case "${cmd}" in
+power) cmd_power "${1:-}" ;;
+idle-off)
+ # Refuse if a user command began after radiod's final bus snapshot.
+ active_pid="$(cat "${activity}" 2>/dev/null || true)"
+ case "${active_pid}" in
+  ''|*[!0-9]*) : ;;
+  *) if kill -0 "${active_pid}" 2>/dev/null; then exit 1; fi ;;
+ esac
+ cmd_power off
+ [ ! -d "${LIBRA2_BT_CLASS:-/sys/class/bluetooth}/${BT_HCI}" ] ||
+  die "idle shutdown left the Bluetooth controller present"
+ ;;
+status) cmd_status ;;
+alias) cmd_alias "$@" ;;
+scan) cmd_scan "${1:-}" ;;
+pair) cmd_pair "${1:-}" ;;
+connect) cmd_connect "${1:-}" ;;
+disconnect) cmd_disconnect "${1:-}" ;;
+trust) cmd_trust "${1:-}" ;;
+forget) cmd_forget "${1:-}" ;;
+paired) cmd_paired ;;
+volume) cmd_volume "${1:-}" "${2:-}" ;;
+-h | --help | help)
+	usage
+	;;
+'')
+	usage >&2
+	exit 1
+	;;
+*)
+	printf 'libra2-bt: no such command: %s\n' "${cmd}" >&2
+	usage >&2
+	exit 1
+	;;
+esac

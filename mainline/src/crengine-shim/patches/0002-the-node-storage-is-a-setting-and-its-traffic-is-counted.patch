@@ -1,0 +1,356 @@
+diff --git a/crengine/include/lvtinynodecollection.h b/crengine/include/lvtinynodecollection.h
+--- a/crengine/include/lvtinynodecollection.h
++++ b/crengine/include/lvtinynodecollection.h
+@@ -394,5 +394,63 @@
+ /// pass false to not compress data in cache files
+ void setCacheCompressionType(CacheCompressionType type);
+ #endif
++
++/* libra2-linux round 58b: the node storage's own size, and its traffic.
++ *
++ * DOC_BUFFER_SIZE is a compile time default (10 MB upstream) that decides how
++ * much of a document's node data, styles and RENDER RECTS the four storage
++ * managers keep uncompressed. Everything past it is compressed and, once a
++ * cache file exists, written out and read back on demand. A relayout rewrites
++ * every element's rect, so on a long book that budget decides whether the
++ * render formats text or churns zlib.
++ *
++ * A device that knows how much memory it has can say so at runtime, which is
++ * what these are for. The size is read when a document is CONSTRUCTED, so a
++ * change takes effect on the next document and never halfway through one.
++ * Unset, it is exactly DOC_BUFFER_SIZE and this build behaves as upstream. */
++
++/// what the node storage has compressed, written, read back and decompressed
++struct NodeStorageTraffic
++{
++    lUInt64 writes;      ///< chunks compressed and written to the cache file
++    lUInt64 write_bytes; ///< uncompressed bytes handed to the compressor
++    lUInt64 write_us;    ///< microseconds spent in those writes
++    lUInt64 reads;       ///< chunks read back from the cache file
++    lUInt64 read_bytes;  ///< uncompressed bytes those reads produced
++    lUInt64 read_us;     ///< microseconds spent in those reads
++};
++
++/// how much node data a document keeps uncompressed, in bytes; 0 asks for the
++/// build's own DOC_BUFFER_SIZE back. Out of range values are refused and the
++/// current one stands.
++void setNodeStorageSize(lUInt32 bytes);
++/// what a document constructed now would be given
++lUInt32 getNodeStorageSize();
++/// the counters, which are process wide and count every open document
++void getNodeStorageTraffic(NodeStorageTraffic* out);
++/// put every counter back to zero
++void resetNodeStorageTraffic();
+ 
++/* Where a full render's own time went (round 58b).
++ *
++ * A relayout is ldomDocument::render(), and that is four pieces of work: every
++ * node's style computed again, every node's render method decided again, the
++ * formatter breaking lines, and the page list built. They are timed
++ * separately because they are attacked separately, and because a device that
++ * knows a relayout costs two and a half seconds still knows nothing about
++ * which of the four to look at. */
++struct RenderPhases
++{
++    lUInt64 renders;        ///< full renders counted
++    lUInt64 styles_us;      ///< dropStyles, gc, and initNodeStyleRecursive
++    lUInt64 rend_method_us; ///< initNodeRendMethodRecursive
++    lUInt64 format_us;      ///< renderBlockElement, where the lines are broken
++    lUInt64 pages_us;       ///< Finalize, and the page list serialised
++};
++
++/// the counters, which are process wide and count every open document
++void getRenderPhases(RenderPhases* out);
++/// put every counter back to zero
++void resetRenderPhases();
++
+ #endif // __LVTINYNODECOLLECTION_H_INCLUDED__
+diff --git a/crengine/src/lvtinydom/lvtinydom_private.h b/crengine/src/lvtinydom/lvtinydom_private.h
+--- a/crengine/src/lvtinydom/lvtinydom_private.h
++++ b/crengine/src/lvtinydom/lvtinydom_private.h
+@@ -48,4 +48,43 @@
+ #error DOC_BUFFER_SIZE value is too large. This results in integer overflow.
+ #endif
+ 
++/* libra2-linux round 58b: what the node storage swaps, counted.
++ *
++ * The four storage managers hold DOC_BUFFER_SIZE of node data uncompressed
++ * between them and push the rest through zlib and into the cache file. A
++ * relayout rewrites every element's render rect, so on a book whose rects do
++ * not fit that budget the render spends its time compressing and
++ * decompressing chunks rather than formatting text. These two say how much of
++ * it there was, so a caller can subtract it from the render and see which of
++ * the two the seconds went to. Nothing here is a decision: it is a count and a
++ * clock, and setNodeStorageSize() in lvtinynodecollection.h is the setting.
++ *
++ * Plain types rather than lUIntNN: this header is included before anything
++ * declares those in some translation units. */
++void noteNodeStorageWrite(unsigned long bytes, unsigned long long microseconds);
++void noteNodeStorageRead(unsigned long bytes, unsigned long long microseconds);
++
++/* libra2-linux round 58b: where a full render's time went.
++ *
++ * ldomDocument::render() is four pieces of work and only the third of them is
++ * what a reader would call laying the book out. A device that has measured a
++ * relayout at two and a half seconds and wants to know which of the four to
++ * attack has no way to ask: there is no timer in any of them and the log says
++ * nothing. This is that timer, and like the two above it is a count and a
++ * clock and decides nothing.
++ *
++ *   0  the styles: dropStyles, two gc passes, the stylesheet and
++ *      initNodeStyleRecursive over every node in the document
++ *   1  the render methods: initNodeRendMethodRecursive over the same
++ *   2  the formatter: renderBlockElement, which is where lines are broken
++ *   3  the pages: Finalize and the page list serialised
++ *
++ * Phase 2 also counts as one render; the other three are timed on the same
++ * render and are not counted again. */
++#define RENDER_PHASE_STYLES      0
++#define RENDER_PHASE_REND_METHOD 1
++#define RENDER_PHASE_FORMAT      2
++#define RENDER_PHASE_PAGES       3
++void noteRenderPhase(int phase, unsigned long long microseconds);
++
+ #endif // __LV_TINYDOM_PRIVATE_H_INCLUDED__
+diff --git a/crengine/src/lvtinydom/lvtinynodecollection.cpp b/crengine/src/lvtinydom/lvtinynodecollection.cpp
+--- a/crengine/src/lvtinydom/lvtinynodecollection.cpp
++++ b/crengine/src/lvtinydom/lvtinynodecollection.cpp
+@@ -43,13 +43,111 @@
+ //--------------------------------------------------------
+ // cache memory sizes
+ //--------------------------------------------------------
+-#define TEXT_CACHE_UNPACKED_SPACE  (25 * DOC_BUFFER_SIZE / 100)
+-#define TEXT_CACHE_CHUNK_SIZE      0x008000 // 32K
+-#define ELEM_CACHE_UNPACKED_SPACE  (45 * DOC_BUFFER_SIZE / 100)
+-#define ELEM_CACHE_CHUNK_SIZE      0x004000 // 16K
+-#define RECT_CACHE_UNPACKED_SPACE  (45 * DOC_BUFFER_SIZE / 100)
++
++// libra2-linux round 58b: the four shares below are read when a document is
++// constructed and were a compile time constant. They are a setting now, and
++// its default is exactly the DOC_BUFFER_SIZE this build was compiled with, so
++// a caller that never calls setNodeStorageSize() gets upstream's own numbers.
++static lUInt32 _nodeStorageSize = DOC_BUFFER_SIZE;
++
++// The engine's own ceiling: lvtinydom_private.h refuses to compile a
++// DOC_BUFFER_SIZE at or above 2 GB because the sums below overflow. The same
++// bound holds at runtime, and a floor of one megabyte is the smallest budget
++// that leaves each of the four shares room for a chunk of its own.
++#define NODE_STORAGE_SIZE_MIN 0x00100000UL
++#define NODE_STORAGE_SIZE_MAX 0x7FFFFFFEUL
++
++void setNodeStorageSize(lUInt32 bytes) {
++    if (0 == bytes) {
++        _nodeStorageSize = DOC_BUFFER_SIZE;
++        return;
++    }
++    if (bytes < NODE_STORAGE_SIZE_MIN || bytes > NODE_STORAGE_SIZE_MAX) {
++        CRLog::error("setNodeStorageSize(%u): out of range (%u..%u), keeping %u",
++                     bytes, (unsigned)NODE_STORAGE_SIZE_MIN, (unsigned)NODE_STORAGE_SIZE_MAX,
++                     _nodeStorageSize);
++        return;
++    }
++    _nodeStorageSize = bytes;
++}
++
++lUInt32 getNodeStorageSize() {
++    return _nodeStorageSize;
++}
++
++// One share of it, as a percentage, worked out in 64 bits so that a large
++// budget cannot overflow on the way to a small one.
++static lUInt32 nodeStorageShare(int percent) {
++    return (lUInt32)((lUInt64)_nodeStorageSize * (lUInt64)percent / 100);
++}
++
++// The traffic, which is a count and a clock and decides nothing. See
++// lvtinydom_private.h.
++static NodeStorageTraffic _nodeStorageTraffic = { 0, 0, 0, 0, 0, 0 };
++
++void noteNodeStorageWrite(unsigned long bytes, unsigned long long microseconds) {
++    _nodeStorageTraffic.writes++;
++    _nodeStorageTraffic.write_bytes += (lUInt64)bytes;
++    _nodeStorageTraffic.write_us += (lUInt64)microseconds;
++}
++
++void noteNodeStorageRead(unsigned long bytes, unsigned long long microseconds) {
++    _nodeStorageTraffic.reads++;
++    _nodeStorageTraffic.read_bytes += (lUInt64)bytes;
++    _nodeStorageTraffic.read_us += (lUInt64)microseconds;
++}
++
++void getNodeStorageTraffic(NodeStorageTraffic* out) {
++    if (out)
++        *out = _nodeStorageTraffic;
++}
++
++void resetNodeStorageTraffic() {
++    NodeStorageTraffic zero = { 0, 0, 0, 0, 0, 0 };
++    _nodeStorageTraffic = zero;
++}
++
++// And where a full render's own time went, which is the other half of the
++// question. See lvtinydom_private.h for what each phase is.
++static RenderPhases _renderPhases = { 0, 0, 0, 0, 0 };
++
++void noteRenderPhase(int phase, unsigned long long microseconds) {
++    switch (phase) {
++        case RENDER_PHASE_STYLES:
++            _renderPhases.styles_us += (lUInt64)microseconds;
++            break;
++        case RENDER_PHASE_REND_METHOD:
++            _renderPhases.rend_method_us += (lUInt64)microseconds;
++            break;
++        case RENDER_PHASE_FORMAT:
++            _renderPhases.renders++;
++            _renderPhases.format_us += (lUInt64)microseconds;
++            break;
++        case RENDER_PHASE_PAGES:
++            _renderPhases.pages_us += (lUInt64)microseconds;
++            break;
++        default:
++            break;
++    }
++}
++
++void getRenderPhases(RenderPhases* out) {
++    if (out)
++        *out = _renderPhases;
++}
++
++void resetRenderPhases() {
++    RenderPhases zero = { 0, 0, 0, 0, 0 };
++    _renderPhases = zero;
++}
++
++#define TEXT_CACHE_UNPACKED_SPACE  nodeStorageShare(25)
++#define TEXT_CACHE_CHUNK_SIZE      0x008000 // 32K
++#define ELEM_CACHE_UNPACKED_SPACE  nodeStorageShare(45)
++#define ELEM_CACHE_CHUNK_SIZE      0x004000 // 16K
++#define RECT_CACHE_UNPACKED_SPACE  nodeStorageShare(45)
+ #define RECT_CACHE_CHUNK_SIZE      0x00F000 // 64K
+-#define STYLE_CACHE_UNPACKED_SPACE (10 * DOC_BUFFER_SIZE / 100)
++#define STYLE_CACHE_UNPACKED_SPACE nodeStorageShare(10)
+ #define STYLE_CACHE_CHUNK_SIZE     0x00C000 // 48K
+ 
+ // default is to compress to use smaller cache files (but slower rendering
+diff --git a/crengine/src/lvtinydom/ldomtextstoragechunk.cpp b/crengine/src/lvtinydom/ldomtextstoragechunk.cpp
+--- a/crengine/src/lvtinydom/ldomtextstoragechunk.cpp
++++ b/crengine/src/lvtinydom/ldomtextstoragechunk.cpp
+@@ -30,6 +30,18 @@
+ #include "cachefile.h"
+ #include "datastorageitem.h"
+ 
++// libra2-linux round 58b: the clock the two counters below are read off.
++// steady_clock and not the wall clock, because what is wanted is an elapsed
++// time and a device that corrects its clock mid render must not make a chunk
++// write look like an hour.
++#include <chrono>
++
++static unsigned long long nodeStorageNowUs() {
++    return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
++}
++
+ /// create chunk to be read from cache file
+ ldomTextStorageChunk::ldomTextStorageChunk(ldomDataStorageManager* manager, lUInt16 index, lUInt32 compsize, lUInt32 uncompsize)
+         : _manager(manager)
+@@ -90,7 +102,13 @@
+ #if DEBUG_DOM_STORAGE == 1
+             CRLog::debug("Writing %d bytes of chunk %c%d to cache", _bufpos, _type, _index);
+ #endif
+-            if (!_manager->_cache->write(_manager->cacheType(), _index, _buf, _bufpos, COMPRESS_NODE_STORAGE_DATA)) {
++            // libra2-linux round 58b: this call is the compressor and the
++            // cache file, and on a relayout that does not fit the storage
++            // budget it is where the seconds go. Counted, not changed.
++            unsigned long long began = nodeStorageNowUs();
++            bool written = _manager->_cache->write(_manager->cacheType(), _index, _buf, _bufpos, COMPRESS_NODE_STORAGE_DATA);
++            noteNodeStorageWrite((unsigned long)_bufpos, nodeStorageNowUs() - began);
++            if (!written) {
+                 CRLog::error("Error while swapping of chunk %c%d to cache file", _type, _index);
+                 crFatalError(-1, "Error while swapping of chunk to cache file");
+                 return false;
+@@ -111,7 +129,12 @@
+     if (!_saved)
+         return false;
+     int size;
+-    if (!_manager->_cache->read(_manager->cacheType(), _index, _buf, size))
++    // libra2-linux round 58b: the other half of the traffic, the read back and
++    // the decompression. Counted, not changed.
++    unsigned long long began = nodeStorageNowUs();
++    bool got = _manager->_cache->read(_manager->cacheType(), _index, _buf, size);
++    noteNodeStorageRead(got ? (unsigned long)size : 0UL, nodeStorageNowUs() - began);
++    if (!got)
+         return false;
+     _bufsize = size;
+     _manager->_uncompressedSize += _bufsize;
+diff --git a/crengine/src/lvtinydom/ldomdocument.cpp b/crengine/src/lvtinydom/ldomdocument.cpp
+--- a/crengine/src/lvtinydom/ldomdocument.cpp
++++ b/crengine/src/lvtinydom/ldomdocument.cpp
+@@ -45,6 +45,17 @@
+ #include "ldomdatastoragemanager.h"
+ #include "lvtinydom_private.h"
+ #include "ldomblobcache.h"
++
++// libra2-linux round 58b: the clock the four render phases are timed on.
++// steady_clock and not the wall clock, for the reason ldomtextstoragechunk.cpp
++// gives: what is wanted is an elapsed time.
++#include <chrono>
++
++static unsigned long long renderPhaseNowUs() {
++    return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
++}
+ #include "../lvstream/lvbase64stream.h"
+ #include "../textlang.h"
+ 
+@@ -490,6 +501,9 @@
+             CRLog::warn("CRE: styles re-init needed after load, re-rendering\n");
+         }
+         CRLog::info("rendering context is changed - full render required...");
++        // libra2-linux round 58b: everything from here to the stylesheet being
++        // restored is phase 0, which is every node's style computed again.
++        unsigned long long phase_began = renderPhaseNowUs();
+         // Clear LFormattedTextRef cache
+         _renderedBlockCache.clear();
+         CRLog::trace("init format data...");
+@@ -527,9 +541,12 @@
+         getRootNode()->initNodeStyleRecursive(callback);
+         CRLog::trace("Restoring stylesheet...");
+         _stylesheet.pop();
++        noteRenderPhase(RENDER_PHASE_STYLES, renderPhaseNowUs() - phase_began);
+ 
+         CRLog::trace("init render method...");
++        phase_began = renderPhaseNowUs();
+         getRootNode()->initNodeRendMethodRecursive();
++        noteRenderPhase(RENDER_PHASE_REND_METHOD, renderPhaseNowUs() - phase_began);
+ 
+         //        getRootNode()->setFont( _def_font );
+         //        getRootNode()->setStyle( _def_style );
+@@ -563,7 +580,11 @@
+         context.setCallback(callback, numFinalBlocks);
+         //updateStyles();
+         CRLog::trace("rendering...");
++        // libra2-linux round 58b: phase 2, the formatter, which is the piece a
++        // reader would call laying the book out.
++        unsigned long long format_began = renderPhaseNowUs();
+         renderBlockElement(context, getRootNode(), 0, y0, width, usable_left_overflow, usable_right_overflow);
++        noteRenderPhase(RENDER_PHASE_FORMAT, renderPhaseNowUs() - format_began);
+         _rendered = true;
+ #if 0 //def _DEBUG
+         LVStreamRef ostream = LVOpenFileStream( "test_save_after_init_rend_method.xml", LVOM_WRITE );
+@@ -571,10 +592,13 @@
+ #endif
+         gc();
+         CRLog::trace("finalizing... fonts.length=%d", _fonts.length());
++        // libra2-linux round 58b: phase 3, the page list.
++        unsigned long long pages_began = renderPhaseNowUs();
+         context.Finalize();
+         updateRenderContext();
+         _pagesData.reset();
+         pages->serialize(_pagesData);
++        noteRenderPhase(RENDER_PHASE_PAGES, renderPhaseNowUs() - pages_began);
+         _renderedBlockCache.restoreSize(); // Restore original cache size
+ 
+         if (_nodeDisplayStyleHashInitial == NODE_DISPLAY_STYLE_HASH_UNINITIALIZED) {

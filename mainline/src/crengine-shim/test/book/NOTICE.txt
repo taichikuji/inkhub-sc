@@ -1,0 +1,18 @@
+The chapters in this directory are the first four chapters of
+
+    Pride and Prejudice, by Jane Austen, first published 1813.
+
+The work is in the public domain. The transcription was taken from Project
+Gutenberg's plain text edition, https://www.gutenberg.org/ebooks/1342, on
+3 September 2026, and reformatted into XHTML for this fixture: paragraphs
+rejoined, the 1894 George Allen edition's illustration blocks removed, and
+the transcription's underscore emphasis turned into <em>.
+
+Nothing of Project Gutenberg's own is here: no header, no trailer, no licence
+text, no trademark. Only Austen's words, which nobody owns.
+
+Why this book and not a shorter one. The headless test needs enough English
+prose that a page fills, that justification has something to stretch, and that
+hyphenation fires at least once at a line end. It also needs chapters, so the
+generated EPUB can carry a nested table of contents. Four chapters is about
+4,500 words, which is a couple of dozen pages on a 1264 by 1680 panel.

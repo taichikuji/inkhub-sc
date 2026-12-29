@@ -1,0 +1,241 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0014] Honor declared column groups and collapsed group borders
+
+Track column spans across groups and include group edges in collapsed cell
+borders. Rowspan and colspan cells draw only their exterior edges.
+
+--- a/crengine/src/lvrend.cpp
++++ b/crengine/src/lvrend.cpp
+@@ -284,6 +284,7 @@
+     bool width_auto; // true when no width or percent is specified
+     // LVPtrVector<CCRTableCell, false> cells; // not used
+     ldomNode* elem;
++    ldomNode* group;
+     CCRTableCol()
+             : index(0)
+             , width(0)
+@@ -295,7 +296,8 @@
+             , nrows(0)
+             , x(0) // sum of previous col widths
+             , width_auto(true)
+-            , elem(NULL) { }
++            , elem(NULL)
++            , group(NULL) { }
+     ~CCRTableCol() { }
+ };
+ 
+@@ -339,28 +341,33 @@
+ // then a style set on a cell wins over one on a row, which wins over
+ // a row group, column, column group and, lastly, table."
+ void collapse_border(css_style_ref_t& target_style, int& current_target_size,
+-                     int border_id, ldomNode* neighbour_node, bool use_neighbour_if_equal = false) {
++                     int border_id, ldomNode* neighbour_node, bool use_neighbour_if_equal = false,
++                     int source_border_id = -1) {
+     if (neighbour_node) {
+-        int neighbour_size = measureBorder(neighbour_node, border_id);
++        if (source_border_id < 0) source_border_id = border_id;
++        int neighbour_size = measureBorder(neighbour_node, source_border_id);
+         if (neighbour_size > current_target_size ||
+             (use_neighbour_if_equal && neighbour_size == current_target_size)) {
+             css_style_ref_t neighbour_style = neighbour_node->getStyle();
++            css_border_style_type_t source_style = source_border_id == 0 ? neighbour_style->border_style_top :
++                source_border_id == 1 ? neighbour_style->border_style_right :
++                source_border_id == 2 ? neighbour_style->border_style_bottom : neighbour_style->border_style_left;
+             switch (border_id) {
+                 case 0:
+-                    target_style->border_style_top = neighbour_style->border_style_top;
++                    target_style->border_style_top = source_style;
+                     break;
+                 case 1:
+-                    target_style->border_style_right = neighbour_style->border_style_right;
++                    target_style->border_style_right = source_style;
+                     break;
+                 case 2:
+-                    target_style->border_style_bottom = neighbour_style->border_style_bottom;
++                    target_style->border_style_bottom = source_style;
+                     break;
+                 case 3:
+-                    target_style->border_style_left = neighbour_style->border_style_left;
++                    target_style->border_style_left = source_style;
+                     break;
+             }
+-            target_style->border_width[border_id] = neighbour_style->border_width[border_id];
+-            target_style->border_color[border_id] = neighbour_style->border_color[border_id];
++            target_style->border_width[border_id] = neighbour_style->border_width[source_border_id];
++            target_style->border_color[border_id] = neighbour_style->border_color[source_border_id];
+             current_target_size = neighbour_size;
+         }
+     }
+@@ -441,10 +448,70 @@
+         }
+     }
+ 
++    // Column declarations have their own cursor: row/cell traversal must not
++    // reset it at every colgroup. Empty groups use span; child cols override it.
++    int ColumnSpan(ldomNode* node) {
++        lString32 value = node->getAttributeValue("span");
++        const lChar32* p = value.c_str();
++        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '\f')
++            ++p;
++        if (*p == '+')
++            ++p;
++        int span = 0;
++        while (*p >= '0' && *p <= '9') {
++            if (span < 1000) {
++                span = span * 10 + (*p - '0');
++                if (span > 1000)
++                    span = 1000;
++            }
++            ++p;
++        }
++        return span > 0 ? span : 1;
++    }
++
++    void DeclareColumn(ldomNode* column, ldomNode* group, int span, int& cursor) {
++        ExtendCols(cursor + span);
++        for (int i = 0; i < span; ++i) {
++            CCRTableCol* col = cols[cursor++];
++            col->elem = column;
++            col->group = group;
++            ldomNode* owner = column ? column : group;
++            css_length_t width = owner->getStyle()->width;
++            if (column && group && width.type == css_val_unspecified) {
++                owner = group;
++                width = group->getStyle()->width;
++            }
++            if (width.type == css_val_percent)
++                col->percent = width.value / 256;
++            else if (width.type != css_val_unspecified)
++                col->width = lengthToPx(owner, width, 0);
++        }
++    }
++
++    void DeclareColumns() {
++        int cursor = 0;
++        for (int i = 0; i < elem->getChildCount(); ++i) {
++            ldomNode* node = elem->getChildElementNode(i);
++            if (!node) continue;
++            if (node->getRendMethod() == erm_table_column)
++                DeclareColumn(node, NULL, ColumnSpan(node), cursor);
++            else if (node->getRendMethod() == erm_table_column_group) {
++                bool has_columns = false;
++                for (int j = 0; j < node->getChildCount(); ++j) {
++                    ldomNode* column = node->getChildElementNode(j);
++                    if (!column || column->getRendMethod() != erm_table_column) continue;
++                    has_columns = true;
++                    DeclareColumn(column, node, ColumnSpan(column), cursor);
++                }
++                if (!has_columns)
++                    DeclareColumn(NULL, node, ColumnSpan(node), cursor);
++            }
++        }
++    }
++
+     int LookupElem(ldomNode* el, int elem_direction, int state) {
+         if (!el->getChildCount())
+             return 0;
+-        int colindex = 0;
+         for (int i = 0; i < el->getChildCount(); i++) {
+             ldomNode* item = el->getChildElementNode(i);
+             if (item) {
+@@ -507,9 +574,8 @@
+                         } else {
+                         }
+                         break;
+-                    case erm_table_column_group: // table column group
+-                        // just fall into groups
+-                        LookupElem(item, item_direction, 0);
++                    case erm_table_column_group:
++                        // Handled in DeclareColumns(), including empty span groups.
+                         break;
+                     case erm_table_row: // table row
+                     {
+@@ -533,33 +599,9 @@
+                         //int res =
+                         LookupElem(item, item_direction, 1); // lookup row
+                     } break;
+-                    case erm_table_column: // table column
+-                    {
+-                        // cols width definitions
+-                        ExtendCols(colindex + 1);
+-                        CCRTableCol* col = cols[colindex];
+-                        col->elem = item;
+-                        /*
+-                        lString32 w = item->getAttributeValue(attr_width);
+-                        if (!w.empty()) {
+-                            // TODO: px, em, and other length types support
+-                            int wn = StrToIntPercent(w.c_str(), digitwidth);
+-                            if (wn<0)
+-                                col->percent = -wn;
+-                            else if (wn>0)
+-                                col->width = wn;
+-                        }
+-                        */
+-                        css_length_t w = style->width;
+-                        if (w.type == css_val_percent) { // %
+-                            col->percent = w.value / 256;
+-                        } else if (w.type != css_val_unspecified) { // px, em...
+-                            col->width = lengthToPx(item, w, 0);
+-                            // (0 as the base width for %, as % was dealt with just above)
+-                        }
+-                        // otherwise cell->percent and cell->width stay at 0
+-                        colindex++;
+-                    } break;
++                    case erm_table_column:
++                        // Handled in DeclareColumns().
++                        break;
+                     case erm_block: // render as block element (as containing other elements)
+                     case erm_final: // final element: render the whole of its content as single text block
+                         if (style->display == css_d_table_caption) {
+@@ -1147,6 +1189,43 @@
+                             collapse_border(newstyle, cell_border_left, 3, grp->elem);
+                         if (is_at_right)
+                             collapse_border(newstyle, cell_border_right, 1, grp->elem);
++                    }
++                    // CSS column and column-group borders participate only in
++                    // collapsed tables. RTL has already reversed cols, so edges
++                    // below are physical edges. Carry an internal right border
++                    // onto the next cell's left, which survives border suppression.
++                    int left = cell->col->index;
++                    int right = left + cell->colspan - 1;
++                    CCRTableCol* first = cols[left];
++                    CCRTableCol* last = cols[right];
++                    // Equal-width column candidates precede column groups.
++                    // Among peers, physical left wins in LTR, right in RTL.
++                    if (left > 0 && !is_rtl)
++                        collapse_border(newstyle, cell_border_left, 3, cols[left-1]->elem, false, 1);
++                    collapse_border(newstyle, cell_border_left, 3, first->elem);
++                    if (left > 0 && is_rtl)
++                        collapse_border(newstyle, cell_border_left, 3, cols[left-1]->elem, false, 1);
++                    collapse_border(newstyle, cell_border_right, 1, last->elem);
++                    bool group_start = left == 0 || cols[left-1]->group != first->group;
++                    if (group_start && left > 0 && !is_rtl)
++                        collapse_border(newstyle, cell_border_left, 3, cols[left-1]->group, false, 1);
++                    if (group_start)
++                        collapse_border(newstyle, cell_border_left, 3, first->group);
++                    if (group_start && left > 0 && is_rtl)
++                        collapse_border(newstyle, cell_border_left, 3, cols[left-1]->group, false, 1);
++                    if (right+1 == cols.length() || cols[right+1]->group != last->group)
++                        collapse_border(newstyle, cell_border_right, 1, last->group);
++                    if (is_at_top) {
++                        if (cell->colspan == 1)
++                            collapse_border(newstyle, cell_border_top, 0, first->elem);
++                        if (first->group == last->group)
++                            collapse_border(newstyle, cell_border_top, 0, first->group);
++                    }
++                    if (is_at_bottom) {
++                        if (cell->colspan == 1)
++                            collapse_border(newstyle, cell_border_bottom, 2, first->elem);
++                        if (first->group == last->group)
++                            collapse_border(newstyle, cell_border_bottom, 2, first->group);
+                     }
+                     // And we may finally get borders from the table itself ("elem")
+                     if (is_at_top)
+@@ -2351,6 +2430,7 @@
+                UnicodeToLocal(ldomXPointer(elem, 0).toString()).c_str());
+ #endif
+         applyTableFontScale(tbl_elem, table_font_scale);
++        DeclareColumns();
+         LookupElem(tbl_elem, direction, 0);
+         FixRowGroupsOrder();
+ #if MATHML_SUPPORT == 1

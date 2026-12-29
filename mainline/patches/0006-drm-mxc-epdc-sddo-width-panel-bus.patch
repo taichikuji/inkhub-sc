@@ -1,0 +1,162 @@
+Add an optional "sddo-width" device tree property (8 or 16, default 8)
+and program EPDC_TCE_CTRL's SDDO_WIDTH/PIXELS_PER_SDCLK from it, so a
+panel wired for a 16-bit source-driver data bus is driven 16 bits wide.
+
+Round 4c's fix (docs/plans/round-4c-line-drive.md), and the closing of
+the stripe artifact that has overlaid every render since first light
+(docs/kernel-boot-experiments.md sections 17-23). The measurement
+first (DEVIATIONS 142): on three independent photographs of three
+different sessions -- the section-23 full-0xFF fill, its 0x00
+counterpart and the section-22 DU matrix -- the stripes lie along the
+fb X axis (the source-driver axis; anisotropy of the artifact is 40x
+between axes) with a period of 8.0 fb pixels (measured 8.010, 7.936,
+8.008) at ~50% duty: alternating groups of ~4 driven and ~4 held
+source columns. Section 17's "5-6 px" reading was a misreading of a
+lesser photo. Nothing row-wise, nothing mode-dependent.
+
+The cause, transcribed rather than theorised (DEVIATIONS 143/144):
+the device's own NTX hardware config -- out/recon/hwcfg.bin, "HW
+CONFIG v3.6" -- carries bDisplayBusWidth = 1 at byte offset 51
+(struct NTXHWCFG_VAL, vendor ntx_hwconfig.h:60; the layout is
+self-validating against the same dump's bDisplayResolution = 16 at
+offset 47, the value round 1 measured and the running vendor kernel
+confirmed by printing panel_modes[16]'s name). The vendor EPDC driver
+maps bDisplayBusWidth 1 to EPDC_BUS_TYPE_16BITS
+(mxc_epdc_v2_fb.c:2364-2380) and programs, for THIS board only at
+this one register, a different value from mainline:
+
+  EPDC_TCE_CTRL, vendor (mxc_epdc_v2_fb.c:2485-2491):
+      VSCAN_HOLDOFF=4 | SDDO_WIDTH_16BIT | PIXELS_PER_SDCLK_8
+      = 0x00040007
+  EPDC_TCE_CTRL, mainline before this patch (epdc_hw.c, the
+  VSCAN_HOLDOFF | PIXELS_PER_SDCLK_4 write):
+      = 0x00040002
+
+Every other timing/TCE register in the two init paths is equal or an
+already-recorded, already-cleared divergence (the register-by-register
+table is DEVIATIONS 143). The mechanism fits the measurement exactly:
+the ED070KH3C3's source driver latches 16 SDDO lines -- eight 2-bit
+TFT pixels -- per SDCLK; driven 8 bits wide at 4 pixels per SDCLK,
+SDDO[15:8] never toggles, so every 8-pixel latch group gets 4 real
+pixels and 4 dead ones. Half the source columns hold old state
+through every update: a 50%-gray "white", an unscrubable ghost, and
+an 8-px stripe lattice, in every waveform mode and both WB modes,
+which is precisely the section 17-23 record. This is NOT dual-gate:
+the vendor leaves DUAL_SCAN disabled in every branch it has.
+
+Scope, provable: the property is read once at probe; absent (every
+tree in the wild) or invalid, sddo_width is 8 and the TCE_CTRL value
+this driver has always written, 0x40002 on this board, is written
+bit-for-bit -- the two new branches reduce to the old expression.
+With imx6sll-kobo-libra2.dts's new "sddo-width = <16>" the one
+register becomes the vendor's 0x40007. No voltage, VCOM, waveform,
+FORMAT, WB, or update-path register changes. The stock device is the
+existence proof that 0x40007 is safe on this glass: it is what the
+shipped kernel programs there every boot of its life.
+
+Pix-clock disposition: SDCLK is the pix clock divided by
+PIXELS_PER_SDCLK, so at the achievable 101.6 MHz (section 17's parked
+warning; 120 MHz nominal) the source-driver clock moves from 25.4 MHz
+(8-bit, overdriven) to 12.7 MHz against the vendor's 15 MHz -- the
+gentle direction. The whole-frame scan stays ~18% slower than stock
+(~72 Hz vs 85 Hz), lengthening waveform phases proportionally, which
+six field sessions have already run without harm on the driven half
+of the panel. The stripe artifact is fully explained without the
+clock; the 101.6-vs-120 item stays parked, now with no artifact
+attributed to it.
+
+Predictions, pass/fail on sight at the next field session:
+ 1. Full-screen 0xFF: TRUE WHITE, no stripe lattice, for the first
+    time outside Kobo software.
+ 2. The 16-step ramp (force_wv_mode=2): 16 clean monotone steps
+    (section 22 proved monotone on the driven half already).
+ 3. A full-white GC16 pass: the "Powered off" ghost visibly scrubbed
+    (section 23 gated the scrub on exactly this fix -- a pass that
+    drives half its lines cannot scrub).
+ 4. The DU matrix re-run: section 22 leg-2 semantics, minus the
+    stripes, for the record.
+If the 0xFF field still stripes at 8 px after this patch, the bus
+width reading is falsified and the next suspect is the update path,
+not this register: revert the DTS property and say so.
+
+--- a/Documentation/devicetree/bindings/display/imx/fsl,mxc-epdc.yaml
++++ b/Documentation/devicetree/bindings/display/imx/fsl,mxc-epdc.yaml
+@@ -75,6 +75,16 @@
+     $ref: /schemas/types.yaml#/definitions/uint32
+     maxItems: 1
+ 
++  sddo-width:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    enum: [8, 16]
++    default: 8
++    description:
++      Width in lines of the source-driver data bus (SDDO) the panel is
++      wired for. Panels with a 16-bit bus latch eight 2-bit TFT pixels
++      per SDCLK; driving them 8-bit wide leaves half of each pixel
++      group undriven.
++
+   timing:
+     $ref: /display/panel/panel-timing.yaml#
+ 
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -71,6 +71,7 @@
+ 	u32 gdoe_offs;
+ 	u32 gdclk_offs;
+ 	u32 num_ce;
++	u32 sddo_width;
+ };
+ 
+ struct clk;
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -176,6 +176,24 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Optional: the panel's source-driver data bus width (the EPDC's
++	 * SDDO bus), 8 or 16 lines.  Panels wired for 16 latch two bytes
++	 * per SDCLK; driving them with the 8-bit default leaves SDDO[15:8]
++	 * idle and half of every latched pixel group never driven.  Absent
++	 * or invalid means 8, which programs EPDC_TCE_CTRL exactly as this
++	 * driver always has.
++	 */
++	priv->imx_mode.sddo_width = 8;
++	of_property_read_u32(drm->dev->of_node, "sddo-width",
++			     &priv->imx_mode.sddo_width);
++	if (priv->imx_mode.sddo_width != 8 &&
++	    priv->imx_mode.sddo_width != 16) {
++		dev_warn(drm->dev, "invalid sddo-width %u, using 8\n",
++			 priv->imx_mode.sddo_width);
++		priv->imx_mode.sddo_width = 8;
++	}
++
+ 	ret = of_get_display_timing(drm->dev->of_node, "timing", &priv->timing);
+ 	if (ret)
+ 		return ret;
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+@@ -392,13 +392,18 @@
+ 	 * LVDS_MODE_CE = DISABLED
+ 	 * LVDS_MODE = DISABLED
+ 	 * DUAL_SCAN = DISABLED
+-	 * SDDO_WIDTH = 8bit
+-	 * PIXELS_PER_SDCLK = 4
++	 * SDDO_WIDTH = sddo-width from the device tree (8bit if absent)
++	 * PIXELS_PER_SDCLK = 8 on a 16-bit bus, else 4 (2-bit TFT pixels:
++	 *                    one full bus latch per SDCLK either way)
+ 	 */
+ 	reg_val =
+ 	    ((priv->imx_mode.vscan_holdoff << EPDC_TCE_CTRL_VSCAN_HOLDOFF_OFFSET) &
+-	     EPDC_TCE_CTRL_VSCAN_HOLDOFF_MASK)
+-	    | EPDC_TCE_CTRL_PIXELS_PER_SDCLK_4;
++	     EPDC_TCE_CTRL_VSCAN_HOLDOFF_MASK);
++	if (priv->imx_mode.sddo_width == 16)
++		reg_val |= EPDC_TCE_CTRL_SDDO_WIDTH_16BIT
++			| EPDC_TCE_CTRL_PIXELS_PER_SDCLK_8;
++	else
++		reg_val |= EPDC_TCE_CTRL_PIXELS_PER_SDCLK_4;
+ 	epdc_write(priv, EPDC_TCE_CTRL, reg_val);
+ 
+ 	/* EPDC_TCE_HSCAN */

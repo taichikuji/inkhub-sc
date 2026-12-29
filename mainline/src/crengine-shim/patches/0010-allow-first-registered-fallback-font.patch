@@ -1,0 +1,24 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0010] Accept fallback font at registered index zero
+
+Index zero is a valid registered font. Reject a missing or zero-score match,
+not the first entry: the shipped Gelasio regular font can occupy that entry.
+Keep nonexistent families out of the fallback chain; CalcFallbackMatch returns
+zero for them. The shim regression covers a manager with only one registered
+font and then a request for an absent family.
+
+The changed production fallback chain is included in the existing global
+render settings hash, so cached documents reflow without a format bump.
+
+diff --git a/crengine/src/lvfont/lvfontcache.cpp b/crengine/src/lvfont/lvfontcache.cpp
+--- a/crengine/src/lvfont/lvfontcache.cpp
++++ b/crengine/src/lvfont/lvfontcache.cpp
+@@ -63,7 +63,7 @@ LVFontCacheItem* LVFontCache::findFallback(lString8 face, int size) {
+             best_index = i;
+         }
+     }
+-    if (best_index <= 0)
++    if (best_index < 0 || best_match <= 0)
+         return NULL;
+     if (best_instance_match >= best_match)
+         return _instance_list[best_instance_index];

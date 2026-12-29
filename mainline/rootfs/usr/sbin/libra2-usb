@@ -1,0 +1,991 @@
+#!/bin/sh
+#
+# libra2-usb - hand the books partition to a computer, and take it back.
+#
+# One process per question, one line per answer, a plain reason on stderr and a
+# non-zero status whenever the answer is no. That shape is the launcher's:
+# it runs this and puts what comes back in front of the reader, so every
+# sentence here is a sentence a reader can read, with the engineering after it
+# in brackets on the SAME line (DEVIATIONS 325 - the launcher shows the last
+# line of stderr, so a reason that wraps onto a second line hides itself).
+#
+#   libra2-usb status      six "key<TAB>value" lines
+#   libra2-usb share       hand the card to the computer
+#   libra2-usb unshare     take it back
+#   libra2-usb watch       wait for the computer to let go, then take it back
+#
+# WHO IS IN THE WAY, AND WHOSE JOB IT IS TO MOVE THEM. A holder is either
+# something this system started or something the reader started, and the two
+# get opposite treatment. A daemon of ours keeps a log open on the card
+# because we told it to, so it is this helper's to stand down before the share
+# and start again after it, and a refusal that named one would be this device
+# blaming the reader for something this device is doing. An app is the
+# reader's, and only they can close it, so the refusal stands and says which
+# one. See "the daemons that stand down" below.
+#
+# WHAT SHARING ACTUALLY IS. /etc/init.d/S05libra2-usbgadget builds one gadget
+# with a network interface and a removable drive in it, and the drive starts
+# with no medium in it. Sharing writes the partition into the LUN's backing
+# file; unsharing empties it. The gadget is never rebuilt and the USB device
+# never re-enumerates, so the network - and every ssh session on it, and the
+# launcher's own connection - is untouched from one end of this to the other.
+# The alternative, adding and removing the storage function, is not available:
+# the kernel refuses to link a function into a bound gadget outright
+# (drivers/usb/gadget/configfs.c:446) and force-unbinds the whole gadget when
+# one is unlinked (:501-502).
+#
+# WHY THE CARD IS UNMOUNTED FIRST, AND NOT NEGOTIABLE. Two systems writing one
+# FAT filesystem with no lock between them corrupts it, every time, and neither
+# side finds out until later. So the device gives the card up completely before
+# the computer sees it, and does not take it back until the computer has let
+# go. Everything below is in service of making those two moments safe.
+#
+# POSIX sh, busybox ash on the device.
+#
+# shellcheck source=/dev/null
+
+set -u
+
+PROG=libra2-usb
+
+die() {
+	printf '%s: %s\n' "${PROG}" "$*" >&2
+	exit 1
+}
+
+say() {
+	printf '%s\n' "$*"
+}
+
+# Said by the watcher, which nobody is reading the output of: it is started by
+# "share" and outlives the process that started it, so its only reader is the
+# log. The launcher learns the card came back by asking "status" again.
+note() {
+	printf '%s: %s\n' "${PROG}" "$*"
+	logger -t "${PROG}" "$*" 2>/dev/null || true
+}
+
+# Everything this reads from the system, overridable from the environment for
+# the reason S15libra2-cpufreq's two roots are: it is what lets
+# tests/86-usb-share.sh drive the whole state machine against a configfs tree
+# and a /proc it built itself. None of these overrides exists on the device.
+LAYOUT="${LIBRA2_USB_LAYOUT:-/etc/libra2-linux/layout.conf}"
+[ -r "${LAYOUT}" ] || die "This device is not set up to connect to a computer. (no ${LAYOUT})"
+. "${LAYOUT}"
+
+G="${LIBRA2_USB_GADGET_DIR:-${USB_GADGET_CONFIGFS}/usb_gadget/${USB_GADGET_NAME}}"
+LUN="${G}/functions/${USB_GADGET_STORAGE_FUNCTION}/${USB_GADGET_STORAGE_LUN}"
+UDC_DIR="${LIBRA2_USB_UDC_DIR:-/sys/class/udc}"
+PROC="${LIBRA2_USB_PROC:-/proc}"
+MOUNTS="${LIBRA2_USB_MOUNTS:-${PROC}/mounts}"
+PART="${LIBRA2_USB_PART:-${LOG_PART}}"
+MP="${LIBRA2_USB_MOUNTPOINT:-${LOG_MOUNTPOINT}}"
+RUN_DIR="${LIBRA2_USB_RUN_DIR:-${USB_SHARE_RUN_DIR}}"
+SYSLOG_INIT="${LIBRA2_USB_SYSLOG_INIT:-/etc/init.d/S01syslogd}"
+ORIENTD_INIT="${LIBRA2_USB_ORIENTD_INIT:-/etc/init.d/S48libra2-orientd}"
+POWERD_INIT="${LIBRA2_USB_POWERD_INIT:-/etc/init.d/S45libra2-power}"
+# NOT an init script, and it is the only one of the three that is not: the
+# Wi-Fi book share has no init script because nothing starts it at boot. The
+# wrapper takes the same two words - start and stop - so it fits daemon_init
+# with no case of its own. Round 28.
+SHARE_WIFI_HELPER="${LIBRA2_USB_SHARE_WIFI:-/usr/sbin/libra2-share-wifi}"
+# And round 30's, which holds the card the same way and for the same reason.
+CALIBRE_HELPER="${LIBRA2_USB_CALIBRE:-/usr/sbin/libra2-calibre}"
+RADIOD_INIT="${LIBRA2_USB_RADIOD_INIT:-/etc/init.d/S49libra2-radiod}"
+APPS_DIR="${LIBRA2_USB_APPS_DIR:-/apps}"
+APPS_USER_DIR="${LIBRA2_USB_APPS_USER_DIR:-/apps-user}"
+SELF="${LIBRA2_USB_SELF:-/usr/sbin/libra2-usb}"
+APPMOUNT="${LIBRA2_USB_APPMOUNT:-/usr/sbin/libra2-appmount}"
+POLL="${LIBRA2_USB_POLL:-${USB_SHARE_POLL_SECONDS}}"
+GRACE="${LIBRA2_USB_CABLE_GRACE:-${USB_SHARE_CABLE_GRACE_POLLS}}"
+
+MARKER="${RUN_DIR}/${USB_SHARE_SYSLOG_MARKER}"
+WATCH_PID="${RUN_DIR}/${USB_SHARE_WATCH_PIDFILE}"
+PAUSED="${RUN_DIR}/${USB_SHARE_PAUSED_FILE}"
+
+usage() {
+	cat <<'EOF'
+usage: libra2-usb COMMAND
+
+  status     one "key<TAB>value" line each for gadget, cable, storage, card,
+             holders and paused.
+  share      unmount the books partition and show it to the computer as a
+             drive. Stands down the system's own daemons that hold the card;
+             refuses, with a reason, when an app of the reader's still has it.
+  unshare    take the card back from the computer, mount it, check it only
+             if it will not mount, and start again exactly the daemons share
+             stood down.
+  watch      wait for the computer to eject the drive or the cable to go,
+             then do what unshare does. Started by share; it logs rather
+             than printing, because nothing is reading its output.
+
+Every command exits non-zero with a reason on stderr when it does not do what
+it was asked.
+EOF
+}
+
+# --- what is true right now -------------------------------------------------
+
+# The gadget is ready when it exists AND is bound to a controller. A gadget
+# directory with an empty UDC file is a gadget no computer can see.
+gadget_ready() {
+	[ -f "${G}/UDC" ] || return 1
+	[ -n "$(cat "${G}/UDC" 2>/dev/null)" ]
+}
+
+# The LUN's DIRECTORY, not its file. On the device the file is always there
+# and reads empty when there is no medium; in a tree somebody built by hand it
+# only appears once something has been put in it, and a check that could not
+# tell those two apart would call a working gadget broken.
+storage_present() {
+	[ -d "${LUN}" ]
+}
+
+# The kernel's own answer, not a state file of ours: the LUN's backing file is
+# the share. A file of ours could disagree with it, and the one that would be
+# wrong is ours.
+lun_backing() {
+	cat "${LUN}/file" 2>/dev/null || true
+}
+
+is_shared() {
+	[ -n "$(lun_backing)" ]
+}
+
+card_present() {
+	[ -e "${PART}" ]
+}
+
+# Field 1 is the device and field 2 is the mount point, and BOTH are checked.
+# Checking only the mount point is how a program ends up satisfied by any
+# filesystem that happens to be mounted there.
+card_mounted() {
+	[ -r "${MOUNTS}" ] || return 1
+	awk -v d="${PART}" -v m="${MP}" \
+		'$1 == d && $2 == m { found = 1 } END { exit !found }' "${MOUNTS}"
+}
+
+# The cable, as the controller reports it. "configured" is a host that has
+# enumerated us and is talking; anything else is a cable that is out, or in a
+# charger, or in a machine that has not finished.
+cable_state() {
+	for u in "${UDC_DIR}"/*; do
+		[ -r "${u}/state" ] || continue
+		read -r s <"${u}/state" || continue
+		case "${s}" in
+		configured) printf 'connected\n' ;;
+		*) printf 'disconnected\n' ;;
+		esac
+		return 0
+	done
+	printf 'unknown\n'
+}
+
+# Is anything at all using the card? fuser is the authority here, and it is
+# the authority because it compares the filesystem's DEVICE NUMBER rather than
+# matching path prefixes, so it catches a holder whose path does not look like
+# the mount point at all. What it does not do is say who: it answers in pids.
+card_busy() {
+	command -v fuser >/dev/null 2>&1 || return 1
+	fuser -m "${MP}" >/dev/null 2>&1
+}
+
+# --- who is holding the card, and which of them are ours --------------------
+
+# The daemons this system starts that keep a file open on the card, IN THE
+# ORDER THEY ARE STOOD DOWN. They come back in the reverse of it.
+#
+# One name today. syslogd is not in this list and must not join it: it is
+# MOVED rather than stopped, so the minutes worth logging are the minutes
+# that still get logged (see "the log" below).
+#
+# libra2-powerd JOINS THE LIST IN ROUND 14f, which is what docs/apps.md
+# section 15 said would happen "when a power round un-neuters that script".
+# S45libra2-power really starts it now (DEVIATIONS 376), and powerd opens
+# ${LOG_MOUNTPOINT}/libra2-linux/log/power.log once at start and holds it for
+# its whole life (powerd.c, open_log). That is a descriptor on the card, so
+# without this it would land in HOLD_OTHER and every "Connect to computer"
+# would refuse with "not something this can close for you" - naming the
+# device's own power manager as the reason the reader cannot have their card.
+#
+# It is LAST in the stop order, so it is first back. A failure to stand
+# orientd down aborts before anything touches power management, and the
+# stretch with no power manager is as short as this helper can make it.
+# Nothing sleeps while it is stopped, which is stronger than the marker it
+# would otherwise be holding both timers off against; the marker stays,
+# because a bench session that shares the card without going through these
+# init scripts still needs it.
+# dufs JOINS THE LIST IN ROUND 28, and the name is the PROGRAM's rather than
+# the wrapper's because that is what the scan above finds: /proc/<pid>/comm
+# for the file server is "dufs". /usr/sbin/libra2-share-wifi starts it with
+# its working directory inside the books directory, deliberately, so it lands
+# here rather than in HOLD_OTHER (docs/wifi-share.md).
+#
+# WITHOUT THIS, THE FAILURE IS THE BAD ONE. A share that unmounted the card
+# under a running file server would leave every upload landing on the empty
+# /mnt/onboard on p1, which is the trap docs/apps.md section 4 spends a page
+# on, and the reader at the browser would see each one succeed.
+#
+# It is FIRST in the stop order and therefore last back, which is the
+# opposite end from libra2-powerd and for the opposite reason: this is the
+# one of the three a reader deliberately switched on, so it is the one whose
+# absence they would notice, and the stretch with no file server should cover
+# the whole share rather than start part way through it.
+# AND libra2-calibred JOINS IT IN ROUND 30, for dufs's reason exactly: it is
+# started with its working directory inside the books directory, so the scan
+# finds it, and a share that unmounted the card under it would leave every book
+# calibre sent landing on the empty /mnt/onboard on p1 while calibre reported
+# each one as copied. It is beside dufs at the front of the order for the same
+# reason as well - it is the other thing on this page a reader switched on
+# deliberately.
+# Radio policy also holds radio.log on the card. Pause policy, not the Wi-Fi
+# connection itself; the ordinary reverse-order resume restarts it after mount.
+SYSTEM_DAEMONS="dufs libra2-calibred libra2-radiod libra2-orientd libra2-powerd"
+
+# The init script that starts and stops one of them, or a non-zero status
+# when the name is not one of ours. This is the ONE place a name is decided
+# to be a system daemon; SYSTEM_DAEMONS above only says in what order.
+daemon_init() {
+	case "$1" in
+	libra2-orientd) printf '%s' "${ORIENTD_INIT}" ;;
+	libra2-powerd) printf '%s' "${POWERD_INIT}" ;;
+	dufs) printf '%s' "${SHARE_WIFI_HELPER}" ;;
+	libra2-calibred) printf '%s' "${CALIBRE_HELPER}" ;;
+	libra2-radiod) printf '%s' "${RADIOD_INIT}" ;;
+	*) return 1 ;;
+	esac
+}
+
+# What the reader calls it. Lower case and no leading article of its own,
+# because it is used mid-sentence in both the pausing and the starting line.
+daemon_words() {
+	case "$1" in
+	libra2-orientd) printf '%s' "the orientation sensor" ;;
+	libra2-powerd) printf '%s' "sleep and battery" ;;
+	dufs) printf '%s' "sharing books over Wi-Fi" ;;
+	libra2-calibred) printf '%s' "the calibre connection" ;;
+	libra2-radiod) printf '%s' "radio power management" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+# The app directory a path belongs to, or a non-zero status when it belongs
+# to none. An app on this system is a directory under /apps (built in) or
+# /apps-user (installed from the card), and that is what makes "is this the
+# reader's?" a question with an answer rather than a list of program names
+# kept up to date by hand.
+app_root() {
+	for base in "${APPS_DIR}" "${APPS_USER_DIR}"; do
+		case "$1" in
+		"${base}"/*)
+			rest="${1#"${base}"/}"
+			printf '%s/%s' "${base}" "${rest%%/*}"
+			return 0
+			;;
+		esac
+	done
+	return 1
+}
+
+# What the reader calls an app: the name out of its own manifest, and the
+# directory it lives in when there is no manifest to read. The NAME AND NOT
+# THE PROCESS: a running KOReader appears in /proc as its interpreter, and
+# "close luajit first" is not a sentence anybody can act on.
+app_label() {
+	if [ -r "$1/app.conf" ]; then
+		label="$(awk '/^name=/ { sub(/^name=/, ""); print; exit }' \
+			"$1/app.conf" 2>/dev/null || true)"
+		if [ -n "${label}" ]; then
+			printf '%s' "${label}"
+			return 0
+		fi
+	fi
+	printf '%s' "${1##*/}"
+}
+
+# Who is using the card, BY NAME and BY CLASS, which is the half fuser cannot
+# do and the half the reader needs: "close what you are reading" is only
+# useful with the program named, and only fair when the program is theirs.
+# cwd, root, exe, every open descriptor and every mapped file are all counted,
+# because any one of them pins the mount and umount will refuse for any one of
+# them.
+#
+# This is also the half a test can drive: a walk of /proc can be pointed at a
+# /proc built out of ordinary directories and symlinks, where fuser needs a
+# real mounted filesystem to compare device numbers against. The two are used
+# together below, and nothing either of them misses is missed for long: the
+# umount refuses, with its own sentence.
+#
+# Five globals rather than a printed table, because a pipeline into a while
+# loop is a subshell here and nothing set in one comes back:
+#
+#   HOLD_ALL         every holder, in the order /proc was walked. This is
+#                    what status prints, unclassified, because status
+#                    answers "what is true" and not "what should be done".
+#   HOLD_SYSTEM      the daemons above. Ours to stand down.
+#   HOLD_APP         one entry per app, by directory name, deduplicated:
+#                    an app is several processes and the reader has one
+#                    thing to close.
+#   HOLD_APP_LABEL   the same apps as the reader's own words for them,
+#                    already joined into a list a sentence can carry.
+#   HOLD_OTHER       named, and neither. Said plainly rather than guessed at.
+#
+# Returns 0 when anything at all is holding the card.
+scan_holders() {
+	HOLD_ALL=""
+	HOLD_SYSTEM=""
+	HOLD_APP=""
+	HOLD_APP_LABEL=""
+	HOLD_OTHER=""
+	for d in "${PROC}"/[0-9]*; do
+		[ -d "${d}" ] || continue
+		pid="${d##*/}"
+		[ "${pid}" = "$$" ] && continue
+		hit=0
+		for l in "${d}/cwd" "${d}/root" "${d}/exe" "${d}"/fd/*; do
+			[ -L "${l}" ] || continue
+			t="$(readlink "${l}" 2>/dev/null)" || continue
+			case "${t}" in
+			"${MP}" | "${MP}"/*)
+				hit=1
+				break
+				;;
+			esac
+		done
+		if [ "${hit}" -eq 0 ] && [ -r "${d}/maps" ]; then
+			while read -r _ _ _ _ _ path; do
+				case "${path}" in
+				"${MP}" | "${MP}"/*)
+					hit=1
+					break
+					;;
+				esac
+			done <"${d}/maps"
+		fi
+		[ "${hit}" -eq 1 ] || continue
+		name="$(cat "${d}/comm" 2>/dev/null || true)"
+		name="${name:-${pid}}"
+		HOLD_ALL="${HOLD_ALL}${name} "
+
+		if daemon_init "${name}" >/dev/null 2>&1; then
+			case " ${HOLD_SYSTEM} " in
+			*" ${name} "*) ;;
+			*) HOLD_SYSTEM="${HOLD_SYSTEM}${name} " ;;
+			esac
+			continue
+		fi
+
+		# exe first and cwd after it: the process itself is the better
+		# answer, and a wrapper shell whose exe is /bin/busybox is still
+		# sitting in the app directory it was launched from.
+		root=""
+		for l in "${d}/exe" "${d}/cwd" "${d}/root"; do
+			[ -L "${l}" ] || continue
+			t="$(readlink "${l}" 2>/dev/null)" || continue
+			root="$(app_root "${t}")" && break
+			root=""
+		done
+		if [ -z "${root}" ]; then
+			case " ${HOLD_OTHER} " in
+			*" ${name} "*) ;;
+			*) HOLD_OTHER="${HOLD_OTHER}${name} " ;;
+			esac
+			continue
+		fi
+		app="${root##*/}"
+		case " ${HOLD_APP} " in
+		*" ${app} "*) continue ;;
+		esac
+		HOLD_APP="${HOLD_APP}${app} "
+		label="$(app_label "${root}")"
+		if [ -z "${HOLD_APP_LABEL}" ]; then
+			HOLD_APP_LABEL="${label}"
+		else
+			HOLD_APP_LABEL="${HOLD_APP_LABEL}, ${label}"
+		fi
+	done
+
+	# "KOReader and Terminal" rather than "KOReader, Terminal". Glass copy,
+	# so the last comma becomes the word a person would write. The strips
+	# take the LAST separator, which is the only one that changes.
+	case "${HOLD_APP_LABEL}" in
+	*", "*)
+		HOLD_APP_LABEL="${HOLD_APP_LABEL%, *} and ${HOLD_APP_LABEL##*, }"
+		;;
+	esac
+
+	HOLD_ALL="${HOLD_ALL% }"
+	HOLD_SYSTEM="${HOLD_SYSTEM% }"
+	HOLD_APP="${HOLD_APP% }"
+	HOLD_OTHER="${HOLD_OTHER% }"
+	[ -n "${HOLD_ALL}" ]
+}
+
+# The names alone, in the order they were found, for status.
+holders() {
+	scan_holders || true
+	printf '%s' "${HOLD_ALL}"
+}
+
+# --- the log, which lives on the card and cannot while it is gone -----------
+#
+# syslogd holds ${LOG_MOUNTPOINT}/.../messages open, so it is ALWAYS a holder
+# and the card can never be unmounted with it there. Stopping it would lose
+# the log of exactly the minutes worth logging, so it is moved instead: the
+# marker below is what /etc/default/syslogd reads to choose between the card
+# and RAM, and a restart is what makes the choice take.
+log_off_card() {
+	mkdir -p "${RUN_DIR}" || return 1
+	: >"${MARKER}" || return 1
+	"${SYSLOG_INIT}" restart >/dev/null 2>&1 || return 1
+	return 0
+}
+
+# The restart is NOT only about the marker. syslogd holds a descriptor on an
+# inode, not on a path, so after the card has been unmounted and mounted again
+# a logger that was never restarted goes on writing into the directory that
+# was underneath the mount point. Every path here that mounts the card calls
+# this afterwards, whether or not the marker was ever down.
+log_on_card() {
+	rm -f "${MARKER}"
+	"${SYSLOG_INIT}" restart >/dev/null 2>&1 || return 1
+	return 0
+}
+
+# --- the daemons that stand down, and come back -----------------------------
+#
+# syslogd is moved because stopping it would lose the log of exactly the
+# minutes worth having. Every other daemon of ours that holds the card is
+# STOPPED instead, and the difference is that they have nowhere else to write.
+#
+# WHY STOPPED AND NOT SIGNALLED. The obvious cheaper answer is to tell the
+# daemon to let its log go and carry on measuring. libra2-orientd cannot be
+# told: it opens the file once, in main, and holds the handle for the life of
+# the process (orientd.c, the -l option), and it installs handlers for SIGTERM,
+# SIGINT and SIGPIPE and for nothing else. A SIGHUP that reopened the same path
+# would be worse than useless, because with the card unmounted that path is an
+# ordinary directory on the rootfs, so every line would go somewhere that looks
+# like the card, is not, and is hidden again the moment the card comes back.
+# Telling it to write somewhere ELSE would mean giving it syslogd's whole
+# marker mechanism in C, for a daemon whose job is to notice which way up the
+# device is being held while the reader is standing at a computer looking at a
+# screen that does not rotate. So it stops, and the restart re-reads the auto
+# rotate switch off the card on the way back, which a signalled daemon would
+# not have done.
+#
+# WHAT COVERS A HELPER THAT DIED IN THE MIDDLE. The process that stands them
+# down is not the process that brings them back: share starts a watcher and
+# returns, and the watcher or a later unshare is what starts them again. So the
+# record is a file and not a variable. One name per line, in the order they
+# were stopped, and it is the ONLY thing unshare reads to decide what to start:
+# what comes back is exactly what went down, and never the list of what could
+# have. A helper killed between the two halves leaves the file behind, and the
+# next unshare finds it, puts them back and takes it away. A reboot is covered
+# by the init scripts' own start, and status prints the file so a device that
+# is in neither state says so out loud.
+
+# Stops the daemons named in HOLD_SYSTEM, which the caller's scan_holders set.
+# Sets PAUSE_FAIL and returns non-zero when it could not keep the record; the
+# caller undoes the rest and refuses, because a pause nothing wrote down is a
+# daemon that never comes back.
+pause_system_holders() {
+	PAUSE_FAIL=""
+	[ -n "${HOLD_SYSTEM}" ] || return 0
+
+	if ! mkdir -p "${RUN_DIR}"; then
+		PAUSE_FAIL="${RUN_DIR} could not be made"
+		return 1
+	fi
+
+	for want in ${SYSTEM_DAEMONS}; do
+		case " ${HOLD_SYSTEM} " in
+		*" ${want} "*) ;;
+		*) continue ;;
+		esac
+		init="$(daemon_init "${want}")" || continue
+
+		# The record goes down BEFORE the stop. A helper killed between
+		# the two would otherwise leave a stopped daemon nothing knows
+		# about, which is the one outcome this file exists to prevent.
+		if ! printf '%s\n' "${want}" >>"${PAUSED}"; then
+			PAUSE_FAIL="${PAUSED} could not be written"
+			return 1
+		fi
+		"${init}" stop >/dev/null 2>&1 || true
+		words="$(daemon_words "${want}")"
+		say "Pausing ${words} while the card is shared. (${want} keeps its log on the card, and it is started again when the card comes back)"
+	done
+	return 0
+}
+
+# Starts again exactly what the file names, in the reverse of the order they
+# were stopped, and leaves their names in RESUMED for the caller to say.
+#
+# ONLY EVER CALLED WITH THE CARD MOUNTED. A daemon started while the card is
+# gone opens its log on the rootfs underneath the mount point, which is the
+# trap the whole of this section is about. Every path that fails to bring the
+# card back leaves the file alone instead, so the next unshare that does bring
+# it back is the one that starts them.
+resume_system_holders() {
+	RESUMED=""
+	[ -f "${PAUSED}" ] || return 0
+	while read -r n; do
+		[ -n "${n}" ] || continue
+		RESUMED="${n} ${RESUMED}"
+	done <"${PAUSED}"
+	RESUMED="${RESUMED% }"
+	rm -f "${PAUSED}"
+	for n in ${RESUMED}; do
+		init="$(daemon_init "${n}")" || continue
+		"${init}" start >/dev/null 2>&1 || true
+	done
+	return 0
+}
+
+# The line for each of them, said once and written once, because unshare can
+# finish in three places and three copies of a sentence are three sentences
+# that can come to differ.
+say_resumed() {
+	for n in ${RESUMED}; do
+		words="$(daemon_words "${n}")"
+		say "Starting ${words} again, now that the card is back. (${n} is running, and its log is on the card again)"
+	done
+}
+
+# The same, for the watcher, whose only reader is the log.
+note_resumed() {
+	for n in ${RESUMED}; do
+		note "${n} is running again"
+	done
+}
+
+# --- taking the card back ---------------------------------------------------
+
+# One mount, with the options layout.conf names, so that the mount S00 makes
+# at boot and the mount this makes afterwards cannot come to differ.
+mount_card() {
+	mount -t vfat -o "${LOG_MOUNT_OPTIONS}" "${PART}" "${MP}"
+}
+
+# check_and_mount - the second half of unshare, and of the watcher.
+#
+# THE MOUNT FIRST, AND THE CHECK ONLY WHEN THE MOUNT WILL NOT HAVE IT. It was
+# the other way round until build 278, and on this device that order could
+# never have worked. fsck.vfat -a on the 32 GB card every Libra 2 ships with
+# grew to 450,480 kB resident, this machine has 503,744 kB and no swap, and the
+# kernel killed the check when the launcher next asked for a page. Another day
+# and it could have taken the launcher (DEVIATIONS 373). A check that cannot
+# finish is not a check, and a card that mounts is a card the reader can
+# have: so it is mounted, and the note says out loud that nothing looked at
+# it.
+#
+# When the mount does refuse, the check has something to do, and it runs under
+# USB_SHARE_FSCK_MEMORY_KB as the address space its subshell may have. A
+# checker that is missing, that will not take the cap or that dies inside it is
+# said rather than worked around, and the mount is tried a second time either
+# way: refusing the reader their own books helps nobody as long as the sentence
+# says what happened. The caller is what turns a second refusal into the line
+# that sends the card to a computer.
+check_and_mount() {
+	if mount_card; then
+		FSCK_NOTE="mounted without a check"
+		apps_back
+		return 0
+	fi
+
+	# The cap is proved before it is leant on: a ulimit that would not take
+	# is a check with the whole machine to spend, which is the one thing
+	# that must never run on this hardware again.
+	#
+	# ulimit -v is outside POSIX and shellcheck says so, hence the one
+	# directive over the whole of this. It is in busybox ash, which is the
+	# shell this runs under on the device, and in the dash the container
+	# tests it under; the elif is what covers a shell where it is not, and
+	# tests/86 reads the limit back out of the checker's own process rather
+	# than taking either on trust.
+	# shellcheck disable=SC3045  # busybox ash has ulimit -v, and the elif covers a shell that does not
+	if ! command -v fsck.vfat >/dev/null 2>&1; then
+		FSCK_NOTE="it would not mount, and it was not checked: there is no filesystem checker here"
+	elif ! (ulimit -v "${USB_SHARE_FSCK_MEMORY_KB}") 2>/dev/null; then
+		FSCK_NOTE="it would not mount, and it was not checked: the memory the checker may use could not be limited"
+	else
+		(
+			ulimit -v "${USB_SHARE_FSCK_MEMORY_KB}"
+			exec fsck.vfat -a "${PART}"
+		) >/dev/null 2>&1
+		rc=$?
+		# 0 is clean. 1 is "found something and fixed it" in the
+		# checker's own manual, and it is ALSO what dosfstools exits
+		# when it dies for want of memory, so the sentence for 1 does
+		# not claim the card is sound: it says the check ran and did
+		# not come back clean, which is true of both.
+		if [ "${rc}" -eq 0 ]; then
+			FSCK_NOTE="it would not mount, so it was checked"
+		elif [ "${rc}" -eq 1 ]; then
+			FSCK_NOTE="it would not mount, and the check did not come back clean"
+		elif [ "${rc}" -gt 128 ]; then
+			FSCK_NOTE="it would not mount, and the check was stopped before it finished"
+		else
+			FSCK_NOTE="it would not mount, and the check reported trouble"
+		fi
+	fi
+
+	if mount_card; then
+		apps_back
+		return 0
+	fi
+	return 1
+}
+
+stop_watcher() {
+	[ -f "${WATCH_PID}" ] || return 0
+	pid="$(cat "${WATCH_PID}" 2>/dev/null || true)"
+	[ -n "${pid}" ] && kill "${pid}" 2>/dev/null
+	rm -f "${WATCH_PID}"
+	return 0
+}
+
+# --- the verbs --------------------------------------------------------------
+
+cmd_status() {
+	if gadget_ready; then
+		printf 'gadget\tready\n'
+	else
+		printf 'gadget\tabsent\n'
+	fi
+
+	printf 'cable\t%s\n' "$(cable_state)"
+
+	if ! storage_present; then
+		printf 'storage\tabsent\n'
+	elif is_shared; then
+		printf 'storage\tshared\n'
+	else
+		printf 'storage\tidle\n'
+	fi
+
+	if ! card_present; then
+		printf 'card\tmissing\n'
+	elif card_mounted; then
+		printf 'card\tmounted\n'
+	else
+		printf 'card\tunmounted\n'
+	fi
+
+	# Only while the card is mounted. With it unmounted the mount point is
+	# an ordinary directory on the rootfs, so a process "holding" it is
+	# holding something else entirely and naming it here would be a lie
+	# that also costs a walk of every process on the machine, once a
+	# second, for as long as the page is up.
+	if card_mounted; then
+		who="$(holders)"
+	else
+		who=""
+	fi
+	printf 'holders\t%s\n' "${who:--}"
+
+	# Not read from the daemons, read from the record share wrote. It is the
+	# record that unshare acts on, so it is the record that has to be
+	# visible: a device whose sensor is off because a helper died in the
+	# middle should say so here rather than only in a log.
+	if [ -f "${PAUSED}" ]; then
+		down="$(tr '\n' ' ' <"${PAUSED}" 2>/dev/null || true)"
+	else
+		down=""
+	fi
+	down="${down% }"
+	printf 'paused\t%s\n' "${down:--}"
+	return 0
+}
+
+# Everything share has taken apart so far, put back. Every refusal after the
+# log has come off the card goes through this, so the device a reader is handed
+# back after a no is the device they had before the press.
+undo_share() {
+	resume_system_holders
+	say_resumed
+	log_on_card || true
+	apps_back || true
+}
+
+# --- the app images, which a loop device holds the card open for -------------
+#
+# ROUND 25 PUT A NEW HOLDER ON THIS CARD AND IT IS NOT A PROCESS. An app can be
+# one file on the FAT partition now (docs/apps.md section 2) and KOReader is
+# the first: /usr/sbin/libra2-appmount loop-mounts
+# ${MP}/${LOG_SUBDIR}/apps/koreader.img read-only at /apps-user/koreader. A
+# loop device holds its backing file open for as long as the mount lasts, so
+# the umount below would refuse - and it would refuse in the worst possible
+# way, because scan_holders walks /proc and there is no process to find. The
+# reader would have been told something was using the card and given nothing
+# they could close.
+#
+# So the images come down before the card is handed over and go back up after
+# it comes home, and the helper that owns them is the one that does both.
+# Neither is fatal: a share that cannot take an app image down will fail at the
+# umount instead, which is where the sentence about a busy card belongs, and a
+# card that comes back without its apps remounted is a My Apps that is short a
+# tile until the next launcher start, not a broken device.
+apps_away() {
+	[ -x "${APPMOUNT}" ] || return 0
+	"${APPMOUNT}" unmount >/dev/null 2>&1 ||
+		note "an app image on the card would not come down; the card may refuse to go"
+	return 0
+}
+
+apps_back() {
+	[ -x "${APPMOUNT}" ] || return 0
+	"${APPMOUNT}" >/dev/null 2>&1 ||
+		note "the app images on the card were not put back; the next launcher start does it"
+	return 0
+}
+
+cmd_share() {
+	gadget_ready ||
+		die "Connecting to a computer is not working just now. (the USB gadget is not bound to a controller)"
+	storage_present ||
+		die "This device cannot show a drive to a computer. (no ${USB_GADGET_STORAGE_FUNCTION}/${USB_GADGET_STORAGE_LUN} in the gadget)"
+	is_shared &&
+		die "The card is already on the computer. (the drive is backed by $(lun_backing))"
+	card_present ||
+		die "There is no card in this device to share. (${PART} is not there)"
+	# The cable, before anything is taken apart. Without it there is nobody
+	# to hand the card to, and the watcher below would see a cable that is
+	# out and put everything back a moment later.
+	[ "$(cable_state)" = "disconnected" ] &&
+		die "Plug the device into a computer first. (the USB cable is not in one)"
+
+	# The log comes off the card before anything else, whether or not the
+	# card is mounted: syslogd holds the log file open, so it is always a
+	# holder, and a refusal below that named it would be this system
+	# blaming the reader for something this system is doing.
+	log_off_card ||
+		die "The card cannot be handed over just now. (moving the log to ${USB_SHARE_SYSLOG_OFF_CARD} did not work)"
+
+	# And the app images, for the paragraph above apps_away: a loop device is
+	# a holder that no /proc walk can name.
+	apps_away
+
+	if card_mounted; then
+		scan_holders || true
+
+		# Ours come down FIRST, before a word is said to the reader about
+		# what is in the way. The reader did not open them and cannot
+		# close them, so a refusal that named one would be this device
+		# blaming the reader for something this device is doing.
+		if ! pause_system_holders; then
+			undo_share
+			die "The card cannot be handed over just now. (${PAUSE_FAIL})"
+		fi
+
+		# The second reading is the verification as well as the question:
+		# a daemon still here after its own init script was told to stop
+		# it is a thing this helper believed it could move and could not,
+		# and it says that rather than letting the umount fail vaguely
+		# two steps later.
+		scan_holders || true
+		if [ -n "${HOLD_SYSTEM}" ]; then
+			undo_share
+			die "The card cannot be handed over just now. (${HOLD_SYSTEM} would not stand down)"
+		fi
+		if [ -n "${HOLD_APP}" ]; then
+			undo_share
+			die "Close ${HOLD_APP_LABEL} first, then try again. (${HOLD_APP} is still using ${MP})"
+		fi
+		# Named, and neither ours to stop nor an app to close. Nobody is
+		# blamed and nothing is guessed at: the sentence says what the
+		# device can see and what it cannot do about it.
+		if [ -n "${HOLD_OTHER}" ]; then
+			undo_share
+			die "Something on the device is still using the card, and it is not something this can close for you. (${HOLD_OTHER} is still using ${MP})"
+		fi
+		# Nothing owned up to it and the filesystem is still in use. The
+		# umount below would refuse anyway; this says the truer thing
+		# first, which is that the device cannot see what is holding on.
+		if card_busy; then
+			undo_share
+			die "Something on the device is still using the card. Try again in a moment. (fuser says ${MP} is in use and no process claims it)"
+		fi
+
+		sync
+		if ! umount "${MP}"; then
+			undo_share
+			die "The card is busy, so it cannot be handed over. (unmounting ${MP} did not work)"
+		fi
+	fi
+
+	if ! printf '%s' "${PART}" >"${LUN}/file"; then
+		# The mount FIRST, then the daemons: undo_share starts them, and
+		# a daemon started before the card is back opens its log on the
+		# rootfs underneath the mount point.
+		mount_card 2>/dev/null || true
+		undo_share
+		die "The drive did not appear on the computer, and the card is back on the device. (the kernel refused ${PART} as the medium)"
+	fi
+
+	mkdir -p "${RUN_DIR}" 2>/dev/null || true
+	# Both streams go to /dev/null and that is not tidiness. The launcher
+	# runs this helper on a pipe and reads until it closes; a child that
+	# inherited that pipe would hold it open for as long as the share
+	# lasts, and the page would sit there waiting for a sentence that had
+	# already been printed.
+	"${SELF}" watch >/dev/null 2>&1 &
+	echo $! >"${WATCH_PID}"
+
+	say "The card is on the computer now. Eject it there when you are done. (${PART} is the drive, and it can be written to)"
+	return 0
+}
+
+cmd_unshare() {
+	storage_present ||
+		die "This device cannot show a drive to a computer, so there is nothing to take back. (no ${USB_GADGET_STORAGE_FUNCTION}/${USB_GADGET_STORAGE_LUN} in the gadget)"
+
+	stop_watcher
+
+	if ! is_shared; then
+		# Not a failure. It is also the shape a second press takes, and
+		# the shape the watcher leaves behind, so it says what is true
+		# and makes sure the card is where it belongs.
+		if card_mounted; then
+			# Nothing was mounted here, so syslogd's own descriptor is
+			# still good and there is no reason to restart it. The
+			# marker is put back only if it is actually down, which is
+			# what a share that was interrupted between its two halves
+			# would leave behind.
+			if [ -f "${MARKER}" ]; then
+				log_on_card || true
+			fi
+			# And this is where a share that died between standing the
+			# daemons down and handing the card over is put right: they
+			# are down, nothing is shared, and the card is here.
+			resume_system_holders
+			say_resumed
+			say "The card is on the device. (nothing was shared)"
+			return 0
+		fi
+		if ! card_present; then
+			die "There is no card in this device. (${PART} is not there)"
+		fi
+		if check_and_mount; then
+			log_on_card || true
+			resume_system_holders
+			say_resumed
+			say "The card is back on the device. (${FSCK_NOTE}, and it was not shared)"
+			return 0
+		fi
+		die "The card would not come back. Connect to a computer and check the card there. (${FSCK_NOTE}, and mounting ${PART} on ${MP} did not work)"
+	fi
+
+	# A newline and not nothing. A zero byte write may never reach the
+	# attribute at all, where one newline arrives, has its newline stripped
+	# and lands in fsg_store_file's "no medium" branch, which is the eject
+	# (drivers/usb/gadget/function/storage_common.c:448-461). The refusal
+	# below is that same function's -EBUSY at :442-444: the computer has
+	# the drive mounted and has locked the medium in.
+	if ! printf '\n' >"${LUN}/file"; then
+		die "The computer has not finished with the drive. Eject it there first. (the host is holding the medium)"
+	fi
+
+	if ! card_present; then
+		die "The card is no longer there. (${PART} went away while it was shared)"
+	fi
+
+	# NOTHING IS STARTED ON THIS PATH, and the record is left where it is.
+	# A daemon started with the card still gone opens its log on the rootfs
+	# underneath the mount point; leaving the file behind means the next
+	# unshare that does bring the card back is the one that starts them.
+	if ! check_and_mount; then
+		log_on_card || true
+		die "The card would not come back. Connect to a computer and check the card there. (${FSCK_NOTE}, and mounting ${PART} on ${MP} did not work)"
+	fi
+
+	log_on_card ||
+		die "The card is back but the log did not move onto it. (restarting the logger did not work)"
+
+	resume_system_holders
+	say_resumed
+
+	say "The card is back on the device. (${FSCK_NOTE}, and ${PART} is mounted on ${MP})"
+	return 0
+}
+
+# The watcher. It is started by share, it outlives it, and it exists because
+# the kernel gives no signal when a computer ejects the drive: the START STOP
+# UNIT command with the eject bit set closes the LUN's backing file in the
+# gadget driver (f_mass_storage.c:1402-1407) and nothing is sent anywhere. So
+# the file is read until it is empty, which is the eject, or the controller
+# stops saying "configured", which is the cable coming out.
+cmd_watch() {
+	out=0
+	while :; do
+		if ! storage_present; then
+			note "the drive is gone from the gadget, so there is nothing left to watch"
+			return 0
+		fi
+		if ! is_shared; then
+			note "the computer ejected the drive, so the card is coming back"
+			break
+		fi
+		# "disconnected" and not "anything but connected": a controller
+		# with no state file reads "unknown", and a device whose kernel
+		# does not report the link is not a device whose cable is out.
+		if [ "$(cable_state)" = "disconnected" ]; then
+			out=$((out + 1))
+			if [ "${out}" -ge "${GRACE}" ]; then
+				note "the cable is out, so the card is coming back"
+				printf '\n' >"${LUN}/file" 2>/dev/null || true
+				break
+			fi
+		else
+			out=0
+		fi
+		sleep "${POLL}"
+	done
+
+	rm -f "${WATCH_PID}"
+
+	if card_mounted; then
+		note "the card is already mounted, so nothing to do"
+		resume_system_holders
+		note_resumed
+		return 0
+	fi
+	if ! card_present; then
+		# No card, so no log to open: the record stays where it is and
+		# the next unshare that brings the card back is what acts on it.
+		note "the card is not there any more (${PART})"
+		return 0
+	fi
+	if check_and_mount; then
+		log_on_card || note "the card is back but the log did not move onto it"
+		resume_system_holders
+		note_resumed
+		note "the card is back on the device (${FSCK_NOTE})"
+		return 0
+	fi
+	note "the card would not come back (${FSCK_NOTE}, and mounting ${PART} on ${MP} did not work)"
+	return 1
+}
+
+FSCK_NOTE="not checked"
+# Every one of these is read before the function that fills it can have run,
+# on one path or another, and this script runs under set -u.
+HOLD_ALL=""
+HOLD_SYSTEM=""
+HOLD_APP=""
+HOLD_APP_LABEL=""
+HOLD_OTHER=""
+PAUSE_FAIL=""
+RESUMED=""
+
+case "${1:-}" in
+status) cmd_status ;;
+share) cmd_share ;;
+unshare) cmd_unshare ;;
+watch) cmd_watch ;;
+-h | --help | help) usage ;;
+*)
+	usage >&2
+	die "That is not something this can do. (no such command: ${1:-})"
+	;;
+esac

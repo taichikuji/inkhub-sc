@@ -1,0 +1,121 @@
+regulator: bd71828: drop LDO5 in a deep sleep, as the stock Libra 2 does
+
+Stock's BD71828 regulator driver runs a suspend hook (its dmesg prints
+"bd71828_regulator_suspend-856" and an MX6SLL branch). Its source is not
+in the Libra 2 GPL drop, which predates this PMIC, so it was read out of
+stock's own kernel binary instead: 4.1.15-00868-g58a2758be07 #106, the
+version the running stock unit reports, with the addresses from that
+unit's /proc/kallsyms landing on real function starts and the hook's
+line number 856 in a movw.
+
+On this board the hook writes LDO5's enable register, 0x41:
+
+  0x0a when gSleep_Mode_Suspend is set, an explicit and deep sleep:
+       SUSP_EN clear, so the PMIC drops the 3.3 V LDO5 rail in suspend;
+  0x0e otherwise, the shallow tier a transparent idle uses.
+
+RUN and IDLE are the same in both, so the rail is up whenever the SoC
+runs. Stock's resume hook writes nothing back; each suspend writes the
+value for its own tier, and this does the same. It is the only thing
+stock's PMIC or gauge code does at suspend that ours did not; the rest of
+what stock's hook writes is matched at boot by S45libra2-power.
+
+Gated on the BD71828 and on this board, since the driver is shared with
+the BD72720 and stock gates the branch on its own board identity. A failed
+write is logged and the suspend proceeds.
+
+gSleep_Mode_Suspend is the tier flag patch 0052 added under stock's name.
+
+The register is read from the chip, not the regmap cache, before the
+update. The PMIC keeps its registers across a reboot, so the driver can
+probe with the last deep sleep's 0x0a cached while S45libra2-power then
+writes 0x0e with i2cset; update_bits saw no change and skipped the write.
+That is what the bench's second deep sleep did (cache 0x0a, chip 0x0e,
+LDO5 left up), and dropping the one cached register is the whole fix.
+
+UNMEASURED. What LDO5 feeds is not recorded anywhere on the Libra 2 (stock's
+device tree names no consumer for it), so the first deep sleep with this in
+must be checked for anything that no longer works after the wake.
+
+--- a/drivers/regulator/bd71828-regulator.c
++++ b/drivers/regulator/bd71828-regulator.c
+@@ -1697,10 +1697,79 @@
+ };
+ MODULE_DEVICE_TABLE(platform, bd71828_pmic_id);
+ 
++#ifdef CONFIG_SUSPEND
++/*
++ * LDO5 FOLLOWS THE SUSPEND TIER, as stock's does.
++ *
++ * Stock's BD71828 regulator driver runs a suspend hook of its own (its dmesg
++ * prints "bd71828_regulator_suspend-856" and an MX6SLL branch). Disassembled
++ * from the stock Libra 2 kernel binary itself, 4.1.15-00868-g58a2758be07
++ * #106, whose version string the running stock unit reports: on this board
++ * it writes the LDO5 enable register, 0x41, to 0x0a when gSleep_Mode_Suspend
++ * is set and to 0x0e when it is not. That is SUSP_EN clear in an explicit,
++ * deep sleep, so the PMIC drops the 3.3 V LDO5 rail in its suspend state;
++ * and SUSP_EN set in the shallow tier a transparent idle uses, where the
++ * device must still come back on a tap. RUN and IDLE are untouched either
++ * way, so the rail is up whenever the SoC is running.
++ *
++ * Stock's resume hook writes nothing back, and neither does this: every
++ * suspend writes the value for its own tier, so a shallow idle after a deep
++ * sleep puts SUSP_EN back itself. Everything else stock's hook writes is
++ * already matched at boot by S45libra2-power.
++ *
++ * Only the BD71828, and only this board: the driver is shared with the
++ * BD72720, and stock gates the branch on its own board identity. A failed
++ * write is logged and the suspend goes on, because a rail left in its
++ * previous state costs a little current and a refused suspend costs a
++ * great deal.
++ */
++extern int gSleep_Mode_Suspend;
++
++static int bd71828_regulator_suspend(struct device *dev)
++{
++	const struct platform_device_id *id =
++		platform_get_device_id(to_platform_device(dev));
++	struct regmap *regmap;
++	int ret;
++
++	if (!id || id->driver_data != ROHM_CHIP_TYPE_BD71828)
++		return 0;
++	if (!of_machine_is_compatible("kobo,libra2"))
++		return 0;
++
++	regmap = dev_get_regmap(dev->parent, NULL);
++	if (!regmap)
++		return 0;
++
++	/*
++	 * Read the register from the chip, not the cache. It survives a
++	 * reboot, so the cache can hold the last sleep's value while
++	 * S45libra2-power has since written stock's boot value behind the
++	 * kernel's back; update_bits would then see no change and skip the
++	 * write, which is what the second deep sleep on the bench did.
++	 */
++	regcache_drop_region(regmap, BD71828_REG_LDO5_EN, BD71828_REG_LDO5_EN);
++
++	ret = regmap_update_bits(regmap, BD71828_REG_LDO5_EN,
++				 BD71828_MASK_SUSP_EN,
++				 gSleep_Mode_Suspend ? 0 : BD71828_MASK_SUSP_EN);
++	if (ret)
++		dev_warn(dev, "could not set LDO5 for the %s tier: %d\n",
++			 gSleep_Mode_Suspend ? "deep" : "shallow", ret);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(bd71828_regulator_pm,
++				bd71828_regulator_suspend, NULL);
++#endif /* CONFIG_SUSPEND */
++
+ static struct platform_driver bd71828_regulator = {
+ 	.driver = {
+ 		.name = "bd71828-pmic",
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++#ifdef CONFIG_SUSPEND
++		.pm = &bd71828_regulator_pm,
++#endif
+ 	},
+ 	.probe = bd71828_probe,
+ 	.id_table = bd71828_pmic_id,

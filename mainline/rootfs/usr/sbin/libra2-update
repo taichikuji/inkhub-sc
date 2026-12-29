@@ -1,0 +1,4267 @@
+#!/bin/sh
+#
+# libra2-update - fetch, verify and apply a signed release.
+#
+# The shape is the one docs/apps.md already uses four times over: one
+# program does the work and does not draw, one program draws and does not
+# do the work. This is the working half. The Settings page runs it, reads
+# the state file it writes, and shows what it finds (docs/apps.md
+# section 13). During the raw write that page must be stopped: a separate
+# RAM-only screen worker takes over until restart or failure.
+#
+#   libra2-update check                is there a newer release
+#   libra2-update download             fetch and verify the bundle
+#   libra2-update install              write it, then reboot
+#   libra2-update status               what state this device is in
+#   libra2-update self-heal            settle a record left mid-install
+#   libra2-update notes                the release notes, as text
+#   libra2-update clear                forget a downloaded bundle
+#   libra2-update apps                 what app images this release offers
+#   libra2-update install-app NAME     put one on the card, or update it
+#   libra2-update remove-app NAME      take one off the card
+#
+# THE APP IMAGES ARE OPTIONAL AND AN INSTALL DOES NOT CHOOSE THEM (round 25b).
+# A release carries an app image the way it carries the kernel, but an install
+# writes one only when that app is ALREADY ON THE CARD: an update keeps what
+# the reader has, and a fresh card gets the system and nothing else. What puts
+# one on a card that has never had it is a reader asking for it, which is
+# `install-app` and the Add apps page that runs it. Round 25 wrote every image
+# in every release unconditionally, which is why the schema moved again.
+#
+# check and download take --fake-release DIR, which is a whole release
+# read off a folder rather than off the internet: the manifest and its
+# signature come out of DIR, the bundle comes out of DIR too when a file
+# of the manifest's bundle name is sitting there, and the URL in the
+# manifest is only read when it is not. Nothing on that path asks for a
+# route, a trust store or curl, so a release copied onto the card over
+# USB installs on a device with no radio at all. It is the same code
+# below the arrival: the signature, both hashes and every size rule are
+# the ones a downloaded release meets. That is how the bench and
+# tests/79-libra2-update.sh drive the whole chain, on the code path the
+# device uses: the development unit's radio is dead silicon
+# (DEVIATIONS 228, 346).
+#
+# WHY THIS AND NOT RAUC OR SWUPDATE: docs/ota-survey.md section 6. In one
+# line, this layout has one rootfs slot and it is the running one, so the
+# thing those tools exist to do (install into the slot you are not booted
+# from and let the bootloader choose) has nowhere to happen. What is left
+# is a signature check, a hash per artefact, and the writes the field
+# runbook already proved.
+#
+# THE TRUST CHAIN, and it is the whole of it:
+#
+#   1. manifest.json is signed with minisign (Ed25519). The public keys
+#      are baked into this image at /etc/inkhub; the private keys have
+#      never been on a device. A manifest that does not verify against
+#      one of them is deleted, not reported as an update.
+#   2. Every artefact's sha256 and size are IN that signed manifest, so
+#      the bundle is trusted only as far as the signature reaches.
+#   3. Nothing is written to p1 or to a raw slot until every one of those
+#      hashes has been checked. A failed verify leaves the device exactly
+#      as it was.
+#   4. Every write is read back and compared before the next one starts.
+#
+# THE WRITE ORDER IS NOT A PREFERENCE. docs/standalone-boot.md section
+# 5.4 argues it: p1, then the kernel slot, then the DTB body, then the
+# DTB header LAST. The DTB header is the only magic U-Boot checks on
+# every boot, so an interruption anywhere below it leaves a device that
+# stops cleanly at "WARN: Cannot load the DT" rather than one that boots
+# garbage. Section 2.4 has the restore pairing for every one of those
+# writes, and the factory gesture covers all of them.
+#
+# HOW IT REWRITES THE PARTITION IT IS RUNNING FROM: exactly the way
+# installer/flash-rootfs.sh does, which is the one mechanism in this
+# project that has been through a field failure and come back with the
+# lesson written into it. Stage a static busybox and an applet link for
+# every command word into tmpfs, re-execute there with PATH pointing at
+# that directory and nothing else, prove every command really does
+# resolve inside it BEFORE anything is stopped, then stop userspace,
+# remount read-only, write, read back, and reboot -f from the staged
+# busybox by absolute path.
+#
+# THE REMOUNT IS THE WHOLE OF THAT, AND IT ONCE DID NOT RUN. Round 9c-3:
+# an install of build 339 on a unit running build 335 wrote p1 while the
+# rootfs was still mounted read-write, and the read-back caught it. The
+# remount below had been here since round 1; what failed was the lookup
+# in front of it. The mountpoint was asked for by the partition's device
+# NAME, this image has no udev, so the root mount answers /dev/root, and
+# the answer came back empty: the same run said "The target is the
+# partition this system started from, under another name" two lines
+# earlier and then "Nothing to close down first". So the lookup now ends
+# where that comparison already had: when the target's device numbers are
+# the root mount's, the filesystem to quiesce is the root itself. The
+# recovery from that failed install is docs/standalone-boot.md section
+# 2.4, and it was run for real on 2026-09-03 (DEVIATIONS 404).
+#
+# AND NOTHING OF OURS MAY BE STARTED AGAIN WHILE IT WRITES. Round 9c-4:
+# builds 394 and 397 both went onto the development unit correctly, both were
+# declared failures, and the two read-backs of each install disagreed with the
+# image AND with each other. The launcher was closed with a kill, /etc/inittab
+# respawned it within the second, and the new one read its binary, its
+# runtime, its faces and layout.conf off the very partition xzcat was
+# streaming into. Those reads and the read-back's own dd go through the
+# kernel's cache for the same block device, so the read-back was reading a
+# cache somebody else kept filling, and a write that was right all along came
+# back wrong twice. So the launcher is STOPPED now, not killed: a stopped
+# process is never reaped, init has nothing to respawn, and it holds no file
+# open for writing, which is what the read-only remount actually cares about.
+# It is let go again on every path that leaves this device running, and on the
+# path that does not, the restart takes it with everything else.
+#
+# AND A PARKED APP IS NOT SOMETHING WRITING TO THE SYSTEM. Round 9c-5: the
+# install of build 484 was refused with quiesce "no" and the holder
+# libra2-reader, on a device whose reader was RESIDENT AND PARKED, which is
+# the launcher's own design (docs/apps.md section 4a). A parked app has
+# already given the panel back and is sitting on a signal waiting to be
+# asked for it again; the launcher takes one down itself whenever it needs
+# the memory. So the one predicate below counts a parked app as stoppable
+# rather than as an obstacle, and the install stops it the way the launcher
+# would - a terminate, and a wait for it to go. An app that is IN FRONT is
+# still a refusal in the same words it always was: that one is a book
+# somebody is reading.
+#
+# AND WHAT THE READER HAD IS PUT BACK AFTERWARDS. Round 9c-5 again. The
+# install writes p1 whole, and p1 carries /var/lib/libra2: every cover, every
+# thumbnail plate, the sleeping face, and the parsed document cache with its
+# own 48 MB budget (docs/round-38-caches.md). All of it went with the 485
+# install, so Home drew the no-cover plate for every book and the first open
+# of each one paid the whole parse again. Stock keeps its thumbnails on the
+# user partition and loses nothing across a firmware update. So stage 2
+# copies that tree onto the CARD before it writes anything, with a manifest
+# of every path and size in it, and the next boot's self-heal puts it back -
+# but only when the running build is the one the record names and every entry
+# in that manifest checks. It is a cache either way, which is what makes the
+# rule so blunt: a preserve that does not check is discarded in one line and
+# the device is exactly as it would have been without any of this.
+#
+# THE PATHS STAGE 2 TOUCHES AFTER THE REMOUNT, and not one of them is on
+# the partition being overwritten. That is what makes the remount safe to
+# do this early: everything below it is in RAM, on the card, in the
+# kernel's own filesystems, or the raw devices themselves.
+# tests/79-libra2-update.sh reads this list, reads the script, and fails
+# if the two disagree.
+#
+# AFTER-REMOUNT ${STAGE_DIR}/         the staging tmpfs, in RAM
+# AFTER-REMOUNT ${APPLY_BUNDLE_DIR}/  the card, which the install only reads
+# AFTER-REMOUNT ${APPLY_APPS_DIR}     the card again, the one thing on it this
+#                                     install WRITES: the app images the reader
+#                                     already has, round 25 and round 25b,
+#                                     docs/apps.md section 2
+# AFTER-REMOUNT ${APPLY_APPS_LIST}    which of them those are, decided by stage
+#                                     1 off the card and read here, in RAM
+# AFTER-REMOUNT ${APPLY_STATE}        the state file, on the card
+# AFTER-REMOUNT ${APPLY_LOG}          the log, on the card
+# AFTER-REMOUNT ${APPLY_PART}         the partition being written, as a device
+# AFTER-REMOUNT ${APPLY_DISK}         the disk the raw slots live on
+# AFTER-REMOUNT ${INHIBIT_FILE}       the sleep hold, on /run, which is a tmpfs
+# AFTER-REMOUNT ${QUIESCE_FROZEN_MP}  the mountpoint to thaw, named, never read
+# AFTER-REMOUNT ${QUIESCE_MP}         the same mountpoint, remounted read-write
+#                                     again only when nothing was written to it
+# AFTER-REMOUNT ${APPLY_UPDATE_DIR}   the card once more: the release files this
+#                                     install and every install before it left
+#                                     there, taken off after the last write
+# AFTER-REMOUNT ${PROC}/              the kernel's own filesystem
+# AFTER-REMOUNT /dev/zero             the kernel's own device
+# AFTER-REMOUNT /dev/null             and the other one
+# AFTER-REMOUNT /dev/fb0              the display, driven by static FBInk in RAM
+#
+# POSIX sh. It runs under busybox ash on the device, and stage 2 runs
+# under a busybox that has just been staged into RAM.
+set -eu
+
+PROG=libra2-update
+
+# ---------------------------------------------------------------------------
+# Where everything is. Overridable from the environment for the reason
+# libra2-weather's roots are: it is what lets tests/79-libra2-update.sh drive
+# the whole thing against a tree it built itself. None of these overrides
+# exists on the device.
+# ---------------------------------------------------------------------------
+
+STAGE_DIR="${LIBRA2_UPDATE_STAGE_DIR:-/tmp/libra2-update}"
+
+# Stage 2 reads the layout out of its own staging directory, not out of /etc.
+# /etc is on the partition it is about to overwrite, and the whole design of
+# the pivot is that nothing stage 2 needs lives there. Stage 1 puts a copy in
+# the tmpfs; this is what makes it get used.
+case " $* " in
+*" --stage2 "*) LAYOUT_DEFAULT="${STAGE_DIR}/layout.conf" ;;
+*) LAYOUT_DEFAULT="/etc/libra2-linux/layout.conf" ;;
+esac
+LAYOUT="${LIBRA2_UPDATE_LAYOUT:-${LAYOUT_DEFAULT}}"
+RELEASE_FILE="${LIBRA2_UPDATE_RELEASE_FILE:-/etc/libra2-linux-release}"
+KEY_DIR="${LIBRA2_UPDATE_KEY_DIR:-/etc/inkhub}"
+CURL="${LIBRA2_UPDATE_CURL:-curl}"
+RESOLVE="${LIBRA2_UPDATE_RESOLVE:-/usr/sbin/libra2-resolve}"
+MINISIGN="${LIBRA2_UPDATE_MINISIGN:-minisign}"
+BUSYBOX="${LIBRA2_UPDATE_BUSYBOX:-/bin/busybox}"
+ROUTE="${LIBRA2_UPDATE_ROUTE:-/proc/net/route}"
+MOUNTS="${LIBRA2_UPDATE_MOUNTS:-/proc/mounts}"
+# What a partition IS, as against what it is called. This image carries no
+# udev, so the kernel names the root mount out of its own root= line and every
+# unit reads back /dev/root, which is not the name layout.conf carries and
+# never will be (DEVIATIONS 346). A mountinfo line's third field and a sysfs
+# dev file are the same pair of numbers in the same decimal form, so the
+# install compares those and not two strings.
+MOUNTINFO="${LIBRA2_UPDATE_MOUNTINFO:-/proc/self/mountinfo}"
+SYS_BLOCK="${LIBRA2_UPDATE_SYS_BLOCK:-/sys/class/block}"
+# Where the root filesystem is, and where the processes are. Round 9c-3 needs
+# both: the mountpoint to remount read-only when the target is the running
+# root, and the /proc/*/fd walk that names whatever will not let go of it.
+# libra2-usb's scan_holders is the same walk against the card, and this is the
+# same override it takes for the same reason (LIBRA2_USB_PROC).
+ROOT_MP="${LIBRA2_UPDATE_ROOT_MP:-/}"
+PROC="${LIBRA2_UPDATE_PROC:-/proc}"
+NOW="${LIBRA2_UPDATE_NOW:-}"
+CA_BUNDLE="${LIBRA2_UPDATE_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+
+# The manifest, in the order they are tried.
+#
+# GitHub's releases/latest/download/NAME is documented as the permanent link
+# to an asset of the latest release, and "latest" is the newest NON-DRAFT
+# release, which is what makes tools/release.sh's draft safe: a draft is
+# invisible to every device until a person publishes it.
+#
+# UPDATE_URL_FRONT is einkhub.com, and it is deliberately EMPTY until that
+# file is actually being published there (docs/ota-survey.md section 4 argues
+# for it as the eventual primary: one small file we control, no API rate
+# limit, and it can point its assets anywhere). An empty value is skipped, and
+# a URL that fails is named out loud before the next one is tried. There is no
+# quiet fallback here: if every URL fails, this says so and exits non-zero.
+UPDATE_REPO="${LIBRA2_UPDATE_REPO:-juicecultus/inkhub-releases}"
+UPDATE_URL_FRONT="${LIBRA2_UPDATE_URL_FRONT:-}"
+UPDATE_URL_RELEASE="${LIBRA2_UPDATE_URL_RELEASE:-https://github.com/${UPDATE_REPO}/releases/latest/download/manifest.json}"
+
+# Explicit bench opt-in, never evaluated as shell. Removing this file restores
+# the normal release feed. Signatures and monotonic build checks stay mandatory.
+TEST_FEED_FILE="${LIBRA2_UPDATE_TEST_FEED_FILE:-/etc/inkhub/test-feed-url}"
+TEST_FEED_BASE=""
+if [ -f "${TEST_FEED_FILE}" ]; then
+	TEST_FEED_BASE="$(cat "${TEST_FEED_FILE}")"
+	case "${TEST_FEED_BASE}" in
+	http://*|https://*) ;;
+	*) echo "Invalid development update feed" >&2; exit 1 ;;
+	esac
+	case "${TEST_FEED_BASE}" in
+	*[!a-zA-Z0-9:/._-]*|*/../*|*/..|*/)
+		echo "Invalid development update feed" >&2; exit 1 ;;
+	esac
+	# One selected feed, no silent fallback to a different release.
+	UPDATE_URL_FRONT=""
+	UPDATE_URL_RELEASE="${TEST_FEED_BASE}/manifest.json"
+fi
+
+# The schema this build understands. A manifest with any other number is
+# refused rather than guessed at: a newer schema may mean a field this code
+# does not know it needs.
+#
+# ROUND 25 TOOK IT FROM 1 TO 2, and the sentence above is exactly why. A
+# release now carries a payload for the CARD as well as the three for the
+# device: KOReader lives in an image on the FAT partition and not on p1
+# (docs/apps.md section 2), and an installer that did not know to write it
+# would put down a p1 with no reader on it and say nothing. That is the field
+# this code does not know it needs, so a build that predates it refuses the
+# release and says to install over USB, which is the true answer rather than a
+# quiet half install.
+#
+# ROUND 25b TOOK IT FROM 2 TO 3, and the reason is the same rule read the other
+# way round. The app payloads did not change shape; what changed is what an
+# install DOES with them. A schema 2 updater writes every image the release
+# carries, every time, which is now the wrong answer twice over: on a card that
+# never had KOReader it installs an app nobody asked for, and it does it
+# without the version check that decides whether an image on the card is even
+# out of date. The keys moved with the meaning - one `apps_offered` list and a
+# family of keys per image, so a release can offer more than one - and a build
+# that predates all of that refuses the release rather than half applying it.
+SCHEMA=3
+PRODUCT=inkhub
+
+# How long curl gets for the manifest. It is one small document; a device
+# checking on a schedule must not sit on a socket.
+MANIFEST_TIMEOUT="${LIBRA2_UPDATE_MANIFEST_TIMEOUT:-30}"
+
+# The bundle download. --retry rides out a flaky access point; there is no
+# overall timeout, because a 50 MB download on a slow link is not a fault.
+DOWNLOAD_RETRIES="${LIBRA2_UPDATE_RETRIES:-5}"
+DOWNLOAD_CONNECT_TIMEOUT="${LIBRA2_UPDATE_CONNECT_TIMEOUT:-30}"
+
+# The battery floor. Below this, on battery, install refuses: the p1 write is
+# about a minute during which a power loss costs the partition, and the only
+# recovery is the factory gesture or a USB session (docs/ota-survey.md
+# section 6). Charging is the exemption, not a lower number.
+BATTERY_FLOOR="${LIBRA2_UPDATE_BATTERY_FLOOR:-30}"
+
+# Free space wanted on the card before a download starts: the bundle, room to
+# unpack it beside itself, and a margin. Stated in the refusal so the reader
+# is told a number rather than "not enough space".
+SPACE_MARGIN_KB="${LIBRA2_UPDATE_SPACE_MARGIN_KB:-32768}"
+
+# The tmpfs stage 2 runs from. It holds busybox, this script, layout.conf and
+# the two raw-slot payloads. The p1 image is NOT staged: it is streamed
+# xzcat-to-dd straight off the card, which is the one change from round 1's
+# pivot and the reason a 256 MiB image fits on a 509 MB device.
+STAGE_KB="${LIBRA2_UPDATE_STAGE_KB:-24576}"
+
+say() {
+	printf '%s: %s\n' "${PROG}" "$*" >&2
+}
+
+die() {
+	say "$*"
+	exit 1
+}
+
+# ---------------------------------------------------------------------------
+# layout.conf, and what this script derives from it
+# ---------------------------------------------------------------------------
+
+[ -r "${LAYOUT}" ] || die "This device cannot update itself. Reinstall it over USB. (no layout at ${LAYOUT}, so nothing here knows which partition is which)"
+# shellcheck source=/dev/null
+. "${LAYOUT}"
+
+: "${LOG_MOUNTPOINT:=/mnt/onboard}"
+: "${LOG_SUBDIR:=libra2-linux}"
+: "${POWER_LAUNCHER_PROCESS:=libra2-launcher2}"
+# What init actually respawns since round 22: the wrapper that gives the
+# launcher somewhere to log and then execs it. It execs, so on the device
+# there is nothing of it left to stop by the time an install runs, and this
+# name is what tells a wrapper that did NOT exec apart from an operator's own
+# shell that happened to start a launcher by hand (see hold_parent_of).
+: "${POWER_SESSION_PROCESS:=libra2-session}"
+: "${POWER_SUPPLY_DIR:=/sys/class/power_supply}"
+
+TARGET_DISK="${LIBRA2_UPDATE_DISK:-${TARGET_DISK}}"
+TARGET_PART="${LIBRA2_UPDATE_PART:-${TARGET_ROOTFS_PART}}"
+
+# The raw slots, DERIVED from layout.conf rather than typed again here. Every
+# one of these numbers already exists in one place; a second copy is a second
+# thing that can drift, and a drifted sector number on this device is a brick.
+#
+#   kernel body   KERNEL_OFFSET / 512      = 2048, header one sector below
+#   DTB body      DTB_OFFSET / 512         = 1286, header one sector below
+#   DTB capacity  (UBOOT_ENV_OFFSET - DTB_OFFSET) / 512 = 250 sectors
+#
+# The hex has to go through $(( )) before dd sees it: dd reads a leading "0x"
+# as zero (the lesson build-p1-image.sh already carries).
+KERNEL_BODY_SECTOR=$(( $((KERNEL_OFFSET)) / 512 ))
+KERNEL_SLOT_SECTOR=$(( KERNEL_BODY_SECTOR - 1 ))
+DTB_BODY_SECTOR=$(( $((DTB_OFFSET)) / 512 ))
+DTB_HDR_SECTOR=$(( DTB_BODY_SECTOR - 1 ))
+DTB_SLOT_SECTORS=$(( ( $((UBOOT_ENV_OFFSET)) - $((DTB_OFFSET)) ) / 512 ))
+KERNEL_BODY_MAX=$(( $((KERNEL_LOADER_WINDOW)) - $((KERNEL_LOADER_MARGIN)) ))
+
+# Everything about updates lives on the card, under the directory the WiFi
+# and Bluetooth settings already live in. On the card rather than on p1 for
+# three reasons and all three matter: p1 is what the install overwrites, so a
+# state file on p1 could not survive the thing it is describing; a 50 MB
+# bundle does not belong on a 256 MiB partition; and it can be read from any
+# computer over USB when a field session goes wrong.
+UPDATE_SUBDIR="${LIBRA2_UPDATE_SUBDIR:-update}"
+UPDATE_DIR="${LIBRA2_UPDATE_DIR:-${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${UPDATE_SUBDIR}}"
+
+MANIFEST="${UPDATE_DIR}/manifest.json"
+MANIFEST_SIG="${MANIFEST}.minisig"
+NOTES="${UPDATE_DIR}/notes.txt"
+STATE="${UPDATE_DIR}/state"
+BUNDLE_DIR="${UPDATE_DIR}/bundle"
+LOG="${UPDATE_DIR}/update.log"
+
+# Where an app that lives in an image goes, which is the same drop point
+# libra2-appsync and libra2-appmount read (docs/apps.md section 2). Round 25:
+# KOReader is the first release payload that is not written to a partition or
+# a raw slot at all.
+APPS_DIR="${LIBRA2_UPDATE_APPS_DIR:-${LOG_MOUNTPOINT}/${LOG_SUBDIR}/apps}"
+# And where libra2-appmount mounts them, which stage 2 has to take down before
+# it writes: see the umount paragraph beside STAGE2_APPLETS.
+APPS_MOUNT_ROOT="${LIBRA2_UPDATE_APPS_MOUNT_ROOT:-/apps-user}"
+
+# What every app on this device keeps between runs, and where a copy of it
+# waits out an install.
+#
+# ROUND 9c-5. LIBRA2_STATE_DIR is /var/lib/libra2/<name> for every app
+# (docs/apps.md section 4), so /var/lib/libra2 is the whole of what this system
+# remembers about the books on it: the reader's covers, its thumbnail plates,
+# the sleeping face and its document cache, and the launcher's own records.
+# Every byte of that is on p1 and an install replaces p1 whole, which is why
+# Home came up empty after build 485.
+#
+# The copy goes on the CARD and beside the release that is being installed,
+# because those are the same two reasons the state file and the bundle are
+# there: p1 is what is being overwritten, so nothing on p1 can survive it, and
+# a card can be read from a computer over USB when a field session goes wrong.
+STATE_ROOT="${LIBRA2_UPDATE_STATE_ROOT:-/var/lib/libra2}"
+PRESERVE_DIR="${LIBRA2_UPDATE_PRESERVE_DIR:-${UPDATE_DIR}/preserve}"
+
+# The preserve manifest's own version, on the first line of the file. The
+# restore refuses anything else outright rather than reading round it: a
+# preserve directory is written by one build and read by the NEXT one, which is
+# the one arrangement in this script where the two ends are never the same
+# code, and a format that has moved is a format this build cannot check.
+PRESERVE_FORMAT=1
+
+# ---------------------------------------------------------------------------
+# The sleep hook, round 14f
+# ---------------------------------------------------------------------------
+#
+# From build 284 the device really does sleep on its own: S45libra2-power
+# starts libra2-powerd, and ten idle minutes is a sleep (DEVIATIONS 376). An
+# install is exactly the stretch in which that must not happen. It writes p1
+# for about a minute and reads it back, and there is nothing to touch and no
+# key to press while it does, so an install started and left alone is an idle
+# device by every measure the daemon has.
+#
+# The hook is powerd's own nosuspend file, and it is the one inhibitor that
+# stops a DELIBERATE sleep as well as the idle clock: not just the timer, but
+# the power button and the sleep cover too (powerd_core.c, pd_decide). That is
+# not a side effect, it is the reason the file exists - "the installer
+# overwriting the rootfs is the case it exists for" is written above
+# pd_timer_hold - and a stray press halfway through the p1 write is a device
+# that has to be recovered over USB.
+#
+# Joined to /run or /var/run at run time, the choice every script that touches
+# this file makes, because the stock rootfs has no /run (DEVIATIONS 28).
+: "${POWER_INHIBIT_NAME:=libra2-nosuspend}"
+if [ -d /run ]; then
+	POWER_RUN_DIR=/run
+else
+	POWER_RUN_DIR=/var/run
+fi
+INHIBIT_FILE="${LIBRA2_UPDATE_INHIBIT_FILE:-${POWER_RUN_DIR}/${POWER_INHIBIT_NAME}}"
+
+# Whether THIS run created it. A hook already held by somebody else - a bench
+# session that ran "pm inhibit", an installer above us - is theirs, and taking
+# it away on our way out would hand them a device that sleeps in the middle of
+# whatever they were protecting. So the release is conditional and the state is
+# carried into stage 2 through apply.conf, which survives the re-exec that a
+# shell variable would not.
+INHIBIT_OURS="${LIBRA2_UPDATE_INHIBIT_OURS:-0}"
+
+hold_sleep_off() {
+	if [ "${INHIBIT_OURS}" = "1" ]; then
+		return 0
+	fi
+	if [ -e "${INHIBIT_FILE}" ]; then
+		say "Something is already holding sleep off, so this leaves it alone. (${INHIBIT_FILE} exists)"
+		return 0
+	fi
+	# touch rather than a redirection on the : builtin: a failed redirection
+	# on a special builtin is fatal to the shell and skips the else branch
+	# (DEVIATIONS 377 found it in the KOReader wrapper).
+	if touch "${INHIBIT_FILE}" 2>/dev/null; then
+		INHIBIT_OURS=1
+		say "Holding sleep off until this finishes. (${INHIBIT_FILE})"
+	else
+		# Loud and not fatal. An update that refuses to run because a
+		# tmpfs would not take a zero-byte file is worse than one that
+		# runs on a device which might sleep, and the reader is told.
+		say "Could not hold sleep off, so keep an eye on this. (could not create ${INHIBIT_FILE}; if the device sleeps mid-install, wake it with the power button)"
+	fi
+	return 0
+}
+
+release_sleep() {
+	[ "${INHIBIT_OURS}" = "1" ] || return 0
+	rm -f "${INHIBIT_FILE}"
+	INHIBIT_OURS=0
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+now_seconds() {
+	if [ -n "${NOW}" ]; then
+		printf '%s\n' "${NOW}"
+	else
+		date -u +%s
+	fi
+}
+
+# size_bytes PATH - a file or a block device, in bytes. There is no stat
+# applet in this busybox, which is why this is not one line.
+size_bytes() {
+	if [ -b "$1" ] && command -v blockdev >/dev/null 2>&1; then
+		blockdev --getsize64 "$1" 2>/dev/null && return 0
+	fi
+	if [ -f "$1" ]; then
+		wc -c <"$1" | tr -d ' '
+		return 0
+	fi
+	printf '0\n'
+}
+
+# human_size BYTES - a size as a reader reads it.
+#
+# The same three rules the page's own fmt_size uses
+# (mainline/src/libra2-launcher2/src/update.rs), so a number in a sentence here
+# and the same number on the page can never disagree.
+human_size() {
+	bytes="$1"
+	if [ "${bytes}" -ge 1048576 ]; then
+		awk -v b="${bytes}" 'BEGIN { printf "%.1f MB\n", b / 1048576 }'
+	elif [ "${bytes}" -ge 1024 ]; then
+		printf '%s kB\n' "$((bytes / 1024))"
+	else
+		printf '%s bytes\n' "${bytes}"
+	fi
+}
+
+# mb_of BYTES - the same number in megabytes, one decimal place.
+#
+# Its own function rather than human_size because the two sentences round 9c-5
+# has to say name a unit - "kept N MB of caches on the card" - and a helper
+# that switches to kB under a megabyte would make one of them read "kept 0.4 MB
+# of caches" one day and "kept 400 kB" the next, for the same directory.
+mb_of() {
+	awk -v b="$1" 'BEGIN { printf "%.1f\n", b / 1048576 }'
+}
+
+# mode_of PATH - the permission bits of a file or a directory, as four octal
+# digits, empty when they cannot be read.
+#
+# OUT OF ls -l AND NOT OUT OF stat, because this has to run in stage 2 where
+# every command comes from the staged busybox, and this script has said since
+# round 1 that there is no stat applet in it (see size_bytes). The first field
+# of an ls -l line is the ten character mode string every Unix has printed for
+# fifty years, and the nine characters after the type are the bits.
+#
+# The setuid, setgid and sticky bits are read as their execute bits and nothing
+# more. Nothing under /var/lib/libra2 has ever carried one - it is a cache tree
+# written by two programs running as root - and a restore that quietly put a
+# setuid bit back on a device would be a worse thing than one that did not.
+# SC2012 is off because the advice does not apply: this is one named path, not
+# a listing to be walked, and busybox find cannot print a mode at all.
+# shellcheck disable=SC2012
+mode_of() {
+	ls -ld "$1" 2>/dev/null | awk 'NR == 1 {
+		p = $1
+		m = 0
+		for (i = 0; i < 3; i++) {
+			v = 0
+			if (substr(p, 2 + i * 3, 1) == "r") { v = v + 4 }
+			if (substr(p, 3 + i * 3, 1) == "w") { v = v + 2 }
+			c = substr(p, 4 + i * 3, 1)
+			if (c == "x" || c == "s" || c == "t") { v = v + 1 }
+			m = m * 10 + v
+		}
+		printf "0%03d\n", m
+		exit
+	}'
+}
+
+sha256_of() {
+	sha256sum "$1" | cut -d' ' -f1
+}
+
+is_number() {
+	case "${1:-}" in
+	'' | *[!0-9]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+logline() {
+	mkdir -p "${UPDATE_DIR}" 2>/dev/null || true
+	printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"${LOG}" 2>/dev/null || true
+}
+
+# Is there anywhere to send a packet? The weather fetcher's rule, and the same
+# two lines of text: /proc/net/route rather than "ip route", because busybox's
+# ip applet is not in this image. A default route is the one whose destination
+# and mask are both zero.
+has_default_route() {
+	[ -r "${ROUTE}" ] || return 1
+	while read -r route_iface route_dest _ _ _ _ _ route_mask _; do
+		[ "${route_iface}" != "Iface" ] || continue
+		[ "${route_dest}" = "00000000" ] || continue
+		[ "${route_mask}" = "00000000" ] || continue
+		return 0
+	done <"${ROUTE}"
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# The state file, which is the whole of the protocol with the launcher
+# ---------------------------------------------------------------------------
+#
+# key<TAB>value lines, written to <file>.new and renamed, exactly as the
+# low-battery file and the weather files are and for the same reason: a page
+# that reads it on a timer must never be able to catch half of it.
+#
+# There is no signal. The page starts these commands itself and watches the
+# child, which is what section 8 says a launcher-started job does: a signal
+# would cost a full-panel repaint for a number that is redrawn on the next
+# frame anyway.
+
+STATE_KEYS=""
+STATE_VALUES=""
+
+state_set() {
+	# One pair per call. Held in two parallel newline-separated lists
+	# rather than in variables named after the key, because busybox ash
+	# has no associative arrays and eval on a value from a downloaded
+	# manifest is not something this script is going to do.
+	key="$1"
+	value="$2"
+	newk=""
+	newv=""
+	i=1
+	while [ "${i}" -le "$(printf '%s' "${STATE_KEYS}" | wc -l | tr -d ' ')" ]; do
+		k="$(printf '%s' "${STATE_KEYS}" | sed -n "${i}p")"
+		v="$(printf '%s' "${STATE_VALUES}" | sed -n "${i}p")"
+		if [ "${k}" != "${key}" ]; then
+			newk="${newk}${k}
+"
+			newv="${newv}${v}
+"
+		fi
+		i=$((i + 1))
+	done
+	STATE_KEYS="${newk}${key}
+"
+	STATE_VALUES="${newv}${value}
+"
+}
+
+state_load() {
+	STATE_KEYS=""
+	STATE_VALUES=""
+	[ -r "${STATE}" ] || return 0
+	while IFS="$(printf '\t')" read -r k v; do
+		[ -n "${k}" ] || continue
+		STATE_KEYS="${STATE_KEYS}${k}
+"
+		STATE_VALUES="${STATE_VALUES}${v}
+"
+	done <"${STATE}"
+}
+
+state_get() {
+	i=1
+	total="$(printf '%s' "${STATE_KEYS}" | wc -l | tr -d ' ')"
+	while [ "${i}" -le "${total}" ]; do
+		k="$(printf '%s' "${STATE_KEYS}" | sed -n "${i}p")"
+		if [ "${k}" = "$1" ]; then
+			printf '%s' "${STATE_VALUES}" | sed -n "${i}p"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+state_write() {
+	mkdir -p "${UPDATE_DIR}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot create ${UPDATE_DIR})"
+	total="$(printf '%s' "${STATE_KEYS}" | wc -l | tr -d ' ')"
+	i=1
+	: >"${STATE}.new" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot write ${STATE}.new)"
+	while [ "${i}" -le "${total}" ]; do
+		k="$(printf '%s' "${STATE_KEYS}" | sed -n "${i}p")"
+		v="$(printf '%s' "${STATE_VALUES}" | sed -n "${i}p")"
+		printf '%s\t%s\n' "${k}" "${v}" >>"${STATE}.new"
+		i=$((i + 1))
+	done
+	mv "${STATE}.new" "${STATE}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot replace ${STATE})"
+}
+
+state_print() {
+	total="$(printf '%s' "${STATE_KEYS}" | wc -l | tr -d ' ')"
+	i=1
+	while [ "${i}" -le "${total}" ]; do
+		printf '%s\t%s\n' \
+			"$(printf '%s' "${STATE_KEYS}" | sed -n "${i}p")" \
+			"$(printf '%s' "${STATE_VALUES}" | sed -n "${i}p")"
+		i=$((i + 1))
+	done
+}
+
+# ---------------------------------------------------------------------------
+# The manifest, and the smallest JSON reader that can be trusted
+# ---------------------------------------------------------------------------
+#
+# There is no jq on this device and there is not going to be one. The manifest
+# is therefore generated by tools/release.sh with EVERY KEY UNIQUE ACROSS THE
+# WHOLE DOCUMENT and one field per line, and these two readers refuse unless a
+# key appears exactly once. A key that appears twice, or not at all, is a
+# manifest this build does not understand, and the answer to that is to stop
+# rather than to take the first match.
+#
+# The nesting under "artefacts" is for the person reading the file. It carries
+# no meaning here, which is exactly why the generator flattens the leaf names.
+
+manifest_count() {
+	grep -c "^[[:space:]]*\"$2\"[[:space:]]*:" "$1" || true
+}
+
+json_str() {
+	file="$1"
+	key="$2"
+	n="$(manifest_count "${file}" "${key}")"
+	[ "${n}" = "1" ] ||
+		die "This release cannot be read, so nothing has been kept. (the manifest has ${n} \"${key}\" fields and this build needs exactly one)"
+	sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"\(.*\)\"[,]*[[:space:]]*$/\1/p" \
+		"${file}" | sed -e '1q'
+}
+
+json_num() {
+	file="$1"
+	key="$2"
+	n="$(manifest_count "${file}" "${key}")"
+	[ "${n}" = "1" ] ||
+		die "This release cannot be read, so nothing has been kept. (the manifest has ${n} \"${key}\" fields and this build needs exactly one)"
+	value="$(sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)[,]*[[:space:]]*$/\1/p" \
+		"${file}" | sed -e '1q')"
+	is_number "${value}" || die "This release cannot be read, so nothing has been kept. (the manifest's ${key} is not a number)"
+	printf '%s\n' "${value}"
+}
+
+# manifest_has FILE KEY - is this key in the manifest at all, exactly once.
+#
+# ROUND 25, AND IT IS NOT A LOOSENING OF THE RULE ABOVE. The two readers refuse
+# a key that is absent, which is right for every key that has to be there. The
+# card app payload is the first one that is legitimately OPTIONAL: a release
+# staged from a build with no app payload cache carries no app image, and it is
+# a whole release without one - p1, the kernel and the device tree are all
+# there, the device installs and boots, and My Apps simply has no KOReader tile
+# until a release that has one goes on. So the question "does this release
+# carry one" is asked here, once, and the answer decides whether the readers
+# are called at all. A key that appears TWICE is still a manifest this build
+# refuses, because this returns false only for zero.
+manifest_has() {
+	[ "$(manifest_count "$1" "$2")" = "1" ]
+}
+
+# JSON strings arrive with \n, \" and \\ escaped, because a JSON string is one
+# line. Turned back into text here rather than in the launcher: the launcher
+# should be handed something it can draw.
+json_unescape() {
+	sed -e 's/\\n/\n/g' -e 's/\\"/"/g' -e 's/\\\\/\\/g'
+}
+
+# ---------------------------------------------------------------------------
+# The app images a release offers, round 25b
+# ---------------------------------------------------------------------------
+#
+# A release carries none, one or several ext4 images for the card
+# (docs/apps.md section 2). The manifest names them in ONE key, `apps_offered`,
+# a space separated list of stems, and every fact about an image lives under
+# that stem: `koreader_file`, `koreader_title`, `koreader_version` and the
+# rest. The stem is also the name the image mounts under, so there is one
+# spelling of an app in the whole document.
+#
+# THE STEM GOES INTO A sed EXPRESSION, which is the whole reason it is checked
+# before it is used. `json_str` builds a regular expression out of the key it
+# is given, and a stem carrying a dot or a bracket would be a manifest choosing
+# which key this script reads. Lower case letters, digits and hyphens, and a
+# stem that is anything else is a release this device refuses rather than
+# guesses at.
+app_stem_ok() {
+	case "${1:-}" in
+	'' | -* | *[!a-z0-9-]*) return 1 ;;
+	esac
+	return 0
+}
+
+require_app_stem() {
+	app_stem_ok "$1" ||
+		die "This release names an app this device will not read. (an app image is named in lower case letters, digits and hyphens, and this one is '$1')"
+}
+
+# apps_offered MANIFEST - the stems, space separated. Empty is an ordinary
+# answer: a release with no app image in it is a whole release.
+apps_offered() {
+	manifest_has "$1" apps_offered || return 0
+	json_str "$1" apps_offered
+}
+
+app_str() { json_str "$1" "$2_$3"; }
+app_num() { json_num "$1" "$2_$3"; }
+
+# app_offers MANIFEST NAME - is NAME one of the images this release carries.
+app_offers() {
+	for app_o in $(apps_offered "$1"); do
+		[ "${app_o}" != "$2" ] || return 0
+	done
+	return 1
+}
+
+# The version file every app image carries at its root, written by the p1
+# build (scripts/in-container/build-p1-image.sh) into the tree it packs.
+#
+# ONE COMPOSED STRING AND THREE READERS. `APP_VERSION` is written once, by the
+# build, and it is what the p1 manifest records, what tools/release.sh copies
+# into the release manifest and what this reads back off the device. Comparing
+# two strings that were composed in two places is how a device comes to think
+# it is out of date for ever, so nothing here composes one.
+APP_VERSION_FILE="${LIBRA2_UPDATE_APP_VERSION_FILE:-app-version}"
+
+# app_card_path NAME - where the image lives on the card.
+app_card_path() {
+	printf '%s/%s.img\n' "${APPS_DIR}" "$1"
+}
+
+# app_mount_path NAME - where libra2-appmount mounts it.
+app_mount_path() {
+	printf '%s/%s\n' "${APPS_MOUNT_ROOT}" "$1"
+}
+
+# app_on_card NAME - is the image on the card at all. This is the whole of the
+# optional rule's question: an install writes an app image when the answer is
+# yes and leaves the card alone when it is no.
+app_on_card() {
+	[ -f "$(app_card_path "$1")" ]
+}
+
+# app_installed_version NAME - what the image on this device says it is, or
+# nothing.
+#
+# READ OUT OF THE MOUNT and not out of the image file, because the file is an
+# ext4 filesystem and nothing here mounts anything. libra2-appmount has it
+# mounted read-only at every launcher start, so on a running device the file is
+# simply there; when it is not, the honest answer is that the version is not
+# known, and the page says so rather than offering an update it cannot justify.
+app_installed_version() {
+	app_ver_file="$(app_mount_path "$1")/${APP_VERSION_FILE}"
+	[ -r "${app_ver_file}" ] || return 0
+	sed -n 's/^APP_VERSION=//p' "${app_ver_file}" | sed -e '1q'
+}
+
+# app_state MANIFEST NAME - install, installed, update, or unknown.
+#
+#   install    the image is not on the card, so there is one thing to offer
+#   installed  it is there and it is the version this release carries
+#   update     it is there and it is a different one
+#   unknown    it is there and nothing on this device can say which version,
+#              because the image is not mounted
+app_state() {
+	if ! app_on_card "$2"; then
+		printf 'install\n'
+		return 0
+	fi
+	app_have="$(app_installed_version "$2")"
+	if [ -z "${app_have}" ]; then
+		printf 'unknown\n'
+		return 0
+	fi
+	if [ "${app_have}" = "$(app_str "$1" "$2" version)" ]; then
+		printf 'installed\n'
+	else
+		printf 'update\n'
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Signature verification
+# ---------------------------------------------------------------------------
+#
+# Two public keys, primary and reserve, both baked into the image, and a
+# signature by either is accepted. That IS the rotation story: start signing
+# with the reserve, ship a new reserve in that release, retire the old primary
+# in the next one (docs/releasing.md).
+#
+# An image with no key at all cannot verify anything, and this refuses rather
+# than installing unverified bytes. It is not a state that should exist: it
+# means the image was built before the keys were generated, and the build says
+# so out loud (scripts/in-container/build-p1-image.sh).
+
+public_keys() {
+	found=0
+	for k in "${KEY_DIR}"/primary.pub "${KEY_DIR}"/reserve.pub; do
+		[ -r "${k}" ] || continue
+		printf '%s\n' "${k}"
+		found=1
+	done
+	[ "${found}" = "1" ]
+}
+
+require_keys() {
+	public_keys >/dev/null ||
+		die "This device cannot tell whether a release is genuine, so it will not install one. Reinstall it over USB. (no signing key in ${KEY_DIR}: this image was built before the keys existed)"
+	command -v "${MINISIGN}" >/dev/null 2>&1 ||
+		die "This device cannot check that a release is genuine, so it will not install one. Reinstall it over USB. (no ${MINISIGN} on this device)"
+}
+
+# verify_signature FILE SIGFILE - true when one of the baked keys signed FILE.
+#
+# The two paths are written out rather than taken from public_keys, which
+# prints them one per line: a "for key in $(public_keys)" would word split a
+# path, and a "while read" would put the loop in a subshell where a return
+# returns from nothing.
+verify_signature() {
+	file="$1"
+	sig="$2"
+	for key in "${KEY_DIR}/primary.pub" "${KEY_DIR}/reserve.pub"; do
+		[ -r "${key}" ] || continue
+		if "${MINISIGN}" -q -Vm "${file}" -p "${key}" -x "${sig}" >/dev/null 2>&1; then
+			say "Checked that this release is genuine. (the signature matches $(basename "${key}"))"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# check
+# ---------------------------------------------------------------------------
+
+installed_identity() {
+	[ -r "${RELEASE_FILE}" ] ||
+		die "This device cannot say which version it is running, so it cannot tell whether a release is newer. Reinstall it over USB. (there is no ${RELEASE_FILE})"
+	# shellcheck source=/dev/null
+	. "${RELEASE_FILE}"
+	INSTALLED_VERSION="${LIBRA2_LINUX_VERSION:-}"
+	INSTALLED_BUILD="${LIBRA2_LINUX_BUILD_NUMBER:-}"
+	[ -n "${INSTALLED_VERSION}" ] || die "This device cannot say which version it is running, so it cannot tell whether a release is newer. Reinstall it over USB. (${RELEASE_FILE} carries no version)"
+	is_number "${INSTALLED_BUILD}" ||
+		die "This device cannot say which version it is running, so it cannot tell whether a release is newer. Reinstall it over USB. (${RELEASE_FILE} carries no build number: an image built outside mainline/mkp1.sh cannot be compared with a release)"
+}
+
+# self_heal_state - a record that says an install is still going, on a device
+# that is plainly running the build it was installing.
+#
+# ROUND 9c-4, AND IT IS THE ONE THING THE DEVELOPMENT UNIT NEEDED AND DID NOT
+# HAVE. Builds 394 and 397 both went on correctly and both were called
+# failures, and after the power button the device came up on the new build
+# with a record still saying it had failed: a page telling a reader to plug
+# their working device into a computer. The evidence settles it. If the build
+# this system is running is the build the record was installing, that install
+# WORKED, whatever the read-back said at the time, because a device cannot be
+# running a system that was never written. So the record is put right, once,
+# and the reader is told in one line rather than sent for a cable.
+#
+# Called at boot, before the launcher reads the file (/usr/sbin/libra2-session)
+# and at the top of every check. Idempotent by construction: it does nothing at
+# all unless the phase is one of the two mid-install ones AND the numbers agree,
+# or the record of what this device is running has fallen behind the device.
+self_heal_state() {
+	[ -r "${STATE}" ] || return 0
+	state_load
+	heal_phase="$(state_get phase || true)"
+	case "${heal_phase}" in
+	installing | failed) : ;;
+	# AND THE STEP AFTER THE RESTART, which round 25b adds and which is the
+	# other half of the same sentence. A record that says `installed` was
+	# written by stage 2, on the device that was about to restart, and the
+	# restart is what makes it true. What that record says this device is
+	# RUNNING can therefore be behind by exactly one build the first time it
+	# is read after the restart, and the page draws that number. So the
+	# running build is written over it here, at the one moment the evidence
+	# is unarguable: this system is the system, and /etc's own release file
+	# is what it says it is. Nothing else on the record is touched, because
+	# nothing else is in doubt.
+	installed)
+		is_number "${INSTALLED_BUILD}" || return 0
+		heal_was="$(state_get installed_build || true)"
+		[ "${heal_was}" != "${INSTALLED_BUILD}" ] || return 0
+		state_set installed_version "${INSTALLED_VERSION}"
+		state_set installed_build "${INSTALLED_BUILD}"
+		state_write
+		logline "self-heal: the record said this device was running build ${heal_was:-nothing}, and it is running ${INSTALLED_BUILD}"
+		return 0
+		;;
+	*) return 0 ;;
+	esac
+	heal_build="$(state_get build || true)"
+	is_number "${heal_build}" || return 0
+	is_number "${INSTALLED_BUILD}" || return 0
+	[ "${heal_build}" = "${INSTALLED_BUILD}" ] || return 0
+	state_set phase installed
+	state_set percent 100
+	state_set error ""
+	state_set installed_version "${INSTALLED_VERSION}"
+	state_set installed_build "${INSTALLED_BUILD}"
+	state_write
+	logline "self-heal: running build ${heal_build}, so the install recorded as ${heal_phase} had worked"
+	say "This device is running the build it was installing, so that update is finished after all. (the record said ${heal_phase}, and it says installed now)"
+	return 0
+}
+
+# preserve_field FILE KEY - one value out of a preserve manifest's header.
+preserve_field() {
+	awk -F'\t' -v k="$2" '$1 == k { print $2; exit }' "$1" 2>/dev/null || true
+}
+
+# preserve_discard WHY - take the copy off the card and say in one line why it
+# was not used.
+#
+# One line and not a paragraph, because of what is actually at stake: a cache.
+# Everything in that directory can be made again by opening a book, and a
+# reader who never hears about any of this has lost nothing they can name.
+preserve_discard() {
+	rm -rf "${PRESERVE_DIR}" 2>/dev/null || true
+	logline "preserve: discarded, $1"
+	say "The caches kept from the last update were not put back, and this device works exactly as it would have. ($1; ${PRESERVE_DIR} has been removed)"
+	return 0
+}
+
+# restore_preserved - put the caches back, at the first start after the install
+# that set them aside.
+#
+# ROUND 9c-5. It runs from self-heal, which /usr/sbin/libra2-session runs
+# BEFORE it execs the launcher, and that ordering is the whole point: the
+# launcher reads Home's records and its thumbnails as it starts, so a restore
+# that landed a second later would be a carousel of no-cover plates and a
+# reader wondering what the update did to their books.
+#
+# WHAT IT WILL NOT DO IS TRUST THE CARD. Three things have to agree before a
+# byte is copied back:
+#
+#   the format line, because a preserve directory is written by one build and
+#   read by the next, and those two are never the same code;
+#   the build, against the release file this system is actually running AND
+#   against the record on the card. A preserve names the build whose install
+#   made it, so the copy that matches is the copy this device just came back
+#   from. Anything else is a leftover - an install that never finished, a card
+#   moved between devices - and it goes;
+#   every entry in the manifest, size for size. A card can be pulled out
+#   halfway through a copy and a vfat card can come back with a file that is
+#   shorter than it was.
+#
+# And where it writes is STATE_ROOT, this build's own, never the path in the
+# manifest. The manifest's root is read and reported and compared; it is not
+# obeyed, because a removable card is not a thing to take a destination
+# directory from.
+restore_preserved() {
+	[ -n "${PRESERVE_DIR}" ] || return 0
+	[ -d "${PRESERVE_DIR}" ] || return 0
+	rp_manifest="${PRESERVE_DIR}/manifest"
+	[ -r "${rp_manifest}" ] ||
+		{
+			preserve_discard "there is no manifest in it"
+			return 0
+		}
+	rp_format="$(preserve_field "${rp_manifest}" preserve)"
+	[ "${rp_format}" = "${PRESERVE_FORMAT}" ] ||
+		{
+			preserve_discard "it is written in format ${rp_format:-none} and this build reads format ${PRESERVE_FORMAT}"
+			return 0
+		}
+	rp_build="$(preserve_field "${rp_manifest}" build)"
+	is_number "${rp_build}" ||
+		{
+			preserve_discard "its manifest names no build"
+			return 0
+		}
+	is_number "${INSTALLED_BUILD}" || return 0
+	[ "${rp_build}" = "${INSTALLED_BUILD}" ] ||
+		{
+			preserve_discard "it was kept for build ${rp_build} and this device is running ${INSTALLED_BUILD}"
+			return 0
+		}
+	state_load
+	rp_recorded="$(state_get build || true)"
+	if [ -n "${rp_recorded}" ] && [ "${rp_recorded}" != "${INSTALLED_BUILD}" ]; then
+		preserve_discard "the record on the card says build ${rp_recorded} and this device is running ${INSTALLED_BUILD}"
+		return 0
+	fi
+	rp_root="$(preserve_field "${rp_manifest}" root)"
+	if [ -n "${rp_root}" ] && [ "${rp_root}" != "${STATE_ROOT}" ]; then
+		preserve_discard "it was taken from ${rp_root} and this build keeps its caches in ${STATE_ROOT}"
+		return 0
+	fi
+
+	# Pass one: read the manifest and check it against the tree beside it.
+	# Nothing is written in this pass, so a manifest that does not check
+	# costs one line and no half restored directory.
+	rp_files=0
+	rp_bytes=0
+	rp_bad=""
+	rp_end=""
+	while IFS="$(printf '\t')" read -r rp_kind rp_rel rp_a rp_b; do
+		case "${rp_kind}" in
+		f)
+			if [ ! -f "${PRESERVE_DIR}/tree/${rp_rel}" ]; then
+				rp_bad="${rp_rel} is in the manifest and not on the card"
+				break
+			fi
+			if [ "$(size_bytes "${PRESERVE_DIR}/tree/${rp_rel}")" != "${rp_a}" ]; then
+				rp_bad="${rp_rel} is ${rp_a} bytes in the manifest and $(size_bytes "${PRESERVE_DIR}/tree/${rp_rel}") on the card"
+				break
+			fi
+			rp_files=$((rp_files + 1))
+			rp_bytes=$((rp_bytes + rp_a))
+			;;
+		d)
+			if [ ! -d "${PRESERVE_DIR}/tree/${rp_rel}" ]; then
+				rp_bad="${rp_rel} is a directory in the manifest and is not on the card"
+				break
+			fi
+			;;
+		l)
+			if [ -z "${rp_a}" ]; then
+				rp_bad="${rp_rel} is a link in the manifest with nowhere to point"
+				break
+			fi
+			;;
+		end) rp_end="${rp_rel}:${rp_a}" ;;
+		*) : ;;
+		esac
+	done <"${rp_manifest}"
+	if [ -n "${rp_bad}" ]; then
+		preserve_discard "${rp_bad}"
+		return 0
+	fi
+	if [ "${rp_end}" != "${rp_files}:${rp_bytes}" ]; then
+		preserve_discard "the manifest ends at ${rp_end:-nothing} and what is on the card is ${rp_files}:${rp_bytes}"
+		return 0
+	fi
+
+	# Pass two: put it back. find prints a directory before its contents, so
+	# the manifest is already in an order where every parent arrives before
+	# the thing inside it.
+	rp_root_owner=0
+	[ "$(id -u)" != "0" ] || rp_root_owner=1
+	mkdir -p "${STATE_ROOT}" 2>/dev/null || true
+	rp_failed=""
+	while IFS="$(printf '\t')" read -r rp_kind rp_rel rp_a rp_b; do
+		case "${rp_kind}" in
+		d)
+			mkdir -p "${STATE_ROOT}/${rp_rel}" 2>/dev/null ||
+				rp_failed="${rp_rel}"
+			preserve_own "${STATE_ROOT}/${rp_rel}" "${rp_a}" "${rp_root_owner}"
+			;;
+		f)
+			cp "${PRESERVE_DIR}/tree/${rp_rel}" "${STATE_ROOT}/${rp_rel}" 2>/dev/null ||
+				rp_failed="${rp_rel}"
+			preserve_own "${STATE_ROOT}/${rp_rel}" "${rp_b}" "${rp_root_owner}"
+			;;
+		l)
+			rm -f "${STATE_ROOT}/${rp_rel}" 2>/dev/null || true
+			ln -s "${rp_a}" "${STATE_ROOT}/${rp_rel}" 2>/dev/null ||
+				rp_failed="${rp_rel}"
+			;;
+		*) : ;;
+		esac
+	done <"${rp_manifest}"
+	sync 2>/dev/null || true
+
+	if [ -n "${rp_failed}" ]; then
+		# The tree is left exactly as far as it got and the copy is
+		# taken off the card anyway: what is under STATE_ROOT is a
+		# cache in every case, and a preserve that could not be
+		# replayed once will not replay at the next start either.
+		rm -rf "${PRESERVE_DIR}" 2>/dev/null || true
+		logline "preserve: only part of it went back, stopped at ${rp_failed}"
+		say "Only some of the caches came back, and this device works either way. (${rp_failed} could not be written into ${STATE_ROOT}; what is missing is rebuilt the first time each book is opened)"
+		return 0
+	fi
+
+	rm -rf "${PRESERVE_DIR}" 2>/dev/null || true
+	rp_mb="$(mb_of "${rp_bytes}")"
+	logline "preserve: put ${rp_mb} MB back into ${STATE_ROOT} for build ${INSTALLED_BUILD}"
+	say "Put ${rp_mb} MB of caches back. (${rp_files} files into ${STATE_ROOT}, kept on the card by the install of build ${INSTALLED_BUILD}, so the covers and the thumbnails are the ones this device already had)"
+	return 0
+}
+
+# preserve_own PATH MODE ROOT - the two things vfat could not hold.
+#
+# The card has no ownership and no permission bits worth the name, so the
+# manifest carries the mode and this puts it back. The owner is not in the
+# manifest at all and does not need to be: everything under this tree is
+# root's, written by programs that run as root, so the restore says so rather
+# than recording it a few thousand times.
+preserve_own() {
+	case "$2" in
+	0[0-7][0-7][0-7]) chmod "$2" "$1" 2>/dev/null || true ;;
+	esac
+	[ "$3" = "1" ] || return 0
+	chown root:root "$1" 2>/dev/null || true
+	return 0
+}
+
+do_self_heal() {
+	installed_identity
+	self_heal_state
+	restore_preserved
+	return 0
+}
+
+# fetch_manifest DEST_DIR - put manifest.json and manifest.json.minisig there.
+#
+# The two ways a release can arrive are two functions, and the network's rules
+# live inside the network's own one. That is the whole of the guarantee a
+# folder release makes: no route is asked for, no trust store is looked at and
+# no curl is run, because none of that is on the path a folder takes.
+fetch_manifest() {
+	if [ -n "${FAKE_RELEASE}" ]; then
+		fetch_manifest_from_folder "$1"
+		return 0
+	fi
+	fetch_manifest_from_network "$1"
+}
+
+fetch_manifest_from_folder() {
+	dest="$1"
+	[ -r "${FAKE_RELEASE}/manifest.json" ] ||
+		die "There is no release in that folder. (no manifest.json in ${FAKE_RELEASE})"
+	[ -r "${FAKE_RELEASE}/manifest.json.minisig" ] ||
+		die "There is no release in that folder. (no manifest.json.minisig in ${FAKE_RELEASE})"
+	cp "${FAKE_RELEASE}/manifest.json" "${dest}/manifest.json" ||
+		die "That release folder could not be read. (cannot read ${FAKE_RELEASE}/manifest.json)"
+	cp "${FAKE_RELEASE}/manifest.json.minisig" "${dest}/manifest.json.minisig" ||
+		die "That release folder could not be read. (cannot read ${FAKE_RELEASE}/manifest.json.minisig)"
+	say "Reading a release from a folder rather than asking the network. (${FAKE_RELEASE})"
+}
+
+# local_resolve_args URL - "--resolve host:port:ip" for a ".local" host.
+#
+# ROUND 28b. musl's resolver speaks DNS, and a ".local" name is not DNS: it is
+# a question asked over multicast and answered by whichever machine holds the
+# name. curl cannot look one up, so /usr/sbin/libra2-resolve asks avahi and
+# curl's own --resolve is how curl is TOLD the answer.
+#
+# It prints nothing for every other kind of address, which is both of this
+# script's own URLs: they are ordinary public names on the internet. It is
+# here because UPDATE_URL_FRONT and UPDATE_URL_RELEASE are overridable, and a
+# release served off a machine on the same network as the device - which is
+# how a release is tried before it is published - should reach it by the name
+# that machine actually answers to.
+#
+# The port is curl's own default for the scheme unless the URL carries one,
+# because --resolve is keyed on the port curl will connect to.
+#
+# It DIES rather than returning empty. A resolve that quietly produced no
+# arguments would send curl off to look the name up itself, which cannot work,
+# and the failure would be reported as "that one did not answer" - a sentence
+# about the far end, for a fault at this one.
+local_resolve_args() {
+	case "$1" in
+	https://*) lr_port=443 ;;
+	http://*) lr_port=80 ;;
+	*) return 0 ;;
+	esac
+	lr_auth="${1#*://}"
+	lr_auth="${lr_auth%%/*}"
+	lr_auth="${lr_auth%%\?*}"
+	lr_auth="${lr_auth%%#*}"
+	# Anything before an @ is a user and a password, not a host.
+	lr_auth="${lr_auth##*@}"
+	# A bracketed literal is an IPv6 address written out: nothing to look up.
+	case "${lr_auth}" in
+	'['*) return 0 ;;
+	esac
+	lr_host="${lr_auth%%:*}"
+	case "${lr_auth}" in
+	*:*) lr_port="${lr_auth#*:}" ;;
+	esac
+	case "${lr_host}" in
+	*.local) ;;
+	*) return 0 ;;
+	esac
+	[ -x "${RESOLVE}" ] ||
+		die "This device cannot look up names on the local network. (no ${RESOLVE}, and ${lr_host} is one)"
+	lr_ip="$("${RESOLVE}" "${lr_host}" 2>&1)" ||
+		die "${lr_host} could not be found on this network. (${lr_ip})"
+	printf -- '--resolve\n%s:%s:%s\n' "${lr_host}" "${lr_port}" "${lr_ip}"
+}
+
+fetch_manifest_from_network() {
+	dest="$1"
+	has_default_route ||
+		die "There is no network, so there is nothing to ask. Connect to Wi-Fi and try again."
+	[ -r "${CA_BUNDLE}" ] ||
+		die "This device cannot make a secure connection, so it will not fetch a release. Reinstall it over USB. (no trust store at ${CA_BUNDLE})"
+
+	tried=""
+	for url in "${UPDATE_URL_FRONT}" "${UPDATE_URL_RELEASE}"; do
+		[ -n "${url}" ] || continue
+		tried="${tried} ${url}"
+		say "Checking for updates. (asking ${url})"
+		# The status is taken and not just the words: a command
+		# substitution is a subshell, so the die inside ends the subshell
+		# and nothing else, and an empty resolve list would be curl being
+		# sent to look a ".local" name up itself. The manifest and its
+		# signature come off the same host, so one lookup does both.
+		resolve="$(local_resolve_args "${url}")" || exit 1
+		# shellcheck disable=SC2086  # empty for an ordinary URL, two words
+		# for a ".local" one, and neither can hold a space
+		if "${CURL}" --fail --silent --show-error --location \
+			--max-time "${MANIFEST_TIMEOUT}" --cacert "${CA_BUNDLE}" \
+			${resolve} \
+			--output "${dest}/manifest.json" "${url}" &&
+			"${CURL}" --fail --silent --show-error --location \
+				--max-time "${MANIFEST_TIMEOUT}" --cacert "${CA_BUNDLE}" \
+				${resolve} \
+				--output "${dest}/manifest.json.minisig" "${url}.minisig"; then
+			return 0
+		fi
+		say "That one did not answer."
+	done
+	die "Could not reach the update service. Check the connection and try again. (no manifest could be fetched, tried:${tried})"
+}
+
+do_check() {
+	require_keys
+	installed_identity
+	# Before anything is read out of the record, because a check that ran on
+	# a device which had already restarted onto the new build would otherwise
+	# report the failure the restart disproved.
+	self_heal_state
+	state_load
+	state_set installed_version "${INSTALLED_VERSION}"
+	state_set installed_build "${INSTALLED_BUILD}"
+
+	work="${TMPDIR:-/tmp}/${PROG}-check.$$"
+	rm -rf "${work}"
+	mkdir -p "${work}" || die "There is nowhere on this device to do the work. (cannot create ${work})"
+	# shellcheck disable=SC2064  # ${work} is wanted now, not at trap time
+	trap "rm -rf '${work}'" EXIT INT TERM
+
+	fetch_manifest "${work}"
+
+	if ! verify_signature "${work}/manifest.json" "${work}/manifest.json.minisig"; then
+		rm -f "${work}/manifest.json" "${work}/manifest.json.minisig"
+		state_set phase failed
+		state_set error "the release signature did not verify"
+		state_write
+		logline "check: signature refused"
+		die "This release is not genuine, so nothing has been kept. (the signature does not verify against any key in ${KEY_DIR})"
+	fi
+
+	schema="$(json_num "${work}/manifest.json" schema)"
+	[ "${schema}" = "${SCHEMA}" ] ||
+		die "This release is newer than this device knows how to install. Install it over USB instead. (it says schema ${schema} and this build understands ${SCHEMA})"
+	product="$(json_str "${work}/manifest.json" product)"
+	[ "${product}" = "${PRODUCT}" ] ||
+		die "That release is for another device. (it says ${product} and this is ${PRODUCT})"
+
+	version="$(json_str "${work}/manifest.json" version)"
+	build="$(json_num "${work}/manifest.json" build)"
+	min_build="$(json_num "${work}/manifest.json" min_build)"
+	size="$(json_num "${work}/manifest.json" bundle_size)"
+	[ -n "${version}" ] || die "This release cannot be read, so nothing has been kept. (the manifest carries no version)"
+
+	# The monotonic check, which is also the whole of the replay defence: a
+	# host serving an old signed manifest can only ever say "already up to
+	# date", because the build number on this device never goes down.
+	available=no
+	reason=""
+	if [ "${build}" -le "${INSTALLED_BUILD}" ]; then
+		reason="This device is up to date. (it is on build ${INSTALLED_BUILD} and the release is build ${build})"
+	elif [ "${INSTALLED_BUILD}" -lt "${min_build}" ]; then
+		reason="Another update has to go on before this one. (build ${build} needs at least build ${min_build} installed first, and this device is on ${INSTALLED_BUILD})"
+	else
+		available=yes
+	fi
+
+	mkdir -p "${UPDATE_DIR}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot create ${UPDATE_DIR})"
+	cp "${work}/manifest.json" "${MANIFEST}.new" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot write ${MANIFEST}.new)"
+	mv "${MANIFEST}.new" "${MANIFEST}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot replace ${MANIFEST})"
+	cp "${work}/manifest.json.minisig" "${MANIFEST_SIG}.new" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot write ${MANIFEST_SIG}.new)"
+	mv "${MANIFEST_SIG}.new" "${MANIFEST_SIG}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot replace ${MANIFEST_SIG})"
+
+	# Taken into a variable first rather than piped straight from json_str:
+	# json_str dies when the field is missing, and a die inside a pipeline
+	# only kills the subshell, which would leave an empty notes file and no
+	# complaint. As an assignment, the failure ends this command.
+	notes_line="$(json_str "${MANIFEST}" notes)"
+	printf '%s\n' "${notes_line}" | json_unescape >"${NOTES}.new" ||
+		die "The card cannot be written to. Plug the device into a computer and check the card. (cannot write ${NOTES}.new)"
+	mv "${NOTES}.new" "${NOTES}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot replace ${NOTES})"
+
+	preflight_quiesce
+
+	state_set checked "$(now_seconds)"
+	state_set available "${available}"
+	state_set version "${version}"
+	state_set build "${build}"
+	state_set size "${size}"
+	state_set error ""
+	state_set reason "${reason}"
+	state_set quiesce "${PREFLIGHT_QUIESCE}"
+	state_set quiesce_holders "${PREFLIGHT_HOLDERS}"
+
+	# THE APPS, round 25b, and the count is the only new thing on the page's
+	# own summary line. A check already has the manifest and the card in front
+	# of it, so asking "how many of the apps this reader has are out of date"
+	# costs nothing here and saves the Add apps page from running a second
+	# program to find out.
+	apps_list="$(apps_offered "${MANIFEST}")"
+	apps_stale=0
+	for chk_stem in ${apps_list}; do
+		require_app_stem "${chk_stem}"
+		if [ "$(app_state "${MANIFEST}" "${chk_stem}")" = "update" ]; then
+			apps_stale=$((apps_stale + 1))
+		fi
+	done
+	state_set apps_offered "${apps_list}"
+	state_set apps_updates "${apps_stale}"
+	if [ "${available}" = "yes" ]; then
+		state_set phase available
+	else
+		state_set phase idle
+	fi
+	state_write
+
+	logline "check: available=${available} version=${version} build=${build} quiesce=${PREFLIGHT_QUIESCE} holders=${PREFLIGHT_HOLDERS} apps=${apps_list} app_updates=${apps_stale}"
+	state_print
+	[ -z "${reason}" ] || say "${reason}"
+	if [ "${PREFLIGHT_QUIESCE}" = "no" ]; then
+		say "An update cannot go on while something else is writing to the system. (${PREFLIGHT_HOLDERS} would have to be closed first, or this device restarted)"
+	fi
+	return 0
+}
+
+# The pre-flight, round 9c-3: can the filesystem an install has to write be
+# made to stop writing, and if not, what is in the way.
+#
+# It is asked HERE, in check, and not only in stage 2, so the page can say "an
+# update cannot go on while X is open" while everything is still reversible.
+# Stage 2 asks the same question with the same two functions at the one moment
+# it matters, and refuses there too; this is the version a reader gets in
+# advance.
+#
+# PREFLIGHT_QUIESCE is yes, no or unknown, and unknown is honest rather than
+# optimistic: reading another process's descriptors needs root, and a check run
+# as anybody else can see almost nothing. Anything ours does not count against
+# it, because an install stops those itself.
+PREFLIGHT_QUIESCE=unknown
+PREFLIGHT_HOLDERS=""
+
+preflight_quiesce() {
+	PREFLIGHT_QUIESCE=unknown
+	PREFLIGHT_HOLDERS=""
+	find_quiesce_target "${TARGET_PART}"
+	if [ -z "${QUIESCE_MP}" ]; then
+		PREFLIGHT_QUIESCE=yes
+		return 0
+	fi
+	if [ "$(id -u)" != "0" ]; then
+		return 0
+	fi
+	if [ ! -d "${PROC}" ]; then
+		return 0
+	fi
+	if can_quiesce "${QUIESCE_MP}"; then
+		PREFLIGHT_QUIESCE=yes
+		return 0
+	fi
+	PREFLIGHT_QUIESCE=no
+	PREFLIGHT_HOLDERS="${QUIESCE_BLOCKERS}"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# download
+# ---------------------------------------------------------------------------
+
+# The stored manifest is re-verified every time it is used, rather than trusted
+# because a check once said so. It costs a millisecond and it means the state
+# file is only ever a convenience: nothing downstream trusts it.
+require_verified_manifest() {
+	require_keys
+	[ -r "${MANIFEST}" ] ||
+		die "There is no release on this device yet. Check for updates first. (no manifest at ${MANIFEST}; run \"${PROG} check\")"
+	[ -r "${MANIFEST_SIG}" ] ||
+		die "The release on this device cannot be checked, so it was not used. Check for updates again. (no signature beside ${MANIFEST})"
+	verify_signature "${MANIFEST}" "${MANIFEST_SIG}" ||
+		die "The release on this device is not genuine, so it was not used. Check for updates again. (the stored manifest no longer verifies)"
+}
+
+# free_kb PATH - free kilobytes on the filesystem holding PATH.
+free_kb() {
+	df -k "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+
+# resolve_bundle_url URL - what curl should be given.
+#
+# In fake-release mode a URL that is not http(s) is a path inside the fake
+# directory, handed to curl as file://. It is the same code path the device
+# takes, which is the point: the bench proves the downloader, not a stub. A
+# folder that carries the bundle itself never gets this far, so what reaches
+# here is the release whose bundle has to be fetched from somewhere.
+resolve_bundle_url() {
+	if [ -n "${TEST_FEED_BASE}" ] && [ -z "${FAKE_RELEASE}" ]; then
+		feed_bundle="$(json_str "${MANIFEST}" bundle_name)"
+		case "${feed_bundle}" in
+		''|.*|*[!a-zA-Z0-9._-]*) die "The test release names an invalid file." ;;
+		esac
+		printf '%s/%s\n' "${TEST_FEED_BASE}" "${feed_bundle}"
+		return 0
+	fi
+	case "$1" in
+	http://* | https://*)
+		printf '%s\n' "$1"
+		return 0
+		;;
+	esac
+	# Everything else is only ever legal in fake-release mode. A manifest
+	# that came off the network naming a local path is a manifest asking
+	# this device to install a file somebody put on its card, and the
+	# answer to that is no, even though the signature would still have to
+	# check out.
+	[ -n "${FAKE_RELEASE}" ] ||
+		die "This release points somewhere this device will not fetch from. (the manifest's bundle URL is not http or https: $1)"
+	case "$1" in
+	file://*) printf '%s\n' "$1" ;;
+	/*) printf 'file://%s\n' "$1" ;;
+	*) printf 'file://%s/%s\n' "${FAKE_RELEASE}" "$1" ;;
+	esac
+}
+
+# bundle_matches PATH SIZE SHA256 - true when the file is exactly the bundle
+# the signed manifest describes.
+#
+# One function for both ways a bundle can arrive, so a copy taken off a folder
+# can never be held to a weaker rule than a download: where the bytes came from
+# changes nothing about what they have to be. It returns 1 for a wrong size and
+# 2 for a wrong hash, and leaves what it found in BUNDLE_GOT_SIZE and
+# BUNDLE_GOT_SHA so each caller can say in its own words what happened.
+bundle_matches() {
+	BUNDLE_GOT_SIZE="$(size_bytes "$1")"
+	[ "${BUNDLE_GOT_SIZE}" = "$2" ] || return 1
+	BUNDLE_GOT_SHA="$(sha256_of "$1")"
+	[ "${BUNDLE_GOT_SHA}" = "$3" ] || return 2
+	return 0
+}
+
+# publish_progress PID FILE SIZE - keep the bar moving while a child writes
+# FILE, and stop when that child does.
+#
+# The page draws its bar from the state file and nothing else; there is no
+# signal, because the page started this child and is watching it
+# (docs/apps.md section 13). Both ways a bundle arrives use this, so a copy off
+# a folder is as visible on the glass as a download is.
+publish_progress() {
+	watched_pid="$1"
+	watched_file="$2"
+	watched_size="$3"
+	while kill -0 "${watched_pid}" 2>/dev/null; do
+		got="$(size_bytes "${watched_file}")"
+		if [ "${watched_size}" -gt 0 ]; then
+			state_set downloaded "${got}"
+			state_set percent $(( (got * 100) / watched_size ))
+			state_write
+		fi
+		sleep 2
+	done
+}
+
+do_download() {
+	require_verified_manifest
+	installed_identity
+	state_load
+
+	version="$(json_str "${MANIFEST}" version)"
+	build="$(json_num "${MANIFEST}" build)"
+	name="$(json_str "${MANIFEST}" bundle_name)"
+	url="$(json_str "${MANIFEST}" bundle_url)"
+	size="$(json_num "${MANIFEST}" bundle_size)"
+	want="$(json_str "${MANIFEST}" bundle_sha256)"
+	[ -n "${name}" ] || die "This release is incomplete, so nothing has been written. (the manifest names no bundle)"
+	case "${name}" in
+	*/* | '' | .*) die "This release is not one this device will download. (the manifest's bundle name is not a plain file name: ${name})" ;;
+	esac
+
+	[ "${build}" -gt "${INSTALLED_BUILD}" ] ||
+		die "This device is already up to date, so there is nothing to download. (build ${build} against ${INSTALLED_BUILD})"
+
+	mkdir -p "${UPDATE_DIR}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot create ${UPDATE_DIR})"
+	bundle="${UPDATE_DIR}/${name}"
+	part="${bundle}.part"
+
+	# The space check comes before the first byte, and it is stated in
+	# kilobytes because that is what df gives and what a person can check
+	# by hand. Room for the bundle AND for unpacking it beside itself.
+	#
+	# ROUND 25 ADDS A THIRD TERM, and it is the biggest of the three. An app
+	# image goes on this same card, uncompressed, and the install writes the
+	# new one beside the old one before it renames, so for a moment the card
+	# holds both. Counting it here rather than at install time is deliberate:
+	# a refusal at download costs a reader nothing, and a refusal after p1 has
+	# been written costs them a device with no reader on it until they free
+	# some space and install again.
+	#
+	# ROUND 25b COUNTS ONLY THE IMAGES THIS INSTALL WILL ACTUALLY WRITE, which
+	# is the images already on the card. An install does not choose apps: it
+	# keeps what the reader has and leaves the rest of the release's offer
+	# alone. Asking a reader with no KOReader on their card to free 200 MB for
+	# a file this install is not going to write would be a refusal about
+	# nothing.
+	apps_plain=0
+	for space_stem in $(apps_offered "${MANIFEST}"); do
+		require_app_stem "${space_stem}"
+		app_on_card "${space_stem}" || continue
+		apps_plain=$((apps_plain + $(app_num "${MANIFEST}" "${space_stem}" plain_size)))
+	done
+	need_kb=$(( ( (size * 2) / 1024) + ((apps_plain * 2) / 1024) + SPACE_MARGIN_KB ))
+	have_kb="$(free_kb "${UPDATE_DIR}")"
+	is_number "${have_kb}" || die "The free space on the card could not be read. Plug the device into a computer and check the card. (df says nothing about ${UPDATE_DIR})"
+	if [ "${have_kb}" -lt "${need_kb}" ]; then
+		state_set phase failed
+		state_set error "not enough room on the card"
+		state_write
+		die "There is not enough room on the card. Take a few books off it and try again. (this release needs ${need_kb} kB free to download and unpack, and there is ${have_kb} kB)"
+	fi
+
+	if [ -f "${bundle}" ] && bundle_matches "${bundle}" "${size}" "${want}"; then
+		say "Build ${build} is already on this device. (the bundle on the card matches the signed manifest)"
+	elif [ -n "${FAKE_RELEASE}" ] && [ -f "${FAKE_RELEASE}/${name}" ]; then
+		# A folder release that carries its own bundle is taken from
+		# the folder, and the URL in the manifest is not read at all.
+		# That is what makes a release copied onto the card over USB
+		# work on a device with no radio: the manifest a release
+		# machine signed names a URL on the internet, and the whole
+		# point of the folder is that this device is not going there.
+		source_file="${FAKE_RELEASE}/${name}"
+		say "Copying build ${build}, $(human_size "${size}"). (${name}, ${size} bytes, from ${source_file})"
+		state_set phase downloading
+		state_set version "${version}"
+		state_set build "${build}"
+		state_set size "${size}"
+		state_set percent 0
+		state_set error ""
+		state_write
+
+		rm -f "${part}"
+		cp "${source_file}" "${part}" &
+		copy_pid=$!
+		publish_progress "${copy_pid}" "${part}" "${size}"
+		wait "${copy_pid}" || {
+			rm -f "${part}"
+			state_load
+			state_set phase failed
+			state_set error "the copy did not finish"
+			state_write
+			die "The release could not be copied off that folder, so nothing has been kept. (${source_file} to ${part})"
+		}
+
+		# 1 is a wrong size and 2 is a wrong hash. The status is taken
+		# into a variable because a bare call would end the script
+		# under set -e before either could be said out loud.
+		match=0
+		bundle_matches "${part}" "${size}" "${want}" || match=$?
+		if [ "${match}" = "1" ]; then
+			rm -f "${part}"
+			die "The release in that folder is the wrong size, so nothing has been kept. Copy it onto the card again. (${BUNDLE_GOT_SIZE} bytes against the ${size} the manifest says)"
+		fi
+		if [ "${match}" != "0" ]; then
+			rm -f "${part}"
+			state_set phase failed
+			state_set error "the bundle did not match its checksum"
+			state_write
+			die "The release in that folder did not match its signature, so nothing has been kept. Copy it onto the card again. (sha256 ${BUNDLE_GOT_SHA} against the ${want} the manifest says)"
+		fi
+		mv "${part}" "${bundle}" || die "The release could not be saved to the card. Plug the device into a computer and check the card. (cannot move ${part} to ${bundle})"
+		say "Checked the copy. (sha256 matched for ${name})"
+	else
+		fetch_url="$(resolve_bundle_url "${url}")"
+		say "Downloading build ${build}, $(human_size "${size}"). (${name}, ${size} bytes, from ${fetch_url})"
+		state_set phase downloading
+		state_set version "${version}"
+		state_set build "${build}"
+		state_set size "${size}"
+		state_set percent 0
+		state_set error ""
+		state_write
+
+		# The argument list is built once, in one place, because the
+		# resume flag is conditional: --continue-at - on a file that is
+		# not there is an error, and half of this feature is that an
+		# interrupted download is cheap to finish.
+		set -- --fail --location --silent --show-error \
+			--retry "${DOWNLOAD_RETRIES}" \
+			--connect-timeout "${DOWNLOAD_CONNECT_TIMEOUT}"
+		case "${fetch_url}" in
+		https://*)
+			[ -r "${CA_BUNDLE}" ] ||
+				die "This device cannot make a secure connection, so it will not fetch a release. Reinstall it over USB. (no trust store at ${CA_BUNDLE})"
+			set -- "$@" --cacert "${CA_BUNDLE}"
+			;;
+		esac
+		if [ -f "${part}" ]; then
+			say "Carrying on from where the last download stopped. (resuming from $(size_bytes "${part}") bytes)"
+			set -- "$@" --continue-at -
+		fi
+		set -- "$@" --output "${part}" "${fetch_url}"
+
+		# curl in the background, so the percentage can be published
+		# while it runs.
+		"${CURL}" "$@" &
+		curl_pid=$!
+		publish_progress "${curl_pid}" "${part}" "${size}"
+		wait "${curl_pid}" || {
+			state_load
+			state_set phase failed
+			state_set error "the download did not finish"
+			state_write
+			die "The download did not finish. Try again, and it will carry on from where it stopped. (what arrived is kept at ${part})"
+		}
+
+		match=0
+		bundle_matches "${part}" "${size}" "${want}" || match=$?
+		if [ "${match}" = "1" ]; then
+			rm -f "${part}"
+			die "The download is the wrong size, so nothing has been kept. Try again. (${BUNDLE_GOT_SIZE} bytes against the ${size} the manifest says)"
+		fi
+		if [ "${match}" != "0" ]; then
+			rm -f "${part}"
+			state_set phase failed
+			state_set error "the bundle did not match its checksum"
+			state_write
+			die "The download did not match its signature, so nothing has been kept. Try again. (sha256 ${BUNDLE_GOT_SHA} against the ${want} the manifest says)"
+		fi
+		mv "${part}" "${bundle}" || die "The download could not be saved to the card. Plug the device into a computer and check the card. (cannot move ${part} to ${bundle})"
+		say "Checked the download. (sha256 matched for ${name})"
+	fi
+
+	unpack_and_verify "${bundle}"
+
+	state_load
+	state_set phase ready
+	state_set version "${version}"
+	state_set build "${build}"
+	state_set size "${size}"
+	state_set downloaded "${size}"
+	state_set percent 100
+	state_set error ""
+	state_write
+	logline "download: build ${build} ready"
+	state_print
+}
+
+# unpack_and_verify BUNDLE - unpack into BUNDLE_DIR and check every piece
+# against the SIGNED manifest.
+#
+# Against the manifest, not against the SHA256SUMS in the tar: the manifest is
+# the thing a key signed, and a checksum file inside the archive is only as
+# trustworthy as the archive. SHA256SUMS is still read, and it has to AGREE,
+# because a bundle whose two descriptions of itself disagree is not a bundle
+# anybody should write to a partition.
+unpack_and_verify() {
+	bundle="$1"
+	rm -rf "${BUNDLE_DIR}"
+	mkdir -p "${BUNDLE_DIR}" || die "The card cannot be written to. Plug the device into a computer and check the card. (cannot create ${BUNDLE_DIR})"
+	tar -xf "${bundle}" -C "${BUNDLE_DIR}" || die "The download could not be opened, so nothing has been written. Try again. (the bundle at ${bundle} would not unpack)"
+
+	for piece in p1 kernel dtb dtb_hdr; do
+		# What each piece is called in front of a reader. The four
+		# words are here rather than at the say below because the loop
+		# is over the manifest's own key names, which are not words
+		# anybody outside this file has met.
+		case "${piece}" in
+		p1) what="the system" ;;
+		kernel) what="the kernel" ;;
+		dtb) what="the device tree" ;;
+		dtb_hdr) what="the device tree header" ;;
+		esac
+		file="$(json_str "${MANIFEST}" "${piece}_file")"
+		want_size="$(json_num "${MANIFEST}" "${piece}_size")"
+		want_sha="$(json_str "${MANIFEST}" "${piece}_sha256")"
+		[ -n "${file}" ] || die "This release is incomplete, so nothing has been written. (the manifest names no ${piece} file)"
+		case "${file}" in
+		*/* | .*) die "This release is not one this device will install. (the manifest's ${piece} file is not a plain name: ${file})" ;;
+		esac
+		path="${BUNDLE_DIR}/${file}"
+		[ -f "${path}" ] || die "This release is incomplete, so nothing has been written. (the bundle has no ${file})"
+		got_size="$(size_bytes "${path}")"
+		[ "${got_size}" = "${want_size}" ] ||
+			die "Part of this release is the wrong size, so nothing has been written. (${file} is ${got_size} bytes and the manifest says ${want_size})"
+		got_sha="$(sha256_of "${path}")"
+		[ "${got_sha}" = "${want_sha}" ] ||
+			die "Part of this release did not match its signature, so nothing has been written. (${file}: ${got_sha} against the signed ${want_sha})"
+		say "Checked ${what}. (${file} matches the signed manifest)"
+	done
+
+	# The card payloads, round 25 and round 25b, and they are checked in the same
+	# breath as the other four rather than at the moment one is written.
+	# Everything that can refuse must refuse before p1 goes down: an app image
+	# whose hash is wrong, found after the system had been written, would be a
+	# device that boots without its reader and a reader who was told about it far
+	# too late.
+	#
+	# EVERY IMAGE THE RELEASE OFFERS IS CHECKED, whether or not this install is
+	# going to write it. Verifying is free and the answer is needed anyway: the
+	# Add apps page installs an image out of exactly this unpacked bundle when
+	# one is on the card, and a page that offered an image nobody had checked
+	# would be the one door in this program that skips the signature.
+	#
+	# A RELEASE THAT OFFERS NONE IS A WHOLE RELEASE. A build made with no payload
+	# cache stages one: the device installs and boots and My Apps is short a
+	# tile. What is NOT allowed is half of one, so an app named in `apps_offered`
+	# has to carry every key.
+	apps_seen=0
+	for apps_stem in $(apps_offered "${MANIFEST}"); do
+		require_app_stem "${apps_stem}"
+		apps_file="$(app_str "${MANIFEST}" "${apps_stem}" file)"
+		apps_card="$(app_str "${MANIFEST}" "${apps_stem}" name)"
+		apps_title="$(app_str "${MANIFEST}" "${apps_stem}" title)"
+		apps_want_size="$(app_num "${MANIFEST}" "${apps_stem}" size)"
+		apps_want_sha="$(app_str "${MANIFEST}" "${apps_stem}" sha256)"
+		case "${apps_file}" in
+		*/* | .* | '') die "This release is not one this device will install. (the ${apps_stem} image's file is not a plain name: ${apps_file})" ;;
+		esac
+		[ "${apps_card}" = "${apps_stem}.img" ] ||
+			die "This release is not one this device will install. (it calls the ${apps_stem} image ${apps_card} on the card, and this device would mount that at ${APPS_MOUNT_ROOT}/${apps_card%.img})"
+		apps_path="${BUNDLE_DIR}/${apps_file}"
+		[ -f "${apps_path}" ] || die "This release is incomplete, so nothing has been written. (the bundle has no ${apps_file})"
+		apps_got_size="$(size_bytes "${apps_path}")"
+		[ "${apps_got_size}" = "${apps_want_size}" ] ||
+			die "Part of this release is the wrong size, so nothing has been written. (${apps_file} is ${apps_got_size} bytes and the manifest says ${apps_want_size})"
+		apps_got_sha="$(sha256_of "${apps_path}")"
+		[ "${apps_got_sha}" = "${apps_want_sha}" ] ||
+			die "Part of this release did not match its signature, so nothing has been written. (${apps_file}: ${apps_got_sha} against the signed ${apps_want_sha})"
+		say "Checked ${apps_title}. (${apps_file} matches the signed manifest)"
+		apps_seen=$((apps_seen + 1))
+	done
+	if [ "${apps_seen}" = "0" ]; then
+		say "This release carries no apps for the card. (the manifest offers none, so ${APPS_DIR} is left exactly as it is)"
+	fi
+
+	sums="${BUNDLE_DIR}/SHA256SUMS"
+	[ -f "${sums}" ] || die "This release is incomplete, so nothing has been written. (the bundle has no SHA256SUMS)"
+	( cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS >/dev/null 2>&1 ) ||
+		die "This release does not agree with itself, so nothing has been written. (the bundle's own SHA256SUMS does not match its files)"
+
+	preflight_sizes
+}
+
+# The three size rules that would otherwise be discovered by a device that
+# does not boot. All read-only, all before anything is written.
+preflight_sizes() {
+	kernel_file="$(json_str "${MANIFEST}" kernel_file)"
+	kernel_size="$(json_num "${MANIFEST}" kernel_size)"
+	dtb_size="$(json_num "${MANIFEST}" dtb_size)"
+	dtb_hdr_size="$(json_num "${MANIFEST}" dtb_hdr_size)"
+	p1_plain_size="$(json_num "${MANIFEST}" p1_plain_size)"
+
+	body=$((kernel_size - 512))
+	[ "${body}" -le "${KERNEL_BODY_MAX}" ] ||
+		die "This release will not start on this device, so nothing has been written. (its kernel is ${body} bytes and the loader only reads ${KERNEL_BODY_MAX}, so ${kernel_file} would be truncated)"
+	[ "${dtb_size}" -le $((DTB_SLOT_SECTORS * 512)) ] ||
+		die "This release does not fit this device, so nothing has been written. (its device tree is ${dtb_size} bytes and the slot holds $((DTB_SLOT_SECTORS * 512)))"
+	[ "${dtb_hdr_size}" = "512" ] ||
+		die "This release is not one this device can start from, so nothing has been written. (its device tree header is ${dtb_hdr_size} bytes and a header sector is exactly 512)"
+	[ $((p1_plain_size % 1048576)) -eq 0 ] ||
+		die "This release cannot be checked after it is written, so nothing has been written. (its p1 image is ${p1_plain_size} bytes, not a whole number of MiB)"
+
+	part_size="$(size_bytes "${TARGET_PART}")"
+	if [ "${part_size}" != "0" ]; then
+		[ "${p1_plain_size}" -le "${part_size}" ] ||
+			die "This release does not fit this device, so nothing has been written. (its p1 image is ${p1_plain_size} bytes and ${TARGET_PART} is ${part_size})"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# install, stage 1: check everything, then move into tmpfs
+# ---------------------------------------------------------------------------
+
+# Every command word stage 2 runs, as busybox applet names. Stage 1 gives each
+# an applet link in ${STAGE_DIR}/bin and stage 2 runs with PATH set to that
+# directory and nothing else. This is installer/flash-rootfs.sh's list, kept
+# separately because stage 2 here is a different program: the round-1 flash
+# died on "tr: not found" AFTER a successful write, having resolved it through
+# a PATH pointing at the partition it had just overwritten.
+#
+# tests/20-script-syntax.sh checks this list against the script mechanically.
+# The list is EXACT: tests/79-libra2-update.sh reads the script with
+# tests/sh-command-words.py and fails if a command word stage 2 can reach is
+# missing from it, and fails the other way too if an applet is staged that
+# nothing accounts for.
+# rm is on it from round 14f: release_sleep takes the nosuspend hook away, and
+# stage 2 runs it on every path that leaves this device running. It is called
+# outright at those returns as well as from a trap, because the lint follows
+# function calls and cannot see inside a trap's argument - an applet that only
+# a trap reaches would be missing here and the failure would be "rm: not found"
+# at the one moment nothing is left to read it.
+# readlink is on it from round 9c-3: the remount that keeps the new image
+# intact can fail because something still holds a file open for writing, and
+# the only way to say WHICH in this image is the /proc/*/fd walk that
+# libra2-usb already uses against the card. An install that could not name the
+# holder would have to choose between refusing with nothing to act on and
+# writing anyway, and neither is a choice worth shipping.
+# grep came off it in the same round and for the same reason: the fuser branch
+# was the only thing in stage 2 that used one, and the list is exact both ways.
+# mkdir is on it from round 25: the card payload goes into the same drop point
+# libra2-appsync reads, and on a card that has never had an app on it that
+# directory does not exist yet. A device that installed p1 and then could not
+# make one directory would boot without its reader.
+# umount is on it from the same round, and for a sharper reason: the app image
+# this install replaces is LOOP-MOUNTED off the card while the device runs, and
+# the card is vfat, where renaming a new file over an old one frees the old
+# one's clusters. Doing that under a live loop device is corrupting a
+# filesystem somebody is reading. So the mounts come down first, and they come
+# down from the staged busybox, because /usr/sbin/libra2-appmount lives on the
+# partition this is about to overwrite.
+STAGE2_APPLETS="[ awk basename cut date dd head kill killall mkdir mount mv printf readlink reboot rm sha256sum sleep sync test tr true umount wc xzcat"
+
+# Used only behind a "command -v" guard, so stage 2 works without them. A
+# busybox that lacks one is named out loud while stopping is still free.
+#
+# fuser is gone from this list in round 9c-3 and it is not a loss: this image
+# has never carried the applet, so the branch that used it never ran on a
+# device. What replaced it is scan_writers, which needs nothing but /proc.
+# fsfreeze is the belt to the remount's braces where the image has it: busybox
+# spells it --freeze and --unfreeze, and util-linux accepts those too.
+#
+# cp, find and ls arrive in round 9c-5 and they are OPTIONAL ON PURPOSE, which
+# is a judgement rather than a doubt. All three are in the image - stage 1 of
+# this same script copies with cp, and libra2-appmount reads a directory with
+# ls -A, both off this busybox - so on the device the guard never fires. The
+# reason they are here rather than in the list above is what a missing applet
+# costs on each list: in the list above it is a refusal, and no install on this
+# device would run at all. What these three do is keep a cache across an
+# install. A busybox that somehow lacked one of them would lose the reader
+# their thumbnails for one update, said out loud, and that is the whole of it.
+# Nothing about keeping a cache is worth a device that cannot update itself.
+STAGE2_APPLETS_OPTIONAL="blockdev cp find fsfreeze ls"
+
+battery_percent() {
+	for d in "${POWER_SUPPLY_DIR}"/*; do
+		[ -r "${d}/type" ] || continue
+		[ "$(cat "${d}/type")" = "Battery" ] || continue
+		[ -r "${d}/capacity" ] || continue
+		cat "${d}/capacity"
+		return 0
+	done
+	return 1
+}
+
+on_external_power() {
+	for d in "${POWER_SUPPLY_DIR}"/*; do
+		[ -r "${d}/type" ] || continue
+		case "$(cat "${d}/type")" in
+		Mains | USB) : ;;
+		*) continue ;;
+		esac
+		[ -r "${d}/online" ] || continue
+		[ "$(cat "${d}/online")" = "1" ] && return 0
+	done
+	return 1
+}
+
+# The one refusal that is about the reader rather than about the bytes.
+check_power() {
+	if on_external_power; then
+		say "On external power."
+		return 0
+	fi
+	pct="$(battery_percent)" || {
+		say "WARNING Installing without knowing how much charge is left. (this kernel publishes no battery capacity, so the floor of ${BATTERY_FLOOR} percent cannot be checked)"
+		return 0
+	}
+	is_number "${pct}" || die "The battery level could not be read, so nothing has been written. (it reads '${pct}', which is not a percentage)"
+	[ "${pct}" -ge "${BATTERY_FLOOR}" ] ||
+		die "Battery too low to install. Charge to ${BATTERY_FLOOR} percent and try again. (the battery is at ${pct} percent; the p1 write takes about a minute and a power loss during it costs the partition)"
+	say "Battery ${pct} percent, enough to install."
+}
+
+# mount_point_of DEV - where DEV is mounted, empty if it is not.
+mount_point_of() {
+	awk -v d="$1" '$1 == d { print $2; exit }' "${MOUNTS}"
+}
+
+# root_mount_numbers - the device numbers of the filesystem mounted at /.
+#
+# The third field of a mountinfo line is that mount's major:minor in decimal,
+# which is the one answer that does not depend on what anybody calls the
+# device. /proc/mounts cannot answer this: it prints the name the mount was
+# made with, and on this image that name is /dev/root (DEVIATIONS 346).
+#
+# The fifth field is the mountpoint, and it is compared against ROOT_MP rather
+# than against a literal "/" so that a test can point the whole question at a
+# filesystem of its own and get a true answer about it. On the device ROOT_MP
+# is "/" and this reads exactly as it always did.
+root_mount_numbers() {
+	[ -r "${MOUNTINFO}" ] || return 1
+	awk -v mp="${ROOT_MP}" '$5 == mp { print $3; exit }' "${MOUNTINFO}"
+}
+
+# partition_numbers PATH - the device numbers of the partition at PATH.
+#
+# Out of sysfs by name, in the same decimal form mountinfo prints, straight
+# from the kernel. Not stat: a comparison is only worth making when both halves
+# arrive in one form, and this is the form that needs no conversion to get
+# there. A path sysfs knows nothing about gets no answer, and the caller
+# refuses rather than guessing.
+partition_numbers() {
+	[ -r "${SYS_BLOCK}/${1##*/}/dev" ] || return 1
+	read -r partition_dev <"${SYS_BLOCK}/${1##*/}/dev" || return 1
+	printf '%s\n' "${partition_dev}"
+}
+
+# find_quiesce_target DEV - which mounted filesystem has to stop writing
+# before DEV is written raw. Sets QUIESCE_MP, empty when there is none, and
+# QUIESCE_BY, the reason in words.
+#
+# Round 9c-3, and it is the whole of the round: this used to be
+# mount_point_of alone, which asks /proc/mounts for the partition by NAME.
+# There is no udev in this image, so the kernel names the root mount out of
+# its own root= line and /proc/mounts answers /dev/root, which is not the name
+# layout.conf carries. The name lookup came back empty for the one partition
+# that most needed quiescing, the remount was skipped, and p1 was written
+# under a live ext4 journal.
+#
+# So the second question is the one the install's own refusal already asks
+# (DEVIATIONS 346): are the target's device numbers the root mount's. When
+# they are, the filesystem to quiesce is this system's own root, whatever
+# /proc/mounts calls the device it came from.
+#
+# Not a subshell, because it sets two variables. Called before anything is
+# stopped and before anything is written.
+find_quiesce_target() {
+	QUIESCE_MP=""
+	QUIESCE_BY=""
+	QUIESCE_MP="$(mount_point_of "$1")"
+	if [ -n "${QUIESCE_MP}" ]; then
+		QUIESCE_BY="$1 is mounted there under its own name"
+		return 0
+	fi
+	quiesce_root="$(root_mount_numbers 2>/dev/null || true)"
+	quiesce_target="$(partition_numbers "$1" 2>/dev/null || true)"
+	if [ -n "${quiesce_root}" ] && [ "${quiesce_root}" = "${quiesce_target}" ]; then
+		QUIESCE_MP="${ROOT_MP}"
+		QUIESCE_BY="$1 is what this system is running from, and both are ${quiesce_root}"
+		return 0
+	fi
+	return 0
+}
+
+# Every mountpoint on this system, so a path can be asked which filesystem it
+# is really on. Read once per scan rather than per file descriptor.
+QUIESCE_POINTS=""
+QUIESCE_MP=""
+QUIESCE_BY=""
+WRITERS_OURS=""
+WRITERS_OTHER=""
+# Round 9c-5: the third list. A resident app that is parked is neither one of
+# the daemons this install closes by name nor a stranger it refuses for, so it
+# is neither of the two lists above. It is a thing to take down, once, in the
+# one place that takes things down.
+WRITERS_PARKED=""
+# Set only when a freeze was taken, and the mountpoint it was taken on, so
+# every path that leaves this device running can give it back.
+QUIESCE_FROZEN=0
+QUIESCE_FROZEN_MP=""
+
+load_mount_points() {
+	QUIESCE_POINTS=""
+	[ -r "${MOUNTINFO}" ] || return 0
+	QUIESCE_POINTS="$(awk '{ print $5 }' "${MOUNTINFO}")"
+	return 0
+}
+
+# fs_at PATH - the mountpoint of the filesystem PATH lives on, which is the
+# LONGEST mountpoint that is a prefix of it.
+#
+# The longest, and not any match, because the root mountpoint is a prefix of
+# every path on the device. A scan of "what is writing to /" that took the
+# prefix at face value would name syslogd writing to the card and the reader
+# writing to p3, neither of which is on the partition being overwritten, and
+# would then refuse an install that was perfectly safe.
+fs_at() {
+	fs_path="$1"
+	fs_best=""
+	# QUIESCE_POINTS is a deliberate word split: mountinfo escapes a space
+	# in a mountpoint as \040, so there are none to split on.
+	for fs_point in ${QUIESCE_POINTS}; do
+		case "${fs_path}" in
+		"${fs_point}" | "${fs_point%/}"/*) : ;;
+		*) continue ;;
+		esac
+		if [ "${#fs_point}" -gt "${#fs_best}" ]; then
+			fs_best="${fs_point}"
+		fi
+	done
+	[ -n "${fs_best}" ] || return 1
+	printf '%s\n' "${fs_best}"
+}
+
+# comm_matches COMM NAME - true when a process whose /proc/PID/comm reads
+# COMM is running the program called NAME.
+#
+# /proc/PID/comm is fifteen characters at most, so libra2-launcher2 arrives as
+# libra2-launcher and has to be matched as a prefix of the longer name. Round
+# 9c-4 pulled this out of is_ours: the hold below asks the same question about
+# one name rather than about a list, and two spellings of a truncation rule is
+# one spelling too many.
+comm_matches() {
+	if [ "$1" = "$2" ]; then
+		return 0
+	fi
+	case "$2" in
+	"$1"*)
+		if [ "${#1}" -ge 15 ]; then
+			return 0
+		fi
+		;;
+	esac
+	return 1
+}
+
+# app_panel_file PID - the panel file that process was launched with, empty
+# when it was not launched with one at all.
+#
+# ROUND 9c-5, AND IT IS THE CONTRACT'S OWN VOCABULARY AND NOTHING ELSE.
+# LIBRA2_PANEL_FILE is set in the launch environment of an app whose manifest
+# says resident=yes, and only of one (docs/apps.md sections 4 and 4a). So a
+# process that has it in its environment is a resident app, that variable names
+# the file it writes to give the panel back, and nothing here has to keep a
+# list of app names or guess at one from /proc/PID/comm.
+#
+# The environment is NUL separated, which is why this is a tr and an awk rather
+# than a grep: an env line has no newline in it to match on. substr($0, 19) is
+# everything after "LIBRA2_PANEL_FILE=", which is eighteen characters, so a
+# value with an = in it comes back whole.
+APP_PANEL_FILE=""
+app_panel_file() {
+	APP_PANEL_FILE=""
+	[ -r "${PROC}/$1/environ" ] || return 1
+	APP_PANEL_FILE="$(tr '\0' '\n' <"${PROC}/$1/environ" 2>/dev/null |
+		awk '/^LIBRA2_PANEL_FILE=/ { print substr($0, 19); exit }')"
+	[ -n "${APP_PANEL_FILE}" ] || return 1
+	return 0
+}
+
+# app_parked PID - true when that process is a resident app that has given the
+# panel back and is waiting to be asked for it again.
+#
+# THE FILE'S PRESENCE IS THE WHOLE STATE, which is the contract's own rule and
+# not this script's reading of it: the app writes the panel file AFTER it has
+# closed the framebuffer, so the file means the panel IS free rather than that
+# it is about to be, and the launcher clears any stale one before every start
+# and every resume (docs/apps.md section 4a). So a resident app with that file
+# on disk is parked, and a resident app without it is in front of a reader.
+#
+# The difference decides an install. A parked app is stopped and the install
+# goes on; an app in front is a book somebody has open, and the refusal it gets
+# is the one this script has always given.
+app_parked() {
+	app_panel_file "$1" || return 1
+	[ -e "${APP_PANEL_FILE}" ] || return 1
+	return 0
+}
+
+# is_ours NAME - true when NAME is one of the daemons this install stops.
+#
+# Anything else is somebody else's process and is named rather than killed.
+is_ours() {
+	for ours_name in ${APPLY_DAEMONS}; do
+		if comm_matches "$1" "${ours_name}"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# scan_writers MOUNTPOINT - who is holding a file open for writing on the
+# filesystem mounted at MOUNTPOINT. Sets WRITERS_OURS and WRITERS_OTHER, each
+# a space separated list of name:pid, and returns 0 either way.
+#
+# This is libra2-usb's scan_holders narrowed to writers: busybox has no fuser
+# in this image and never had one, which is why the fuser branch that used to
+# be in stop_userspace never ran on a device. A read-only descriptor does not
+# stop a remount, so only writers are collected, from two places:
+#
+#   /proc/PID/fd     the low octal digit of fdinfo's flags is the access mode,
+#                    1 is write-only and 2 is read-write. An fd whose fdinfo
+#                    cannot be read is counted as a writer, because the point
+#                    of this scan is to be told what is in the way.
+#   /proc/PID/maps   a SHARED writable mapping, rw-s, which holds the open
+#                    file it was made from and so holds the mount's write
+#                    count with it, exactly as a descriptor does.
+#
+# ROUND 14i-3, AND IT IS THE FOURTH CHARACTER OF THAT FIELD. This used to take
+# any mapping with a w in its permissions, which meant rw-p as well: the
+# PRIVATE writable mapping every process has of its own data segment and of
+# every shared library it loaded. Those are copy on write. They are never
+# written back, they hold no write reference on the mount, and a read-only
+# remount goes through with any number of them open. Counting them made this
+# scan name every process on the device whose binary lives on the rootfs,
+# which is all of them, so the pre-flight that reads this list as its verdict
+# answered "no" on a device where the install path's remount succeeded and
+# builds 349 to 361 went on in the normal way. The install path never saw it,
+# because it only reads this list to explain a refusal the kernel has already
+# given.
+#
+# Needs to be root to see other processes' descriptors. The caller checks.
+#
+# ROUND 9c-5 ADDED THE THIRD LIST AND NOT A THIRD RULE. What holds the mount is
+# asked for exactly as it was; what changed is who a holder turns out to be. A
+# resident app that has parked (app_parked above) goes into WRITERS_PARKED, is
+# taken down by stop_userspace with everything else, and is not a reason to
+# refuse. One that is in front goes where it always went, which is the list the
+# refusal is written from.
+scan_writers() {
+	writers_mp="$1"
+	WRITERS_OURS=""
+	WRITERS_OTHER=""
+	WRITERS_PARKED=""
+	load_mount_points
+	for writers_d in "${PROC}"/[0-9]*; do
+		[ -d "${writers_d}" ] || continue
+		writers_pid="${writers_d##*/}"
+		if [ "${writers_pid}" = "$$" ]; then
+			continue
+		fi
+		if [ "${writers_pid}" = "1" ]; then
+			continue
+		fi
+		writers_hit=0
+		for writers_l in "${writers_d}"/fd/*; do
+			[ -L "${writers_l}" ] || continue
+			writers_t="$(readlink "${writers_l}" 2>/dev/null)" || continue
+			# A file that has been unlinked still holds the
+			# filesystem, and the kernel says so in the link.
+			writers_t="${writers_t% (deleted)}"
+			case "${writers_t}" in
+			/*) : ;;
+			*) continue ;;
+			esac
+			writers_fs="$(fs_at "${writers_t}" 2>/dev/null)" || continue
+			[ "${writers_fs}" = "${writers_mp}" ] || continue
+			writers_flags="$(awk '$1 == "flags:" { print $2; exit }' \
+				"${writers_d}/fdinfo/${writers_l##*/}" 2>/dev/null || true)"
+			case "${writers_flags}" in
+			'' | *[12]) writers_hit=1 ;;
+			*) continue ;;
+			esac
+			break
+		done
+		if [ "${writers_hit}" = "0" ] && [ -r "${writers_d}/maps" ]; then
+			while read -r _ writers_perms _ _ _ writers_path; do
+				# rwxp and rwxs are the two shapes this field
+				# ends in, and only the s one can keep a
+				# filesystem from going read-only.
+				case "${writers_perms}" in
+				*w*s) : ;;
+				*) continue ;;
+				esac
+				case "${writers_path}" in
+				/*) : ;;
+				*) continue ;;
+				esac
+				writers_fs="$(fs_at "${writers_path}" 2>/dev/null)" || continue
+				if [ "${writers_fs}" = "${writers_mp}" ]; then
+					writers_hit=1
+					break
+				fi
+			done <"${writers_d}/maps"
+		fi
+		[ "${writers_hit}" = "1" ] || continue
+		writers_name="${writers_pid}"
+		if [ -r "${writers_d}/comm" ]; then
+			read -r writers_name <"${writers_d}/comm" || writers_name="${writers_pid}"
+		fi
+		if is_ours "${writers_name}"; then
+			WRITERS_OURS="${WRITERS_OURS} ${writers_name}:${writers_pid}"
+		elif app_parked "${writers_pid}"; then
+			WRITERS_PARKED="${WRITERS_PARKED} ${writers_name}:${writers_pid}"
+		else
+			WRITERS_OTHER="${WRITERS_OTHER} ${writers_name}:${writers_pid}"
+		fi
+	done
+	return 0
+}
+
+# can_quiesce MOUNTPOINT - true when nothing that is not ours is holding the
+# filesystem at MOUNTPOINT in a way that would refuse a read-only remount.
+# Sets QUIESCE_BLOCKERS to the ones that would, name:pid, or to nothing.
+#
+# ROUND 14i-3, AND IT IS ONE FUNCTION BECAUSE IT IS ONE QUESTION. The install
+# path and the pre-flight both have to answer "can the system this device is
+# running from be made to stop writing", and until this round they answered it
+# differently. The install path asks the kernel: it stops our own daemons and
+# tries the remount, and the remount's exit status is the answer. The
+# pre-flight cannot do that, because a check is a report and remounting the
+# reader's rootfs read-only to find out would be a far worse thing than the
+# question it was asking. So it reads the holders instead and takes them as
+# the answer, which is only the same answer if the list is exactly the set
+# that would refuse the remount. It was not (see scan_writers above), and the
+# page said an update could not run on a device that had just installed
+# thirteen builds through the path it was doubting.
+#
+# The list is that set now, and this is where both paths take it from: the
+# pre-flight as its verdict, stage 2 as the names it refuses with after the
+# kernel has already said no. Ours are not blockers on either side, because
+# the install stops those itself and the check knows it will.
+#
+# ROUND 9c-5 PUT A PARKED APP ON THE SAME SIDE OF THAT LINE, and for the same
+# sentence: the install stops those itself and the check knows it will. What
+# the bench saw was the other reading of it - the 484 install refused with the
+# holder libra2-reader, for a reader that had already given the panel back -
+# and it had to be killed by hand before the retry would run. One question, one
+# function, one answer, and the answer is now the one the install path can
+# actually deliver.
+QUIESCE_BLOCKERS=""
+can_quiesce() {
+	scan_writers "$1"
+	QUIESCE_BLOCKERS="${WRITERS_OTHER# }"
+	[ -z "${WRITERS_OTHER}" ]
+}
+
+# is_tmpfs PATH - true when PATH is a mount point on a tmpfs or a ramfs.
+#
+# /proc/mounts, always, and NOT the overridable MOUNTS. The two questions are
+# different: MOUNTS answers "which partition is this system's root", which a
+# test drives against a layout of its own; this one answers "is my staging
+# directory really in RAM on this machine", which nothing may fake, because
+# the answer decides whether an earlier run's tmpfs is cleared or rm -rf'd.
+is_tmpfs() {
+	awk -v p="$1" '$2 == p && ($3 == "tmpfs" || $3 == "ramfs") { found=1 } END { exit !found }' /proc/mounts
+}
+
+has_applet() {
+	printf '%s\n' "$1" | grep -qxF -- "$2"
+}
+
+link_stage2_applets() {
+	list="$("${STAGE_DIR}/bin/busybox" --list 2>/dev/null || true)"
+	[ -n "${list}" ] ||
+		die "This device could not prepare the install, so nothing has been written. (the staged busybox does not answer --list, so there is no way to prove it carries the applets stage 2 needs)"
+
+	missing=""
+	# The applet lists are deliberate word splits.
+	# shellcheck disable=SC2086
+	for a in ${STAGE2_APPLETS}; do
+		if has_applet "${list}" "${a}"; then
+			ln -sf busybox "${STAGE_DIR}/bin/${a}" ||
+				die "This device could not prepare the install, so nothing has been written. (could not create the applet link ${STAGE_DIR}/bin/${a})"
+		else
+			missing="${missing} ${a}"
+		fi
+	done
+	[ -z "${missing}" ] || die "This device cannot install this release safely, so nothing has been written. (the staged busybox has no applet for:${missing}; stage 2 runs with PATH=${STAGE_DIR}/bin and nothing else, because everything on the old PATH is on the partition it overwrites, so it cannot borrow these)"
+
+	absent=""
+	# shellcheck disable=SC2086
+	for a in ${STAGE2_APPLETS_OPTIONAL}; do
+		if has_applet "${list}" "${a}"; then
+			ln -sf busybox "${STAGE_DIR}/bin/${a}" ||
+				die "This device could not prepare the install, so nothing has been written. (could not create the applet link ${STAGE_DIR}/bin/${a})"
+		else
+			absent="${absent} ${a}"
+		fi
+	done
+	[ -z "${absent}" ] ||
+		say "WARNING Some of the checks will be skipped. (the staged busybox has no applet for:${absent}, so stage 2 will skip the steps that use them)"
+}
+
+# apply.conf - the numbers stage 2 works from, written once by stage 1 from
+# the manifest that has just been verified.
+#
+# Written rather than re-parsed because stage 2 has one job and reading JSON
+# is not it: everything that could refuse should have refused before userspace
+# was stopped, and a parse in stage 2 would be a refusal after the point of no
+# return.
+write_apply_conf() {
+	{
+		printf 'APPLY_VERSION="%s"\n' "$(json_str "${MANIFEST}" version)"
+		printf 'APPLY_BUILD="%s"\n' "$(json_num "${MANIFEST}" build)"
+		printf 'APPLY_P1_XZ="%s"\n' "$(json_str "${MANIFEST}" p1_file)"
+		printf 'APPLY_P1_PLAIN_SIZE="%s"\n' "$(json_num "${MANIFEST}" p1_plain_size)"
+		printf 'APPLY_P1_PLAIN_SHA="%s"\n' "$(json_str "${MANIFEST}" p1_plain_sha256)"
+		printf 'APPLY_KERNEL="%s"\n' "$(json_str "${MANIFEST}" kernel_file)"
+		printf 'APPLY_KERNEL_SIZE="%s"\n' "$(json_num "${MANIFEST}" kernel_size)"
+		printf 'APPLY_KERNEL_SHA="%s"\n' "$(json_str "${MANIFEST}" kernel_sha256)"
+		printf 'APPLY_DTB="%s"\n' "$(json_str "${MANIFEST}" dtb_file)"
+		printf 'APPLY_DTB_SIZE="%s"\n' "$(json_num "${MANIFEST}" dtb_size)"
+		printf 'APPLY_DTB_SHA="%s"\n' "$(json_str "${MANIFEST}" dtb_sha256)"
+		printf 'APPLY_DTB_HDR="%s"\n' "$(json_str "${MANIFEST}" dtb_hdr_file)"
+		printf 'APPLY_DTB_HDR_SHA="%s"\n' "$(json_str "${MANIFEST}" dtb_hdr_sha256)"
+		printf 'APPLY_APPS_LIST="%s"\n' "${STAGE_DIR}/apply-apps.conf"
+		printf 'APPLY_APPS_DIR="%s"\n' "${APPS_DIR}"
+		printf 'APPLY_APPS_MOUNT_ROOT="%s"\n' "${APPS_MOUNT_ROOT}"
+		printf 'APPLY_DISK="%s"\n' "${TARGET_DISK}"
+		printf 'APPLY_PART="%s"\n' "${TARGET_PART}"
+		printf 'APPLY_BUNDLE_DIR="%s"\n' "${BUNDLE_DIR}"
+		printf 'APPLY_STATE="%s"\n' "${STATE}"
+		printf 'APPLY_LOG="%s"\n' "${LOG}"
+		printf 'APPLY_KERNEL_SECTOR="%s"\n' "${KERNEL_SLOT_SECTOR}"
+		printf 'APPLY_DTB_SECTOR="%s"\n' "${DTB_BODY_SECTOR}"
+		printf 'APPLY_DTB_HDR_SECTOR="%s"\n' "${DTB_HDR_SECTOR}"
+		printf 'APPLY_LAUNCHER="%s"\n' "${POWER_LAUNCHER_PROCESS}"
+		printf 'APPLY_SESSION="%s"\n' "${POWER_SESSION_PROCESS}"
+		printf 'APPLY_UPDATE_DIR="%s"\n' "${UPDATE_DIR}"
+		# Round 9c-5: what an install carries across itself, and where
+		# it waits. Both are stage 1's to decide, for apply.conf's own
+		# reason: stage 2 gets numbers and paths and no judgement.
+		printf 'APPLY_STATE_ROOT="%s"\n' "${STATE_ROOT}"
+		printf 'APPLY_PRESERVE_DIR="%s"\n' "${PRESERVE_DIR}"
+		printf 'APPLY_PREVIOUS_VERSION="%s"\n' "${INSTALLED_VERSION}"
+		printf 'APPLY_PREVIOUS_BUILD="%s"\n' "${INSTALLED_BUILD}"
+		# The sleep hook, handed across the re-exec. A shell variable
+		# does not survive exec and stage 2 has to know two things: which
+		# file the hold is, and whether it is ours to take away.
+		printf 'APPLY_INHIBIT_FILE="%s"\n' "${INHIBIT_FILE}"
+		printf 'APPLY_INHIBIT_OURS="%s"\n' "${INHIBIT_OURS}"
+		printf 'APPLY_RAM_INSTALL="%s"\n' "${RAM_INSTALL:-0}"
+	} >"${STAGE_DIR}/apply.conf"
+	write_apply_apps
+	printf 'APPLY_APPS_UNCHANGED="%s"\n' "${apply_unchanged}" >>"${STAGE_DIR}/apply.conf"
+}
+
+# Only a successful size AND content check against the verified manifest can
+# keep an app. Version labels alone cannot detect damage or changed builds.
+app_matches_release() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	match_size=$(wc -c <"$1" 2>/dev/null) || return 1
+	# Explicit whitespace, not '[:space:]': the Kobo's busybox 1.31 tr
+	# emits nothing at all for a POSIX class (tests/20-script-syntax.sh).
+	[ "$(printf '%s' "${match_size}" | tr -d ' \t\n\r')" = "$2" ] || return 1
+	match_digest=$(sha256sum "$1" 2>/dev/null) || return 1
+	[ "${match_digest%% *}" = "$3" ]
+}
+
+# apply-apps.conf - the app images THIS install is going to write, one a line,
+# and it is where the optional rule of round 25b is decided.
+#
+# The decision is taken HERE, in stage 1, from the card as it is right now:
+# an installed image is written only if its bytes differ from the release.
+# An image they do not have is not added by OTA. Stage 2
+# gets a list and no judgement to make, which is the same reason apply.conf
+# exists at all - everything that could refuse has refused before userspace was
+# stopped, and a card that could not be read after the point of no return is
+# not a state worth having.
+#
+# Five tab separated fields: the stem, the bundle member, the name on the card,
+# the plain size and the plain sha256. The file is written even when it is
+# empty, so stage 2 reads it rather than testing whether it is there.
+write_apply_apps() {
+	apply_unchanged=0
+	apply_changed=0
+	: >"${STAGE_DIR}/apply-apps.conf" ||
+		die "This device could not prepare the install, so nothing has been written. (cannot write ${STAGE_DIR}/apply-apps.conf)"
+	for apply_stem in $(apps_offered "${MANIFEST}"); do
+		require_app_stem "${apply_stem}"
+		if [ "${RAM_INSTALL:-0}" != 1 ] && ! app_on_card "${apply_stem}"; then
+			say "Leaving $(app_str "${MANIFEST}" "${apply_stem}" title) alone, because this device does not have it. (an update keeps the apps a reader has and adds none; Add apps is where one is chosen)"
+			continue
+		fi
+		# A RAM installation may recreate the card layout: never skip there.
+		if [ "${RAM_INSTALL:-0}" != 1 ] && app_matches_release \
+			"${APPS_DIR}/$(app_str "${MANIFEST}" "${apply_stem}" name)" \
+			"$(app_num "${MANIFEST}" "${apply_stem}" plain_size)" \
+			"$(app_str "${MANIFEST}" "${apply_stem}" plain_sha256)"; then
+			apply_unchanged=$((apply_unchanged + 1))
+			say "Keeping ${apply_stem}: its contents match this release."
+			continue
+		fi
+		apply_changed=$((apply_changed + 1))
+		printf '%s\t%s\t%s\t%s\t%s\n' \
+			"${apply_stem}" \
+			"$(app_str "${MANIFEST}" "${apply_stem}" file)" \
+			"$(app_str "${MANIFEST}" "${apply_stem}" name)" \
+			"$(app_num "${MANIFEST}" "${apply_stem}" plain_size)" \
+			"$(app_str "${MANIFEST}" "${apply_stem}" plain_sha256)" \
+			>>"${STAGE_DIR}/apply-apps.conf"
+		say "This update will put $(app_str "${MANIFEST}" "${apply_stem}" title) back, because it is on the card already. (${apply_stem}.img)"
+	done
+	say "Apps: ${apply_changed} to update; ${apply_unchanged} unchanged."
+}
+
+do_install() {
+	[ "$(id -u)" = "0" ] || die "An install has to be started by the device itself. (must run as root)"
+	require_verified_manifest
+	if [ "${RAM_INSTALL:-0}" != 1 ]; then installed_identity; fi
+
+	build="$(json_num "${MANIFEST}" build)"
+	version="$(json_str "${MANIFEST}" version)"
+	[ "${RAM_INSTALL:-0}" = 1 ] || [ "${build}" -gt "${INSTALLED_BUILD}" ] ||
+		die "This device is already up to date, so there is nothing to install. (build ${build} against ${INSTALLED_BUILD})"
+
+	name="$(json_str "${MANIFEST}" bundle_name)"
+	if [ "${RAM_INSTALL:-0}" = 1 ]; then
+		bundle="${FAKE_RELEASE}/release.tar"
+	else
+		bundle="${UPDATE_DIR}/${name}"
+	fi
+	[ -f "${bundle}" ] ||
+		die "Build ${build} has not been downloaded yet. Download it first. (nothing at ${bundle})"
+
+	say "Getting ready to install. Nothing has been written yet."
+
+	# From here on the device must not sleep and must not answer the power
+	# button, and the two are the same file. Taken BEFORE unpack_and_verify
+	# rather than beside the p1 write: verifying a 50 MB bundle is minutes
+	# of sha256 with nothing touching the glass, which is the most idle a
+	# device ever looks. The release is conditional on this run having
+	# created it (hold_sleep_off), and it does not survive the exec into
+	# stage 2 on purpose - the hold has to outlive stage 1.
+	hold_sleep_off
+	trap release_sleep EXIT
+	trap 'release_sleep; exit 1' INT TERM
+
+	unpack_and_verify "${bundle}"
+
+	# The partition rules, from installer/preflight.sh's argument: the
+	# roles on an NTX device come from hwconfig and are not fixed, so the
+	# one thing that must be true is that the target is the partition this
+	# system is actually running from, and is neither the recovery
+	# partition nor the card.
+	[ "${TARGET_PART}" != "${RECOVERY_PART}" ] ||
+		die "This install would write to the wrong place, so nothing has been written. (the target is the recovery partition)"
+	[ "${TARGET_PART}" != "${LOG_PART}" ] ||
+		die "This install would write to the wrong place, so nothing has been written. (the target is the card)"
+	root_dev="$(awk '$2 == "/" { print $1; exit }' "${MOUNTS}")"
+	if [ "${RAM_INSTALL:-0}" != 1 ] && [ -n "${root_dev}" ] && [ "${root_dev}" != "${TARGET_PART}" ]; then
+		# The name is not the identity, and on this image it cannot be.
+		# There is no udev here, so the kernel names the root mount out
+		# of its own root= line and every unit reads back /dev/root,
+		# which is not what layout.conf calls the target and never will
+		# be: the string comparison alone refused every install in the
+		# field (DEVIATIONS 346). What this refusal is actually asking
+		# is whether the target IS the filesystem this system booted
+		# from, so it is asked in the only terms that answer it. A real
+		# mismatch still refuses; the alias gets through, and only
+		# because the numbers say it is the same partition.
+		root_numbers="$(root_mount_numbers || true)"
+		target_numbers="$(partition_numbers "${TARGET_PART}" || true)"
+		[ -n "${root_numbers}" ] ||
+			die "This install would write to a part of the device this system did not start from, so nothing has been written. (running from ${root_dev} and the target is ${TARGET_PART}, and ${MOUNTINFO} does not say which device the root mount is, so the two could not be compared)"
+		[ -n "${target_numbers}" ] ||
+			die "This install would write to a part of the device this system did not start from, so nothing has been written. (running from ${root_dev} and the target is ${TARGET_PART}, and ${SYS_BLOCK} does not say what ${TARGET_PART} is, so the two could not be compared)"
+		[ "${root_numbers}" = "${target_numbers}" ] ||
+			die "This install would write to a part of the device this system did not start from, so nothing has been written. (running from ${root_dev}, which is ${root_numbers}, and the target ${TARGET_PART} is ${target_numbers})"
+		say "The target is the partition this system started from, under another name. (the root mount and ${TARGET_PART} are both ${root_numbers})"
+	fi
+
+	check_power
+
+	[ -x "${BUSYBOX}" ] || die "This device could not prepare the install, so nothing has been written. (no static busybox at ${BUSYBOX}, so there is nothing to stage)"
+
+	if is_tmpfs "${STAGE_DIR}"; then
+		say "Clearing up after an earlier run. (${STAGE_DIR} is already on a tmpfs)"
+		rm -rf "${STAGE_DIR:?}"/* 2>/dev/null || true
+	else
+		rm -rf "${STAGE_DIR}"
+		mkdir -p "${STAGE_DIR}"
+		mount -t tmpfs -o "size=${STAGE_KB}k" libra2update "${STAGE_DIR}" ||
+			die "This device could not prepare the install, so nothing has been written. (could not mount a tmpfs on ${STAGE_DIR})"
+		say "Getting the install ready in memory. (mounted ${STAGE_KB}k tmpfs on ${STAGE_DIR})"
+	fi
+
+	mkdir -p "${STAGE_DIR}/bin"
+	cp "${SELF}" "${STAGE_DIR}/libra2-update" || die "This device could not prepare the install, so nothing has been written. (cannot copy ${SELF} into ${STAGE_DIR})"
+	chmod 0755 "${STAGE_DIR}/libra2-update"
+	cp "${LAYOUT}" "${STAGE_DIR}/layout.conf" || die "This device could not prepare the install, so nothing has been written. (cannot copy ${LAYOUT} into ${STAGE_DIR})"
+	cp "${BUSYBOX}" "${STAGE_DIR}/bin/busybox" || die "This device could not prepare the install, so nothing has been written. (cannot copy ${BUSYBOX} into ${STAGE_DIR})"
+	chmod 0755 "${STAGE_DIR}/bin/busybox"
+	# The splash helper is fully static and owns the Kobo portrait mapping.
+	# Never execute the rootfs copy once that partition is being replaced.
+	if [ -x /usr/bin/libra2-splash ] && [ -f /usr/share/libra2-linux/update-font.pgm ]; then
+		cp /usr/bin/libra2-splash "${STAGE_DIR}/bin/install-screen" || die "Could not prepare the installation screen. Nothing has been written."
+		cp /usr/share/libra2-linux/update-font.pgm "${STAGE_DIR}/update-font.pgm" || die "Could not prepare the installation font. Nothing has been written."
+	fi
+
+	# The raw-slot payloads go into RAM; the p1 image does not. It is
+	# streamed xzcat-to-dd off the card, which is the one thing this does
+	# differently from round 1's pivot and the reason a 256 MiB image fits
+	# on a 509 MB device.
+	for f in "$(json_str "${MANIFEST}" kernel_file)" \
+		"$(json_str "${MANIFEST}" dtb_file)" \
+		"$(json_str "${MANIFEST}" dtb_hdr_file)"; do
+		cp "${BUNDLE_DIR}/${f}" "${STAGE_DIR}/${f}" ||
+			die "This device could not prepare the install, so nothing has been written. (cannot copy ${f} into ${STAGE_DIR})"
+	done
+
+	link_stage2_applets
+	write_apply_conf
+
+	state_load
+	state_set phase installing
+	state_set version "${version}"
+	state_set build "${build}"
+	state_set percent 0
+	state_set error ""
+	state_write
+	logline "install: staged for build ${build}"
+
+	extra=""
+	[ "${DRY_RUN}" = "0" ] || extra="${extra} --dry-run"
+	[ "${DO_REBOOT}" = "1" ] || extra="${extra} --no-reboot"
+
+	say "Everything is ready. (handing over to stage 2 in ${STAGE_DIR})"
+	# extra is a deliberate word split of flags just built.
+	# shellcheck disable=SC2086
+	exec "${STAGE_DIR}/bin/busybox" sh "${STAGE_DIR}/libra2-update" \
+		--stage2 ${extra}
+}
+
+# ---------------------------------------------------------------------------
+# install, stage 2: runs from tmpfs, does the destructive work
+# ---------------------------------------------------------------------------
+
+# Verify the fixed-name files received by the RAM installer, without checking
+# an installed version or entering either installation stage. Reinstallation
+# may target the same build. This command NEVER authorizes a raw write.
+do_verify_received() {
+	[ -n "${FAKE_RELEASE}" ] || die "verify-received needs --fake-release DIR"
+	MANIFEST="${FAKE_RELEASE}/manifest.json"
+	MANIFEST_SIG="${MANIFEST}.minisig"
+	require_verified_manifest
+	[ "$(json_num "${MANIFEST}" schema)" = "${SCHEMA}" ] || die "Unsupported release schema"
+	[ "$(json_str "${MANIFEST}" product)" = "${PRODUCT}" ] || die "Wrong release product"
+	received_size="$(json_num "${MANIFEST}" bundle_size)"
+	case "${received_size}" in
+	''|*[!0-9]*)
+		die "The release size could not be read, so nothing has been installed."
+		;;
+	esac
+	[ "${received_size}" -gt 0 ] && [ "${received_size}" -le 1073741824 ] || die "Bundle size outside installer limit"
+	bundle_matches "${FAKE_RELEASE}/release.tar" "${received_size}" \
+		"$(json_str "${MANIFEST}" bundle_sha256)" || die "Received bundle does not match signed release"
+	# Only the signed archive may reach tar. The receiver's SAVED response
+	# means durable bytes, never trusted content.
+	BUNDLE_DIR="${FAKE_RELEASE}/verified"
+	unpack_and_verify "${FAKE_RELEASE}/release.tar"
+	say "Received release verified. No installation writes were made."
+}
+
+# Called first thing in stage 2, before userspace is stopped and long before
+# anything is written, because this is the last point at which stopping is
+# free. Every earlier version of the round-1 installer trusted PATH here and
+# lost a device to it.
+assert_self_contained() {
+	[ "${PATH}" = "${STAGE_DIR}/bin" ] ||
+		die "This install stopped before writing anything, because it could not prove it was safe. (stage 2 PATH is '${PATH}', not '${STAGE_DIR}/bin', so it would reach the partition being overwritten)"
+	[ -x "${STAGE_DIR}/bin/busybox" ] ||
+		die "This install stopped before writing anything. (no busybox at ${STAGE_DIR}/bin/busybox, so stage 2 has nothing to run)"
+
+	missing=""
+	outside=""
+	# shellcheck disable=SC2086
+	for a in ${STAGE2_APPLETS}; do
+		if [ ! -x "${STAGE_DIR}/bin/${a}" ]; then
+			missing="${missing} ${a}"
+			continue
+		fi
+		found="$(command -v "${a}" 2>/dev/null || true)"
+		case "${found}" in
+		"${STAGE_DIR}"/*) : ;;
+		/*) outside="${outside} ${a}(${found})" ;;
+		*) : ;; # a shell builtin, which runs no file at all
+		esac
+	done
+
+	[ -z "${missing}" ] || die "This install stopped before writing anything, because it could not prove it was safe. (stage 2 is not self-contained: nothing is staged for:${missing}, and every one of those would be looked up on the rootfs this is about to overwrite)"
+	[ -z "${outside}" ] || die "This install stopped before writing anything, because it could not prove it was safe. (stage 2 would run these from outside ${STAGE_DIR}:${outside})"
+
+	say "Checked that the install can finish on its own. (self-contained: every command stage 2 runs comes from ${STAGE_DIR}/bin)"
+}
+
+# apply_state PHASE [ERROR] [PERCENT] - the state file, written from stage 2.
+#
+# Deliberately a rewrite of the whole file rather than the state_set machinery
+# above: stage 2 must not depend on anything it did not stage, and this is
+# four printfs.
+#
+# WHICH BUILD `installed_build` NAMES, AND WHY IT IS NOT ALWAYS THE SAME ONE.
+# The key means "what this device is running", and for every phase but the last
+# that is the build stage 2 started from: an install that is going, or one that
+# stopped, leaves a device running the system it already had. The moment the
+# last write is done and read back, it stops being true. The record says
+# `installed` at that point and the device restarts into the new build, so a
+# record that still named the old one is a page telling a reader they are on
+# 397 while the device runs 413 - which is exactly what a unit showed
+# (round 25b). So `installed` names the build that has just been written, and
+# `self_heal_state` puts it right at the next start if anything ever gets past
+# this.
+#
+# SC2153 is off because every APPLY_ name here comes out of apply.conf, which
+# no static check can follow, and a lint that guesses at a misspelling from
+# another one of them is guessing about a file it has not read.
+# shellcheck disable=SC2153
+# The launcher is STOPped during the raw write. A RAM-only screen takes over
+# after quiescing; state changes are atomic and never contain shell code.
+# Percentages are completed-stage milestones, not an invented byte estimate.
+INSTALL_SCREEN_PID=""
+install_screen_state() {
+	[ -n "${INSTALL_SCREEN_PID}" ] || return 0
+	printf '%s\n%s\n' "$1" "$2" >"${STAGE_DIR}/screen.new" 2>/dev/null || return 0
+	mv "${STAGE_DIR}/screen.new" "${STAGE_DIR}/screen" 2>/dev/null || true
+}
+
+install_screen_draw() {
+	# The splash helper maps portrait to the physical panel and requests a
+	# non-flashing update. It and its glyphs live entirely in RAM.
+	"${STAGE_DIR}/bin/install-screen" --asset "${STAGE_DIR}/update-font.pgm" --progress "$@" >/dev/null 2>&1 &
+	screen_draw_pid=$!
+	(sleep 10; kill -9 "${screen_draw_pid}" 2>/dev/null || true) &
+	screen_watch_pid=$!
+	wait "${screen_draw_pid}" 2>/dev/null || true
+	kill "${screen_watch_pid}" 2>/dev/null || true
+	wait "${screen_watch_pid}" 2>/dev/null || true
+	screen_draw_pid=""
+	screen_watch_pid=""
+}
+
+install_screen_start() {
+	[ -x "${STAGE_DIR}/bin/install-screen" ] && [ -e /dev/fb0 ] || return 0
+	printf '5\nWriting the system\n' >"${STAGE_DIR}/screen" 2>/dev/null || return 0
+	(
+		# Do not inherit stage 2's thaw/resume trap into the display worker.
+		trap - EXIT INT TERM
+		screen_draw_pid="" screen_watch_pid="" screen_pause_pid=""
+		trap 'for screen_child in ${screen_draw_pid} ${screen_watch_pid} ${screen_pause_pid}; do kill -9 "${screen_child}" 2>/dev/null || true; wait "${screen_child}" 2>/dev/null || true; done' EXIT
+		trap 'exit 0' INT TERM
+		screen_started=$(date +%s)
+		while :; do
+			{ read -r screen_percent; read -r screen_label; } <"${STAGE_DIR}/screen"
+			screen_elapsed=$(( $(date +%s) - screen_started ))
+			install_screen_draw "${screen_percent}" "${screen_elapsed}" "${screen_label}"
+			sleep 5 &
+			screen_pause_pid=$!
+			wait "${screen_pause_pid}" || true
+			screen_pause_pid=""
+		done
+	) &
+	INSTALL_SCREEN_PID=$!
+}
+
+install_screen_stop() {
+	[ -n "${INSTALL_SCREEN_PID}" ] || return 0
+	kill "${INSTALL_SCREEN_PID}" 2>/dev/null || true
+	wait "${INSTALL_SCREEN_PID}" 2>/dev/null || true
+	INSTALL_SCREEN_PID=""
+}
+
+# Observe the actual writer, not elapsed time. wchar counts bytes accepted by
+# write(2); reaching the size is not completion until dd's fsync and wait pass.
+write_system() {
+	xzcat "${p1xz}" | dd of="${APPLY_PART}" bs=1048576 conv=fsync 2>/dev/null &
+	system_writer=$!
+	system_last_bytes=-1
+	while kill -0 "${system_writer}" 2>/dev/null; do
+		system_bytes=$(awk '$1 == "wchar:" {print $2}' "${PROC}/${system_writer}/io" 2>/dev/null || true)
+		case "${system_bytes}" in
+		'' | *[!0-9]*) : ;; # no accounting: retain the honest stage label
+		*)
+			if [ "${system_bytes}" != "${system_last_bytes}" ]; then
+				[ "${system_bytes}" -le "${APPLY_P1_PLAIN_SIZE}" ] || system_bytes=${APPLY_P1_PLAIN_SIZE}
+				system_percent=$((5 + (system_bytes / 1024) * 29 / ((APPLY_P1_PLAIN_SIZE + 1023) / 1024)))
+				install_screen_state "${system_percent}" "Writing system: $((system_bytes / 1048576)) / $((APPLY_P1_PLAIN_SIZE / 1048576)) MB"
+				apply_state installing "" "${system_percent}"
+				system_last_bytes=${system_bytes}
+			fi
+			;;
+		esac
+		# A shell may retain a completed child until wait collects its status.
+		[ "$(awk '{print $3}' "${PROC}/${system_writer}/stat" 2>/dev/null || true)" != Z ] || break
+		sleep 1
+	done
+	wait "${system_writer}"
+}
+
+apply_state() {
+	if [ "$1" = failed ] && [ -n "${INSTALL_SCREEN_PID}" ]; then
+		install_screen_stop
+		install_screen_draw 0 0 "Stopped: connect to your computer"
+	fi
+	case "$1" in
+	installed)
+		apply_running_version="${APPLY_VERSION}"
+		apply_running_build="${APPLY_BUILD}"
+		;;
+	*)
+		apply_running_version="${APPLY_PREVIOUS_VERSION}"
+		apply_running_build="${APPLY_PREVIOUS_BUILD}"
+		;;
+	esac
+	printf 'phase\t%s\ninstalled_version\t%s\ninstalled_build\t%s\nversion\t%s\nbuild\t%s\npercent\t%s\nerror\t%s\nprevious_build\t%s\n' \
+		"$1" "${apply_running_version}" "${apply_running_build}" \
+		"${APPLY_VERSION}" "${APPLY_BUILD}" "${3:-0}" "${2:-}" \
+		"${APPLY_PREVIOUS_BUILD}" \
+		>"${APPLY_STATE}.new" 2>/dev/null || return 0
+	mv "${APPLY_STATE}.new" "${APPLY_STATE}" 2>/dev/null || return 0
+}
+
+apply_log() {
+	printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"${APPLY_LOG}" 2>/dev/null || true
+	say "$*"
+}
+
+# The names worth stopping before the rootfs goes. Not wpa_supplicant and not
+# udhcpc: a field session arrives over the network and there is no reason to
+# cut it before we have to.
+#
+# libra2-powerd has been on this list since it was written, and from round 14f
+# it is a name that actually resolves: the daemon really runs now. Killing it
+# is not what keeps the device awake during the write, though - the nosuspend
+# hook stage 1 takes is, and it covers the long verify BEFORE anything is
+# stopped, which is where an idle device would otherwise have slept.
+APPLY_DAEMONS="libra2-launcher2 libra2-appsync reader.lua luajit koreader libra2-powerd libra2-orientd bluetoothd dbus-daemon crond fbink"
+
+# What this install has stopped rather than closed, and what they are called.
+# Two parallel lists for the reason the state file's are: this shell has no
+# arrays, and a pid is a number that has to survive being read back.
+HELD_PIDS=""
+HELD_NAMES=""
+
+# held_pid PID - true when this install stopped that process.
+held_pid() {
+	for held_p in ${HELD_PIDS}; do
+		if [ "${held_p}" = "$1" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# hold_process PID NAME - stop one process where it stands and remember it.
+hold_process() {
+	if kill -STOP "$1" 2>/dev/null; then
+		HELD_PIDS="${HELD_PIDS} $1"
+		HELD_NAMES="${HELD_NAMES} $2:$1"
+		return 0
+	fi
+	apply_log "  $2 would not hold still, so it may draw while this writes. (a stop signal to $1 was refused)"
+	return 1
+}
+
+# process_state PID - the letter the kernel gives that process's state, or
+# nothing when it cannot be read. T is stopped, which is the whole point.
+process_state() {
+	awk '$1 == "State:" { print $2; exit }' "${PROC}/$1/status" 2>/dev/null || true
+}
+
+# hold_parent_of PID - stop the wrapper that started this process, when that
+# is what the parent really is.
+#
+# On the device the wrapper execs the launcher, so by the time an install runs
+# there is nothing of it left and this finds nothing. It is here for the shape
+# init really has: the respawn entry is the wrapper's, so a wrapper that had
+# not exec'd is the thing init would reap and start again. Only a parent whose
+# own command line names the wrapper is touched. An operator's shell that
+# happened to start a launcher by hand is not this install's to stop, and
+# stopping it would take the bench session down with it.
+hold_parent_of() {
+	[ -n "${APPLY_SESSION}" ] || return 0
+	hold_ppid="$(awk '$1 == "PPid:" { print $2; exit }' \
+		"${PROC}/$1/status" 2>/dev/null || true)"
+	case "${hold_ppid}" in
+	'' | 0 | 1) return 0 ;;
+	*[!0-9]*) return 0 ;;
+	esac
+	if [ "${hold_ppid}" = "$$" ]; then
+		return 0
+	fi
+	if held_pid "${hold_ppid}"; then
+		return 0
+	fi
+	hold_cmd="$(tr '\0' ' ' <"${PROC}/${hold_ppid}/cmdline" 2>/dev/null || true)"
+	case "${hold_cmd}" in
+	*"${APPLY_SESSION}"*) : ;;
+	*) return 0 ;;
+	esac
+	hold_pcomm="${APPLY_SESSION}"
+	if [ -r "${PROC}/${hold_ppid}/comm" ]; then
+		read -r hold_pcomm <"${PROC}/${hold_ppid}/comm" || hold_pcomm="${APPLY_SESSION}"
+	fi
+	hold_process "${hold_ppid}" "${hold_pcomm}" || true
+	return 0
+}
+
+# hold_respawned - stop the launcher, and whatever would start it again,
+# BEFORE anything is closed and long before anything is written.
+#
+# Round 9c-4, and the whole of it. The parent goes first, so that a wrapper
+# which has not exec'd cannot start a replacement in the moment between the
+# two signals.
+hold_respawned() {
+	HELD_PIDS=""
+	HELD_NAMES=""
+	[ -n "${APPLY_LAUNCHER}" ] || return 0
+	[ -d "${PROC}" ] || return 0
+	for hold_d in "${PROC}"/[0-9]*; do
+		[ -d "${hold_d}" ] || continue
+		hold_pid="${hold_d##*/}"
+		if [ "${hold_pid}" = "$$" ] || [ "${hold_pid}" = "1" ]; then
+			continue
+		fi
+		[ -r "${hold_d}/comm" ] || continue
+		read -r hold_comm <"${hold_d}/comm" || continue
+		comm_matches "${hold_comm}" "${APPLY_LAUNCHER}" || continue
+		hold_parent_of "${hold_pid}"
+		hold_process "${hold_pid}" "${hold_comm}" || true
+	done
+	if [ -z "${HELD_PIDS}" ]; then
+		apply_log "  There was no home screen running to hold still. (nothing on ${PROC} is ${APPLY_LAUNCHER})"
+		return 0
+	fi
+	apply_log "  Held the home screen still rather than closing it, because closing it is what starts it up again. (${HELD_NAMES# })"
+	# A stop takes effect at the next moment the process is scheduled, which
+	# is immediate, and this is the proof rather than the assumption.
+	sleep 1
+	hold_awake=""
+	for held_p in ${HELD_PIDS}; do
+		hold_state="$(process_state "${held_p}")"
+		case "${hold_state}" in
+		T | t | '') : ;;
+		*) hold_awake="${hold_awake} ${held_p}(${hold_state})" ;;
+		esac
+	done
+	[ -z "${hold_awake}" ] ||
+		apply_log "  WARNING One of them is still going, so keep an eye on this. (${hold_awake# } by the kernel's own account)"
+	return 0
+}
+
+# resume_held - let them run again, on every path that leaves this device
+# running. A process left stopped is a home screen that never draws again, and
+# a device a reader would call dead.
+resume_held() {
+	[ -n "${HELD_PIDS}" ] || return 0
+	resume_names="${HELD_NAMES# }"
+	for resume_p in ${HELD_PIDS}; do
+		kill -CONT "${resume_p}" 2>/dev/null || true
+	done
+	HELD_PIDS=""
+	HELD_NAMES=""
+	apply_log "The home screen is running again. (${resume_names})"
+	return 0
+}
+
+# How long a parked app is given to finish going, and how long after the
+# terminate before it is taken the hard way. Ten seconds because that is what
+# the launcher already gives one: panel::PARK_TRIES is forty looks at 250 ms
+# (docs/reader/round-9-residency.md), and this stop should not be less patient
+# than the launcher's own.
+APP_STOP_SECONDS=10
+APP_STOP_KILL_SECONDS=2
+
+# stop_parked_apps MOUNTPOINT - take down the resident apps that are parked on
+# the filesystem at MOUNTPOINT, the way the launcher takes one down.
+#
+# ROUND 9c-5, AND THE ORDER IT IS CALLED IN IS THE WHOLE OF WHY IT IS SAFE.
+# hold_respawned has already run, so the launcher is SIGSTOPPED before the
+# first terminate goes out, and that settles the two things a stop like this
+# could otherwise go wrong on:
+#
+#   nothing starts it again. The launcher is what starts an app, and a stopped
+#   launcher starts nothing. The app itself is not an inittab entry, so init
+#   has no opinion about it either.
+#   nothing is left holding the mount. A stopped parent cannot reap, so the app
+#   ends as a zombie rather than disappearing - and a zombie has no descriptors
+#   and no mappings, because the kernel takes those at exit and not at the
+#   reaping. The remount cares about the descriptors and they are gone. The
+#   launcher reaps it when it runs again, which on the success path is never,
+#   because the restart gets there first.
+#
+# SIGTERM and not SIGKILL, because a parked reader has a position, a session
+# and a set of bars to write down and this is the signal it writes them on. The
+# kill is what follows a terminate that was ignored, and it is said out loud.
+stop_parked_apps() {
+	scan_writers "$1"
+	[ -n "${WRITERS_PARKED}" ] || return 0
+	apply_log "  Closing the app the home screen has parked, the way the home screen would. (${WRITERS_PARKED# })"
+	for parked_w in ${WRITERS_PARKED}; do
+		kill -TERM "${parked_w##*:}" 2>/dev/null ||
+			apply_log "    ${parked_w} would not take a close, so it may still be holding the system."
+	done
+	parked_left="$(parked_still_here)"
+	parked_i=0
+	while [ -n "${parked_left}" ] && [ "${parked_i}" -lt "${APP_STOP_SECONDS}" ]; do
+		sleep 1
+		parked_i=$((parked_i + 1))
+		parked_left="$(parked_still_here)"
+	done
+	if [ -n "${parked_left}" ]; then
+		apply_log "    It is still there after ${APP_STOP_SECONDS} seconds, so it is being closed the hard way. (${parked_left# })"
+		for parked_w in ${parked_left}; do
+			kill -9 "${parked_w##*:}" 2>/dev/null || true
+		done
+		sleep "${APP_STOP_KILL_SECONDS}"
+		parked_left="$(parked_still_here)"
+		[ -z "${parked_left}" ] ||
+			apply_log "    And it is STILL there, so the remount below will say what it is holding. (${parked_left# })"
+	else
+		apply_log "    It let go, and the home screen will reap it when it runs again. (parked apps are not respawned by init)"
+	fi
+	sync
+	return 0
+}
+
+# parked_still_here - which of the ones just signalled are still alive.
+#
+# A zombie is gone for this purpose and the distinction matters here more than
+# anywhere else in this script: the launcher is stopped, so nothing can reap
+# the app, and waiting for its /proc directory to disappear would wait for ever
+# on a process that let go of the filesystem the moment it exited.
+parked_still_here() {
+	parked_out=""
+	for parked_p in ${WRITERS_PARKED}; do
+		[ -d "${PROC}/${parked_p##*:}" ] || continue
+		case "$(process_state "${parked_p##*:}")" in
+		Z | X | '') continue ;;
+		esac
+		parked_out="${parked_out} ${parked_p}"
+	done
+	printf '%s\n' "${parked_out}"
+}
+
+# stop_userspace MOUNTPOINT - stop the programs of ours that write to the
+# filesystem at MOUNTPOINT, by name, and flush what they had in hand.
+#
+# By name and only by name. What it stops is the list above: the launcher and
+# its app sync, both readers, the power and orientation daemons, the Bluetooth
+# and dbus pair, cron and any fbink left drawing. Anything else holding the
+# filesystem is somebody else's process, and round 9c-3 stopped guessing about
+# those: the killall of every fuser holder that used to be here could take out
+# a bench session or a program a reader started, and the applet it needed was
+# never in this image anyway. They are named by scan_writers and the install
+# refuses instead, which it can do because nothing has been written yet.
+#
+# The loggers are not on the list and do not need to be: syslogd writes to the
+# card, and /var/log on this rootfs is a symlink into /tmp, so neither holds
+# the partition being overwritten.
+# THE LAUNCHER IS THE ONE NAME ON THAT LIST THIS NO LONGER KILLS. It is held
+# still instead, above, because init respawns it and a respawned launcher
+# reads the partition being overwritten (round 9c-4). Its name stays on the
+# list, because the holders scan still has to know it is ours.
+stop_userspace() {
+	mp="$1"
+	apply_log "Closing everything down. (stopping what is holding ${mp})"
+	hold_respawned
+	# AND ONLY THEN THE PARKED APP, because a launcher that was still running
+	# is a launcher that could start another one (round 9c-5).
+	stop_parked_apps "${mp}"
+	for name in ${APPLY_DAEMONS}; do
+		if [ "${name}" = "${APPLY_LAUNCHER}" ]; then
+			continue
+		fi
+		if killall "${name}" 2>/dev/null; then
+			apply_log "  Closed ${name}."
+		fi
+	done
+	sleep 2
+	for name in ${APPLY_DAEMONS}; do
+		if [ "${name}" = "${APPLY_LAUNCHER}" ]; then
+			continue
+		fi
+		killall -9 "${name}" 2>/dev/null || true
+	done
+	sync
+}
+
+# apps_unmount - take down every app image loop-mounted off the card.
+#
+# ROUND 25. /usr/sbin/libra2-appmount mounts them at boot and every launcher
+# start, and this is the one place in the system that has to undo that without
+# being able to call it: libra2-appmount lives on the partition this install
+# overwrites, and stage 2 runs from a tmpfs with PATH pointing at its own
+# staged busybox for exactly that reason.
+#
+# It reads /proc/mounts rather than trusting a list, so a mount made by a build
+# that named its apps differently still comes down. Never fatal: a mount that
+# will not go is a card write that is skipped below with a sentence, not an
+# install that stops with p1 half thought about.
+apps_unmount() {
+	[ -n "${APPLY_APPS_MOUNT_ROOT}" ] || return 0
+	apps_up="$(awk -v d="${APPLY_APPS_MOUNT_ROOT}/" '
+		index($2, d) == 1 {
+			rest = substr($2, length(d) + 1)
+			if (rest != "" && index(rest, "/") == 0) print $2
+		}
+	' "${MOUNTS}" 2>/dev/null || true)"
+	[ -n "${apps_up}" ] || return 0
+	for apps_mp in ${apps_up}; do
+		if umount "${apps_mp}" 2>/dev/null; then
+			apply_log "  Closed the app at ${apps_mp}, so the card can be written."
+		else
+			# Round 25b: one stuck mount costs ONE app rather than
+			# every app on the card. The mount point's last segment
+			# is the image's own stem, which is the same name the
+			# write list below is keyed on, so the two agree without
+			# either of them keeping a record.
+			apply_log "  ${apps_mp} would not close, so the app on the card is left exactly as it is."
+			APPS_STUCK="${APPS_STUCK} ${apps_mp##*/}"
+		fi
+	done
+	sync
+	return 0
+}
+
+# The app stems whose mounts would not come down, so the write below leaves
+# their images alone: renaming a file on vfat frees the old one's clusters, and
+# doing that under a live loop device is corrupting a filesystem something is
+# reading.
+APPS_STUCK=""
+
+# apps_stuck NAME - true when this one is in that list.
+apps_stuck() {
+	for apps_s in ${APPS_STUCK}; do
+		[ "${apps_s}" != "$1" ] || return 0
+	done
+	return 1
+}
+
+# quiesce_for_write MOUNTPOINT - make that filesystem unable to write, and
+# prove it, BEFORE the first byte of the new image goes down.
+#
+# The proof is the remount's own exit status. An ext4 that still has a file
+# open for writing answers EBUSY, which is exactly the state that corrupted
+# build 339's install: the journal committing under a raw write puts old
+# blocks back over new ones, and the read-back sees it afterwards.
+quiesce_for_write() {
+	quiesce_mp="$1"
+	stop_userspace "${quiesce_mp}"
+	sync
+	if mount -o remount,ro "${quiesce_mp}" 2>/dev/null; then
+		apply_log "Nothing else can write to the system now. (remounted ${quiesce_mp} read-only)"
+	else
+		apply_log "Something is still writing to the system. (${quiesce_mp} would not go read-only, so every open file on it is being read off ${PROC})"
+		# The same function the pre-flight took its answer from, asked
+		# here at the one moment it matters. What it names is what the
+		# reader was told before the tap.
+		can_quiesce "${quiesce_mp}" || true
+		if [ -n "${WRITERS_PARKED}" ]; then
+			# Round 9c-5: it was asked to close a moment ago and it
+			# is still here, so it is closed the hard way. A parked
+			# app has nothing on the glass to lose.
+			apply_log "  Closing a parked app that did not go the first time. (${WRITERS_PARKED# })"
+			for quiesce_p in ${WRITERS_PARKED}; do
+				kill -9 "${quiesce_p##*:}" 2>/dev/null || true
+			done
+			sleep 2
+			sync
+		fi
+		if [ -n "${WRITERS_OURS}" ]; then
+			apply_log "  Closing what is still open, because it is ours. (${WRITERS_OURS# })"
+			for quiesce_w in ${WRITERS_OURS}; do
+				# Except one that is being held still. Closing
+				# it is exactly what starts it up again, and a
+				# replacement reading this partition while it
+				# is written is the fault this round is about.
+				if held_pid "${quiesce_w##*:}"; then
+					apply_log "    That one is held still rather than closed. (${quiesce_w})"
+					continue
+				fi
+				kill -9 "${quiesce_w##*:}" 2>/dev/null || true
+			done
+			sleep 2
+			sync
+		fi
+		if mount -o remount,ro "${quiesce_mp}" 2>/dev/null; then
+			apply_log "Nothing else can write to the system now. (remounted ${quiesce_mp} read-only at the second try)"
+		else
+			apply_state failed "something else is writing to the system" 0
+			if [ -n "${QUIESCE_BLOCKERS}" ]; then
+				apply_log "  These are what will not let go. (${QUIESCE_BLOCKERS})"
+				die "Something else on this device is writing to the system, so nothing has been written. Close it and try again. (${quiesce_mp} would not go read-only while these hold a file open for writing: ${QUIESCE_BLOCKERS})"
+			fi
+			if [ -n "${WRITERS_OURS}" ]; then
+				die "This device has to be restarted before this update can go on, and nothing has been written. Restart it and try again. (${quiesce_mp} would not go read-only, and what is holding it is ours and is being held still rather than closed, because closing it is what starts it up again: ${WRITERS_OURS# })"
+			fi
+			if [ -n "${WRITERS_PARKED}" ]; then
+				die "This device has to be restarted before this update can go on, and nothing has been written. Restart it and try again. (${quiesce_mp} would not go read-only, and what is holding it is an app that was asked to close, then closed the hard way, and is still there: ${WRITERS_PARKED# })"
+			fi
+			die "This install stopped before writing anything, because the device could not be made safe to write to. (${quiesce_mp} would not go read-only and no process on ${PROC} could be found holding it, so writing now would risk the kernel flushing cached blocks over the new image)"
+		fi
+	fi
+	freeze_quiesced "${quiesce_mp}"
+}
+
+# freeze_quiesced MOUNTPOINT - the belt to the remount's braces, where this
+# image has the tool for it.
+#
+# FIFREEZE flushes the filesystem and holds every write at the kernel's own
+# gate, which a read-only remount has already done by another route. It is
+# taken anyway when it can be, and said out loud either way, because "which of
+# the two made this write safe" is a question a failed install should not leave
+# open. Nothing here is fatal: the remount is the guarantee and it has already
+# been proved.
+freeze_quiesced() {
+	if ! command -v fsfreeze >/dev/null 2>&1; then
+		apply_log "The read-only remount is the whole of what makes this safe. (this image has no freeze tool, so there is nothing else to take)"
+		return 0
+	fi
+	if fsfreeze --freeze "$1" 2>/dev/null; then
+		QUIESCE_FROZEN=1
+		QUIESCE_FROZEN_MP="$1"
+		apply_log "And the kernel has been told to hold every write as well. (froze $1 on top of the read-only remount)"
+		return 0
+	fi
+	apply_log "The read-only remount is the whole of what makes this safe. (the freeze was refused, and a read-only filesystem has nothing left to flush)"
+	return 0
+}
+
+# Give the freeze back on every path that leaves this device running. A frozen
+# root filesystem is a device that hangs on the next thing that writes to it,
+# which includes the operator's own shell.
+thaw_quiesced() {
+	[ "${QUIESCE_FROZEN}" = "1" ] || return 0
+	QUIESCE_FROZEN=0
+	fsfreeze --unfreeze "${QUIESCE_FROZEN_MP}" 2>/dev/null || true
+	return 0
+}
+
+# Whether a byte of the new system has gone down yet. It decides one thing
+# and it is the difference between a device a reader can carry on using and a
+# device that has to be restarted: a filesystem whose partition has been
+# replaced under it cannot be opened for writing again, because the metadata
+# the kernel is holding describes a filesystem that is no longer there.
+SYSTEM_WRITTEN=0
+
+# release_after_failure - hand the device back, still running and still
+# reachable, on a path that has already stopped things.
+#
+# ROUND 9c-4, AND IT IS THE HALF THE DEVELOPMENT UNIT WENT WITHOUT. Builds 394
+# and 397 both ended at a read-back that disagreed, and both left a device
+# that answered nothing and drew nothing until the power button was held down:
+# the freeze was still on, the home screen had been killed and its replacement
+# was reading a partition that had changed under it. Everything this gives
+# back is something this install took.
+release_after_failure() {
+	thaw_quiesced
+	resume_held
+	if [ "${SYSTEM_WRITTEN}" = "1" ]; then
+		apply_log "  The system stays closed to writing until this device is restarted. (${QUIESCE_MP} is left read-only on purpose: what is under it now is the new build and not the one that was mounted there)"
+	elif [ -n "${QUIESCE_MP}" ]; then
+		if mount -o remount,rw "${QUIESCE_MP}" 2>/dev/null; then
+			apply_log "  The system can be written to again, because nothing was written to it. (remounted ${QUIESCE_MP} read-write)"
+		else
+			apply_log "  The system could not be opened for writing again, so restart this device before doing anything else. (${QUIESCE_MP} would not go back to read-write)"
+		fi
+	fi
+	apply_log "This device is still on, and it can still be reached. (the network was never closed, and the page shows what happened)"
+	return 0
+}
+
+# write_raw FILE DEVICE SEEK_SECTOR WANT_SHA256 SENTENCE - dd a payload to a raw
+# slot and read it back. The read-back is the whole point: the kernel slot is
+# the one region on this card with no integrity check of its own, and its
+# failure mode is a silently truncated boot.
+#
+# SENTENCE is what a reader is told this write is, because the three writes
+# differ only in their payload and a reader watching "writing dtb.bin" learns
+# nothing. The caller has the word for it; this function has the bytes.
+write_raw() {
+	file="$1"
+	dev="$2"
+	seek="$3"
+	want="$4"
+	what="$5"
+	bytes="$(wc -c <"${file}" | tr -d ' ')"
+	sectors=$(( (bytes + 511) / 512 ))
+
+	apply_log "${what}. ($(basename "${file}"), ${bytes} bytes, to ${dev} at sector ${seek})"
+	# notrunc as well as fsync. On the device this writes to a block
+	# device, where truncation cannot happen and the flag costs nothing;
+	# against an image file, dd with seek= and no notrunc CUTS THE FILE
+	# OFF at the end of what it has just written, so the slot written a
+	# moment ago disappears and every read-back below still passes,
+	# because each one runs before the next write destroys it. Measured
+	# on libra2-return-to-kobo, which has this same function, before it
+	# was fixed there (DEVIATIONS 348).
+	dd if="${file}" of="${dev}" bs=512 seek="${seek}" \
+		conv=fsync,notrunc 2>/dev/null || return 1
+	flush_for_read "${dev}"
+
+	got="$(dd if="${dev}" bs=512 skip="${seek}" count="${sectors}" 2>/dev/null |
+		head -c "${bytes}" | sha256sum | cut -d' ' -f1)"
+	[ "${got}" = "${want}" ] || {
+		apply_log "  What came back is not what went in. (read back ${got}, wanted ${want})"
+		return 1
+	}
+	apply_log "  Checked what was written. (read back ${bytes} bytes from sector ${seek}, checksum matches)"
+	return 0
+}
+
+# How long the third read waits before it is taken. A wrong verdict costs a
+# reader a cable and a restore they do not need, so the last word is worth
+# five seconds of anybody's time.
+VERIFY_SETTLE=5
+
+# flush_for_read DEVICE - put the medium and the kernel's idea of it back in
+# step, so that what is read next is what is really on the card.
+#
+# ROUND 9c-4. All three, in this order, and none of them is decoration: the
+# sync gets our own writes down, the flush throws away the block layer's
+# buffers for that device, and drop_caches empties the page cache the read is
+# about to come through. The install of build 397 read a cache a respawned
+# launcher was refilling; nothing is left running to refill it now, and this
+# is what makes the first read the true one.
+flush_for_read() {
+	sync
+	if command -v blockdev >/dev/null 2>&1; then
+		blockdev --flushbufs "$1" 2>/dev/null || true
+	fi
+	printf '3\n' >"${PROC}/sys/vm/drop_caches" 2>/dev/null ||
+		apply_log "  The kernel would not empty its cache, so this read may be no better than the last. (could not write ${PROC}/sys/vm/drop_caches)"
+	return 0
+}
+
+# Whether dd here can be told to go past the cache entirely, and the flag if
+# it can. Probed once, against the device that matters, because a busybox
+# built without it answers by failing rather than by saying so. The fix does
+# not depend on this: it is the belt to flush_for_read's braces, exactly as
+# the freeze is to the remount.
+DIRECT_PROBED=0
+DIRECT_FLAG=""
+
+probe_direct_read() {
+	DIRECT_PROBED=1
+	DIRECT_FLAG=""
+	if dd if="$1" iflag=direct bs=1048576 count=1 >/dev/null 2>&1; then
+		DIRECT_FLAG="iflag=direct"
+		apply_log "  Reading it straight off the card, past the cache altogether. (this dd takes iflag=direct)"
+		return 0
+	fi
+	apply_log "  Reading it with the cache emptied first. (this dd does not take iflag=direct, so every read is preceded by a flush)"
+	return 0
+}
+
+# read_back_system - the checksum of the partition as it reads back now. A
+# whole number of mebibytes, which preflight_sizes has already refused an image
+# that is not.
+read_back_system() {
+	# shellcheck disable=SC2086  # one flag or nothing, and it must word split
+	dd if="${APPLY_PART}" ${DIRECT_FLAG} bs=1048576 \
+		count=$((APPLY_P1_PLAIN_SIZE / 1048576)) 2>/dev/null |
+		sha256sum | cut -d' ' -f1
+}
+
+# verify_system - is the system on the card the system that went down.
+#
+# THREE READS, AND THE LAST ONE AFTER A PAUSE. Two was the old rule and two
+# was not enough: builds 394 and 397 each disagreed twice, with two different
+# wrong answers, on a partition that turned out to be perfect. What made those
+# reads wrong is fixed above, and the third read is what stands between a
+# reader and a recovery they do not need. Every read is preceded by the flush,
+# so none of them can be answered out of a cache.
+VERIFY_GOT=""
+verify_system() {
+	if [ "${DIRECT_PROBED}" = "0" ]; then
+		probe_direct_read "${APPLY_PART}"
+	fi
+	verify_try=1
+	while [ "${verify_try}" -le 3 ]; do
+		if [ "${verify_try}" = "3" ]; then
+			apply_log "  Waiting a moment, then reading it once more. (${VERIFY_SETTLE} seconds, and the third read is the last word)"
+			sleep "${VERIFY_SETTLE}"
+		fi
+		flush_for_read "${APPLY_PART}"
+		VERIFY_GOT="$(read_back_system)"
+		if [ "${VERIFY_GOT}" = "${APPLY_P1_PLAIN_SHA}" ]; then
+			apply_log "  Read the system back and it is what went in. (read ${verify_try} of 3)"
+			return 0
+		fi
+		if [ "${verify_try}" = "3" ]; then
+			apply_log "  That is not what went in either. (read ${verify_try} of 3: back came ${VERIFY_GOT}, wanted ${APPLY_P1_PLAIN_SHA})"
+		else
+			apply_log "  That is not what went in, so it is being read again. (read ${verify_try} of 3: back came ${VERIFY_GOT}, wanted ${APPLY_P1_PLAIN_SHA})"
+		fi
+		verify_try=$((verify_try + 1))
+	done
+	return 1
+}
+
+# prune_bundles - the downloaded release this install has just used, and every
+# one before it that was left behind.
+#
+# ROUND 9c-4: nineteen of them were found on the development unit, 1.1 GB of a
+# card a reader keeps books on. They are removed only here, after everything
+# has been written and read back, because a release file is the one thing that
+# makes a second attempt cheap.
+prune_bundles() {
+	[ -n "${APPLY_UPDATE_DIR}" ] || return 0
+	prune_n=0
+	prune_kb=0
+	for prune_f in "${APPLY_UPDATE_DIR}"/*.tar "${APPLY_UPDATE_DIR}"/*.tar.part; do
+		[ -f "${prune_f}" ] || continue
+		prune_bytes="$(wc -c <"${prune_f}" | tr -d ' ')"
+		rm -f "${prune_f}" 2>/dev/null || continue
+		prune_n=$((prune_n + 1))
+		prune_kb=$((prune_kb + prune_bytes / 1024))
+	done
+	if [ "${prune_n}" = "0" ]; then
+		return 0
+	fi
+	apply_log "Tidied the card up. (took ${prune_n} downloaded release files off ${APPLY_UPDATE_DIR}, about ${prune_kb} kB)"
+	return 0
+}
+
+# preserve_caches - copy what this device remembers about its books onto the
+# card, before p1 is replaced.
+#
+# ROUND 9c-5. What is copied is /var/lib/libra2 whole, because every app's
+# LIBRA2_STATE_DIR is a directory inside it (docs/apps.md section 4) and there
+# is no useful line to draw between "a cache" and "a record" from out here: the
+# reader's covers, its thumbnail plates, its 48 MB document cache, its
+# per-book positions and the launcher's own records are all one tree, and the
+# install takes all of it or none.
+#
+# BEFORE THE QUIESCE, NOT AFTER IT, and that is a decision with two halves.
+# Every path stage 2 touches after the read-only remount is in RAM, on the
+# card, in the kernel's own filesystems or a raw device, and the header above
+# lists them; this one reads p1, so putting it after the remount would be the
+# first exception to a rule that is the whole reason the remount can be taken
+# so early. And it is 50 MB onto a vfat card, which is time - time the reader
+# spends looking at a live update page here, and would have spent looking at a
+# frozen one on the other side of the remount, because the launcher is stopped
+# by then. The tree is safe to read live: both programs that write it write
+# whole files and rename them into place (docs/reader/round-11-durable.md), so
+# there is no half-written file to catch.
+#
+# NOTHING HERE IS FATAL, for the reason the app images below are not: what a
+# failure costs is a cache, and the reader would rebuild it by opening a book.
+# So every way this can go wrong ends in one line and an install that carries
+# on, and a preserve that was only half written is removed rather than left for
+# the next boot to find and half believe.
+PRESERVED_MB=""
+preserve_caches() {
+	PRESERVED_MB=""
+	[ -n "${APPLY_PRESERVE_DIR}" ] || return 0
+	[ -n "${APPLY_STATE_ROOT}" ] || return 0
+	if [ ! -d "${APPLY_STATE_ROOT}" ]; then
+		apply_log "There are no caches on this device to keep. (${APPLY_STATE_ROOT} is not there, so this install has nothing to carry across)"
+		return 0
+	fi
+	pres_missing=""
+	for pres_a in cp find ls; do
+		command -v "${pres_a}" >/dev/null 2>&1 ||
+			pres_missing="${pres_missing} ${pres_a}"
+	done
+	if [ -n "${pres_missing}" ]; then
+		apply_log "The caches are not being kept across this install, and nothing else about it changes. (the staged busybox has no applet for:${pres_missing}, so the covers and the thumbnails are rebuilt after the restart, the way they were before round 9c-5)"
+		return 0
+	fi
+
+	rm -rf "${APPLY_PRESERVE_DIR}" 2>/dev/null || true
+	if ! mkdir -p "${APPLY_PRESERVE_DIR}/tree" 2>/dev/null; then
+		apply_log "The caches are not being kept across this install, and nothing else about it changes. (could not make ${APPLY_PRESERVE_DIR} on the card)"
+		return 0
+	fi
+	pres_list="${STAGE_DIR}/preserve.list"
+	if ! find "${APPLY_STATE_ROOT}" >"${pres_list}" 2>/dev/null; then
+		apply_log "The caches are not being kept across this install, and nothing else about it changes. (could not read ${APPLY_STATE_ROOT})"
+		rm -rf "${APPLY_PRESERVE_DIR}" 2>/dev/null || true
+		return 0
+	fi
+
+	pres_manifest="${APPLY_PRESERVE_DIR}/manifest"
+	pres_files=0
+	pres_dirs=0
+	pres_links=0
+	pres_other=0
+	pres_bytes=0
+	pres_bad=""
+	if ! : >"${pres_manifest}" 2>/dev/null; then
+		apply_log "The caches are not being kept across this install, and nothing else about it changes. (could not write ${pres_manifest})"
+		rm -rf "${APPLY_PRESERVE_DIR}" 2>/dev/null || true
+		return 0
+	fi
+	{
+		printf 'preserve\t%s\n' "${PRESERVE_FORMAT}"
+		printf 'build\t%s\n' "${APPLY_BUILD}"
+		printf 'version\t%s\n' "${APPLY_VERSION}"
+		# The RAM adapter reads through a temporary mount, but startup must
+		# restore into the installed system's canonical state directory.
+		if [ "${APPLY_RAM_INSTALL:-0}" = 1 ]; then
+			printf 'root\t%s\n' /var/lib/libra2
+		else
+			printf 'root\t%s\n' "${APPLY_STATE_ROOT}"
+		fi
+	} >>"${pres_manifest}"
+
+	# find prints a directory before what is inside it, so the manifest is
+	# already in an order the restore can replay from the top down without
+	# sorting it. Read from a file rather than through a pipe, because a
+	# `while read` at the end of a pipeline runs in a subshell and every
+	# count below it would be thrown away with that subshell.
+	while read -r pres_p; do
+		pres_rel="${pres_p#"${APPLY_STATE_ROOT}"}"
+		pres_rel="${pres_rel#/}"
+		[ -n "${pres_rel}" ] || continue
+		if [ -L "${pres_p}" ]; then
+			# vfat has no symlinks, so the manifest carries the
+			# target and the restore makes the link again.
+			pres_t="$(readlink "${pres_p}" 2>/dev/null || true)"
+			if [ -z "${pres_t}" ]; then
+				pres_bad="${pres_rel}"
+				break
+			fi
+			printf 'l\t%s\t%s\n' "${pres_rel}" "${pres_t}" >>"${pres_manifest}"
+			pres_links=$((pres_links + 1))
+			continue
+		fi
+		if [ -d "${pres_p}" ]; then
+			if ! mkdir -p "${APPLY_PRESERVE_DIR}/tree/${pres_rel}" 2>/dev/null; then
+				pres_bad="${pres_rel}"
+				break
+			fi
+			printf 'd\t%s\t%s\n' "${pres_rel}" "$(mode_of "${pres_p}")" >>"${pres_manifest}"
+			pres_dirs=$((pres_dirs + 1))
+			continue
+		fi
+		if [ ! -f "${pres_p}" ]; then
+			# A socket, a fifo or a device node. Nothing under this
+			# tree has ever been one, and copying one onto a vfat
+			# card is not a thing that can be done anyway.
+			pres_other=$((pres_other + 1))
+			continue
+		fi
+		if ! cp "${pres_p}" "${APPLY_PRESERVE_DIR}/tree/${pres_rel}" 2>/dev/null; then
+			pres_bad="${pres_rel}"
+			break
+		fi
+		pres_n="$(size_bytes "${APPLY_PRESERVE_DIR}/tree/${pres_rel}")"
+		if [ "${pres_n}" != "$(size_bytes "${pres_p}")" ]; then
+			pres_bad="${pres_rel}"
+			break
+		fi
+		printf 'f\t%s\t%s\t%s\n' "${pres_rel}" "${pres_n}" "$(mode_of "${pres_p}")" >>"${pres_manifest}"
+		pres_files=$((pres_files + 1))
+		pres_bytes=$((pres_bytes + pres_n))
+	done <"${pres_list}"
+	rm -f "${pres_list}" 2>/dev/null || true
+
+	if [ -n "${pres_bad}" ]; then
+		apply_log "The caches are not being kept across this install, and nothing else about it changes. (${pres_bad} would not go onto the card, and half a cache is worse than none, so the copy has been removed)"
+		rm -rf "${APPLY_PRESERVE_DIR}" 2>/dev/null || true
+		return 0
+	fi
+	printf 'end\t%s\t%s\n' "${pres_files}" "${pres_bytes}" >>"${pres_manifest}"
+	sync
+	PRESERVED_MB="$(mb_of "${pres_bytes}")"
+	apply_log "Kept ${PRESERVED_MB} MB of caches on the card. (${pres_files} files and ${pres_dirs} directories from ${APPLY_STATE_ROOT} to ${APPLY_PRESERVE_DIR}, put back at the next start so the covers and the thumbnails survive this install)"
+	[ "${pres_links}" = "0" ] ||
+		apply_log "  ${pres_links} of them are links, and the card cannot hold one, so where each of them pointed was written down instead. (vfat has no symlinks, and the restore makes them again from that)"
+	[ "${pres_other}" = "0" ] ||
+		apply_log "  ${pres_other} of them are neither a file nor a directory and were left behind. (nothing in a cache tree should be one)"
+	return 0
+}
+
+stage2_main() {
+	case "${SELF}" in
+	"${STAGE_DIR}"/*) : ;;
+	*) die "This install stopped before writing anything. (stage 2 is not running from ${STAGE_DIR})" ;;
+	esac
+
+	say "Starting the install. (stage 2 running from ${SELF})"
+	assert_self_contained
+
+	[ -r "${STAGE_DIR}/apply.conf" ] || die "This install stopped before writing anything. (stage 2 has no apply.conf)"
+	# shellcheck source=/dev/null
+	. "${STAGE_DIR}/apply.conf"
+
+	# Adopt stage 1's sleep hold. It is still there: the exec did not run
+	# stage 1's release, which is the point of it being a file rather than
+	# a variable. From here it is released on every path that leaves this
+	# device running - a dry run, --no-reboot, and every refusal below -
+	# and on the reboot path it goes with the tmpfs.
+	INHIBIT_FILE="${APPLY_INHIBIT_FILE:-${INHIBIT_FILE}}"
+	INHIBIT_OURS="${APPLY_INHIBIT_OURS:-0}"
+	trap 'install_screen_stop; thaw_quiesced; resume_held; release_sleep' EXIT
+	trap 'install_screen_stop; thaw_quiesced; resume_held; release_sleep; exit 1' INT TERM
+
+	p1xz="${APPLY_BUNDLE_DIR}/${APPLY_P1_XZ}"
+	[ -r "${p1xz}" ] ||
+		die "This install stopped before writing anything. (the p1 image is not on the card at ${p1xz}, and it is streamed from there rather than staged in RAM)"
+
+	# Which filesystem has to stop writing, asked BEFORE the dry run
+	# branches away, so a dry run reports the answer rather than leaving
+	# the one step that has ever gone wrong untested until it matters.
+	# Nothing here writes or stops anything.
+	find_quiesce_target "${APPLY_PART}"
+
+	if [ "${DRY_RUN}" = "1" ]; then
+		apply_log "A dry run. Nothing has been stopped and nothing written. (staged, self-contained, and stopping here)"
+		apply_log "  (the system: ${p1xz} -> ${APPLY_PART})"
+		apply_log "  (the kernel: ${STAGE_DIR}/${APPLY_KERNEL} -> ${APPLY_DISK} sector ${APPLY_KERNEL_SECTOR})"
+		apply_log "  (the device tree: ${STAGE_DIR}/${APPLY_DTB} -> ${APPLY_DISK} sector ${APPLY_DTB_SECTOR})"
+		apply_log "  (the device tree header: ${STAGE_DIR}/${APPLY_DTB_HDR} -> ${APPLY_DISK} sector ${APPLY_DTB_HDR_SECTOR})"
+		apps_planned=0
+		while IFS="$(printf '\t')" read -r dry_stem dry_file dry_name dry_size dry_sha; do
+			[ -n "${dry_stem}" ] || continue
+			apps_planned=$((apps_planned + 1))
+			apply_log "  (the ${dry_stem} app: ${APPLY_BUNDLE_DIR}/${dry_file} -> ${APPLY_APPS_DIR}/${dry_name}, ${dry_size} bytes, last, through a .new and a rename)"
+			apply_log "    (and it is only in this list because ${APPLY_APPS_DIR}/${dry_name} is on the card already; ${dry_sha} is what it has to read back as)"
+		done <"${APPLY_APPS_LIST}"
+		if [ "${apps_planned}" = "0" ]; then
+			apply_log "  (no app image in this list, so ${APPLY_APPS_DIR} would not be touched: an install keeps the apps a reader has and adds none)"
+		fi
+		apply_log "  (the caches: ${APPLY_STATE_ROOT} -> ${APPLY_PRESERVE_DIR}, before anything is stopped, and back again at the next start)"
+		if [ -n "${QUIESCE_MP}" ]; then
+			apply_log "  (the filesystem to close first: ${QUIESCE_MP}, because ${QUIESCE_BY})"
+			scan_writers "${QUIESCE_MP}"
+			quiesce_open="${WRITERS_OURS}${WRITERS_OTHER}"
+			apply_log "  (open for writing on it right now:${quiesce_open:- nothing})"
+			apply_log "  (parked and closed before the write:${WRITERS_PARKED:- nothing})"
+		else
+			apply_log "  (nothing to close first: ${APPLY_PART} is not mounted and is not this system's own root)"
+		fi
+		apply_state ready
+		release_sleep
+		return 0
+	fi
+
+	# The app images come down BEFORE anything is written, and both halves of
+	# "before" matter. Before the card is written, because the card is vfat
+	# and a rename over a file frees its clusters, which under a live loop
+	# device is corruption of a filesystem something is reading. And before
+	# p1 is written, because the mount points are directories on p1 and a
+	# umount by path after the partition underneath it has been replaced is
+	# not a thing to find out about in the field.
+	apps_unmount
+
+	# And the caches go onto the card BEFORE anything is stopped and long
+	# before p1 is written: see the paragraph above preserve_caches for why
+	# it is on this side of the remount rather than the other.
+	preserve_caches
+	if [ "${APPLY_RAM_INSTALL:-0}" = 1 ] && [ -n "${QUIESCE_MP}" ]; then
+		# No code runs off this read-only mount. It was opened only to carry
+		# the old reader state across a RAM installation, and must close.
+		if [ -d "${APPLY_STATE_ROOT}" ]; then
+			[ -n "${PRESERVED_MB}" ] && [ -f "${APPLY_PRESERVE_DIR}/manifest" ] || die "Your saved reading state could not be kept. Nothing has been installed."
+		fi
+		umount "${QUIESCE_MP}" || die "The old system could not be closed. Nothing has been installed."
+		QUIESCE_MP=""
+	fi
+
+	if [ -n "${QUIESCE_MP}" ]; then
+		apply_log "Getting ready to write. (${QUIESCE_MP} has to stop writing first, because ${QUIESCE_BY})"
+		quiesce_for_write "${QUIESCE_MP}"
+	else
+		apply_log "Nothing to close down first. (${APPLY_PART} is not mounted and is not this system's own root)"
+	fi
+
+	# No competing launcher or fbink remains after quiesce_for_write.
+	# RAM installs have their own screen owner and do not use this takeover.
+	[ "${APPLY_RAM_INSTALL:-0}" = 1 ] || install_screen_start
+	apply_state installing "" 5
+
+	# --- 1. p1, while every raw slot is still the old, matching pair -----
+	apply_log "Writing the system. Do not turn the device off. (p1 from ${p1xz} to ${APPLY_PART})"
+	SYSTEM_WRITTEN=1
+	if ! write_system; then
+		apply_state failed "writing the system did not finish" 20
+		apply_log "RECOVERY This device is one restore away from working. (the raw slots are untouched; docs/standalone-boot.md section 2.4)"
+		release_after_failure
+		die "Writing the system did not finish. Do not switch the device off; plug it into a computer. (the p1 write failed; read docs/standalone-boot.md section 2.4)"
+	fi
+	install_screen_state 35 "Checking the written system"
+	if ! verify_system; then
+		apply_state failed "the system did not read back correctly" 20
+		apply_log "  What came back is not what went in, three times over. (read back ${VERIFY_GOT}, wanted ${APPLY_P1_PLAIN_SHA})"
+		apply_log "RECOVERY Start the device from the rescue image over a cable and write the system onto it from the computer. (fastboot boot fastboot-live.img from the release, then xzcat p1.ext4.xz | ssh root@192.168.2.2 dd of=/dev/mmcblk0p1 bs=1M conv=fsync, then read the first 256 MiB back and compare; docs/standalone-boot.md section 2.4)"
+		release_after_failure
+		die "The system did not read back the way it was written, three times over. This device is still on and still working; plug it into a computer. (the raw slots are untouched, and the route back is the rescue image over a cable and a raw copy from the host: docs/standalone-boot.md section 2.4)"
+	fi
+	apply_log "Wrote the system and checked it. (p1 written and read back)"
+	apply_state installing "" 60
+	install_screen_state 60 "Writing and checking the kernel"
+
+	# --- 2. the kernel slot, header and body as one blob ----------------
+	if ! write_raw "${STAGE_DIR}/${APPLY_KERNEL}" "${APPLY_DISK}" \
+		"${APPLY_KERNEL_SECTOR}" "${APPLY_KERNEL_SHA}" "Writing the kernel"; then
+		apply_state failed "the kernel write did not verify" 70
+		apply_log "RECOVERY This device still starts the way it did before. (the DTB gate is still the old one and this device still boots the old pair badly; docs/standalone-boot.md section 2.4, kernel row)"
+		release_after_failure
+		die "Writing the kernel did not finish. Do not switch the device off; plug it into a computer. (the kernel slot did not verify; see docs/standalone-boot.md section 2.4)"
+	fi
+	apply_state installing "" 80
+	install_screen_state 80 "Writing and checking boot data"
+
+	# --- 3. the DTB, gate last ------------------------------------------
+	#
+	# 3a. Invalidate the gate FIRST, so an interruption below fails clean:
+	#     with the header sector zeroed U-Boot stops at "WARN: Cannot load
+	#     the DT" and nothing runs, rather than bootz-ing garbage.
+	apply_log "Nearly there. (invalidating the device tree header at sector ${APPLY_DTB_HDR_SECTOR})"
+	# notrunc for write_raw's reason, and this one is the worst place to
+	# leave it out: against an image file a bare seek= here would take the
+	# kernel slot written just above it away with it.
+	dd if=/dev/zero of="${APPLY_DISK}" bs=512 seek="${APPLY_DTB_HDR_SECTOR}" \
+		count=1 conv=fsync,notrunc 2>/dev/null ||
+		{
+			apply_state failed "writing the device tree did not start" 85
+			release_after_failure
+			die "This install stopped, and nothing below the device tree header has been written. Plug the device into a computer. (could not zero the header at sector ${APPLY_DTB_HDR_SECTOR})"
+		}
+	sync
+
+	if ! write_raw "${STAGE_DIR}/${APPLY_DTB}" "${APPLY_DISK}" \
+		"${APPLY_DTB_SECTOR}" "${APPLY_DTB_SHA}" "Writing the device tree"; then
+		apply_state failed "the device tree write did not verify" 85
+		apply_log "RECOVERY This device will stop cleanly when it starts rather than start something broken. (the gate is invalid; docs/standalone-boot.md section 2.4, DTB row)"
+		release_after_failure
+		die "Writing the device tree did not finish. Do not switch the device off; plug it into a computer. (it did not verify, and the gate is invalid, so this device will stop cleanly rather than boot garbage)"
+	fi
+
+	# 3c. Only now the gate itself.
+	if ! write_raw "${STAGE_DIR}/${APPLY_DTB_HDR}" "${APPLY_DISK}" \
+		"${APPLY_DTB_HDR_SECTOR}" "${APPLY_DTB_HDR_SHA}" "Finishing"; then
+		apply_state failed "the device tree header did not verify" 95
+		release_after_failure
+		die "The last step did not finish. Plug the device into a computer. (the device tree header did not verify, so this device will stop cleanly at boot; see docs/standalone-boot.md section 2.4)"
+	fi
+
+	# --- 4. the apps the reader has, onto the card ----------------------
+	#
+	# LAST, AFTER EVERY PARTITION AND SLOT, AND BEFORE THE RESTART. That
+	# order is the whole of the design and it is the brief's own.
+	#
+	#   after p1, because p1 is what decides whether this device boots at
+	#   all, and a card write that failed before it would have spent the
+	#   reader's one good install on the least important payload;
+	#   before the restart, because the p1 that has just gone down has no
+	#   app on it - an app is an image on the card now (docs/apps.md
+	#   section 2) - so a device that rebooted without this step would come
+	#   up with My Apps short a tile;
+	#   a temp name and then a rename, because a lost cable or a flat
+	#   battery halfway through 90 MB of vfat must leave the OLD image
+	#   whole. A .new that never became the real name is a file the next
+	#   install overwrites, and the reader still has the app they had.
+	#
+	# WHAT IS IN THE LIST IS WHAT THE READER ALREADY HAS (round 25b). Stage 1
+	# read the card and wrote the list; nothing here decides anything. An
+	# install replaces the apps on the card and adds none, so a fresh card
+	# gets the system and nothing else, and a reader who took an app off keeps
+	# it off.
+	#
+	# AND IT IS NOT FATAL, which is the one place this differs from every
+	# write above it. Everything before this point can leave a device that
+	# will not start; this one cannot. The system, the kernel and the
+	# device tree are down and verified, the machine boots either way, and
+	# what a failure here costs is one app until the next install. So it
+	# says so, plainly, and carries on to the restart rather than telling a
+	# reader their update failed when it did not.
+	apps_written=0
+	apps_failed=0
+	apps_total=$(wc -l <"${APPLY_APPS_LIST}" | tr -d ' \t\n\r')
+	install_screen_state 90 "Apps: ${apps_total} to update; ${APPLY_APPS_UNCHANGED:-0} unchanged"
+	apply_log "Apps: ${apps_total} to update; ${APPLY_APPS_UNCHANGED:-0} unchanged."
+	while IFS="$(printf '\t')" read -r apps_stem apps_xz apps_name apps_want_size apps_want_sha; do
+		[ -n "${apps_stem}" ] || continue
+		if apps_stuck "${apps_stem}"; then
+			apply_log "${apps_stem} is still being read, so its image on the card is left exactly as it is. (its mount would not close, and replacing the file under it would corrupt what is reading it)"
+			apps_failed=$((apps_failed + 1))
+			continue
+		fi
+		apps_src="${APPLY_BUNDLE_DIR}/${apps_xz}"
+		apps_dst="${APPLY_APPS_DIR}/${apps_name}"
+		apps_tmp="${apps_dst}.new"
+		install_screen_state 90 "Updating ${apps_stem} ($((apps_written + apps_failed + 1))/${apps_total})"
+		apply_log "Putting ${apps_stem} back on the card. (${apps_name}, ${apps_want_size} bytes, to ${APPLY_APPS_DIR})"
+		apps_ok=1
+		mkdir -p "${APPLY_APPS_DIR}" 2>/dev/null || apps_ok=0
+		if [ "${apps_ok}" = "1" ]; then
+			rm -f "${apps_tmp}" 2>/dev/null || true
+			if xzcat "${apps_src}" >"${apps_tmp}" 2>/dev/null; then
+				sync
+			else
+				apply_log "  It did not finish being written. (${apps_src} would not unpack into ${apps_tmp})"
+				apps_ok=0
+			fi
+		else
+			apply_log "  The card would not take a new directory. (could not create ${APPLY_APPS_DIR})"
+		fi
+		if [ "${apps_ok}" = "1" ]; then
+			apps_size="$(wc -c <"${apps_tmp}" | tr -d ' ')"
+			apps_sha="$(sha256sum "${apps_tmp}" | cut -d' ' -f1)"
+			if [ "${apps_size}" != "${apps_want_size}" ]; then
+				apply_log "  What came back is the wrong size. (${apps_size} bytes against ${apps_want_size})"
+				apps_ok=0
+			elif [ "${apps_sha}" != "${apps_want_sha}" ]; then
+				apply_log "  What came back is not what went in. (read back ${apps_sha}, wanted ${apps_want_sha})"
+				apps_ok=0
+			fi
+		fi
+		if [ "${apps_ok}" = "1" ]; then
+			# The rename is the install. Everything above it wrote a
+			# file with a name nothing looks for.
+			if mv "${apps_tmp}" "${apps_dst}" 2>/dev/null; then
+				sync
+				apply_log "Put ${apps_stem} on the card and checked it. (${apps_dst})"
+				apps_written=$((apps_written + 1))
+			else
+				apply_log "  The last step did not take. (could not rename ${apps_tmp} to ${apps_dst}, so the ${apps_stem} you had is still there)"
+				apps_ok=0
+			fi
+		fi
+		if [ "${apps_ok}" != "1" ]; then
+			rm -f "${apps_tmp}" 2>/dev/null || true
+			apps_failed=$((apps_failed + 1))
+			apply_log "WARNING The update is installed and this device will start, and ${apps_stem} did not go back on the card. (the system, the kernel and the device tree are all written and checked; run the update again from Settings once there is room on the card, and My Apps has no ${apps_stem} until then)"
+		fi
+	done <"${APPLY_APPS_LIST}"
+	if [ "${apps_written}" = "0" ] && [ "${apps_failed}" = "0" ]; then
+		apply_log "No app needed replacing; ${APPLY_APPS_UNCHANGED:-0} unchanged. (${APPLY_APPS_DIR} was left as it was)"
+	fi
+	if [ "${APPLY_RAM_INSTALL:-0}" = 1 ] && [ "${apps_failed}" != 0 ]; then
+		apply_state failed "Some apps could not be installed. Keep the cable connected." 95
+		release_after_failure
+		die "The system was written and checked, but some apps could not be installed. Keep the cable connected."
+	fi
+
+	prune_bundles
+
+	apply_log "Installed build ${APPLY_BUILD}. The device will restart. (${APPLY_VERSION})"
+	apply_state installed "" 100
+	install_screen_stop
+	if [ "${APPLY_RAM_INSTALL:-0}" != 1 ] && [ -x "${STAGE_DIR}/bin/install-screen" ] && [ -e /dev/fb0 ]; then
+		install_screen_draw 100 0 "Restarting InkHub..."
+	fi
+	sync
+
+	if [ "${DO_REBOOT}" = "0" ]; then
+		apply_log "Not restarting, because this run was told not to. Restart before doing anything else. (--no-reboot; this system no longer matches the rootfs under it)"
+		# The freeze goes back before this returns, not at the trap:
+		# a run told not to restart hands the device to a person, and
+		# the next thing that writes to a frozen filesystem waits for
+		# ever. The remount stays: what is under it is not this
+		# system any more.
+		thaw_quiesced
+		release_sleep
+		return 0
+	fi
+
+	apply_log "Restarting now."
+	sync
+	sleep 1
+	# The STAGED busybox, by absolute path, through the applet link stage 1
+	# made. Anything on the inherited PATH lives on the partition just
+	# overwritten, which is how a round-1 device once sat there unrebooted
+	# after a successful write.
+	"${STAGE_DIR}/bin/reboot" -f
+	sleep 5
+	apply_log "WARNING The device could not restart itself. Hold the power button down for about 20 seconds. (the release is written and checked)"
+}
+
+# ---------------------------------------------------------------------------
+# apps, install-app, remove-app: the Add apps page's half (round 25b)
+# ---------------------------------------------------------------------------
+#
+# THE SAME SHAPE AS EVERY OTHER VERB HERE. One program does the work and does
+# not draw; these print `key<TAB>value` lines, put the reason on stderr, and
+# exit non-zero when the answer is no (docs/apps.md section 13).
+#
+# The keys are the manifest's own stems, so a page reading them and a manifest
+# writing them cannot come to disagree about what an app is called:
+#
+#   apps_offered           the stems, space separated, possibly empty
+#   <stem>_title           what the page draws in the row
+#   <stem>_blurb           the one line under it
+#   <stem>_licence         the licence its own text ships under, inside the image
+#   <stem>_size            the download, in bytes
+#   <stem>_plain_size      what it takes on the card once it is unpacked
+#   <stem>_version         the version this release carries
+#   <stem>_installed       the version on this device, empty when it is not on
+#                          the card or its image is not mounted
+#   <stem>_state           install, installed, update or unknown
+
+do_apps() {
+	require_verified_manifest
+	printf 'apps_offered\t%s\n' "$(apps_offered "${MANIFEST}")"
+	for apps_stem in $(apps_offered "${MANIFEST}"); do
+		require_app_stem "${apps_stem}"
+		printf '%s_title\t%s\n' "${apps_stem}" "$(app_str "${MANIFEST}" "${apps_stem}" title)"
+		printf '%s_blurb\t%s\n' "${apps_stem}" "$(app_str "${MANIFEST}" "${apps_stem}" blurb)"
+		printf '%s_licence\t%s\n' "${apps_stem}" "$(app_str "${MANIFEST}" "${apps_stem}" licence)"
+		printf '%s_size\t%s\n' "${apps_stem}" "$(app_num "${MANIFEST}" "${apps_stem}" size)"
+		printf '%s_plain_size\t%s\n' "${apps_stem}" "$(app_num "${MANIFEST}" "${apps_stem}" plain_size)"
+		printf '%s_version\t%s\n' "${apps_stem}" "$(app_str "${MANIFEST}" "${apps_stem}" version)"
+		printf '%s_installed\t%s\n' "${apps_stem}" "$(app_installed_version "${apps_stem}")"
+		printf '%s_state\t%s\n' "${apps_stem}" "$(app_state "${MANIFEST}" "${apps_stem}")"
+	done
+	return 0
+}
+
+# app_running NAME - is anything reading the mounted image right now.
+#
+# ASKED BY TRYING THE umount, which is the only answer that is worth anything:
+# an app whose process this device could not name is still an app whose image
+# must not be replaced, and the kernel's EBUSY is the same refusal libra2-usb
+# meets when a loop device holds the card (round 25, section 5 of
+# docs/round-25-koreader-card.md). A mount that is not there is not busy.
+app_unmount_for_swap() {
+	app_mp="$(app_mount_path "$1")"
+	awk -v m="${app_mp}" '$2 == m { found = 1 } END { exit !found }' "${MOUNTS}" 2>/dev/null ||
+		return 0
+	umount "${app_mp}" 2>/dev/null && return 0
+	return 1
+}
+
+# app_remount - put back whatever should be mounted, by asking the one program
+# that knows. Never fatal: an image on the card with no mount is an app that
+# arrives at the next launcher start, which is a wait rather than a fault.
+APPMOUNT="${LIBRA2_UPDATE_APPMOUNT:-/usr/sbin/libra2-appmount}"
+app_remount() {
+	[ -x "${APPMOUNT}" ] || {
+		say "This app will be there the next time the home screen starts. (there is no ${APPMOUNT} on this device to mount it now)"
+		return 0
+	}
+	"${APPMOUNT}" >/dev/null 2>&1 ||
+		say "This app will be there the next time the home screen starts. (${APPMOUNT} could not mount it now)"
+	return 0
+}
+
+# app_progress PID FILE SIZE - say how far a download has got, while it runs.
+#
+# It SAYS rather than writing the state file, and that is the difference
+# between this and publish_progress. The state file is the system update's
+# protocol and an app install is not a system update: a page reading `percent`
+# while an app came down would draw a system install that was not happening.
+# The Add apps page draws these lines, exactly as the update page draws the
+# helper's narration.
+app_progress() {
+	app_pid="$1"
+	app_file="$2"
+	app_total="$3"
+	app_said=-1
+	while kill -0 "${app_pid}" 2>/dev/null; do
+		if [ "${app_total}" -gt 0 ]; then
+			app_pct=$(( ($(size_bytes "${app_file}") * 100) / app_total ))
+			if [ "${app_pct}" -ge $((app_said + 5)) ]; then
+				app_said="${app_pct}"
+				say "Getting it. (${app_pct} percent)"
+			fi
+		fi
+		sleep 2
+	done
+	return 0
+}
+
+# app_source NAME FILE - where the bytes come from, and it is three places in
+# one order.
+#
+#   the unpacked bundle on the card, when a system release has been downloaded
+#     and this app is one of the images it carries. Nothing is fetched twice.
+#   the release folder, in --fake-release mode, which is the bench and USB path
+#   the app's own published asset, over the network
+#
+# Prints the path of a file that is already here, or nothing when the caller
+# has to download it.
+app_source() {
+	app_src_bundle="${BUNDLE_DIR}/$2"
+	if [ -f "${app_src_bundle}" ]; then
+		printf '%s\n' "${app_src_bundle}"
+		return 0
+	fi
+	if [ -n "${FAKE_RELEASE}" ] && [ -f "${FAKE_RELEASE}/$2" ]; then
+		printf '%s\n' "${FAKE_RELEASE}/$2"
+		return 0
+	fi
+	return 0
+}
+
+do_install_app() {
+	[ -n "${APP_ARG}" ] || die "Nothing was named to install. (install-app takes the name of an app this release offers; \"${PROG} apps\" lists them)"
+	require_app_stem "${APP_ARG}"
+	require_verified_manifest
+	app_offers "${MANIFEST}" "${APP_ARG}" ||
+		die "This release does not offer that app. (it offers: $(apps_offered "${MANIFEST}") )"
+
+	app_file="$(app_str "${MANIFEST}" "${APP_ARG}" file)"
+	app_card="$(app_str "${MANIFEST}" "${APP_ARG}" name)"
+	app_title="$(app_str "${MANIFEST}" "${APP_ARG}" title)"
+	app_want_size="$(app_num "${MANIFEST}" "${APP_ARG}" size)"
+	app_want_sha="$(app_str "${MANIFEST}" "${APP_ARG}" sha256)"
+	app_plain_size="$(app_num "${MANIFEST}" "${APP_ARG}" plain_size)"
+	app_plain_sha="$(app_str "${MANIFEST}" "${APP_ARG}" plain_sha256)"
+	case "${app_file}" in
+	*/* | .* | '') die "This release is not one this device will install from. (the ${APP_ARG} image's file is not a plain name: ${app_file})" ;;
+	esac
+	[ "${app_card}" = "${APP_ARG}.img" ] ||
+		die "This release is not one this device will install from. (it calls the ${APP_ARG} image ${app_card}, and this device would mount that at ${APPS_MOUNT_ROOT}/${app_card%.img})"
+
+	app_dst="$(app_card_path "${APP_ARG}")"
+	app_tmp="${app_dst}.new"
+	app_replacing=0
+	if app_on_card "${APP_ARG}"; then
+		app_replacing=1
+		if [ "$(app_installed_version "${APP_ARG}")" = "$(app_str "${MANIFEST}" "${APP_ARG}" version)" ]; then
+			say "${app_title} is already the version this release carries, so nothing was fetched. ($(app_str "${MANIFEST}" "${APP_ARG}" version))"
+			return 0
+		fi
+	fi
+
+	# The room it needs, before the first byte, and stated as a number the way
+	# every other refusal on this device states one. The download and the
+	# unpacked image both sit on the card, and while a swap happens so does
+	# the image being replaced.
+	app_need_kb=$(( (app_want_size / 1024) + (app_plain_size / 1024) +
+		(app_replacing * (app_plain_size / 1024)) + SPACE_MARGIN_KB ))
+	mkdir -p "${APPS_DIR}" ||
+		die "The card cannot be written to. Plug the device into a computer and check the card. (cannot create ${APPS_DIR})"
+	app_have_kb="$(free_kb "${APPS_DIR}")"
+	is_number "${app_have_kb}" ||
+		die "The free space on the card could not be read. Plug the device into a computer and check the card. (df says nothing about ${APPS_DIR})"
+	[ "${app_have_kb}" -ge "${app_need_kb}" ] ||
+		die "There is not enough room on the card. Take a few books off it and try again. (${app_title} needs ${app_need_kb} kB free to download and unpack, and there is ${app_have_kb} kB)"
+
+	# The compressed image, from wherever it already is or off the network.
+	app_work="${UPDATE_DIR}/${app_file}.part"
+	rm -f "${app_work}"
+	app_have="$(app_source "${APP_ARG}" "${app_file}")"
+	if [ -n "${app_have}" ]; then
+		say "Installing ${app_title}, $(human_size "${app_plain_size}") once it is unpacked. (${app_file}, already on this device at ${app_have})"
+		app_from="${app_have}"
+	else
+		app_url="$(resolve_bundle_url "$(app_str "${MANIFEST}" "${APP_ARG}" asset_url)")"
+		case "${app_url}" in
+		https://*)
+			has_default_route ||
+				die "There is no network, so ${app_title} cannot be fetched. Connect to Wi-Fi and try again."
+			[ -r "${CA_BUNDLE}" ] ||
+				die "This device cannot make a secure connection, so it will not fetch an app. Reinstall it over USB. (no trust store at ${CA_BUNDLE})"
+			set -- --fail --location --silent --show-error \
+				--retry "${DOWNLOAD_RETRIES}" \
+				--connect-timeout "${DOWNLOAD_CONNECT_TIMEOUT}" \
+				--cacert "${CA_BUNDLE}"
+			;;
+		file://*) set -- --fail --location --silent --show-error ;;
+		*) die "This release points somewhere this device will not fetch from. (the ${APP_ARG} image's URL is not http or https: ${app_url})" ;;
+		esac
+		say "Getting ${app_title}, $(human_size "${app_want_size}"). (${app_file}, from ${app_url})"
+		set -- "$@" --output "${app_work}" "${app_url}"
+		"${CURL}" "$@" &
+		app_pid=$!
+		app_progress "${app_pid}" "${app_work}" "${app_want_size}"
+		wait "${app_pid}" || {
+			rm -f "${app_work}"
+			die "The download did not finish, so nothing has been changed. Try again. (${app_url})"
+		}
+		app_from="${app_work}"
+	fi
+
+	app_match=0
+	bundle_matches "${app_from}" "${app_want_size}" "${app_want_sha}" || app_match=$?
+	if [ "${app_match}" != "0" ]; then
+		rm -f "${app_work}"
+		die "That app did not match its signature, so nothing has been changed. Try again. (${app_file}: ${BUNDLE_GOT_SIZE} bytes, sha256 ${BUNDLE_GOT_SHA:-not read}, against the ${app_want_size} and ${app_want_sha} the signed manifest says)"
+	fi
+	say "Checked ${app_title}. (${app_file} matches the signed manifest)"
+
+	# The swap needs the old image closed, and an app that is OPEN is the one
+	# case this refuses rather than forcing: the card is vfat, where renaming
+	# over a file frees its clusters, and doing that under a live loop device
+	# is corrupting a filesystem somebody is reading.
+	if [ "${app_replacing}" = "1" ]; then
+		app_unmount_for_swap "${APP_ARG}" || {
+			rm -f "${app_work}"
+			die "Close ${app_title} and try again. (its image is still being read, and replacing the file under it would damage what is reading it)"
+		}
+	fi
+
+	rm -f "${app_tmp}"
+	if ! xzcat "${app_from}" >"${app_tmp}" 2>/dev/null; then
+		rm -f "${app_tmp}" "${app_work}"
+		app_remount
+		die "${app_title} could not be unpacked onto the card, so nothing has been changed. (${app_from} to ${app_tmp})"
+	fi
+	sync
+	app_got_size="$(size_bytes "${app_tmp}")"
+	app_got_sha="$(sha256_of "${app_tmp}")"
+	if [ "${app_got_size}" != "${app_plain_size}" ] || [ "${app_got_sha}" != "${app_plain_sha}" ]; then
+		rm -f "${app_tmp}" "${app_work}"
+		app_remount
+		die "${app_title} did not read back the way it was written, so nothing has been changed. Try again. (${app_got_size} bytes and sha256 ${app_got_sha}, against the ${app_plain_size} and ${app_plain_sha} the signed manifest says)"
+	fi
+	mv "${app_tmp}" "${app_dst}" || {
+		rm -f "${app_tmp}" "${app_work}"
+		app_remount
+		die "The card cannot be written to. Plug the device into a computer and check the card. (cannot replace ${app_dst})"
+	}
+	sync
+	rm -f "${app_work}"
+	app_remount
+	if [ "${app_replacing}" = "1" ]; then
+		logline "install-app: ${APP_ARG} updated to $(app_str "${MANIFEST}" "${APP_ARG}" version)"
+		say "Updated ${app_title}. ($(app_str "${MANIFEST}" "${APP_ARG}" version), at ${app_dst})"
+	else
+		logline "install-app: ${APP_ARG} installed at $(app_str "${MANIFEST}" "${APP_ARG}" version)"
+		say "Installed ${app_title}. ($(app_str "${MANIFEST}" "${APP_ARG}" version), at ${app_dst})"
+	fi
+	return 0
+}
+
+# remove-app: the tile's own Remove, and it takes off exactly one file.
+#
+# WHAT IT DOES NOT TOUCH is the point of the sentence in docs/apps.md section 4:
+# an app's state lives in LIBRA2_STATE_DIR and its library in LIBRA2_DATA_DIR,
+# both on the card and both somewhere else by construction. So a reader who
+# takes KOReader off and puts it back finds their books, their place in them
+# and their settings where they left them. Nothing here goes near either.
+do_remove_app() {
+	[ -n "${APP_ARG}" ] || die "Nothing was named to remove. (remove-app takes the name of an app on this device)"
+	require_app_stem "${APP_ARG}"
+	app_dst="$(app_card_path "${APP_ARG}")"
+	[ -f "${app_dst}" ] ||
+		die "That app is not on this device. (there is no ${app_dst})"
+	app_unmount_for_swap "${APP_ARG}" ||
+		die "Close that app and try again. (its image is still being read, so it cannot be taken off the card)"
+	rm -f "${app_dst}" ||
+		die "The card cannot be written to. Plug the device into a computer and check the card. (cannot remove ${app_dst})"
+	sync
+	app_remount
+	logline "remove-app: ${APP_ARG} taken off the card"
+	say "Removed it. (${app_dst} is gone; anything it saved is still on the card, so putting it back finds it)"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# status, notes, clear
+# ---------------------------------------------------------------------------
+
+do_status() {
+	installed_identity
+	state_load
+	state_set installed_version "${INSTALLED_VERSION}"
+	state_set installed_build "${INSTALLED_BUILD}"
+	if public_keys >/dev/null; then
+		state_set can_verify yes
+	else
+		state_set can_verify no
+	fi
+	state_get phase >/dev/null || state_set phase idle
+	state_get available >/dev/null || state_set available no
+	state_print
+}
+
+do_notes() {
+	[ -r "${NOTES}" ] || die "There are no release notes on this device. Check for updates first. (run \"${PROG} check\")"
+	cat "${NOTES}"
+}
+
+do_clear() {
+	rm -rf "${BUNDLE_DIR}"
+	rm -f "${UPDATE_DIR}"/*.tar "${UPDATE_DIR}"/*.tar.part
+	state_load
+	state_set phase idle
+	state_set percent 0
+	state_set downloaded 0
+	state_set error ""
+	state_write
+	say "The downloaded release has been taken off the card."
+}
+
+# ---------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------
+
+usage() {
+	cat <<'EOF'
+usage: libra2-update check    [--fake-release DIR]
+       libra2-update download [--fake-release DIR]
+       libra2-update verify-received --fake-release DIR
+
+verify-received checks manifest.json, its signature and fixed-name release.tar
+from the RAM receiver, then unpacks and verifies every payload. It never installs.
+
+--fake-release DIR reads the release out of the folder DIR instead of off
+the internet: manifest.json, manifest.json.minisig, and the bundle itself
+when it is in there under the name the manifest gives it. Nothing on that
+path touches the network, so it is the bench and USB way to install a
+release that has been copied onto the card. Everything else is unchanged:
+the signature has to verify against a key in this image, and every hash
+and size in it has to match.
+       libra2-update install  [--dry-run] [--no-reboot]
+       libra2-update status
+       libra2-update self-heal
+       libra2-update notes
+       libra2-update clear
+       libra2-update apps
+       libra2-update install-app NAME [--fake-release DIR]
+       libra2-update remove-app NAME
+
+self-heal settles a record left saying an install was still going or had
+failed, on a device that is running the very build that install was putting
+on: the write plainly worked, so the record is made to say so. It is run at
+every start and by check, it writes nothing unless both of those are true,
+and it never touches a partition.
+
+It is also where the caches an install set aside are put back. An install
+replaces the whole system partition, and what this device remembers about
+its books lives on it - the covers, the plates, the sleeping face and the
+document cache - so the install copies that tree onto the card first and
+this puts it back, once, at the first start afterwards. It goes back only
+when the running build is the one that kept it and every file in the copy
+is the size the copy says; anything else is thrown away in one line, which
+costs a cache and nothing more.
+
+apps lists the app images this release offers and what this device has of
+them. install-app puts one on the card, or updates the one that is there,
+through the same signed path an update takes; remove-app takes one off and
+leaves everything it saved where it is. An install never chooses an app: it
+keeps the ones on the card and adds none.
+EOF
+}
+
+self="$0"
+case "${self}" in
+*/*) SELF="$(cd "${self%/*}" && pwd)/${self##*/}" ;;
+*) SELF="$(pwd)/${self}" ;;
+esac
+
+FAKE_RELEASE=""
+RAM_INSTALL=0
+DRY_RUN=0
+DO_REBOOT=1
+STAGE2=0
+# The one verb argument this program takes: which app. A positional rather than
+# a flag, because "install-app koreader" is what a person types and what the
+# page runs.
+APP_ARG=""
+
+cmd="${1:-}"
+if [ $# -gt 0 ]; then
+	shift
+fi
+if [ "${cmd}" = "--stage2" ]; then
+	STAGE2=1
+	cmd=install
+fi
+case "${cmd}" in
+install-app | remove-app)
+	[ $# -gt 0 ] || die "${cmd} needs the name of an app. (\"${PROG} apps\" lists them)"
+	APP_ARG="$1"
+	shift
+	;;
+esac
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--fake-release)
+		shift
+		[ $# -gt 0 ] || die "--fake-release needs a directory"
+		[ -d "$1" ] || die "no such directory: $1"
+		FAKE_RELEASE="$(cd "$1" && pwd)"
+		;;
+	--dry-run) DRY_RUN=1 ;;
+	--no-reboot) DO_REBOOT=0 ;;
+	--stage2) STAGE2=1 ;;
+	*) die "unexpected argument: $1" ;;
+	esac
+	shift
+done
+
+# The handover. Stage 2 looks for commands in one directory: the tmpfs one
+# stage 1 filled. The inherited PATH points at the partition about to be
+# overwritten, so it is not narrowed, it is replaced.
+if [ "${STAGE2}" = "1" ]; then
+	PATH="${STAGE_DIR}/bin"
+	export PATH
+	stage2_main
+	exit 0
+fi
+
+case "${cmd}" in
+check) do_check ;;
+verify-received) do_verify_received ;;
+install-received)
+	[ -x /sbin/inkhub-install-prepare ] || die "The RAM installer is not present."
+	# Trusted code embedded only in the dedicated RAM image. Its gates run
+	# before RAM_INSTALL is enabled; ordinary OTA keeps its root identity check.
+	. /sbin/inkhub-install-prepare
+	prepare_ram_install
+	RAM_INSTALL=1
+	do_install
+	;;
+download) do_download ;;
+install) do_install ;;
+status) do_status ;;
+self-heal) do_self_heal ;;
+notes) do_notes ;;
+clear) do_clear ;;
+apps) do_apps ;;
+install-app) do_install_app ;;
+remove-app) do_remove_app ;;
+-h | --help | help) usage ;;
+*)
+	usage >&2
+	exit 1
+	;;
+esac

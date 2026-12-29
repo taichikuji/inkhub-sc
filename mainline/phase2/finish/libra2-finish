@@ -1,0 +1,801 @@
+#!/bin/sh
+#
+# libra2-finish - the last step of a browser install, run from RAM on the
+# device itself.
+#
+# WHY THIS EXISTS. A browser can drive fastboot over WebUSB and this
+# bootloader answers it, so the page can write the system, the kernel and the
+# device tree body. What it cannot do is READ: fastboot has NO READ COMMAND AT
+# ALL, so nothing the page writes can be checked, and every other install route
+# this project has reads its writes back (DEVIATIONS 308). This payload is that
+# read-back and it is the only one this route has.
+#
+# WHAT IT IS NOT. It is not what makes the machine boot, and this file used to
+# say it was. The sector the loader checks on every boot to find the device
+# tree, one below the dtb slot, is in no fastboot target: ntxfw covers 1030 to
+# 1284 and dtb covers 1286 to 1535 (ntx_comm.c:2074-2138). The BOOTLOADER
+# writes it. ntx_header_update() (f_fastboot.c:1017-1064) runs on the dtb
+# target and rewrites that sector from the body it has just been sent, which
+# was read back off the development unit on 2026-09-02 and was byte for byte
+# what tools/ntx-bin-header.py wrap produces (DEVIATIONS 344). So the three
+# fastboot writes are a complete install, and what this payload adds is the
+# check.
+#
+# It carries the sha256 and the exact length of each of the three payloads the
+# release published, reads all three back off the card, and only if every one
+# of them matches does it look at that last sector. On any mismatch it writes
+# nothing at all, which leaves whatever the loader was going to read where it
+# was and leaves the reader the factory restore.
+#
+# WHAT IT READS OFF THE CARD BESIDES THE THREE SLOTS. One directory on the FAT
+# partition, mounted READ ONLY, where the backup pass leaves the two Realtek
+# Bluetooth files it harvested off the stock system before the install
+# overwrote it (DEVIATIONS 378). Whether they are there and whether they match
+# the md5 written beside them is the difference between the two Bluetooth
+# sentences below, and it is checked here rather than assumed, because the
+# sentence a reader gets has to be the one that will actually be true.
+#
+# WHAT IT WRITES, in full, and nothing else:
+#
+#   1. the device tree header sector, one sector, after all three matched, and
+#      only if what is already there is not what this device tree wants;
+#   2. this panel's own waveform, into the system that was just checked, so
+#      the first real boot does not depend on the extraction working on a
+#      machine nobody is watching;
+#   3. the report, onto the FAT partition, so the words on the glass survive
+#      the power cycle;
+#   4. temporary files under /tmp, which is a tmpfs, which is RAM.
+#
+# Round 25 had a fifth: a copy of the reader's app image, carried in this
+# payload and unpacked onto the card. It is gone (round 25c). It did not fit
+# under the address the kernel is copied to, and apps are the reader's own
+# choice now rather than something an installer puts down
+# (docs/plans/round-25b-optional-apps.md).
+#
+# It never reboots. The manual power cycle is the step, here as everywhere
+# else in this project, because a payload that reboots a device it has just
+# finished writing to takes away the one moment a person can read what it
+# said.
+#
+# WHAT IT SAYS. Two kinds of line, and the difference is the contract:
+#   line   the reader's own sentence. It goes on the glass, into the report
+#          on the card, and to the console. Plain words, no jargon, and
+#          tests/82 holds every one of them to the round 7e word list;
+#   say    the detail. Console and kernel log only. It may say whatever an
+#          engineer reading a transcript needs.
+#
+# Usage:
+#   libra2-finish                    the device
+#   libra2-finish --bench            no panel, no mounts, no card report; the
+#                                    verification and the header sector only
+#   libra2-finish --disk PATH        read and write this file instead of the
+#                                    whole-card device (needs --bench)
+#   libra2-finish --rootfs PATH      read this file instead of the system
+#                                    partition (needs --bench)
+#   libra2-finish --bt-firmware PATH look in this directory for the pair the
+#                                    backup pass leaves, instead of mounting
+#                                    the card for it (needs --bench)
+#   libra2-finish --conf PATH        take the constants from somewhere else
+#   libra2-finish --payload-conf PATH  take the hashes from somewhere else
+#   libra2-finish --layout PATH      take the slot positions from somewhere
+#                                    else, which is how tests/82 drives all of
+#                                    this against a card it built itself
+#
+# Exit status: 0 everything matched and the device is ready to start; 1 a
+# read-back did not match and nothing was written; 2 it could not run at all.
+# There is no fourth answer.
+#
+# POSIX sh, busybox ash clean. No bashisms, no arrays, no process
+# substitution.
+
+set -u
+
+PROG=libra2-finish
+CONF="${LIBRA2_FINISH_CONF:-/etc/libra2-linux/finish.conf}"
+PAYLOAD_CONF=""
+DISK_OVERRIDE=""
+ROOTFS_OVERRIDE=""
+LAYOUT_OVERRIDE=""
+BT_FW_OVERRIDE=""
+BENCH=0
+
+say() {
+	printf '%s: %s\n' "${PROG}" "$*" >&2
+	# The redirections are in this order on purpose: stderr goes to /dev/null
+	# FIRST, so that a system with no writable /dev/kmsg, which is every bench,
+	# does not have the shell's own "cannot create" on every line.
+	printf '%s: %s\n' "${PROG}" "$*" 2>/dev/null >/dev/kmsg || true
+}
+
+die() {
+	printf '%s: error: %s\n' "${PROG}" "$*" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--bench) BENCH=1 ;;
+	--disk)
+		shift
+		[ $# -gt 0 ] || die "--disk needs a path"
+		DISK_OVERRIDE="$1"
+		;;
+	--rootfs)
+		shift
+		[ $# -gt 0 ] || die "--rootfs needs a path"
+		ROOTFS_OVERRIDE="$1"
+		;;
+	--bt-firmware)
+		shift
+		[ $# -gt 0 ] || die "--bt-firmware needs a path"
+		BT_FW_OVERRIDE="$1"
+		;;
+	--conf)
+		shift
+		[ $# -gt 0 ] || die "--conf needs a path"
+		CONF="$1"
+		;;
+	--layout)
+		shift
+		[ $# -gt 0 ] || die "--layout needs a path"
+		LAYOUT_OVERRIDE="$1"
+		;;
+	--payload-conf)
+		shift
+		[ $# -gt 0 ] || die "--payload-conf needs a path"
+		PAYLOAD_CONF="$1"
+		;;
+	-h | --help)
+		sed -n '2,86p' "$0"
+		exit 0
+		;;
+	*) die "unknown argument: $1" ;;
+	esac
+	shift
+done
+
+if [ "${BENCH}" = "0" ]; then
+	if [ -n "${DISK_OVERRIDE}" ] || [ -n "${ROOTFS_OVERRIDE}" ] ||
+		[ -n "${BT_FW_OVERRIDE}" ]; then
+		die "--disk, --rootfs and --bt-firmware point this at files instead of
+the card, so they are only allowed with --bench. Nothing has been read and
+nothing written."
+	fi
+fi
+
+# --- the constants ----------------------------------------------------------
+
+[ -f "${CONF}" ] || die "no ${CONF}. Everything this payload knows about where
+it writes lives there and is not compiled into this script; without it there is
+nothing to act on and it refuses to invent one."
+# shellcheck source=/dev/null
+. "${CONF}"
+
+LAYOUT="${LAYOUT_OVERRIDE:-/etc/libra2-linux/layout.conf}"
+[ -f "${LAYOUT}" ] || die "no ${LAYOUT}. The slot positions are derived from it
+and are never written down twice."
+# shellcheck source=/dev/null
+. "${LAYOUT}"
+
+[ -n "${PAYLOAD_CONF}" ] || PAYLOAD_CONF="${FINISH_PAYLOAD_CONF}"
+[ -f "${PAYLOAD_CONF}" ] || die "no ${PAYLOAD_CONF}. That file is what this
+release's own payloads hash to, written into the image when it was built. An
+image without it cannot check anything and must not write the boot gate."
+# shellcheck source=/dev/null
+. "${PAYLOAD_CONF}"
+
+for var in FINISH_REPORT FINISH_REPORT_SUFFIX FINISH_ROOTFS_MOUNT \
+	FINISH_EXPECT_SYSPARTTYPE FINISH_DRAW_ROW_FIRST FINISH_DRAW_ROW_STEP \
+	TARGET_DISK TARGET_ROOTFS_PART LOG_PART LOG_MOUNTPOINT LOG_SUBDIR \
+	BT_FIRMWARE_SUBDIR BT_FIRMWARE_DIR BT_FIRMWARE_FW BT_FIRMWARE_CONFIG \
+	KERNEL_OFFSET DTB_OFFSET HWCONFIG_OFFSET HWCONFIG_OFF_SYSPARTTYPE \
+	FINISH_ROOTFS_BYTES FINISH_ROOTFS_SHA256 \
+	FINISH_KERNEL_BYTES FINISH_KERNEL_SHA256 \
+	FINISH_DTB_BYTES FINISH_DTB_SHA256; do
+	eval "value=\${${var}:-}"
+	[ -n "${value}" ] || die "${var} is not set: read ${CONF} and ${PAYLOAD_CONF}"
+done
+
+# THE SECTOR NUMBERS ARE DERIVED, NEVER TYPED. A second copy of a sector
+# number on this device is a brick waiting for a typo, which is the rule
+# tests/79 already holds the updater to.
+KERNEL_SECTOR=$((KERNEL_OFFSET / 512))
+DTB_SECTOR=$((DTB_OFFSET / 512))
+DTB_HEADER_SECTOR=$((DTB_SECTOR - 1))
+HWCONFIG_SECTOR=$((HWCONFIG_OFFSET / 512))
+
+disk="${DISK_OVERRIDE:-${TARGET_DISK}}"
+rootfs="${ROOTFS_OVERRIDE:-${TARGET_ROOTFS_PART}}"
+
+# Where the backup pass leaves the Realtek pair on the FAT partition. Composed
+# out of the same four layout.conf names S47libra2-bluetooth composes it from,
+# in the same order, so the payload that writes it, the init script that
+# installs it and this payload cannot disagree about the path.
+#
+# The checksum file's NAME is the one thing written down twice: it is
+# BACKUP_SUMS_FILE in mainline/phase2/backup.conf, which does not exist on this
+# payload or on an installed device, and tests/82 holds the two to each other
+# the way tests/87 already holds S47 to it.
+BACKUP_FW_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${BT_FIRMWARE_SUBDIR}/${BT_FIRMWARE_DIR##*/}"
+BACKUP_SUMS_NAME=MD5SUMS
+
+# The product's own name, from the one file that holds it. A generic word
+# rather than a guess if it is missing: this is a banner and the name of a
+# report file, not a decision.
+OS_NAME="$(head -1 /usr/share/libra2-linux/os-name 2>/dev/null | tr -d '\r\n')"
+[ -n "${OS_NAME}" ] || OS_NAME="this system"
+
+tmpdir="${TMPDIR:-/tmp}"
+work="${tmpdir}/${PROG}.$$"
+trap 'rm -rf "${work}"' EXIT INT TERM
+mkdir -p "${work}" || die "could not make ${work}"
+
+: >"${FINISH_REPORT}" || die "could not write ${FINISH_REPORT}"
+
+# --- what reaches the reader ------------------------------------------------
+
+draw_row="${FINISH_DRAW_ROW_FIRST}"
+panel=0
+
+# HOW WIDE A ROW IS, and why this payload folds its own sentences.
+#
+# fbink breaks a string that does not fit its row BY CHARACTER, in the middle
+# of whatever word it has reached. The backup pass's own run on the dev unit,
+# build 300, is the photograph round 18c was opened by: "memory ca / rd.",
+# "copied and chec / ked.", "screen goes dar / k." This payload draws its
+# verification report through the same idiom and would break the same way, so
+# a sentence is folded HERE, at spaces, and each folded row is drawn by its
+# own fbink call.
+#
+# The width is asked of fbink rather than assumed. fbink -e prints its own
+# state and draws nothing while it does it, and the number to fold at is the
+# one fbink's own line breaker uses (fbink.c, "available_cols"):
+#
+#   MAXCOLS                     the row in characters, viewWidth / FONTW;
+#   minus one                   the left padding a CENTRED draw keeps, which
+#                               is what -m asks for on every line here;
+#   minus one more              the right padding it keeps as well when the
+#                               font divides the view exactly (isPerfectFit).
+#
+# On the dev unit that is 52 - 1 = 51, which is exactly where the photograph
+# breaks. Nothing is written down here that fbink can be asked for.
+#
+# This is the backup pass's block, word for word, and it is a copy rather than
+# a library on purpose: there is no library on either payload, they are built
+# into separate initramfs images from separate directories, and a shell
+# function copied is honest about being a copy. tests/82 and tests/87 hold the
+# two to each other. It is the same argument this file's own read_slot makes
+# about libra2-backup's stream_slot.
+#
+# GLASS_COLUMNS_FALLBACK is used only when fbink answers nothing usable, and
+# the report says so when it happens. 38 is the conservative floor rather than
+# a measurement: this panel's narrow side is 1264 px, the widest cell FBInk's
+# built-in font takes at this DPI is 32 px, so 39 columns fits whichever way
+# round fbink finds the framebuffer, less the one a centred draw keeps.
+GLASS_COLUMNS_FALLBACK=38
+glass_cols="${GLASS_COLUMNS_FALLBACK}"
+
+# glass_measure - the row width, out of fbink itself. Sets glass_cols.
+glass_measure() {
+	gm_state="$(fbink -e 2>/dev/null || true)"
+	gm_cols=""
+	case "${gm_state}" in
+	*MAXCOLS=*)
+		gm_cols="${gm_state##*MAXCOLS=}"
+		gm_cols="${gm_cols%%;*}"
+		;;
+	esac
+	# No MAXCOLS in the answer: derive it the way fbink does, from the view
+	# and the font cell, both of which are on the same line.
+	case "${gm_cols}" in
+	'' | *[!0-9]* | 0)
+		gm_width=""
+		gm_fontw=""
+		case "${gm_state}" in
+		*viewWidth=*)
+			gm_width="${gm_state##*viewWidth=}"
+			gm_width="${gm_width%%;*}"
+			;;
+		esac
+		case "${gm_state}" in
+		*FONTW=*)
+			gm_fontw="${gm_state##*FONTW=}"
+			gm_fontw="${gm_fontw%%;*}"
+			;;
+		esac
+		case "${gm_width}:${gm_fontw}" in
+		'':* | *:'' | *[!0-9]*:* | *:*[!0-9]* | *:0)
+			gm_cols=""
+			;;
+		*)
+			gm_cols=$((gm_width / gm_fontw))
+			;;
+		esac
+		;;
+	esac
+	case "${gm_cols}" in
+	'' | *[!0-9]* | 0)
+		say "fbink said nothing usable about its own geometry, so sentences are folded at ${GLASS_COLUMNS_FALLBACK} columns, which is the floor this panel cannot be narrower than"
+		glass_cols="${GLASS_COLUMNS_FALLBACK}"
+		return 0
+		;;
+	esac
+	# The padding a centred draw keeps for itself, which is what -m asks for
+	# on every line this payload draws.
+	gm_perfect=0
+	case "${gm_state}" in
+	*isPerfectFit=1*) gm_perfect=1 ;;
+	esac
+	gm_cols=$((gm_cols - 1))
+	[ "${gm_perfect}" = "0" ] || gm_cols=$((gm_cols - 1))
+	if [ "${gm_cols}" -lt 8 ]; then
+		say "fbink reports a row of ${gm_cols} characters, which is not a row anything can be said on; folding at ${GLASS_COLUMNS_FALLBACK} instead"
+		glass_cols="${GLASS_COLUMNS_FALLBACK}"
+		return 0
+	fi
+	glass_cols="${gm_cols}"
+	say "the glass takes ${glass_cols} characters a row, fbink's own number, and sentences are folded at spaces to fit it"
+	return 0
+}
+
+# glass_fold TEXT - TEXT folded to glass_cols columns at spaces, one folded
+# row per line on stdout. A word too long for a row of its own is broken
+# across rows rather than lost, which is the one case where a break inside a
+# word is the honest answer.
+#
+# Pure shell on purpose: there is no library on this payload, busybox here is
+# built without fold, and a fold that shelled out once per sentence would be a
+# fork per line on a payload whose whole job is reading a partition back.
+glass_fold() {
+	gf_row=""
+	# The split into words is the whole point of the unquoted expansion.
+	# shellcheck disable=SC2048,SC2086
+	for gf_word in $*; do
+		while [ "${#gf_word}" -gt "${glass_cols}" ]; do
+			if [ -n "${gf_row}" ]; then
+				printf '%s\n' "${gf_row}"
+				gf_row=""
+			fi
+			gf_head=""
+			while [ "${#gf_head}" -lt "${glass_cols}" ]; do
+				gf_head="${gf_head}${gf_word%"${gf_word#?}"}"
+				gf_word="${gf_word#?}"
+			done
+			printf '%s\n' "${gf_head}"
+		done
+		[ -n "${gf_word}" ] || continue
+		if [ -z "${gf_row}" ]; then
+			gf_row="${gf_word}"
+		elif [ $((${#gf_row} + 1 + ${#gf_word})) -le "${glass_cols}" ]; then
+			gf_row="${gf_row} ${gf_word}"
+		else
+			printf '%s\n' "${gf_row}"
+			gf_row="${gf_word}"
+		fi
+	done
+	[ -z "${gf_row}" ] || printf '%s\n' "${gf_row}"
+}
+
+# line TEXT - the reader's own sentence, on the glass, in the report and on
+# the console. Detail for an engineer goes in brackets, which is the register
+# round 9c-2 settled for the updater and the one tests/82 enforces here.
+#
+# The report and the console get the sentence whole: they are read on a
+# computer and a line break in the middle of one would only make it harder to
+# grep. The glass gets it folded, a row at a time. A sentence that folds to
+# two rows takes the row of air the next one would have started after, which
+# is the rhythm FINISH_DRAW_ROW_STEP already gave a long line that fbink
+# wrapped.
+line() {
+	printf '%s\n' "$*" >>"${FINISH_REPORT}"
+	printf '%s\n' "$*"
+	[ "${panel}" = "1" ] || return 0
+	glass_text="$(glass_fold "$*")"
+	glass_ifs="${IFS}"
+	IFS='
+'
+	set -f
+	for glass_line in ${glass_text}; do
+		fbink -b -m -y "${draw_row}" "${glass_line}" >/dev/null 2>&1 || true
+		draw_row=$((draw_row + 1))
+	done
+	set +f
+	IFS="${glass_ifs}"
+	draw_row=$((draw_row + FINISH_DRAW_ROW_STEP - 1))
+}
+
+# The panel, if there is one. /init has already run the shipped display
+# bring-up by the time this starts, so this only asks whether it worked.
+panel_start() {
+	[ "${BENCH}" = "0" ] || return 0
+	[ -e /dev/fb0 ] || {
+		say "no /dev/fb0, so nothing is drawn: every line still reaches the report and the console"
+		return 0
+	}
+	command -v fbink >/dev/null 2>&1 || {
+		say "no fbink on this payload, so nothing is drawn"
+		return 0
+	}
+	panel=1
+	glass_measure
+	# The one clearing draw of the session. Every later line adds a row to
+	# what is already there rather than replacing the screen, so the reader
+	# can see the whole run and not only its last sentence.
+	fbink -c -b -m -y "${draw_row}" "${OS_NAME}" >/dev/null 2>&1 || true
+	draw_row=$((draw_row + FINISH_DRAW_ROW_STEP))
+}
+
+# --- reading a slot back ----------------------------------------------------
+
+# read_slot DEV START_SECTOR BYTES - exactly BYTES bytes of DEV from
+# START_SECTOR, on stdout.
+#
+# Whole mebibytes first where the start is aligned to one, because the system
+# partition is 256 MiB and reading it 512 bytes at a time is half a million
+# syscalls on a core that has better things to do. The tail goes by sectors
+# and is trimmed to the byte with head, so a payload whose length is not a
+# whole number of sectors is still hashed over exactly its own bytes.
+read_slot() {
+	rs_dev="$1"
+	rs_start="$2"
+	rs_bytes="$3"
+	rs_mib=0
+	if [ $((rs_start % 2048)) -eq 0 ]; then
+		rs_mib=$((rs_bytes / 1048576))
+	fi
+	if [ "${rs_mib}" -gt 0 ]; then
+		dd if="${rs_dev}" bs=1048576 skip=$((rs_start / 2048)) \
+			count="${rs_mib}" 2>/dev/null
+	fi
+	rs_rest=$((rs_bytes - rs_mib * 1048576))
+	if [ "${rs_rest}" -gt 0 ]; then
+		dd if="${rs_dev}" bs=512 skip=$((rs_start + rs_mib * 2048)) \
+			count=$(((rs_rest + 511) / 512)) 2>/dev/null |
+			head -c "${rs_rest}"
+	fi
+}
+
+# last_sector_readable DEV START_SECTOR BYTES - whether the range is all
+# there. Without this a short device and a wrong payload look identical: both
+# come back with the wrong hash and nothing says which. One sector read, at
+# the far end of the range, costs nothing and tells the two apart.
+#
+# The last sector may be a PARTIAL one, because a payload's length is its own
+# and not a multiple of 512: what has to be there is the bytes of it this
+# payload needs, not the whole sector.
+last_sector_readable() {
+	ls_sectors=$((($3 + 511) / 512))
+	ls_end=$(($2 + ls_sectors - 1))
+	ls_want=$(($3 - (ls_sectors - 1) * 512))
+	ls_got="$(dd if="$1" bs=512 skip="${ls_end}" count=1 2>/dev/null |
+		wc -c | tr -d ' ')"
+	[ "${ls_got}" -ge "${ls_want}" ]
+}
+
+# verify_slot READER_NAME DEV START_SECTOR BYTES WANT_SHA
+#
+# Returns 0 when the slot holds exactly those bytes. Prints the reader's line
+# either way, and the numbers behind it on the console.
+verify_slot() {
+	vs_name="$1"
+	vs_dev="$2"
+	vs_start="$3"
+	vs_bytes="$4"
+	vs_want="$5"
+
+	if [ ! -e "${vs_dev}" ]; then
+		say "${vs_dev} does not exist"
+		line "${vs_name} could not be read back."
+		return 1
+	fi
+	if ! last_sector_readable "${vs_dev}" "${vs_start}" "${vs_bytes}"; then
+		say "${vs_dev} ends before sector $((vs_start + (vs_bytes + 511) / 512 - 1)), so ${vs_bytes} bytes are not there to read"
+		line "${vs_name} could not be read back."
+		return 1
+	fi
+
+	vs_got="$(read_slot "${vs_dev}" "${vs_start}" "${vs_bytes}" |
+		sha256sum | cut -d' ' -f1)"
+	case "${vs_got}" in
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+	*)
+		say "sha256sum answered '${vs_got}', which is not a hash"
+		line "${vs_name} could not be checked."
+		return 1
+		;;
+	esac
+
+	say "${vs_name}: ${vs_dev} sector ${vs_start}, ${vs_bytes} bytes, sha256 ${vs_got}"
+	if [ "${vs_got}" = "${vs_want}" ]; then
+		line "${vs_name} is correct. (${vs_bytes} bytes, sha256 matched)"
+		return 0
+	fi
+	say "${vs_name}: expected ${vs_want}"
+	line "${vs_name} does not match what was sent."
+	return 1
+}
+
+# --- the storage layout this whole flow is built on -------------------------
+#
+# layout.conf's own header is the argument for this check: the partition roles
+# on an NTX device come from hwconfig.bSysPartType, the two plausible values
+# disagree about which partition is the rootfs and which is the recovery
+# filesystem, and getting it backwards destroys the recovery net. Every unit
+# anybody here has read says 2. On anything else this refuses rather than
+# reading a partition back and telling the reader to try again, which would be
+# the wrong instruction on a device whose net has just been overwritten.
+check_syspart_type() {
+	cs_tmp="${work}/hwconfig.bin"
+	dd if="${disk}" of="${cs_tmp}" bs=512 skip="${HWCONFIG_SECTOR}" count=1 \
+		2>/dev/null || return 1
+	cs_value="$(od -An -tu1 -v -j "${HWCONFIG_OFF_SYSPARTTYPE}" -N 1 "${cs_tmp}" |
+		tr -d ' \n')"
+	say "hwconfig byte ${HWCONFIG_OFF_SYSPARTTYPE} (bSysPartType) reads '${cs_value}', this payload expects ${FINISH_EXPECT_SYSPARTTYPE}"
+	[ "${cs_value}" = "${FINISH_EXPECT_SYSPARTTYPE}" ]
+}
+
+# --- the report the power cycle cannot take away ----------------------------
+
+save_report() {
+	[ "${BENCH}" = "0" ] || {
+		say "--bench: the report stays in ${FINISH_REPORT} and is not put on the card"
+		return 0
+	}
+	sr_name="${OS_NAME}${FINISH_REPORT_SUFFIX}"
+	mkdir -p "${LOG_MOUNTPOINT}" 2>/dev/null
+	if ! mount -t vfat -o rw "${LOG_PART}" "${LOG_MOUNTPOINT}" 2>/dev/null; then
+		say "could not mount ${LOG_PART}, so ${sr_name} was not written; the report is ${FINISH_REPORT} and is readable over ssh"
+		return 1
+	fi
+	if cp "${FINISH_REPORT}" "${LOG_MOUNTPOINT}/${sr_name}" 2>/dev/null; then
+		sync
+		say "wrote ${sr_name} to ${LOG_PART}"
+		sr_status=0
+	else
+		say "could not write ${sr_name} to ${LOG_PART}"
+		sr_status=1
+	fi
+	umount "${LOG_MOUNTPOINT}" 2>/dev/null ||
+		say "could not unmount ${LOG_PART} again"
+	return "${sr_status}"
+}
+
+# --- 0. the panel, and the sentence that says what is about to happen -------
+
+panel_start
+
+line "Checking what was written."
+line "This takes a couple of minutes. Do not unplug the cable."
+
+if ! check_syspart_type; then
+	line "This device does not lay its storage out the way this installer expects."
+	line "Nothing has been written. Use the factory restore."
+	save_report || true
+	exit 1
+fi
+
+# --- 1. the three read-backs ------------------------------------------------
+#
+# In this order because the system is the slow one and a reader watching a
+# blank panel for two minutes needs the first line to be the one that says why.
+
+failed=""
+
+verify_slot "The system" "${rootfs}" 0 \
+	"${FINISH_ROOTFS_BYTES}" "${FINISH_ROOTFS_SHA256}" ||
+	failed="The system"
+
+verify_slot "The kernel" "${disk}" "${KERNEL_SECTOR}" \
+	"${FINISH_KERNEL_BYTES}" "${FINISH_KERNEL_SHA256}" ||
+	failed="${failed:-The kernel}"
+
+verify_slot "The device tree" "${disk}" "${DTB_SECTOR}" \
+	"${FINISH_DTB_BYTES}" "${FINISH_DTB_SHA256}" ||
+	failed="${failed:-The device tree}"
+
+if [ -n "${failed}" ]; then
+	line "Do not power-cycle yet. Connect the cable again and run the installer once more from the step named Install."
+	say "REFUSED after ${failed}: the boot gate was not written, so this device still boots its own firmware and the factory restore is intact"
+	save_report || true
+	exit 1
+fi
+
+# --- 2. the sector the bootloader writes, checked here ----------------------
+#
+# The bootloader writes this sector itself out of the device tree body sent to
+# its dtb target (DEVIATIONS 344), so on a normal browser install it already
+# holds exactly what is built below and there is nothing to do but say so. It
+# is still built and still compared, because this payload is the only thing on
+# this route that reads anything back, and it is still written when the two
+# differ, because a device that got here another way is a device whose boot
+# gate nobody has checked.
+#
+# When it is written it is zeroed first, which is the order every other route
+# in this project uses for this sector: a half-written header is a header whose
+# magic matches and whose length is somebody else's, and zero is the state the
+# loader reads as "no device tree here" rather than as a wrong one.
+
+line "Checking the device will start from it."
+
+header="${work}/dtb-header.bin"
+if ! ntx-header "${FINISH_DTB_BYTES}" "${header}"; then
+	line "The device could not be made to start from it."
+	line "Do not power-cycle yet. Connect the cable again and run the installer once more from the step named Install."
+	save_report || true
+	exit 1
+fi
+
+read_header() {
+	dd if="${disk}" of="${work}/dtb-header-back.bin" bs=512 \
+		skip="${DTB_HEADER_SECTOR}" count=1 2>/dev/null || return 1
+	cmp -s "${header}" "${work}/dtb-header-back.bin"
+}
+
+write_header() {
+	dd if=/dev/zero of="${disk}" bs=512 seek="${DTB_HEADER_SECTOR}" count=1 \
+		conv=notrunc 2>/dev/null || return 1
+	sync
+	dd if="${header}" of="${disk}" bs=512 seek="${DTB_HEADER_SECTOR}" count=1 \
+		conv=notrunc 2>/dev/null || return 1
+	sync
+	read_header
+}
+
+if read_header; then
+	say "sector ${DTB_HEADER_SECTOR} of ${disk} already holds this device tree's header, which is what the bootloader writes on the dtb target; nothing was written"
+elif write_header; then
+	say "sector ${DTB_HEADER_SECTOR} of ${disk} held something else, so it was written and read back identical"
+else
+	line "The device could not be made to start from it."
+	line "Do not power-cycle yet. Connect the cable again and run the installer once more from the step named Install."
+	say "the header sector did not read back as written, so this device still boots whatever it booted before"
+	save_report || true
+	exit 1
+fi
+
+# --- 3. this panel's own waveform, into the system that was just checked ----
+#
+# The installed system reads it off the raw slot on every boot anyway
+# (DEVIATIONS 321), so this is not what makes the display work. What it buys
+# is that the FIRST boot does not depend on it: a fresh system has no file
+# there at all, and putting it in now means the first thing the reader sees is
+# the launcher rather than a device deciding whether it has a screen.
+#
+# libra2-waveform does the reading, the checking and the write, and it
+# verifies what it wrote against the slot before it renames. This mounts the
+# system for it and unmounts afterwards.
+
+install_waveform() {
+	[ "${BENCH}" = "0" ] || {
+		say "--bench: the waveform is not copied into the system"
+		return 0
+	}
+	command -v libra2-waveform >/dev/null 2>&1 || {
+		say "no libra2-waveform in this payload"
+		return 1
+	}
+	mkdir -p "${FINISH_ROOTFS_MOUNT}" 2>/dev/null
+	mount -t ext4 -o rw "${rootfs}" "${FINISH_ROOTFS_MOUNT}" 2>/dev/null || {
+		say "could not mount ${rootfs} at ${FINISH_ROOTFS_MOUNT}"
+		return 1
+	}
+	iw_status=0
+	libra2-waveform --dest "${FINISH_ROOTFS_MOUNT}${WAVEFORM_DEST:-/lib/firmware/imx/epdc/epdc.fw}" ||
+		iw_status=1
+	sync
+	umount "${FINISH_ROOTFS_MOUNT}" 2>/dev/null ||
+		say "could not unmount ${rootfs} again"
+	return "${iw_status}"
+}
+
+# WAVEFORM_DEST is the installed system's own name for the file, from the same
+# waveform.conf libra2-waveform reads. Sourced here rather than repeated.
+if [ -f /etc/libra2-linux/waveform.conf ]; then
+	# shellcheck source=/dev/null
+	. /etc/libra2-linux/waveform.conf
+fi
+
+if install_waveform; then
+	line "The screen is set up for this device. (this panel's own waveform, off its own slot)"
+else
+	line "The screen will set itself up the first time you start the device."
+	say "the waveform was not copied into the system; the installed system reads it off the slot at every boot, so this costs the first boot a few seconds and nothing else"
+fi
+
+# --- 4. Bluetooth, which this route keeps only if the backup pass ran -------
+#
+# The two Realtek blobs btrtl asks for are rtl8723ds_fw.bin and
+# rtl8723ds_config.bin, and NEITHER IS IN LINUX-FIRMWARE: the rtl_bt directory
+# upstream carries the USB part's rtl8723d_fw.bin and a config that is a
+# symlink to another chip's, and nothing for the UART 8723DS at all (checked
+# against the upstream tree on 2026-09-02, DEVIATIONS 335). Every Libra 2 has
+# its own copy on its own stock rootfs, and a fastboot install overwrites that
+# partition from outside with nothing of ours running, so this payload has
+# never been able to take a copy and said so on every run.
+#
+# ROUND 18a GAVE THAT SENTENCE A CONDITION. The backup pass RAM-boots before
+# the install writes anything, mounts the stock system read only, and harvests
+# the pair onto the FAT partition with an md5 beside it (DEVIATIONS 378).
+# S47libra2-bluetooth installs it on the first boot of the system that has just
+# been written here, checking it against that md5. So the honest sentence
+# depends on whether the pair is on the card, and this is where that is
+# looked at.
+#
+# The check made here is install_backup_firmware()'s, byte for byte in what it
+# asks: both files present and not empty, a checksum file beside them, a line
+# in it for each name, and both md5s equal. Anything less is not a copy this
+# payload will call kept, because what is on the other end of these files is a
+# radio's firmware loader and the reader would find out on their own device.
+
+# bt_pair_kept DIR - whether DIR holds the pair the backup pass harvested and
+# both files match the md5 written beside them. Reads only; writes nothing.
+bt_pair_kept() {
+	bp_dir="$1"
+	bp_sums="${bp_dir}/${BACKUP_SUMS_NAME}"
+
+	if [ ! -s "${bp_dir}/${BT_FIRMWARE_FW}" ] ||
+		[ ! -s "${bp_dir}/${BT_FIRMWARE_CONFIG}" ]; then
+		say "no Bluetooth pair in ${bp_dir}: the backup pass did not run, or it did not get them"
+		return 1
+	fi
+	if [ ! -s "${bp_sums}" ]; then
+		say "${bp_dir} holds the pair and no ${BACKUP_SUMS_NAME}; an unchecked firmware blob is not counted as kept"
+		return 1
+	fi
+
+	for bp_name in "${BT_FIRMWARE_FW}" "${BT_FIRMWARE_CONFIG}"; do
+		bp_want="$(grep " ${bp_name}\$" "${bp_sums}" 2>/dev/null |
+			head -n 1 | cut -d' ' -f1)"
+		bp_got="$(md5sum "${bp_dir}/${bp_name}" 2>/dev/null | cut -d' ' -f1)"
+		if [ -z "${bp_want}" ]; then
+			say "${bp_sums} says nothing about ${bp_name}"
+			return 1
+		fi
+		if [ "${bp_want}" != "${bp_got}" ]; then
+			say "${bp_dir}/${bp_name} is ${bp_got} and ${bp_sums} says ${bp_want}"
+			return 1
+		fi
+	done
+	say "the Bluetooth pair in ${bp_dir} matches its ${BACKUP_SUMS_NAME}"
+	return 0
+}
+
+# bluetooth_kept - the same question, against the card. The FAT partition is
+# mounted READ ONLY here and unmounted again before the report's own mount
+# needs it: this payload is looking, not writing, and the write list in
+# finish.conf does not grow by one line because of a question.
+bluetooth_kept() {
+	if [ -n "${BT_FW_OVERRIDE}" ]; then
+		bt_pair_kept "${BT_FW_OVERRIDE}"
+		return $?
+	fi
+	[ "${BENCH}" = "0" ] || {
+		say "--bench: the card is not mounted, so the backup pass's Bluetooth pair is not looked for"
+		return 1
+	}
+	mkdir -p "${LOG_MOUNTPOINT}" 2>/dev/null
+	if ! mount -t vfat -o ro "${LOG_PART}" "${LOG_MOUNTPOINT}" 2>/dev/null; then
+		say "could not mount ${LOG_PART} read only, so the Bluetooth pair could not be looked for"
+		return 1
+	fi
+	bk_status=0
+	bt_pair_kept "${BACKUP_FW_DIR}" || bk_status=1
+	umount "${LOG_MOUNTPOINT}" 2>/dev/null ||
+		say "could not unmount ${LOG_PART} again"
+	return "${bk_status}"
+}
+
+if bluetooth_kept; then
+	line "Bluetooth will work. The backup pass kept the two files it needs."
+else
+	line "Bluetooth will not work after installing this way."
+	line "The file it needs belongs to Realtek and only your own device had a copy."
+	line "The backup pass on the page takes that copy, before an install writes anything."
+fi
+
+# --- 5. the verdict ---------------------------------------------------------
+
+line "${OS_NAME} is installed. Hold the power button until the screen goes dark, then press it again to start."
+save_report || true
+say "done. Nothing reboots this device: the power cycle is the reader's."
+exit 0

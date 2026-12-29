@@ -1,0 +1,15 @@
+# libra2-linux: the key that opens this device.
+#
+# Baked into the p1 image and reinstalled at every boot by
+# /etc/init.d/S49libra2-authkeys, so a freshly flashed rootfs is reachable
+# by key with nothing dropped on the card and no password typed.
+#
+# It is a PUBLIC key. It is safe to read, safe to commit, and useless on
+# its own. The private half lives on the Mac at ~/.ssh/libra2_ed25519 and
+# has never been in this repository.
+#
+# To add another key later, without rebuilding or reflashing: drop it in as
+# libra2-linux/authorized_keys on the FAT partition. S49libra2-authkeys
+# merges that file with this one rather than replacing it, so a new key
+# never costs you the one that got you in.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEYSuADRGNtq2sq5FMaBO3ilCL96kcp2jgx0/W3gIrTb libra2-linux

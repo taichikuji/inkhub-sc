@@ -1,0 +1,39 @@
+# libra2-linux GNU Chess source lock (round 41b).
+#
+# The Chess app is ours; the player it plays against is not, and that is the
+# house rule at work rather than an economy. There is no world in which we
+# write a chess engine when GNU Chess exists, has been played since 1984, and
+# speaks a protocol every board on earth already talks.
+#
+# WHY THIS ENGINE AND NOT ANOTHER. The survey was short and the shortlist was
+# three:
+#
+#   GNU Chess 6.2.9    GPL-3.0-or-later. C++, autotools, no dependency outside
+#                      libstdc++ and pthreads, cross builds with a --host= and
+#                      nothing else, speaks the xboard protocol on stdin and
+#                      stdout, and has a `depth` command that gives us three
+#                      strengths for one line each. About 1.5 MB static.
+#   Stockfish          GPL-3.0-or-later and far stronger, which is the problem:
+#                      it wants an NNUE file of tens of megabytes, it is tuned
+#                      for hardware this device does not have, and a reader
+#                      with a book in one hand does not want to lose in
+#                      fourteen moves.
+#   Sunfish            A Python engine. There is no Python on this image and
+#                      there is not going to be one.
+#
+# So it is GNU Chess, which is also what the ruling of 6 September 2026 named.
+#
+# THE LICENCE IS GPL-3.0-or-later AND THE TEXT SHIPS INSIDE THE APP, in
+# mainline/apps/chess/LICENCE.gnuchess. The binary is a separate program this
+# app talks to over a pipe rather than anything linked into ours, so the two
+# licences sit side by side in the image and neither reaches into the other.
+#
+# Pinned by the SHA-256 of the release tarball, which is the right pin here and
+# not the git commit mainline/sources.lock argues for: this IS a released
+# tarball, published by the GNU project on ftp.gnu.org, and its bytes do not
+# change.
+#
+# Format, one record per line, whitespace separated:
+#   <name>  <version>  <sha256>  <url>
+
+gnuchess  6.2.9  ddfcc20bdd756900a9ab6c42c7daf90a2893bf7f19ce347420ce36baebc41890  https://ftp.gnu.org/gnu/chess/gnuchess-6.2.9.tar.gz

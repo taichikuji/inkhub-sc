@@ -1,0 +1,19 @@
+[package]
+name = "genbench"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "CPU-only timing of the patched swtcon generator on the reMarkable 2 (no fb0, no panel)"
+publish = false
+
+[dependencies]
+swtcon = { path = "/rm2/proof-build/swtcon" }
+
+[[bin]]
+name = "genbench"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+panic = "unwind"

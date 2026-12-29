@@ -1,0 +1,15 @@
+--- a/crengine/src/lvtinydom/ldomnode.cpp
++++ b/crengine/src/lvtinydom/ldomnode.cpp
+@@ -3437,9 +3437,11 @@
+             ldomNode* parent = getParentNode();
+ 
+-            // DEBUG TEST
++#if DEBUG_DOM_STORAGE == 1
++            // A sibling scan per node is quadratic for wide chapter trees.
+             if (parent->getChildIndex(getDataIndex()) < 0) {
+                 CRLog::error("Invalid parent->child relation for nodes %d->%d", parent->getDataIndex(), getDataIndex());
+             }
++#endif
+ 
+             //lvdomElementFormatRec * parent_fmt = node->getParentNode()->getRenderData();
+             css_style_ref_t style = parent->getStyle();

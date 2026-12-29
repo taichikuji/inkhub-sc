@@ -1,0 +1,75 @@
+# libra2-linux tool source lock (round 28).
+#
+# Programs that ship in the image, are somebody else's work, and are taken as
+# a published binary rather than built here. One occupant today.
+#
+# A LOCK OF ITS OWN, and not mainline/reader/sources.lock. That file is the
+# READER's: its fetch.sh validates a reader's shape - exactly one git tree,
+# four faces and one licence to a family - and a record that is none of those
+# things would have to be exempted from all of it. This one is small, it says
+# one thing, and the next tool that arrives goes in it beside dufs.
+#
+# ---------------------------------------------------------------------------
+# dufs 0.46.0 - the file server behind Connect over Wi-Fi
+# ---------------------------------------------------------------------------
+#
+# https://github.com/sigoden/dufs, MIT OR Apache-2.0. A single static Rust
+# binary that serves a directory over HTTP with an upload page and speaks
+# WebDAV. docs/wifi-share.md is the survey - rclone serve webdav, filebrowser,
+# nginx with the dav module - and why this one.
+#
+# THE ASSET IS THE ARMv7 MUSL ONE, and it is the right one for this rootfs
+# twice over. The toolchain here is Cortex-A9, VFPv3, NEON, EABI hard float
+# and musl, static only (br2-external/configs/kobo_libra2_defconfig), and the
+# binary in this archive reads
+#
+#   ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV), statically linked
+#   Flags: 0x5000400, Version5 EABI, hard-float ABI
+#   Tag_CPU_name: "7-A"  Tag_FP_arch: VFPv3  Tag_Advanced_SIMD_arch: NEONv1
+#
+# which is that toolchain's target exactly. And it is STATICALLY LINKED, so it
+# does not link this rootfs's musl at all: there is no loader on p1 for it to
+# have wanted.
+#
+# IT WAS RUN BEFORE IT WAS PINNED. Under qemu-arm-static in the build
+# container, on 4 September 2026: --version and --help answered, and a serve
+# of a temporary directory took GET (browse), PUT (upload, 201), MKCOL (a new
+# folder, 201), PROPFIND with Depth: 1 (WebDAV, 207 and a multistatus body),
+# MOVE (rename, 204) and DELETE (204). tests/94-share-wifi.sh runs that same
+# set again whenever the binary is in the build volume, so the check is not a
+# thing that happened once.
+#
+# THE ARCHIVE IS THE PIN. The SHA-256 below is over the .tar.gz as GitHub
+# serves it, fetched twice on 4 September 2026 from two separate requests and
+# byte identical both times, and equal to the digest GitHub's own release API
+# publishes for the asset. A release ARTEFACT is uploaded bytes rather than an
+# archive generated on demand, so a hash over it is the strong kind of pin -
+# the same distinction mainline/reader/sources.lock draws at length between
+# its tar records and its one git record.
+#
+#   dufs-v0.46.0-armv7-unknown-linux-musleabihf.tar.gz   2,311,684 bytes
+#   the dufs inside it                                   4,193,492 bytes
+#     sha256 555cd4f791c99dc8c40b8a7819ece313dce00591a9b3243f7eb53f6eaab8a0bf
+#
+# The binary's own hash is recorded here as a fact and is not a second pin:
+# the archive's bytes are fixed, so what comes out of it is fixed too, and a
+# second hash to check would be a second opinion about bytes the first one
+# already settled. It is written down so that anybody holding a /usr/bin/dufs
+# off an image can say whether it is this one.
+#
+# WHAT IS NOT PINNED, AND WHY THERE IS NO SOURCE BUILD HERE. The round's brief
+# allows building from the pinned source tag in the container if the published
+# binary will not run on this rootfs. It runs, so there is no source build and
+# no second path: one binary, one hash, one way in. If a later release ever
+# stops running here, this file is where that is recorded and the build is
+# what changes.
+#
+# Format, one record per line, whitespace separated, six fields:
+#   <kind>  <name>  <version>  <sha256>  <url>  <member>
+#
+# kind is "tgz": a gzipped tar holding exactly ONE regular file, the program.
+# <member> is that file's name inside the archive AND the name it is installed
+# under. It is named rather than discovered so that an archive which grew a
+# second file would be a loud failure rather than a coin toss.
+
+tgz  dufs  0.46.0  079f0b7ebfb50851a4c9f88c9b12e100322a1137eb57356d1e902f369618c9f6  https://github.com/sigoden/dufs/releases/download/v0.46.0/dufs-v0.46.0-armv7-unknown-linux-musleabihf.tar.gz  dufs

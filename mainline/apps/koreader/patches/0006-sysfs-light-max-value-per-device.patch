@@ -1,0 +1,78 @@
+Make SysfsLight's per-channel ceiling a device setting, default 255.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree; upstream file
+frontend/device/sysfs_light.lua. It exists for patch 0002: this
+board's two AW99703 backlight channels take codes 0-2047, and
+without this the top of KOReader's brightness slider is an eighth
+of the light the panel can give.
+
+WHAT UPSTREAM DOES. The per-channel branch computes each channel's
+value as gain * (brightness * warmth term)^exponent + offset and
+clamps it with math.min(..., 255) at :94, :98 and :99. Every gain,
+offset and the exponent is already a per-device setting, carried in
+the device's frontlight_settings table and copied onto the light
+object by SysfsLight:new (:28-34). The ceiling is the one number in
+that formula that is not, and 255 is right for every device the
+file was written for: Kobo's lm3630a and tlc5947 channels are
+8-bit.
+
+WHY IT MATTERS HERE. Ours are not. aw99703.c registers both
+channels with props.max_brightness = MAX_BRIGHTNESS, which
+leds_aw99703.h:167 defines as 2047, and the device tree asks for the
+linear map (aw99703,map-type = <1>, DEVIATIONS 223), so code is
+proportional to current across the whole range. Clamped at 255, the
+brightest KOReader could ever ask for is 12.5% of full scale: about
+0.6 mA of the part's 4.8 mA, against the 0.47 mA that
+mainline/rootfs/etc/init.d/S20libra2-display already writes at every
+boot as a modest reading level. The launcher's own slider reaches
+all 2047 (mainline/src/libra2-launcher2/src/sysfs.rs, set_backlight
+scales against each device's own max_brightness), so leaving the
+clamp would ship two frontlight controls on one device where one
+reaches an eighth as far as the other, for no reason the hardware
+gives.
+
+WHY THIS SHAPE. max_value defaults to 255 in the SysfsLight table
+itself, so a device that does not set it behaves exactly as before,
+byte for byte in effect: no other device's numbers move. patches/
+0002 sets max_value = 2047 for the Libra 2, alongside the gains that
+put brightness 100 at exactly that code.
+
+The clamp is kept rather than removed. It is what stops a mistuned
+gain writing off the end of a channel's range, and the backlight
+class refuses anything above max_brightness with -EINVAL
+(backlight_device_set_brightness), which reaches KOReader only as a
+printed line from ffi/util.lua writeToSysfs (:526-544, which reports
+and returns). A clamp that fails loudly in the kernel and quietly in
+the app is worth keeping honest in the app.
+
+--- a/frontend/device/sysfs_light.lua
++++ b/frontend/device/sysfs_light.lua
+@@ -23,6 +23,11 @@
+     red_offset = 0,
+     green_offset = -65,
+     exponent = 0.25,
++    -- The largest value written to a channel. 255 is the code space of the
++    -- LED drivers this file was written for; a device whose backlight class
++    -- entries report a larger max_brightness sets this to that, or the
++    -- clamps below throw away everything above 255.
++    max_value = 255,
+ }
+ 
+ function SysfsLight:new(o)
+@@ -91,12 +96,12 @@
+         if brightness > 0 then
+             -- On Nickel, the values for white/red/green are roughly linearly dependent
+             -- on the 4th root of brightness and warmth.
+-            white = math.min(self.white_gain * (brightness * (100 - warmth))^self.exponent + self.white_offset, 255)
++            white = math.min(self.white_gain * (brightness * (100 - warmth))^self.exponent + self.white_offset, self.max_value)
+         end
+         if warmth > 0 then
+             local brightness_warmth_exp = (brightness * warmth)^self.exponent
+-            red = math.min(self.red_gain * brightness_warmth_exp + self.red_offset, 255)
+-            green = math.min(self.green_gain * brightness_warmth_exp + self.green_offset, 255)
++            red = math.min(self.red_gain * brightness_warmth_exp + self.red_offset, self.max_value)
++            green = math.min(self.green_gain * brightness_warmth_exp + self.green_offset, self.max_value)
+         end
+ 
+         white = math.max(white, 0)

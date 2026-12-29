@@ -1,0 +1,79 @@
+power: supply: bd71828: clamp the OCV lookup instead of reading it as an error
+
+The battery's open-circuit-voltage table is now the stock Libra 2's own,
+read out of stock's 4.1.15 kernel binary: 23 points, ending at
+3,148,394 uV = -5 percent (see the battery node in the device tree).
+
+power_supply_batinfo_ocv2cap() interpolates linearly, so any voltage
+between that last point and the one above it yields a NEGATIVE capacity.
+Both callers in this driver took a negative return to mean failure:
+
+  bd71828_gauge_ocv2cap() passed it straight back, and the gauge's
+  bd71828_gauge_soc_of_ocv() turned it into "there is no table", losing
+  its voltage curve exactly where it is needed most, near empty;
+
+  the capacity-from-voltage path returned it as an errno, so a reading of
+  -2 percent would have been reported as -ENOENT.
+
+Ask whether a table exists separately, with power_supply_find_ocv2cap_table,
+and clamp a real capacity to 0..100. That is what stock does with the same
+table: its gauge keeps a clamped figure beside the raw one. Below the
+bottom point the shown value is 0 percent, as before, and the gauge no
+longer loses its curve there.
+
+--- a/drivers/power/supply/bd71828-power.c
++++ b/drivers/power/supply/bd71828-power.c
+@@ -571,6 +571,35 @@
+ }
+ 
+ /* The pack's OCV table, which the core parsed into the supply's battery_info. */
++/*
++ * THE OCV LOOKUP, CLAMPED TO 0..100 PERCENT, with "no table" the only error.
++ *
++ * The stock Libra 2 table (read out of stock's own 4.1.15 kernel binary,
++ * 23 points, see the battery node in the device tree) ends at 3,148,394 uV
++ * = -5 percent. power_supply_batinfo_ocv2cap() interpolates linearly, so a
++ * voltage between the last two points yields a NEGATIVE capacity, and both
++ * callers in this file read any negative return as an error: this one
++ * handed it back as an errno (a -2 percent reading would have come back as
++ * -ENOENT), and the gauge treated it as "there is no table", losing its
++ * curve exactly where it is needed most, near empty.
++ *
++ * So the table's existence is asked separately, and a real capacity is
++ * clamped, which is what stock does with the same table (its gauge keeps a
++ * clamp_soc beside soc). Below the bottom point the shown value is 0.
++ */
++static int bd71828_ocv2cap_clamped(struct power_supply_battery_info *info,
++				   int ocv_uv, int temp_c)
++{
++	const struct power_supply_battery_ocv_table *table;
++	int len;
++
++	table = power_supply_find_ocv2cap_table(info, temp_c, &len);
++	if (!table)
++		return -EINVAL;
++
++	return clamp(power_supply_ocv2cap_simple(table, len, ocv_uv), 0, 100);
++}
++
+ static int bd71828_gauge_ocv2cap(void *ctx, int ocv_uv, int temp_c)
+ {
+ 	struct power_supply *psy = ctx;
+@@ -578,7 +607,7 @@
+ 	if (!psy || !psy->battery_info)
+ 		return -ENODATA;
+ 
+-	return power_supply_batinfo_ocv2cap(psy->battery_info, ocv_uv, temp_c);
++	return bd71828_ocv2cap_clamped(psy->battery_info, ocv_uv, temp_c);
+ }
+ 
+ static enum bd71828_gauge_status bd71828_gauge_status_of(struct bd71828_power *pwr)
+@@ -1053,7 +1082,7 @@
+ 	 * which is what power_supply_find_ocv2cap_table() matches against, is
+ 	 * whole degrees.
+ 	 */
+-	ret = power_supply_batinfo_ocv2cap(psy->battery_info, vbat, temp / 10);
++	ret = bd71828_ocv2cap_clamped(psy->battery_info, vbat, temp / 10);
+ 	if (ret < 0)
+ 		return ret;
+ 

@@ -1,0 +1,1087 @@
+#!/bin/sh
+#
+# Bluetooth, and only if someone asked for it.
+#
+# This does nothing at all unless the switch file on the FAT partition says
+# "on", at ${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${BT_CONF_SUBDIR}/${BT_SWITCH_NAME}.
+# A fresh image therefore ships with the radio off, which is how stock ships
+# it, and a device whose owner has never turned Bluetooth on never loads a
+# Bluetooth module, never downloads firmware to the chip and never raises
+# BT_DIS. The whole contract is docs/apps.md section 9.
+#
+# After S45 (power) and S46 (the power key) and before S49, for the same
+# reason S45 sits after S40: this is a comfort, and the things that make the
+# device usable and recoverable come first.
+#
+# Nothing here may block or fail the boot. The lifeline is still SSH over USB
+# gadget ethernet (S30), and a device stuck in an init script has no console to
+# say so. Every wait is bounded, every failure is logged and stepped over, and
+# start() always returns success.
+#
+# Measured and cited, none of it guessed:
+#   - the chip is the Bluetooth half of the same Realtek RTL8723DS whose WiFi
+#     half S40 brings up. Bluetooth is on uart2, H5 over serdev, not on SDIO
+#     (docs/bluetooth-survey.md section 1). The device tree describes it as of
+#     round 15: a bluetooth node under &uart2 with BT_DIS as its enable-gpios,
+#     which is why there is a serdev node here for a driver to probe at all;
+#   - hci0 appears when hci_uart loads and its serdev node probes. That probe
+#     opens the port and h5_btrtl_open() takes BT_DIS low, waits 100 ms and
+#     raises it (hci_h5.c:1014-1021), so not loading the module is the same
+#     thing as leaving the radio alone, and unloading it drops the line again
+#     (h5_btrtl_close, :1030-1031);
+#   - btrtl asks request_firmware() for rtl_bt/rtl8723ds_fw.bin AND
+#     rtl_bt/rtl8723ds_config.bin, and it asks LATER than the modprobe: the
+#     download is part of hdev->setup, which runs when something powers the
+#     adapter up, which here means bluetoothd. Both files are mandatory; the
+#     config blob is the only source of the 1,500,000 baud rate and the
+#     flow-control flag (btrtl.c:1457-1523). Neither is in linux-firmware and
+#     neither is ours to ship, so they are harvested from the device's own
+#     stock partition and installed from the card by install_firmware()
+#     below, before any of this;
+#   - BlueZ's entire API is D-Bus, so bluetoothd is useless without a system
+#     bus. dbus-daemon is started here and stopped here, and the S30dbus that
+#     Buildroot's dbus package would otherwise install is removed at build time
+#     (br2-external/board/kobo/libra2/post-build.sh).
+#
+# ROUND 28b: THE BUS HAS TWO USERS NOW, AND NEITHER OWNS IT. It used to be one
+# client and one lifetime: bluetoothd was the only thing on this device that
+# spoke D-Bus, so the bus came up with it and went down with it. avahi-daemon
+# is the second (docs/mdns.md), and it is started and stopped by
+# /usr/sbin/libra2-mdns on the Wi-Fi link's own schedule, which has nothing to
+# do with this one. So stop_dbus below asks whether the responder is still
+# running before it takes the bus away, and libra2-mdns asks whether
+# bluetoothd is before it does the same. Two symmetric questions, no shared
+# state and no reference count: the last one out turns the light off. Without
+# that, switching Bluetooth off would take this device's name off the network
+# with it, because "killall dbus-daemon" does not know who else was talking.
+#
+# ROUND 14K: AND THE QUESTION HAS TO COVER A START AS WELL AS A RUNNING DAEMON.
+# "Is bluetoothd running" is a file this script writes at the END of a start,
+# and a start is not quick: the radio is bound, ${BT_HCI} is waited for, and
+# the address is waited for after that, which is up to
+# ${BT_HCI_WAIT_SECONDS} + ${BT_ADDRESS_WAIT_SECONDS} seconds in which nothing
+# on this device answers to that question with a yes. A "libra2-mdns stop" in
+# that window - the Wi-Fi link going down, which is a thing that happens while
+# a device is booting - would find no bluetoothd, take the bus away, and leave
+# this script to start a daemon whose only interface is a socket that is no
+# longer there. So the start writes ${BT_STARTING_FILE} for as long as it runs,
+# holding its own pid, and libra2-mdns leaves the bus up while that pid is
+# alive. The pid is what keeps it honest: a start that was killed leaves a file
+# behind, and a file naming a process that has gone holds nothing up.
+#
+# ROUND 15b, AND THE ONE THING THIS FILE HAD WRONG. Off and on are a driver
+# UNBIND and BIND of the serdev node, never an hci up and down and never a
+# bluetoothd restart on its own. On the bench, on a working unit, with the
+# radio up and the adapter powered, the launcher's switch ran this script's
+# restart path: the modules were already loaded, hci0 was already registered,
+# and bluetoothd's stop and start powered the adapter down and up again. That
+# made btrtl download the firmware a SECOND time, over an H5 link already at
+# its fast rate with the chip already running firmware, and the kernel said
+#
+#     Bluetooth: hci0: Invalid header checksum
+#     Bluetooth: hci0: command 0xfc20 tx timeout
+#     Bluetooth: hci0: RTL: download fw command failed (-110)
+#
+# with the UART counting framing errors and breaks (fe:96, brk:508). hci0
+# stayed registered with no address, bluetoothd could not use it, and the
+# launcher's page said "the switch is on but bluetoothd is not answering".
+# Unbinding and binding the node again fixed it in one go, because the
+# driver's open is a cold start: it takes BT_DIS low, waits 100 ms, raises it,
+# syncs H5 at 115200 and loads the firmware into a chip that has just been
+# reset (hci_h5.c:1001-1021). The unbind is the other half of the same
+# mechanism: it closes the port, and h5_btrtl_close drops the enable line
+# (:1030-1031). So the radio is powered by putting the driver on the node and
+# taking it off, and nothing else in this file is allowed to be "off".
+#
+# ROUND 34a: THERE ARE THREE DAEMONS NOW, AND THE ORDER IS THE ROUND. The bus,
+# then bluetoothd, then bluealsa; and on the way down, bluealsa, then
+# bluetoothd, then the driver, then the bus. bluealsa is the encoding half of
+# Bluetooth audio: BlueZ negotiates an A2DP transport and never encodes a
+# sample, so something has to turn PCM frames into an SBC stream and put them
+# on the socket bluetoothd hands over. It registers a media endpoint with
+# bluetoothd over the same bus and takes a transport FROM it, which is why it
+# starts last and stops first. Its failure is its own: a device whose bluealsa
+# did not start still pairs keyboards and page turners.
+#
+# The input modules are loaded on this path too, and on EVERY start rather than
+# only the first: see load_input_modules.
+#
+# ROUND 15b-2, AND WHERE THE ADDRESS ACTUALLY IS. Round 15b read the adapter's
+# address from /sys/class/bluetooth/hci0/address. THAT FILE DOES NOT EXIST ON
+# THIS KERNEL. Mainline dropped the per-adapter sysfs attributes long ago, and
+# on 7.1.10 /sys/class/bluetooth/hci0/ holds device, power, reset, rfkill2,
+# subsystem and uevent and nothing else. So on build 317 the switch turned the
+# chip on, the firmware downloaded cleanly (dmesg: "RTL: fw version
+# 0xaaa82df5", no error), and this script still logged "hci0 still has no
+# address 10s after the chip was powered", blamed the firmware and stopped
+# before dbus and bluetoothd. Bluetooth could not be switched on at all.
+#
+# Where it is on this kernel, both read on the bench:
+#
+#   - /sys/kernel/debug/bluetooth/hci0/identity, whose one line is
+#         58:b0:d4:cc:c2:30 (type 0) <irk> 00:00:00:00:00:00
+#     printed as "%pMR (type %u) %*phN %pMR" by identity_show()
+#     (net/bluetooth/hci_debugfs.c), so the address is the first field;
+#   - "bluetoothctl show", which prints "Controller 58:B0:D4:CC:C2:30" once
+#     bluetoothd is up over the adapter.
+#
+# The first is what this script reads, because it is the one that can be read
+# BEFORE anything is started over the chip, and reading it before that is the
+# whole point of the gate. debugfs is not mounted on this image, so it is
+# mounted here, once, and said out loud. Only if that mount fails is the
+# daemon started and asked instead, and the log names which of the two
+# answered. The refusal is exactly what it was: no address after the wait is
+# still no bluetoothd.
+#
+# Everything this reads from the system is overridable from the environment,
+# for the same reason S05libra2-usbgadget's configfs root is: it is what lets
+# tests/53-bluetooth-userland.sh run this exact script against a sysfs tree it
+# built itself and read what came out. None of these overrides exists on the
+# device, and /usr/sbin/libra2-bt passes its own two straight through, which
+# is how the helper's tests reach this script as well.
+#
+# shellcheck source=/dev/null
+. "${LIBRA2_BT_LAYOUT:-/etc/libra2-linux/layout.conf}"
+
+BT_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${BT_CONF_SUBDIR}"
+SWITCH="${LIBRA2_BT_SWITCH:-${BT_DIR}/${BT_SWITCH_NAME}}"
+HARVEST_DIR="${BT_DIR}/${BT_FIRMWARE_SUBDIR}"
+
+# The OTHER place the pair can arrive from, and the one that makes a browser
+# install able to keep Bluetooth at all (round 18a). The backup pass runs from
+# RAM before a browser install writes anything, copies the device onto its own
+# card, and puts the two blobs it harvested off the stock rootfs here, with
+# their md5 beside them. The directory is composed out of layout.conf the same
+# way the payload composes it, so the two cannot disagree about the path.
+#
+# The checksum file's NAME is the one thing written down twice: it is
+# BACKUP_SUMS_FILE in mainline/phase2/backup.conf, which does not exist on an
+# installed device, and tests/8N-backup-image.sh holds the two to each other.
+BACKUP_FW_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${BT_FIRMWARE_SUBDIR}/${BT_FIRMWARE_DIR##*/}"
+BACKUP_FW_SUMS="${BACKUP_FW_DIR}/MD5SUMS"
+
+LOG_DIR="${LIBRA2_BT_LOG_DIR:-${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log}"
+LOG_FILE="${LOG_DIR}/${BT_LOG_NAME}"
+
+# /run is tmpfs here, from /etc/fstab. The STOCK Kobo rootfs has no /run at all
+# and these scripts get run by hand on the stock system during pre-flash
+# testing, so pick whichever exists. Same choice S40libra2-wifi and
+# S45libra2-power make; see DEVIATIONS.md item 28.
+if [ -d /run ]; then
+	RUN_DIR=/run
+else
+	RUN_DIR=/var/run
+fi
+RUN_DIR="${LIBRA2_BT_RUN_DIR:-${RUN_DIR}}"
+BLUETOOTHD_PIDFILE="${RUN_DIR}/bluetoothd.pid"
+
+# "A Bluetooth start is in flight, and it is going to want the bus." Written by
+# start() with this script's own pid in it and removed when start() ends,
+# whichever way it ends. /usr/sbin/libra2-mdns is the only reader; see the
+# round 14k paragraph in the header. Named here rather than in layout.conf, the
+# way bluetoothd.pid above is, because it is one fact shared by two files and
+# neither of them is layout.conf's business.
+BT_STARTING_FILE="${RUN_DIR}/libra2-bt-starting"
+
+# dbus-daemon's own two paths are COMPILED IN, not chosen here:
+# --with-system-socket=/run/dbus/system_bus_socket and
+# --with-system-pid-file=/run/messagebus.pid (Buildroot's dbus.mk). So the
+# socket directory has to exist under /run whatever RUN_DIR says, and the pid
+# file is where the daemon puts it rather than where we would like it.
+DBUS_PIDFILE="${LIBRA2_BT_DBUS_PIDFILE:-/run/messagebus.pid}"
+DBUS_RUN_DIR="${LIBRA2_BT_DBUS_RUN_DIR:-${BT_DBUS_RUN_DIR}}"
+DBUS_STATE_DIR="${LIBRA2_BT_DBUS_STATE_DIR:-${BT_DBUS_STATE_DIR}}"
+
+BLUETOOTHD="${LIBRA2_BT_BLUETOOTHD:-/usr/libexec/bluetooth/bluetoothd}"
+DBUS_DAEMON="${LIBRA2_BT_DBUS_DAEMON:-/usr/bin/dbus-daemon}"
+DBUS_UUIDGEN="${LIBRA2_BT_DBUS_UUIDGEN:-/usr/bin/dbus-uuidgen}"
+
+# THE ENCODING HALF, round 34a. BlueZ negotiates an A2DP transport and never
+# encodes a sample; bluealsa is what turns PCM frames into an SBC stream and
+# puts them on the socket bluetoothd hands over. It registers a media endpoint
+# with bluetoothd over the same system bus, so it starts after the daemon and
+# stops before it, and it is what a speaker actually connects to.
+#
+# -p a2dp-source, and nothing else: this device plays, it is not a speaker.
+# Enabling a2dp-sink as well would advertise this reader as something a phone
+# could play music through, which is a service nobody asked this device for.
+# -S sends its lines to syslog, where logread finds them beside everything
+# else; without it they go to a stderr this script has closed.
+BLUEALSA="${LIBRA2_BT_BLUEALSA:-/usr/bin/bluealsa}"
+BLUEALSA_PIDFILE="${RUN_DIR}/bluealsa.pid"
+
+# The other user of the bus, round 28b. This script never starts it, never
+# stops it and asks it exactly one question: are you still there. See the
+# header, and /usr/sbin/libra2-mdns for the other half of the same rule.
+MDNS_DAEMON="${LIBRA2_BT_MDNS_DAEMON:-${MDNS_DAEMON}}"
+
+# What /proc/modules is called, and where the radio's two sysfs trees are.
+# SYS_BLUETOOTH is asked one question and one only: is hci0 REGISTERED. The
+# address is not under it on this kernel, which is round 15b-2 above.
+MODULES_FILE="${LIBRA2_BT_MODULES_FILE:-/proc/modules}"
+SYS_BLUETOOTH="${LIBRA2_BT_SYS_BLUETOOTH:-/sys/class/bluetooth}"
+
+# The address, and the mount that makes it readable.
+#
+# debugfs is in no fstab on this image and nothing else here wants it, so it
+# is mounted at the moment the radio is coming up rather than at boot: a
+# device whose owner has never turned Bluetooth on still mounts nothing.
+# MOUNTS_FILE is how "is it already mounted" is answered, because mounting it
+# twice is a second mount over the same point rather than an error anybody
+# sees.
+DEBUGFS_DIR="${LIBRA2_BT_DEBUGFS_DIR:-/sys/kernel/debug}"
+HCI_IDENTITY="${LIBRA2_BT_HCI_IDENTITY:-${DEBUGFS_DIR}/bluetooth/${BT_HCI}/identity}"
+MOUNTS_FILE="${LIBRA2_BT_MOUNTS_FILE:-/proc/mounts}"
+
+# The fallback's client, and the only thing in this file that asks the daemon
+# anything. The static BlueZ build puts bluetoothctl at /usr/bin.
+BLUETOOTHCTL="${LIBRA2_BT_BLUETOOTHCTL:-/usr/bin/bluetoothctl}"
+
+# THE SERDEV NODE. hci_uart registers the H5 driver as hci_uart_h5 on the
+# serial bus, and the node under uart2 is serial0-0 on this board today. That
+# name is not ours to promise - it is the first serdev child of the first
+# serial controller, and a device tree change renames it - so it is FOUND
+# rather than written down, and a hard-coded name that unbound nothing while
+# reporting success is exactly the silent fallback this tree forbids.
+#
+# Bound, the node is a symlink in the driver's own directory. Unbound, it is
+# gone from there and only the bus knows it, so the name is also written down
+# at unbind time: the bus directory lists every serdev node on the system and
+# picking the wrong one is the one mistake this lookup could make.
+SERDEV_DRIVER_DIR="${LIBRA2_BT_SERDEV_DRIVER:-/sys/bus/serial/drivers/hci_uart_h5}"
+SERDEV_DEVICES_DIR="${LIBRA2_BT_SERDEV_DEVICES:-/sys/bus/serial/devices}"
+SERDEV_DRIVER="${SERDEV_DRIVER_DIR##*/}"
+SERDEV_STATE="${RUN_DIR}/libra2-bt-serdev"
+
+# How long the chip has to report an address after the bind, and how long
+# bluetoothd has to go away before the driver is pulled out from under it.
+#
+# The address is the proof that the firmware download landed: btrtl reads the
+# controller out at the end of setup, which on the bench is about two seconds
+# after the bind, so ten is generous and bounded like every other wait here.
+# These two are constants in this script rather than keys in layout.conf
+# because round 15b's file area did not include layout.conf; DEVIATIONS 384.
+BT_ADDRESS_WAIT_SECONDS="${LIBRA2_BT_ADDRESS_WAIT_SECONDS:-10}"
+BT_STOP_WAIT_SECONDS="${LIBRA2_BT_STOP_WAIT_SECONDS:-5}"
+BT_UNBIND_WAIT_SECONDS="${LIBRA2_BT_UNBIND_WAIT_SECONDS:-3}"
+
+# Always returns 0: this is called in condition position all over the script.
+say() {
+	printf 'libra2-bluetooth: %s\n' "$*"
+	logger -t libra2-bluetooth "$*" 2>/dev/null || true
+	if [ -d "${LOG_DIR}" ]; then
+		printf '%s libra2-bluetooth: %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" \
+			>>"${LOG_FILE}" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# switch_state - print "on", "off" or "unknown", and NOTHING else.
+#
+# The CONTENTS are the state, not the file's presence, because the launcher
+# has to be able to say "off" as a fact and not only as an absence. Absent is
+# off. Anything that is neither word is "unknown", which start() reports and
+# then treats as off; the file itself is not rewritten, because a file nobody
+# can explain should stay where somebody can look at it.
+#
+# The reporting is start()'s and not this function's on purpose. This runs
+# inside a command substitution, so anything say() printed here would be
+# captured as part of the answer instead of reaching the log - a loud message
+# that nobody ever sees, which is the worst of both.
+switch_state() {
+	[ -f "${SWITCH}" ] || {
+		echo off
+		return 0
+	}
+	state="$(head -n 1 "${SWITCH}" 2>/dev/null | tr -d ' \t\r')"
+	case "${state}" in
+	on) echo on ;;
+	off) echo off ;;
+	*) echo unknown ;;
+	esac
+	return 0
+}
+
+pid_alive() {
+	[ -f "$1" ] || return 1
+	pid="$(cat "$1" 2>/dev/null)"
+	[ -n "${pid}" ] || return 1
+	[ -d "/proc/${pid}" ]
+}
+
+module_loaded() {
+	[ -r "${MODULES_FILE}" ] || return 1
+	cut -d' ' -f1 "${MODULES_FILE}" | grep -qx "$1"
+}
+
+# The Realtek pair, from the card into /lib/firmware.
+#
+# The blobs are proprietary and this project ships neither, so the copy on the
+# device is the one the installer harvested from the device's own stock
+# partition before it was overwritten (installer/harvest-bt-firmware.sh). p1 is
+# reflashed and the card is not, so the card is where they live and this is the
+# step that puts them where request_firmware() looks.
+#
+# Already-present wins: a p1 image built on the bench with the harvest step
+# carries them already, and that copy is not overwritten from the card.
+install_firmware() {
+	fw="${BT_FIRMWARE_DIR}/${BT_FIRMWARE_FW}"
+	cfg="${BT_FIRMWARE_DIR}/${BT_FIRMWARE_CONFIG}"
+
+	if [ -s "${fw}" ] && [ -s "${cfg}" ]; then
+		say "firmware already in ${BT_FIRMWARE_DIR}"
+		return 0
+	fi
+
+	if [ ! -s "${HARVEST_DIR}/${BT_FIRMWARE_FW}" ] ||
+		[ ! -s "${HARVEST_DIR}/${BT_FIRMWARE_CONFIG}" ]; then
+		say "no harvested firmware in ${HARVEST_DIR}"
+		say "the RTL8723DS pair is Realtek's and is not shipped with this OS."
+		say "Run the installer's harvest step against a stock Kobo rootfs, or"
+		say "copy ${BT_FIRMWARE_FW} and ${BT_FIRMWARE_CONFIG} there by hand."
+		say "hci0 will not come up without both files."
+		return 1
+	fi
+
+	mkdir -p "${BT_FIRMWARE_DIR}" 2>/dev/null || true
+	if cp "${HARVEST_DIR}/${BT_FIRMWARE_FW}" "${fw}" &&
+		cp "${HARVEST_DIR}/${BT_FIRMWARE_CONFIG}" "${cfg}"; then
+		say "installed the harvested firmware into ${BT_FIRMWARE_DIR}"
+		return 0
+	fi
+	say "could not copy the harvested firmware into ${BT_FIRMWARE_DIR}"
+	return 1
+}
+
+# The pair as the BACKUP PASS left it, from the card into /lib/firmware.
+#
+# WHY THIS IS SEPARATE FROM install_firmware(). That one is the card-install
+# route's: installer/flash-rootfs.sh harvests the blobs in stage 1 and leaves
+# them under the bluetooth/ directory beside the switch. This one is the
+# BROWSER route's: nothing runs on the device during a fastboot install, so
+# the harvest happens in the backup pass instead, before the stock rootfs is
+# overwritten, and the payload leaves the pair in its own directory with an
+# md5 for each. Two routes, two sources, and this is the one that arrives with
+# a checksum, so this is the one that checks it.
+#
+# IT RUNS AT BOOT WHATEVER THE SWITCH SAYS, and that does not break the radio
+# contract stated at the top of this file. Copying two files into
+# /lib/firmware loads no module, downloads nothing to the chip and does not
+# raise BT_DIS: it is what makes the switch work the first time somebody turns
+# it on, on a device installed from a browser. It does nothing at all on the
+# second boot, because by then the files are already there.
+#
+# An unreadable or mismatched checksum is a refusal and a loud line, never a
+# copy with a warning: what is on the other end of these files is a radio's
+# firmware loader.
+install_backup_firmware() {
+	fw="${BT_FIRMWARE_DIR}/${BT_FIRMWARE_FW}"
+	cfg="${BT_FIRMWARE_DIR}/${BT_FIRMWARE_CONFIG}"
+
+	# Already in place wins, and says nothing: this runs on every boot.
+	if [ -s "${fw}" ] && [ -s "${cfg}" ]; then
+		return 0
+	fi
+	if [ ! -s "${BACKUP_FW_DIR}/${BT_FIRMWARE_FW}" ] ||
+		[ ! -s "${BACKUP_FW_DIR}/${BT_FIRMWARE_CONFIG}" ]; then
+		return 0
+	fi
+
+	if [ ! -s "${BACKUP_FW_SUMS}" ]; then
+		say "${BACKUP_FW_DIR} has the Bluetooth pair and no ${BACKUP_FW_SUMS}"
+		say "nothing was copied: an unchecked firmware blob is not installed here"
+		return 1
+	fi
+
+	for name in "${BT_FIRMWARE_FW}" "${BT_FIRMWARE_CONFIG}"; do
+		want="$(grep " ${name}\$" "${BACKUP_FW_SUMS}" 2>/dev/null |
+			head -n 1 | cut -d' ' -f1)"
+		got="$(md5sum "${BACKUP_FW_DIR}/${name}" 2>/dev/null | cut -d' ' -f1)"
+		if [ -z "${want}" ]; then
+			say "${BACKUP_FW_SUMS} says nothing about ${name}; nothing was copied"
+			return 1
+		fi
+		if [ "${want}" != "${got}" ]; then
+			say "${BACKUP_FW_DIR}/${name} is ${got} and ${BACKUP_FW_SUMS} says ${want}"
+			say "nothing was copied: that file is not the one the backup wrote"
+			return 1
+		fi
+	done
+
+	mkdir -p "${BT_FIRMWARE_DIR}" 2>/dev/null || true
+	if cp "${BACKUP_FW_DIR}/${BT_FIRMWARE_FW}" "${fw}" &&
+		cp "${BACKUP_FW_DIR}/${BT_FIRMWARE_CONFIG}" "${cfg}"; then
+		say "installed the pair the backup pass harvested, from ${BACKUP_FW_DIR}"
+		say "  both matched their md5 in ${BACKUP_FW_SUMS}"
+		return 0
+	fi
+	say "could not copy the backup pass's firmware into ${BT_FIRMWARE_DIR}"
+	return 1
+}
+
+# In load order, from layout.conf. hci_uart is the one that matters: loading it
+# registers the H5 driver, which probes the serdev node under uart2, and that
+# probe is what opens the port, pulses BT_DIS and takes the firmware.
+# install_firmware() has already put the pair where request_firmware() will
+# look for it. Nothing before this point has touched the radio.
+#
+# This runs at most once per boot. After it, the modules stay loaded and the
+# switch is worked by binding and unbinding the node instead: rmmod cannot be
+# relied on while the node is bound, and it is not what powers the chip.
+#
+# crc-ccitt and ecdh_generic are NOT in this list and must not be: hci_uart
+# depends on the first and bluetooth on the second, and modprobe follows
+# modules.dep, which build-p1-image.sh's depmod writes into the image.
+#
+# ROUND 34a: THE LIST IS THE RADIO'S NOW, AND THE ANSWER IS ABOUT THE RADIO.
+# hidp and uhid used to be in ${BT_MODULES} with these three, and this loop
+# answered yes if ANY module in the list had loaded - so a kernel with no
+# hci_uart in it and a uhid.ko sitting there reported "the modules loaded" and
+# sent the caller off to wait fifteen seconds for an hci0 that could not
+# appear. The input modules are ${BT_INPUT_MODULES} and load_input_modules
+# below, which is a different job with a different failure.
+load_modules() {
+	loaded_all=1
+	for m in ${BT_MODULES}; do
+		if module_loaded "${m}"; then
+			say "  ${m} already loaded"
+			continue
+		fi
+		if modprobe "${m}" 2>/dev/null && module_loaded "${m}"; then
+			say "  modprobe ${m}"
+			continue
+		fi
+		say "  ${m} would not load (not built for this kernel?)"
+		loaded_all=0
+	done
+	[ "${loaded_all}" -eq 1 ]
+}
+
+# The input half: hidp and uhid, so a page turner has something to arrive on.
+#
+# ROUND 34a, AND IT RUNS ON EVERY START RATHER THAN ONLY ON THE FIRST ONE.
+# load_modules is reached only when hci_uart is not loaded at all, because
+# after that the switch is worked by binding and unbinding the serdev node
+# (round 15b) and the module list is never walked again. That was fine while
+# these two were in it by luck; it is not fine now that a remote depends on
+# them. So they are loaded here, beside the radio and after it, on every
+# "power on".
+#
+# IT TOUCHES NO RADIO, which is what lets it sit on the start path without
+# breaking this file's contract: modprobe hidp registers a protocol with the
+# Bluetooth core and modprobe uhid registers a misc device, and neither
+# downloads firmware to the chip nor moves BT_DIS. hidp needs bluetooth.ko
+# under it, which load_modules or the running radio has already put there,
+# and modules.dep would pull it in anyway.
+#
+# A module that will not load is said out loud and stepped over. Never fatal:
+# a device whose kernel has no uhid still has a working radio, working audio
+# and a touchscreen, and it is only a clip-on remote that will not work.
+load_input_modules() {
+	for m in ${BT_INPUT_MODULES}; do
+		if module_loaded "${m}"; then
+			continue
+		fi
+		if modprobe "${m}" 2>/dev/null && module_loaded "${m}"; then
+			say "  modprobe ${m}, for page turners and other HID devices"
+			continue
+		fi
+		say "  ${m} would not load, so a Bluetooth page turner will not reach /dev/input"
+	done
+	return 0
+}
+
+hci_exists() {
+	[ -e "${SYS_BLUETOOTH}/${BT_HCI}" ]
+}
+
+wait_for_hci() {
+	i=0
+	while [ "${i}" -lt "${BT_HCI_WAIT_SECONDS}" ]; do
+		hci_exists && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# The radio: powered by the driver, and by nothing else
+# ---------------------------------------------------------------------------
+
+# serdev_bound - print the node bound to the H5 driver, or nothing at all.
+serdev_bound() {
+	for l in "${SERDEV_DRIVER_DIR}"/serial*; do
+		[ -e "${l}" ] || continue
+		printf '%s\n' "${l##*/}"
+		return 0
+	done
+	return 1
+}
+
+# serdev_node - the node to hand to bind, bound or not.
+#
+# In order of how much each source knows: the driver's own directory, then
+# what this script wrote down when it unbound, then the bus. The last one is
+# the guess, and it is only ever reached on a system where nothing has been
+# unbound yet, where it is also the only serdev node there is.
+serdev_node() {
+	if node="$(serdev_bound)"; then
+		printf '%s\n' "${node}"
+		return 0
+	fi
+	if [ -s "${SERDEV_STATE}" ]; then
+		head -n 1 "${SERDEV_STATE}"
+		return 0
+	fi
+	for d in "${SERDEV_DEVICES_DIR}"/serial*; do
+		[ -e "${d}" ] || continue
+		printf '%s\n' "${d##*/}"
+		return 0
+	done
+	return 1
+}
+
+# radio_down - the chip powered off, by taking the driver off the node.
+#
+# The unbind runs the driver's remove: hci_uart_unregister_device, then the
+# serdev close, then h5_btrtl_close, which drops BT_DIS (hci_h5.c:1030-1031).
+# That is the chip off AND the next bind made into a cold start. Leaving the
+# driver bound and cycling the adapter instead is what round 15b's bench run
+# did, and it ended in "RTL: download fw command failed (-110)".
+radio_down() {
+	if ! node="$(serdev_bound)"; then
+		say "nothing is bound to ${SERDEV_DRIVER}, so the radio is already down"
+		return 0
+	fi
+	# Written down BEFORE the unbind, because after it the driver's
+	# directory no longer knows the name and this is what binds it back.
+	printf '%s\n' "${node}" >"${SERDEV_STATE}" 2>/dev/null ||
+		say "could not write ${SERDEV_STATE}; the bus will have to be walked to bind again"
+	if ! printf '%s' "${node}" >"${SERDEV_DRIVER_DIR}/unbind" 2>/dev/null; then
+		say "the kernel refused the unbind of ${node} from ${SERDEV_DRIVER}"
+		say "the chip is still powered and the next start will not reset it"
+		return 1
+	fi
+
+	# AND CONFIRMED. The write returns when the driver's remove has run, so
+	# on a working kernel the very first look is the answer; the wait is
+	# there because a restart binds the node again within milliseconds of
+	# this, and binding a node that is somehow still bound is the shape of
+	# the failure this whole round is about. Bounded, like every other wait.
+	i=0
+	while :; do
+		if ! serdev_bound >/dev/null; then
+			say "unbound ${node} from ${SERDEV_DRIVER}, which drops BT_DIS and powers the chip down"
+			return 0
+		fi
+		[ "${i}" -lt "${BT_UNBIND_WAIT_SECONDS}" ] || break
+		sleep 1
+		i=$((i + 1))
+	done
+	say "${node} is still bound to ${SERDEV_DRIVER} ${BT_UNBIND_WAIT_SECONDS}s after the unbind"
+	say "the chip is still powered and the next start will not reset it"
+	return 1
+}
+
+# radio_bind - the driver back on the node, which resets the chip.
+radio_bind() {
+	if ! node="$(serdev_node)"; then
+		say "no serdev node under ${SERDEV_DEVICES_DIR}, so there is no radio to turn on"
+		say "the device tree has no bluetooth node under uart2, or hci_uart did not load"
+		return 1
+	fi
+	if printf '%s' "${node}" >"${SERDEV_DRIVER_DIR}/bind" 2>/dev/null; then
+		say "bound ${node} to ${SERDEV_DRIVER}: enable low, 100 ms, high, then the firmware"
+		rm -f "${SERDEV_STATE}"
+		return 0
+	fi
+	say "the kernel refused the bind of ${node} to ${SERDEV_DRIVER}"
+	return 1
+}
+
+# debugfs_mounted - what ${MOUNTS_FILE} says about ${DEBUGFS_DIR}, and not a
+# guess from whether a file under it happens to be readable yet.
+debugfs_mounted() {
+	grep -q " ${DEBUGFS_DIR} debugfs " "${MOUNTS_FILE}" 2>/dev/null
+}
+
+# ensure_debugfs - debugfs mounted on ${DEBUGFS_DIR}, said once, or a plain no
+# for the caller to answer by asking the daemon instead.
+#
+# Said once because this is called once per start, outside the wait loop: a
+# line per second while the firmware lands would be nine lines nobody needs.
+ensure_debugfs() {
+	debugfs_mounted && return 0
+	mkdir -p "${DEBUGFS_DIR}" 2>/dev/null || true
+	if mount -t debugfs none "${DEBUGFS_DIR}" 2>/dev/null; then
+		say "mounted debugfs on ${DEBUGFS_DIR}, which is where this kernel keeps the address"
+		return 0
+	fi
+	say "could not mount debugfs on ${DEBUGFS_DIR}, so ${HCI_IDENTITY} cannot be read"
+	return 1
+}
+
+# adapter_address - the first field of the identity line, and nothing else.
+#
+# The kernel prints that line as "ADDRESS (type N) IRK RPA" (identity_show(),
+# net/bluetooth/hci_debugfs.c), so the address is field one and the other
+# three are not this script's business.
+adapter_address() {
+	head -n 1 "${HCI_IDENTITY}" 2>/dev/null | cut -d' ' -f1 | tr -d ' \t\r'
+}
+
+# ctl_address - the same address out of the daemon, for the fallback only.
+#
+# This can only answer once bluetoothd is running over the adapter, which is
+# why it is the fallback and not the gate: asking it means starting the very
+# thing the gate exists to hold back.
+ctl_address() {
+	"${BLUETOOTHCTL}" show 2>/dev/null |
+		sed -n 's/^Controller \([0-9A-Fa-f:]*\).*/\1/p' | head -n 1
+}
+
+# wait_for_address READER - print the adapter's address, or fail having waited.
+#
+# READER is adapter_address or ctl_address, so that the two paths share one
+# bounded wait and cannot drift into two different ideas of how long is long
+# enough. It is a function name and it is called as one.
+#
+# 00:00:00:00:00:00 is not an address. It is what the kernel prints before the
+# controller has been read out, and it is also the survey's tell-tale for a
+# calibration bank that never autoloaded out of the OTP, so it is treated
+# here as "not yet" and reported by the caller as "not at all".
+wait_for_address() {
+	reader="$1"
+	i=0
+	while :; do
+		addr="$("${reader}")"
+		case "${addr}" in
+		"" | 00:00:00:00:00:00) : ;;
+		*)
+			printf '%s\n' "${addr}"
+			return 0
+			;;
+		esac
+		[ "${i}" -lt "${BT_ADDRESS_WAIT_SECONDS}" ] || return 1
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+# radio_up - the chip powered, the controller registered, and its address
+# read back. Success here is the one thing that earns a bluetoothd.
+radio_up() {
+	if node="$(serdev_bound)"; then
+		say "${node} is already bound to ${SERDEV_DRIVER}"
+	elif [ -d "${SERDEV_DRIVER_DIR}" ]; then
+		radio_bind || return 1
+	else
+		# No driver directory means hci_uart is not loaded, and loading
+		# it IS the bind: registering the H5 driver probes the serdev
+		# node, and that probe opens the port and pulses BT_DIS.
+		#
+		# ROUND 34a: THE ANSWER IS "ALL THREE" NOW AND NOT "ANY". It
+		# used to be any, which made a kernel missing hci_uart look
+		# like a kernel that had loaded its modules. The wait for hci0
+		# below is still what decides; this line is what names the
+		# reason before the wait times out.
+		load_modules || say "not every Bluetooth module loaded - see the lines above"
+	fi
+
+	if ! wait_for_hci; then
+		say "${BT_HCI} did not appear within ${BT_HCI_WAIT_SECONDS}s"
+		say "loaded modules: $(cut -d' ' -f1 "${MODULES_FILE}" 2>/dev/null | tr '\n' ' ')"
+		return 1
+	fi
+	say "${BT_HCI} appeared"
+
+	# THE ADDRESS, FROM WHERE THIS KERNEL KEEPS IT (round 15b-2). debugfs
+	# first, always, because it can be read before anything has been started
+	# over the chip and that is what makes the gate a gate. The daemon is
+	# reached for only when debugfs cannot be mounted at all, and this branch
+	# stops what it started again when the answer is still no address.
+	if ensure_debugfs; then
+		if addr="$(wait_for_address adapter_address)"; then
+			say "  address ${addr}, from ${HCI_IDENTITY}"
+			return 0
+		fi
+	else
+		say "asking bluetoothd for the address instead, which means starting it first"
+		if start_dbus && start_bluetoothd; then
+			if addr="$(wait_for_address ctl_address)"; then
+				say "  address ${addr}, from \"${BLUETOOTHCTL} show\""
+				return 0
+			fi
+		fi
+		say "the daemon could not name an address either, so it is stopped again"
+		stop_bluetoothd
+		stop_dbus
+	fi
+
+	# THE REFUSAL THE ROUND EXISTS FOR. An adapter with no address is an
+	# adapter whose firmware download did not land, and the dmesg lines
+	# named here are the ones the bench saw when it happened.
+	say "${BT_HCI} still has no address ${BT_ADDRESS_WAIT_SECONDS}s after the chip was powered"
+	say "  that is the firmware download failing rather than a slow chip. dmesg will"
+	say "  say \"Invalid header checksum\", \"command 0xfc20 tx timeout\" and"
+	say "  \"RTL: download fw command failed\", and the UART will be counting"
+	say "  framing errors and breaks"
+	say "  bluetoothd is NOT started over an adapter with no address"
+	return 1
+}
+
+start_dbus() {
+	if pid_alive "${DBUS_PIDFILE}"; then
+		say "dbus-daemon is already running (pid $(cat "${DBUS_PIDFILE}"))"
+		return 0
+	fi
+	rm -f "${DBUS_PIDFILE}"
+
+	if [ ! -x "${DBUS_DAEMON}" ]; then
+		say "${DBUS_DAEMON} is missing - no system bus, so no bluetoothd"
+		return 1
+	fi
+
+	# Buildroot points /var/lib/dbus at /tmp/dbus, so the machine-id ends up
+	# there and the directory has to exist first. The socket directory is
+	# compiled into the daemon, so it has to exist too.
+	mkdir -p "${DBUS_STATE_DIR}" "${DBUS_RUN_DIR}" 2>/dev/null || true
+
+	# AND BOTH ARE 0755, WHICH IS ROUND 28c AND MEASURED ON THE BENCH. mkdir
+	# takes the mode from the umask, and the umask an init script inherits
+	# here leaves these 0700. That was invisible while bluetoothd was the
+	# only thing on the bus, because bluetoothd is root and root walks into
+	# any directory. avahi-daemon is the second user (round 28b), it finds
+	# its own user and drops privileges before it connects, and with 0700 it
+	# dies with "Failed to connect to socket /run/dbus/system_bus_socket:
+	# Permission denied" - so this device would have Bluetooth and no name on
+	# the network, depending only on which of the two started the bus.
+	# /usr/sbin/libra2-mdns does exactly this, for the same reason. The
+	# socket directory is the one that was measured; the state directory is
+	# set with it because it is made by the same mkdir under the same umask
+	# and the machine id under it is read after root has been dropped.
+	chmod 0755 "${DBUS_RUN_DIR}" "${DBUS_STATE_DIR}" 2>/dev/null ||
+		say "could not set ${DBUS_RUN_DIR} to 0755, so a daemon that drops root may not reach the bus"
+
+	if [ -x "${DBUS_UUIDGEN}" ]; then
+		"${DBUS_UUIDGEN}" --ensure 2>&1 ||
+			say "dbus-uuidgen --ensure failed, carrying on"
+	fi
+
+	if ! "${DBUS_DAEMON}" --system 2>&1; then
+		say "dbus-daemon would not start - no system bus, so no bluetoothd"
+		return 1
+	fi
+
+	# --system forks and detaches, so the exit status above only says the
+	# fork happened. What proves the bus is up is the socket, and without
+	# this check a bus that died on its way up would be reported as started
+	# and bluetoothd would fail a second later for a reason nothing had
+	# named. Three seconds, bounded like every other wait here.
+	i=0
+	while [ "${i}" -lt 3 ]; do
+		if [ -S "${DBUS_RUN_DIR}/system_bus_socket" ]; then
+			say "dbus-daemon started on the system bus"
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	say "dbus-daemon forked but ${DBUS_RUN_DIR}/system_bus_socket never appeared"
+	return 1
+}
+
+start_bluetoothd() {
+	if pid_alive "${BLUETOOTHD_PIDFILE}"; then
+		say "bluetoothd is already running (pid $(cat "${BLUETOOTHD_PIDFILE}"))"
+		return 0
+	fi
+	rm -f "${BLUETOOTHD_PIDFILE}"
+
+	if [ ! -x "${BLUETOOTHD}" ]; then
+		say "${BLUETOOTHD} is missing - this image has no Bluetooth daemon"
+		return 1
+	fi
+
+	# Pairing keys live here and bluetoothd creates it itself, but with a mode
+	# that depends on the umask it inherits. Said once, here.
+	mkdir -p /var/lib/bluetooth 2>/dev/null || true
+	chmod 0700 /var/lib/bluetooth 2>/dev/null || true
+
+	# -n keeps it in the foreground so this script knows the pid rather than
+	# guessing it from /proc afterwards. bluetoothd has no pid-file option of
+	# its own, so the pid file is written here and is this script's own record.
+	"${BLUETOOTHD}" -n >/dev/null 2>&1 &
+	echo $! >"${BLUETOOTHD_PIDFILE}"
+
+	# One second, then look. A daemon that has already exited is the case
+	# worth catching: a missing firmware pair or a dead bus both end that way,
+	# and reporting "started" for a process that is gone is the silent
+	# fallback this tree forbids.
+	sleep 1
+	if pid_alive "${BLUETOOTHD_PIDFILE}"; then
+		say "bluetoothd started (pid $(cat "${BLUETOOTHD_PIDFILE}"))"
+		return 0
+	fi
+	rm -f "${BLUETOOTHD_PIDFILE}"
+	say "bluetoothd exited within a second of starting - see 'logread' for its reason"
+	return 1
+}
+
+# start_bluealsa - the encoding half, round 34a.
+#
+# AFTER bluetoothd AND NEVER INSTEAD OF IT. bluealsa registers a media endpoint
+# with bluetoothd over the system bus and owns org.bluealsa on the same bus, so
+# there is nothing for it to do until the daemon is up. Its own failure is not
+# the radio's: a device whose bluealsa did not start still pairs keyboards and
+# page turners, and it is only a speaker that plays nothing. So this is said
+# out loud and stepped over, like everything else in this file.
+#
+# NOT AN ERROR WHEN IT IS ABSENT. An image built without
+# BR2_PACKAGE_BLUEZ_ALSA_STATIC has no bluealsa, and this script is also run by
+# hand on the stock Kobo rootfs during pre-flash testing, where there is none
+# either. Said once, plainly, rather than reported as a fault.
+start_bluealsa() {
+	if pid_alive "${BLUEALSA_PIDFILE}"; then
+		say "bluealsa is already running (pid $(cat "${BLUEALSA_PIDFILE}"))"
+		return 0
+	fi
+	rm -f "${BLUEALSA_PIDFILE}"
+
+	if [ ! -x "${BLUEALSA}" ]; then
+		say "no ${BLUEALSA} on this image, so a Bluetooth speaker will pair and play nothing"
+		return 1
+	fi
+
+	# One shared volume: remote buttons and Listen both control the transport.
+	"${BLUEALSA}" -S -i "${BT_HCI}" -p a2dp-source --a2dp-volume >/dev/null 2>&1 &
+	echo $! >"${BLUEALSA_PIDFILE}"
+
+	# One second, then look, exactly as start_bluetoothd does and for the
+	# same reason: a daemon that has already exited is the case worth
+	# catching, and "started" for a process that is gone is the silent
+	# fallback this tree forbids.
+	sleep 1
+	if pid_alive "${BLUEALSA_PIDFILE}"; then
+		say "bluealsa started on ${BT_HCI} as an A2DP source (pid $(cat "${BLUEALSA_PIDFILE}"))"
+		return 0
+	fi
+	rm -f "${BLUEALSA_PIDFILE}"
+	say "bluealsa exited within a second of starting - see 'logread' for its reason"
+	say "  pairing still works; a speaker will connect and have nothing to play"
+	return 1
+}
+
+# stop_bluealsa - before bluetoothd, because it holds a transport from it.
+stop_bluealsa() {
+	if pid_alive "${BLUEALSA_PIDFILE}"; then
+		pid="$(cat "${BLUEALSA_PIDFILE}")"
+		kill "${pid}" 2>/dev/null || true
+		i=0
+		while [ "${i}" -lt "${BT_STOP_WAIT_SECONDS}" ] && [ -d "/proc/${pid}" ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		if [ -d "/proc/${pid}" ]; then
+			kill -9 "${pid}" 2>/dev/null || true
+			say "bluealsa (pid ${pid}) ignored a TERM for ${BT_STOP_WAIT_SECONDS}s and was killed"
+		else
+			say "bluealsa stopped (pid ${pid})"
+		fi
+	fi
+	killall -q bluealsa 2>/dev/null || true
+	rm -f "${BLUEALSA_PIDFILE}"
+	return 0
+}
+
+# Stopped AND waited for. What comes next is the unbind, and pulling the
+# driver out from under a daemon that still has the adapter open is a race
+# this script does not need to have. Bounded, like every other wait here, and
+# a daemon that will not go on a TERM is killed and said out loud.
+stop_bluetoothd() {
+	if pid_alive "${BLUETOOTHD_PIDFILE}"; then
+		pid="$(cat "${BLUETOOTHD_PIDFILE}")"
+		kill "${pid}" 2>/dev/null || true
+		i=0
+		while [ "${i}" -lt "${BT_STOP_WAIT_SECONDS}" ] && [ -d "/proc/${pid}" ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		if [ -d "/proc/${pid}" ]; then
+			kill -9 "${pid}" 2>/dev/null || true
+			say "bluetoothd (pid ${pid}) ignored a TERM for ${BT_STOP_WAIT_SECONDS}s and was killed"
+		else
+			say "bluetoothd stopped (pid ${pid})"
+		fi
+	fi
+	killall -q bluetoothd 2>/dev/null || true
+	rm -f "${BLUETOOTHD_PIDFILE}"
+	return 0
+}
+
+# stop_dbus - the bus, and only when nothing else is on it. Round 28b.
+#
+# "avahi-daemon -c" is the responder's own answer to "am I running": it reads
+# its pidfile at its own compiled-in path and signals the process to be sure.
+# Asked of the program rather than of a file this script does not write.
+stop_dbus() {
+	if [ -n "${MDNS_DAEMON}" ] && [ -x "${MDNS_DAEMON}" ] &&
+		"${MDNS_DAEMON}" -c >/dev/null 2>&1; then
+		say "leaving the system bus up: this device is still answering to its name on the network"
+		return 0
+	fi
+	if pid_alive "${DBUS_PIDFILE}"; then
+		kill "$(cat "${DBUS_PIDFILE}")" 2>/dev/null || true
+	fi
+	killall -q dbus-daemon 2>/dev/null || true
+	rm -f "${DBUS_PIDFILE}"
+	return 0
+}
+
+# starting_begin, starting_end - the marker that says a start is in flight, so
+# that the other user of the bus does not take it away while this one is still
+# waiting for a chip. Round 14k; the header has the window and the argument.
+#
+# The pid is this script's own, and it is what makes the marker safe to leave
+# lying about: libra2-mdns holds the bus for it only while that pid is a
+# running process, so a start that was killed outright holds nothing up.
+starting_begin() {
+	printf '%s\n' "$$" >"${BT_STARTING_FILE}" 2>/dev/null ||
+		say "could not write ${BT_STARTING_FILE}; a Wi-Fi drop during this start could take the system bus away underneath it"
+	return 0
+}
+
+starting_end() {
+	if [ "${BT_POWER_HELD:-0}" = 1 ] && [ "${BT_STARTED:-0}" != 1 ]; then
+		BT_POWER_HELD=0
+		stop_bluealsa
+		stop_bluetoothd
+		if radio_down; then
+			"${LIBRA2_BT_POWER_HELPER:-/usr/sbin/libra2-radio-power}" release ||
+				say "could not release shared radio supply after failed startup"
+		else
+			say "controller removal failed; retaining shared supply after failed startup"
+		fi
+	fi
+	rm -f "${BT_STARTING_FILE}" 2>/dev/null || true
+	return 0
+}
+
+start() {
+	mkdir -p "${LOG_DIR}" 2>/dev/null || true
+
+	# Before the switch is even read. It touches no radio and loads no
+	# module; it is a file copy that makes the switch work the first time it
+	# is turned on, on a device that was installed from a browser. Its own
+	# header says why it cannot wait for the switch.
+	install_backup_firmware || true
+
+	state="$(switch_state)"
+	if [ "${state}" != "on" ]; then
+		if [ "${state}" = "unknown" ]; then
+			say "${SWITCH} holds neither \"on\" nor \"off\" - treating it as off"
+			say "it is left exactly as it is, so somebody can look at it"
+		fi
+		say "${SWITCH} is not on, leaving the radio alone"
+		say "write \"on\" to that file, or run 'libra2-bt power on', to turn Bluetooth on"
+		return 0
+	fi
+	say "${SWITCH} says on"
+
+	# From here on this start wants the bus, and everything between here and
+	# start_bluetoothd is time in which nothing on this device would answer
+	# "is bluetoothd running" with a yes.
+	starting_begin
+	BT_POWER_HELD=1
+	"${LIBRA2_BT_POWER_HELPER:-/usr/sbin/libra2-radio-power}" acquire || {
+		say "Bluetooth needs its shared SDIO supply; refusing an unpowered start"
+		return 1
+	}
+
+	install_firmware || say "starting anyway; the controller will refuse to come up"
+
+	# THE ADAPTER'S ADDRESS IS THE GATE, AND IT USED TO BE A REMARK. This
+	# script used to note that the address could not be read yet and start
+	# bluetoothd anyway, on the reasoning that a daemon which can say "no
+	# adapter" beats a daemon nobody can reach. Round 15b's bench run is
+	# what that reasoning costs: an hci0 that is registered with no address
+	# is a chip whose firmware download failed, and a bluetoothd started
+	# over it answers every question with a shrug while the page says the
+	# daemon is not answering. So the radio is brought up and read back
+	# first, and a chip that will not say who it is gets no daemon.
+	if ! radio_up; then
+		say "continuing to boot without Bluetooth - nothing else is affected"
+		say "'libra2-bt power off' and then on again resets the chip through the driver"
+		return 0
+	fi
+
+	# The radio is up, so the things that ride on it may be loaded. After
+	# radio_up and before the daemon: bluetoothd's input and hog plugins
+	# want hidp and uhid the moment a remote connects, and a module loaded
+	# while the daemon is already running is a race nobody needs to have.
+	load_input_modules
+
+	if ! start_dbus; then
+		return 0
+	fi
+	if start_bluetoothd; then
+		BT_STARTED=1
+		start_bluealsa || say "continuing without Bluetooth audio"
+	else
+		say "continuing to boot without bluetoothd"
+	fi
+	return 0
+}
+
+# In this order, and the order is the round. bluetoothd is the only thing
+# holding the adapter open, so it goes first and is waited for; then the
+# driver comes off the node, which is what powers the chip down and what makes
+# the next start a cold one; then the bus, which was only ever there for the
+# daemon. The modules stay loaded, because rmmod is not what powers this chip
+# and cannot be relied on to succeed while the node is bound.
+stop() {
+	# bluealsa first, because it holds a media transport it took FROM
+	# bluetoothd: stopping the daemon out from under it would leave a client
+	# with a socket to a transport nobody owns any more.
+	stop_bluealsa
+	stop_bluetoothd
+	radio_down || {
+		say "controller removal failed; retaining shared supply and refusing to report Bluetooth off"
+		return 1
+	}
+	"${LIBRA2_BT_POWER_HELPER:-/usr/sbin/libra2-radio-power}" release || {
+		say "Bluetooth supply could not be released safely"
+		return 1
+	}
+	stop_dbus
+	say "Bluetooth is down"
+	return 0
+}
+
+# The marker is cleared on EVERY way out of a start, and that is why it is a
+# trap rather than a line before each return: there are four returns in start()
+# and a start can also be killed where it stands, which is what init does to a
+# boot that is being shut down. HUP, INT and TERM are named as well as EXIT
+# because an untrapped signal takes the shell without running its exit trap. A
+# SIGKILL runs nothing at all, which is what the pid inside the file is for.
+exec 8>"${LIBRA2_BT_OPERATION_LOCK:-${RUN_DIR}/libra2-bt-operation.lock}"
+flock -n 8 || { say "another Bluetooth power change is in progress"; exit 1; }
+case "$1" in
+start)
+	trap 'starting_end; exit 1' HUP INT TERM
+	trap 'starting_end' EXIT
+	start 8>&-
+	;;
+stop) stop 8>&- ;;
+restart | reload)
+	stop 8>&- || exit 1
+	trap 'starting_end; exit 1' HUP INT TERM
+	trap 'starting_end' EXIT
+	start 8>&-
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

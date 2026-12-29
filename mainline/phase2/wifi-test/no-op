@@ -1,0 +1,25 @@
+#!/bin/sh
+#
+# A no-op that replaces one of the p1 system's init scripts inside the wifi
+# test payload. The build installs this same file under several names, and
+# out/phase2/wifi-test/MANIFEST.txt lists which, with the reason for each.
+#
+# Why replace rather than delete: the kernel's initramfs unpacker can overwrite
+# an entry that an earlier archive member provided, but it cannot remove one.
+# The overlay is the last member, so this file wins.
+#
+# What is being kept out, and why it matters here:
+#
+#   S00libra2-logs    mounts the FAT partition read-write and writes templates
+#                     to it. This payload must not write to the borrowed
+#                     device's card at all.
+#   S40libra2-wifi    the production WiFi bring-up: wpa_supplicant, config off
+#                     the card, e-ink status lines. This payload's own
+#                     S60libra2-wifi-test does the one thing being tested.
+#   S45libra2-power   can suspend the machine, which would drop the USB gadget,
+#                     which is the only link there is.
+#   S50crond          nothing in a one-session test needs a scheduler.
+#   S99libra2-splash  draws to the panel. Not this session's panel to draw on.
+
+printf 'libra2-wifi-test: %s is a no-op in this payload\n' "$0"
+exit 0

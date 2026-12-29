@@ -1,0 +1,9 @@
+  1 This fixture is a hand written excerpt in WordNet's own database file  
+  2 format. Not one line of it is WordNet's: every gloss was written for  
+  3 tests/89h-games.sh, and the words are the ones the rules have to be  
+  4 right about. A database file's licence header is these numbered lines,  
+  5 which every reader of these files skips.  
+00002101 00 a 01 vivid 0 000 | bright and strong
+00002202 00 s 01 eerie 0 000 | strange and unsettling
+00002303 00 a 01 Welsh 0 000 | of that country of the west
+00002404 00 a 01 hot 0 000 | at a high temperature

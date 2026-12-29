@@ -1,0 +1,260 @@
+The plugins that cannot do anything here stop loading at every start.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the KOReader
+v2026.07.1 payload. From the launch measurement in DEVIATIONS 350 and the
+owner's approval of the seed; the list, the reasons and the measurement
+they rest on are DEVIATIONS 352, the one name that came back off the list
+is DEVIATIONS 363, and the reader-facing write-up is
+docs/koreader-port.md section 13.
+
+Upstream file touched: none. The hunk lands in the file patch 0016
+creates:
+
+  frontend/libra2seed.lua
+
+directly under 0016's own seed, because that is where this image puts
+every default it sets once, and the three are one policy: a default this
+image sets once, that a reader can change and keep changed. The policy
+reads in one place or it does not read at all.
+
+ROUND 25 RENAMED THIS PATCH, and 0016's header has the whole argument.
+Briefly: the seed used to be written from inside the SimpleUI plugin,
+SimpleUI is gone, and plugins_disabled is KOReader's own key and was
+never the plugin's business. One thing about it got BETTER in the move and
+it is stated below, under THE EFFECT.
+
+The hunk carries ten lines of context rather than three, on purpose: that
+is what puts patch 0016's own seed in the context above it, so "beside the
+other seeded defaults" is a property the patch file states and `patch`
+enforces, rather than a claim in this header. The context lines it buys
+are our own file's lines, not upstream's, so the wider window costs
+nothing in drift against a KOReader bump.
+
+WHAT WAS MEASURED, and this patch does not exist without it. On the
+dev unit on build 246, 2026-09-02, three warm launches with the
+driver's update trace armed and the wrapper's syslog line as the start
+mark:
+
+  all plugins, SimpleUI on (as shipped)              5.9 s
+  all plugins, SimpleUI off                          4.2 s
+  27 never-applicable plugins off, SimpleUI on       5.2 s
+
+About 1.5 s of the 5.9 is the plugin scan, from KOReader's own log.
+KOReader dofile()s every .koplugin directory in plugins/ whether or
+not the plugin can do anything on this device, and there were 37 of
+them in this payload when this was measured. Switching off the 27 the
+bench ran with was worth 0.7 s. Round 17a stopped pruning
+autosuspend.koplugin, which took it to 38, and round 25 took SimpleUI
+out again, which takes it to 37: 26 seeded off and 11 left on.
+
+The middle row of that table is worth reading twice now, because round 25
+is what it was measuring. SimpleUI off was 4.2 s against 5.9 with it on,
+which is 1.7 s of the launch this seed could never reach. The plugin is
+gone and so is that 1.7 s; this seed's 0.7 s is on top of it and the two
+do not overlap, because SimpleUI was never on this list.
+
+WHAT SHIPS IS 26 OF THAT 27. calibre came back off the list, because
+calibre's wireless connection is how a lot of people put books on a
+reader without a cable and it asks nothing of this image beyond Wi-Fi
+(DEVIATIONS 363). So the 0.7 s is one plugin's load more than this
+seed can claim, and it is an upper bound rather than a figure for what
+ships.
+
+THE MECHANISM IS KOREADER'S OWN, read out of the staged tree rather
+than assumed. frontend/pluginloader.lua:
+
+  PluginLoader:_discover   reads plugins_disabled, a table keyed by
+                           plugin name with true values
+  plugin_name              entry:sub(1, -10), the directory name minus
+                           ".koplugin". THAT is the name compared, so
+                           SSH is the one capital in the list: the
+                           directory is SSH.koplugin. A plugin's own
+                           _meta.lua name field is explicitly not what
+                           is matched; the loader ignores it and warns
+                           that it is deprecated.
+
+THE EFFECT BEGINS ON THE START THAT WRITES THE SEED, WHICH IS NEW.
+_discover reads plugins_disabled before it loads a single plugin. Under
+SimpleUI this seed ran from that plugin's own init, which is to say from
+inside the scan it was trying to shorten, so the first start on a fresh
+device paid for all 26 and only the second was quick. Patch 0016 calls
+the seed from reader.lua before any of that, so a fresh device pays for
+none of them. Nothing else about the seed changed.
+
+WHY A MARKER OF OURS AND NOT AN ABSENT-NAME SEED. Turning a plugin back
+on does not store a false: the plugin menu's callback DELETES the name
+from the table. "On" is an absent name here, exactly as "off" is an
+absent key for avoid_flashing_ui, so a seed that re-checked each name on
+every start would put the reader's choice back to ours on the next one.
+Written once, behind libra2_plugins_disabled_seeded, the contract is the
+usual one: turn a plugin on and it stays on for ever, wipe the library
+and the short list comes back, and nothing is re-imposed on every start.
+
+NOTHING IS DELETED, AND THAT IS THE OTHER HALF OF THE CONTRACT. All 37
+plugin directories ship and the fetch script prunes none of them. Every
+one is listed under Menu, Tools, More tools, Plugin management, ticked
+or unticked, and one tap plus the restart KOReader itself asks for turns
+any of them back on for good. This patch writes one key.
+
+THE 26, ONE LINE OF REASON EACH, and every one of them is a shipped
+default explaining itself.
+
+  kosync             wants a sync server account this image never offers
+  wallabag           wants a Wallabag instance and an API client
+  cloudstorage       wants Dropbox, WebDAV or FTP credentials
+  exporter           wants Joplin, Readwise or an e-mail account
+  httpinspector      its own description says only on a network you trust
+  SSH                this image runs dropbear on every boot already
+  terminal           the launcher has a real terminal page of its own
+  texteditor         there is a shell over ssh and over usbnet
+  timesync           busybox ntpd sets the clock at network-up
+  autoturn           turns pages on a timer nobody has set
+  autodim            the frontlight belongs to the launcher and powerd
+  autostandby        standby is not the suspend round 17a proved here
+  keepalive          the Wi-Fi belongs to libra2-wifi and to the launcher
+  batterystat        the launcher already shows the battery
+  systemstat         the rest of the host is not the reader's business
+  readtimer          nothing happens until a reader sets a timer
+  perceptionexpander nothing happens until a reader turns it on
+  qrclipboard        nothing happens until a reader scans something
+  vocabbuilder       this image ships no dictionary to look a word up in
+  japanese           the same, and no Japanese dictionary either
+  externalkeyboard   the USB port is a gadget, so there is none to manage
+  bookshortcuts      nothing happens until a reader binds one
+  coverimage         writes a cover file for a screensaver we seed ourselves
+  docsettingtweak    nothing happens until a reader writes a rule
+  movetoarchive      nothing happens until a reader picks an archive folder
+  hello              upstream's own example plugin, and it says so
+
+THE 11 THAT STAY ON: coverbrowser, calibre, autosuspend, gestures,
+hotkeys, profiles, statistics, newsdownloader, opds, archiveviewer,
+autowarmth. 26 plus 11 is 37, which is every plugin in the payload now
+that simpleui is not one of them, so no plugin is unaccounted for in
+either direction.
+
+--- a/frontend/libra2seed.lua	2026-09-04 00:00:01
++++ b/frontend/libra2seed.lua	2026-09-04 00:00:02
+@@ -95,16 +95,123 @@
+     if G_reader_settings:hasNot(FLASH_SEEDED) then
+         G_reader_settings:saveSetting(FLASH_SEEDED, true)
+         wrote = true
+         if G_reader_settings:hasNot(FLASH_KEY) then
+             G_reader_settings:saveSetting(FLASH_KEY, true)
+             logger.info("libra2-linux: seeding", FLASH_KEY,
+                         "true so the menus do not flash black")
+         end
+     end
+ 
++    -- libra2-linux: the plugins that cannot do anything on this device stop
++    -- being loaded at every start (DEVIATIONS 352, and 363 for calibre).
++    --
++    -- WHAT IT COSTS AND WHAT IT BUYS, both measured rather than reasoned
++    -- about. A warm launch on the dev unit is 5.9 s from the launcher tap to
++    -- the first frame on the glass, and about 1.5 s of that is the plugin
++    -- scan: KOReader dofile()s every .koplugin directory it finds, whether
++    -- or not the plugin can do anything on this device. With twenty-seven of
++    -- them switched off the same launch was 5.2 s, on the bench on
++    -- 2026-09-02 (DEVIATIONS 350). The list below is twenty-six of that
++    -- twenty-seven: calibre came off it in DEVIATIONS 363 and stays on, so
++    -- what ships is one plugin short of what the bench measured. The other
++    -- four seconds are LuaJIT, device setup and building the first screen,
++    -- and they are not this patch's to fix; DEVIATIONS 350 says what would
++    -- be.
++    --
++    -- THE KEY IS KOREADER'S OWN, and so is the shape written into it: a
++    -- table keyed by plugin name with true values, read once per start by
++    -- PluginLoader:_discover, which points a named plugin at its _meta.lua
++    -- instead of its main.lua and files it under disabled
++    -- (frontend/pluginloader.lua). The name is the directory's, minus
++    -- ".koplugin" (plugin_name = entry:sub(1, -10), same function), which is
++    -- why SSH is the one capital in the list: the directory is SSH.koplugin.
++    -- A plugin's own _meta.lua name field is NOT what is compared; the
++    -- loader ignores that one and says so in a warning.
++    --
++    -- THE EFFECT BEGINS ON THIS START, WHICH IS ROUND 25'S ONE CHANGE HERE.
++    -- _discover reads plugins_disabled before it loads a single plugin, and
++    -- this function now runs from reader.lua before the scan rather than
++    -- from a plugin's own init in the middle of it. Under SimpleUI the start
++    -- that wrote the seed had already paid for all twenty-six and only the
++    -- next one was quick; a fresh device pays for none of them now.
++    --
++    -- WHY A MARKER OF OURS AND NOT AN ABSENT-NAME SEED, which is the
++    -- flashing-menu finding above on a second key. Turning a plugin back on
++    -- in KOReader's own plugin menu does not store a false: it DELETES the
++    -- name from this table (pluginloader.lua, the plugin manager callback
++    -- sets plugins_disabled[plugin.name] = nil). "On" is an absent name
++    -- here, exactly as "off" is an absent key for avoid_flashing_ui, so a
++    -- seed that re-checked each name on every start would undo the reader's
++    -- choice on the next one.
++    -- The gate is therefore a key of ours, written once. Menu, Tools, More
++    -- tools, Plugin management lists every plugin in the payload, and one
++    -- tap plus a restart puts any of these back for good.
++    --
++    -- WHICH TWENTY-SIX, AND WHY EACH ONE: one line per plugin in this
++    -- patch's header and in docs/koreader-port.md section 13. They are not
++    -- repeated here, so that there is one copy of each reason to keep true.
++    -- The groups below are the shape of the argument, not the whole of it.
++    --
++    -- WHAT IS DELIBERATELY NOT ON THE LIST: coverbrowser (the cover display
++    -- My Library and KOReader's own file browser both read), calibre (its
++    -- wireless connection is how a lot of people put books on a reader
++    -- without a cable), autosuspend (the idle timers inside a book,
++    -- un-pruned in round 17a and fed from power.conf by koreader-launch.sh),
++    -- gestures, hotkeys, profiles, statistics, newsdownloader, opds,
++    -- archiveviewer and autowarmth. Those eleven and these twenty-six are
++    -- every plugin in the payload now that simpleui is not one of them.
++    local PLUGINS_KEY = "plugins_disabled"
++    local PLUGINS_SEEDED = "libra2_plugins_disabled_seeded"
++    local NEVER_APPLICABLE = {
++        -- an account or a service this image does not set up
++        "kosync", "wallabag", "cloudstorage", "exporter",
++        -- the OS has its own terminal and its own ssh
++        "httpinspector", "SSH", "terminal", "texteditor",
++        -- the OS sets the clock at network-up
++        "timesync",
++        -- still the OS's, even now that a book sleeps itself
++        "autoturn", "autodim", "autostandby", "keepalive",
++        -- the launcher already shows the battery, and the rest is the OS's
++        "batterystat", "systemstat",
++        -- nothing happens until a reader turns it on, and a load at every
++        -- start until they do
++        "readtimer", "perceptionexpander", "qrclipboard", "vocabbuilder",
++        "japanese", "externalkeyboard", "bookshortcuts", "coverimage",
++        "docsettingtweak", "movetoarchive", "hello",
++    }
++    if G_reader_settings:hasNot(PLUGINS_SEEDED) then
++        local disabled = G_reader_settings:readSetting(PLUGINS_KEY, {})
++        if type(disabled) ~= "table" then
++            -- Loud, and no seed. A plugins_disabled that is not a table is a
++            -- damaged settings file, and replacing it here would throw away
++            -- whatever the reader does have in there. The marker is not
++            -- written either, so the next start says this again rather than
++            -- going quiet after one.
++            logger.err("libra2-linux:", PLUGINS_KEY, "is a", type(disabled),
++                       "and not a table, so no plugin was seeded off")
++        else
++            G_reader_settings:saveSetting(PLUGINS_SEEDED, true)
++            wrote = true
++            local seeded = 0
++            for _, name in ipairs(NEVER_APPLICABLE) do
++                -- Only a name this table has never heard of. It is the same
++                -- value either way today, and it is written this way so that
++                -- the seed can never be read as overwriting a reader's row.
++                if disabled[name] == nil then
++                    disabled[name] = true
++                    seeded = seeded + 1
++                end
++            end
++            G_reader_settings:saveSetting(PLUGINS_KEY, disabled)
++            logger.info("libra2-linux: seeding", PLUGINS_KEY, "with", seeded,
++                        "plugins that cannot do anything on this device;",
++                        "they are not loaded from here on")
++        end
++    end
++
+     if wrote then
+         G_reader_settings:flush()
+     end
+ end
+ 
+ return M

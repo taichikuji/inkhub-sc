@@ -1,0 +1,13 @@
+# libra2-linux: where crond looks for its tables.
+#
+# Buildroot's own /etc/init.d/S50crond sources this file and appends
+# CROND_ARGS to the command line, which is the supported way to configure it
+# without editing an init script the package owns.
+#
+# -c /etc/crontabs, and NOT the busybox default of /var/spool/cron/crontabs.
+# On this rootfs /var/spool is a symlink to /tmp and /tmp is a tmpfs (see
+# /etc/fstab), so a table shipped at the default path would be laid down in the
+# overlay, land inside /tmp in the built image, and be gone the first time the
+# tmpfs is mounted - which is before crond ever starts. Nothing would run, and
+# nothing would say why.
+CROND_ARGS="-c /etc/crontabs"

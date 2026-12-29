@@ -1,0 +1,31 @@
+# The Rust binding over the crengine-ng shim (reader round 2).
+#
+# Two packages, on purpose:
+#   crengine-sys  the raw FFI over mainline/src/crengine-shim/crengine_shim.h,
+#                 plus the one handle type that owns the calls. Every line of
+#                 code in this workspace that touches a raw pointer is in it.
+#   crengine      the safe API. It forbids raw pointer work outright, and
+#                 tests/89b-crengine-rs.sh greps to prove it.
+#
+# NO DEPENDENCIES, and that is a decision rather than an accident. The whole
+# workspace resolves to its own two packages, so `cargo test --offline
+# --locked` works in any container this repository builds, including the test
+# container, which mounts no crate registry at all. It also means Cargo.lock
+# has nothing in it that a network could change under us.
+[workspace]
+resolver = "2"
+members = ["crengine-sys", "crengine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/ratedcounsel/libra2-linux"
+
+# The engine is 9 MB of static archives and the link is the slow part of every
+# build here, so the test profile is left at its default (no optimisation of
+# our own code, which is thin) and the release profile is what the example is
+# cross built with.
+[profile.release]
+opt-level = "s"
+codegen-units = 1

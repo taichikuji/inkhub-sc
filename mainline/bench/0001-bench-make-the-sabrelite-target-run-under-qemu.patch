@@ -1,0 +1,61 @@
+Bench only: make the SABRE Lite target usable under QEMU.
+
+Three changes, none of them anywhere near the command parser this bench
+exists to exercise. Applied by scripts/in-container/bench-bootcmd.sh to a
+throwaway copy of Kobo^\s tree; the Libra 2^\s own build is a different
+board target and does not include this header.
+
+1. The framebuffer. QEMU^\s fsl-imx6 has no IPU, and nitrogen6x.c^\s
+   board_late_init() calls setup_display(), which waits on hardware QEMU
+   does not model.
+2. Console in env plus console mux, which reassign stdin and stdout to
+   devices that no longer exist once the framebuffer is gone.
+3. The environment moves to CONFIG_ENV_IS_NOWHERE. QEMU^\s eSDHC model is
+   not reachable by this U-Boot at all: "mmc dev 0" never returns, so
+   env_relocate() hangs before U-Boot ever reaches its command loop. The
+   bench sets every variable it needs with setenv, so a stored
+   environment would be overwritten anyway.
+
+--- a/include/configs/nitrogen6x.h
++++ b/include/configs/nitrogen6x.h
+@@ -101,23 +101,8 @@
+ #define CONFIG_CMD_BMODE
+ 
+ /* Framebuffer and LCD */
+-#define CONFIG_VIDEO
+-#define CONFIG_VIDEO_IPUV3
+-#define CONFIG_CFB_CONSOLE
+-#define CONFIG_VGA_AS_SINGLE_DEVICE
+-#define CONFIG_SYS_CONSOLE_IS_IN_ENV
+ #define CONFIG_SYS_CONSOLE_OVERWRITE_ROUTINE
+-#define CONFIG_VIDEO_BMP_RLE8
+-#define CONFIG_SPLASH_SCREEN
+-#define CONFIG_SPLASH_SCREEN_ALIGN
+-#define CONFIG_VIDEO_BMP_GZIP
+-#define CONFIG_SYS_VIDEO_LOGO_MAX_SIZE (6 * 1024 * 1024)
+-#define CONFIG_BMP_16BPP
+ #define CONFIG_IPUV3_CLK 260000000
+-#define CONFIG_CMD_HDMIDETECT
+-#define CONFIG_CONSOLE_MUX
+-#define CONFIG_IMX_HDMI
+-#define CONFIG_IMX_VIDEO_SKIP
+ 
+ #define CONFIG_PREBOOT                 ""
+ 
+@@ -296,7 +281,7 @@
+ #define CONFIG_ENV_SIZE			(8 * 1024)
+ 
+ #if defined(CONFIG_SABRELITE)
+-#define CONFIG_ENV_IS_IN_MMC
++#define CONFIG_ENV_IS_NOWHERE
+ #else
+ #define CONFIG_ENV_IS_IN_SPI_FLASH
+ #endif
+@@ -313,7 +298,6 @@
+ #define CONFIG_ENV_SPI_MAX_HZ		CONFIG_SF_DEFAULT_SPEED
+ #endif
+ 
+-#define CONFIG_CMD_BMP
+ 
+ #define CONFIG_CMD_TIME
+ #define CONFIG_CMD_MEMTEST

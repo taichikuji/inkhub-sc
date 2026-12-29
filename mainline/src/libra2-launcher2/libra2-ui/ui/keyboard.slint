@@ -1,0 +1,1197 @@
+// The on-screen keyboard, and the sheet that is its first consumer.
+//
+// THIS FILE OWNS NO GEOMETRY. Every rectangle on the board arrives in the
+// `keys` model, computed by src/keyboard.rs, which is the only definition of
+// the layout in the project. That inverts the rule the rest of this UI
+// follows, and the reason is in that file's header: a keyboard is a grid
+// derived from a table, and a table transcribed into .slint literals is a
+// second copy for a rect and its character to disagree across. What is here is
+// only how a key LOOKS.
+//
+// The look is stock Nickel's, from IMG_2533, IMG_2525 and IMG_2497:
+//
+//   - no key has a border and no key has a background. A key is a mark on the
+//     page, and the space between keys is the same paper as the page above.
+//   - one hairline across the full width at the top of the band, and nothing
+//     else dividing the keyboard from what it belongs to.
+//   - exactly one key is emphasised, the commit key at the end of the bottom
+//     row, and the emphasis is a filled rectangle with reversed text. That is
+//     the whole of Nickel's vocabulary for a primary control, and it is why
+//     this file needs no second one for a modifier that is on.
+//
+// Nothing here is greyed. A key that is off and a key that is on differ by
+// which way round the ink is, which is two levels either way and so stays on
+// the panel's fast waveform.
+//
+// THE TERMINAL KEY STRIP NEEDS NOTHING HERE. It is one more row in the same
+// `keys` model with a `top` one row higher, so this file draws it without
+// knowing it exists: nine more rectangles, three more words, two more marks.
+// That is the whole reason it was built as a flag on src/keyboard.rs's table
+// rather than as a second component with geometry of its own.
+
+import { Theme } from "theme.slint";
+import { PageHead, TickRow } from "chrome.slint";
+// The one struct this file draws that it does not define. It lives with the
+// other list structs in screens.slint, and the search page is here rather than
+// there because everything that raises the board lives beside the board.
+import { SearchRow } from "screens.slint";
+import {
+    IcShift, IcBackspace, IcArrowLeft, IcArrowRight, IcArrowUp, IcArrowDown,
+    IcSearch, IcChevronRight,
+} from "icons.slint";
+
+// One key, as src/keyboard.rs lays it out.
+//
+// TWO RECTANGLES, and the difference between them is the hit-target argument.
+// `x,y,w,h` is the visual cell: where the mark is centred and exactly what the
+// press highlight inverts, so the board keeps an even rhythm. `hx,hy,hw,hh` is
+// the touch target, which is the same box grown out onto the bezel wherever
+// the key is against one. Onyx's guidance inverts the usual rule - an edge
+// control needs to be BIGGER, because the hand comes at it on the slant and
+// cannot correct against a screen that has not repainted - and My Library's
+// bin already does the same thing.
+export struct KeyCap {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    hx: length,
+    hy: length,
+    hw: length,
+    hh: length,
+    // What the key is drawn with, when it is drawn with characters.
+    label: string,
+    // What the key is drawn with, when it is drawn with a mark. The numbering
+    // is src/keyboard.rs's GLYPH_ constants: 1 shift, 2 backspace, 3 the space
+    // rule, 4 left, 5 right, 6 up, 7 down.
+    glyph: int,
+    // Reversed even when it is not being pressed: the commit key always, and a
+    // modifier whose latch is on.
+    filled: bool,
+    // A locked modifier, which takes a bar under its mark as well.
+    locked: bool,
+    // Under a finger right now. IN THE MODEL, and that is the whole of round
+    // 7k's first deliverable. It used to be one `pressed` int on the Keyboard
+    // that every key compared its own index against, which made every key
+    // depend on it, so a press invalidated all forty six and the renderer
+    // handed back a dirty region covering the band - 1160 px wide, which on a
+    // quarter-turned panel is 1160 framebuffer ROWS and the whole-page damage
+    // rectangle the round 7k trace carried on every submit. As a row of the
+    // model it dirties one key. See src/board.rs.
+    pressed: bool,
+}
+
+// THE CAPS, AND NOTHING AROUND THEM (round 41b).
+//
+// This is the whole of what a key on this device LOOKS like, lifted out of
+// `Keyboard` below so that four surfaces can draw one, and not one line of it
+// changed on the way out. `Keyboard` is this plus the band it sits in: an
+// opaque rectangle across the full width, one hairline along its top and a
+// touch area that swallows anything in the band that is not a key.
+//
+// It was lifted because round 41b's three games each have controls and none of
+// them has a band. Chess puts three controls under the board in the portrait
+// and beside it in the landscape; Sudoku has a nine-key pad and a row of
+// controls that are not part of it; 2048 has two controls and no pad at all.
+// Every one of them wants a key that looks like this device's keys, and none
+// of them wants a full-width band with a rule over it. A second copy of the
+// drawing was the alternative, and a second copy is a second answer to what a
+// key looks like.
+//
+// It owns no geometry, exactly as `Keyboard` owns none: every rectangle
+// arrives in the model, in the surface's own coordinates, from
+// src/keyboard.rs, src/calculator/pad.rs, src/chess/layout.rs,
+// src/sudoku/layout.rs or src/tiles/layout.rs.
+export component KeyCaps inherits Rectangle {
+    in property <[KeyCap]> keys;
+
+    // The surface, so the component's own box contains every target in the
+    // model. The caps are placed in page coordinates, so this is a frame round
+    // them rather than anything they are laid out inside.
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    callback tapped(int);
+
+    x: 0;
+    y: 0;
+    width: root.surface-w;
+    height: root.surface-h;
+    background: transparent;
+
+    for k[i] in root.keys: Rectangle {
+        // A zero-size anchor, so both of the key's rectangles can be placed in
+        // the page's own coordinates. Same shape as the file rows in
+        // screens.slint.
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        background: transparent;
+
+        cell := Rectangle {
+            x: k.x;
+            y: k.y;
+            width: k.w;
+            height: k.h;
+
+            // Reversed when the key is pressed, and reversed BACK when a key
+            // that is already filled is pressed. Without the second half,
+            // pressing the commit key or an active modifier would give no
+            // feedback at all, which is the one press on the board where the
+            // reader most wants it.
+            property <bool> inverted: k.pressed ? !k.filled : k.filled;
+            property <color> mark: cell.inverted ? Theme.paper : Theme.ink;
+
+            background: cell.inverted ? Theme.ink : Theme.paper;
+
+            // A character, or a word on the mode and commit keys. One size for
+            // all of them: stock's #&+ and Go sit at the same optical size as
+            // its letters, and a second size would be a number to keep in step
+            // with nothing to keep it there.
+            // A LABEL, in the rectangle src/keyboard.rs laid out for it. The
+            // caps are one character each and the two word keys are the
+            // board's own, so this can only fire if a layer arrives with a
+            // longer label than the grid was built for - which is exactly the
+            // case worth catching, because the board's geometry comes from
+            // Rust and this file draws whatever it is handed.
+            if k.label != "": Text {
+                x: 0;
+                y: 0;
+                width: cell.width;
+                height: cell.height;
+                text: k.label;
+                font-family: Theme.face-sans;
+                font-size: 48px;
+                color: cell.mark;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if k.glyph == 1: IcShift {
+                x: (cell.width - 52px) / 2;
+                y: (cell.height - 52px) / 2;
+                size: 52px;
+                tone: cell.mark;
+            }
+            if k.glyph == 2: IcBackspace {
+                x: (cell.width - 52px) / 2;
+                y: (cell.height - 52px) / 2;
+                size: 52px;
+                tone: cell.mark;
+            }
+            if k.glyph == 4: IcArrowLeft {
+                x: (cell.width - 52px) / 2;
+                y: (cell.height - 52px) / 2;
+                size: 52px;
+                tone: cell.mark;
+            }
+            if k.glyph == 5: IcArrowRight {
+                x: (cell.width - 52px) / 2;
+                y: (cell.height - 52px) / 2;
+                size: 52px;
+                tone: cell.mark;
+            }
+            if k.glyph == 6: IcArrowUp {
+                x: (cell.width - 52px) / 2;
+                y: (cell.height - 52px) / 2;
+                size: 52px;
+                tone: cell.mark;
+            }
+            if k.glyph == 7: IcArrowDown {
+                x: (cell.width - 52px) / 2;
+                y: (cell.height - 52px) / 2;
+                size: 52px;
+                tone: cell.mark;
+            }
+
+            // The space rule: a bar with a short tick rising at each end,
+            // which is what stock draws rather than the word "space" or a wide
+            // blank. Rectangles rather than a Glyph because this key is three
+            // columns wide and a square viewbox would stretch the ticks with
+            // it.
+            if k.glyph == 3: Rectangle {
+                x: cell.width * 0.12;
+                y: cell.height / 2 + 12px;
+                width: cell.width * 0.76;
+                height: 3px;
+                background: cell.mark;
+            }
+            if k.glyph == 3: Rectangle {
+                x: cell.width * 0.12;
+                y: cell.height / 2 - 4px;
+                width: 3px;
+                height: 19px;
+                background: cell.mark;
+            }
+            if k.glyph == 3: Rectangle {
+                x: cell.width * 0.88 - 3px;
+                y: cell.height / 2 - 4px;
+                width: 3px;
+                height: 19px;
+                background: cell.mark;
+            }
+
+            // A locked modifier takes a bar under its mark. Two marks rather
+            // than one, because "on for the next character" and "on until I
+            // say otherwise" are worth telling apart at a glance, and a
+            // keyboard where you cannot see which one you are in types the
+            // wrong case for a whole word before you notice.
+            if k.locked: Rectangle {
+                x: (cell.width - 48px) / 2;
+                y: cell.height - 26px;
+                width: 48px;
+                height: 4px;
+                background: cell.mark;
+            }
+        }
+
+        // The target, which is not the cell. Declared after the cell so it is
+        // on top of it, and after the band's own swallowing area so it wins.
+        TouchArea {
+            x: k.hx;
+            y: k.hy;
+            width: k.hw;
+            height: k.hh;
+            clicked => {
+                root.tapped(i);
+            }
+        }
+    }
+}
+
+export component Keyboard inherits Rectangle {
+    in property <[KeyCap]> keys;
+    // Where the band starts, from src/keyboard.rs::TOP. Passed in for the same
+    // reason the key rects are: one definition.
+    in property <length> top;
+
+    // THE SURFACE THIS BAND IS DRAWN ON, and it is a property rather than
+    // Theme's own pair for one caller: the Calculator (round 41a) lays its pad
+    // out for whichever way up the device is held, so its band is 1264 wide on
+    // one and 1680 on the other. Every other caller in this tree draws on the
+    // fixed portrait and passes nothing, which is what these defaults are.
+    //
+    // Nothing else about the band changes with them. The keys arrive already
+    // placed, from src/keyboard.rs or from src/calculator/pad.rs, and this
+    // file still owns no geometry at all.
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    callback tapped(int);
+
+    x: 0;
+    y: 0;
+    width: root.surface-w;
+    height: root.surface-h;
+    background: transparent;
+
+    // The band. Opaque, because it covers the navigation bar rather than
+    // sitting above it, which is what stock does: IMG_2533 has no nav bar
+    // under the board. Declared after the bars in app.slint, so it covers
+    // them for touch as well as for ink.
+    Rectangle {
+        x: 0;
+        y: root.top;
+        width: root.surface-w;
+        height: root.surface-h - root.top;
+        background: Theme.paper;
+    }
+
+    // The one rule stock draws.
+    Rectangle {
+        x: 0;
+        y: root.top;
+        width: root.surface-w;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    // Swallows anything in the band that is not a key. There is no such point
+    // today - the targets tile the band exactly, and src/keyboard.rs has the
+    // test that says so - but this is what stops a future gap falling through
+    // onto the navigation bar underneath and taking the reader off the page
+    // mid-word.
+    TouchArea {
+        x: 0;
+        y: root.top;
+        width: root.surface-w;
+        height: root.surface-h - root.top;
+    }
+
+    // The caps themselves, which are the component above and the same drawing
+    // the Calculator's pad and round 41b's three games get. Declared after the
+    // band's own swallowing area so the targets win over it.
+    KeyCaps {
+        keys: root.keys;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.tapped(i); }
+    }
+
+}
+// --- the field --------------------------------------------------------------
+//
+// ONE text field, used by everything on this device that takes typing: the
+// rename sheet, the place sheet and the Wi Fi login page.
+//
+// It was written twice before it was written once. The rename sheet and the
+// place sheet each carried their own forty lines of TextInput, identical down
+// to the sliding x, and the login page would have been a third copy - which is
+// exactly the drift this project's furniture exists to prevent. What differs
+// between the three callers is a placeholder, a mask and a caret, so those are
+// properties.
+//
+// THE BORDER IS INK rather than the hairline grey every other box in this UI
+// uses, and that is a waveform decision rather than a stylistic one: this
+// rectangle repaints on every single keystroke, so it is a two-tone zone
+// (src/twotone.rs), and Theme's greys are only permitted where a region
+// repaints at most once per screen entry. One intermediate grey inside a
+// damaged rect forces the whole update onto the 402 ms full waveform.
+//
+// THE PLACEHOLDER IS INK, AT A SMALLER SIZE, IN THE SANS, for the same reason
+// turned round. Stock sets its placeholder in the secondary grey (IMG_2649);
+// #969696 is above the threshold, so inside a two-tone zone it resolves to
+// paper and the words would simply not be on the glass. So the difference
+// between a placeholder and what the reader has typed is carried by size and
+// face instead of by tone, which holds at two levels.
+//
+// THE MASK IS OURS, not Slint's. `InputType.password` masks with U+25CF, which
+// none of the three fonts in this image has a glyph for, so a password field
+// in Slint's own password mode draws nothing at all as the reader types. The
+// mask string is composed in src/wifi.rs out of U+2022, which all three fonts
+// have and which ui/app.slint already declares for the About page's serial.
+// While it is up the caret is not drawn: there is no way in .slint to work out
+// where a caret sits inside a run of bullets, and a caret in the wrong place
+// is worse than none. Tick Show password and the real field, caret and all,
+// comes back.
+export component TextField inherits Rectangle {
+    /// The ONLY copy of what has been typed. The keyboard holds none: it
+    /// dispatches keystrokes at the window and this TextInput receives them.
+    in-out property <string> text;
+    /// What to draw when nothing has been typed yet.
+    in property <string> placeholder: "";
+    /// Draw `mask` instead of the characters.
+    in property <bool> masked: false;
+    /// One bullet per character, composed in Rust.
+    in property <string> mask: "";
+    /// Take the focus as this element appears, which is what raises the board:
+    /// focusing a TextInput sets Slint's own TextInputInterface
+    /// .text-input-focused, and ui/app.slint shows the keyboard while that is
+    /// true. Exactly one field on a surface may ask for it.
+    in property <bool> autofocus: false;
+    /// The UTF-8 offset the caret opens at.
+    in property <int> caret: 0;
+    /// Room kept at the LEFT of the box for something else to be drawn in.
+    ///
+    /// One caller: the search field, which carries a magnifier inside its own
+    /// border the way stock's does (IMG_2525). A property rather than a fourth
+    /// copy of this field, and it moves the clip as well as the text, so a
+    /// long query slides under the words and not under the glyph.
+    in property <length> indent: 0px;
+    callback accepted();
+    /// The text changed. One caller: the password field, whose mask is one
+    /// bullet per character and so has to be recomposed whenever the number of
+    /// characters moves.
+    callback edited();
+
+    background: Theme.paper;
+    border-color: Theme.ink;
+    border-width: 3px;
+
+    init => {
+        if (root.autofocus) {
+            input.focus();
+            input.set-selection-offsets(root.caret, root.caret);
+        }
+    }
+
+    // Focus taps on the border, but let TextInput handle taps on the text
+    // itself so the user can place the caret and edit in the middle.
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { input.focus(); }
+    }
+
+    // The inset, and the thing that clips. Long book titles and long
+    // passwords are the normal case here, not the corner.
+    inner := Rectangle {
+        x: 18px + root.indent;
+        y: 0;
+        width: parent.width - 36px - root.indent;
+        height: parent.height;
+        background: transparent;
+        clip: true;
+
+        // Sliding the line so the caret stays in view, with no character
+        // budget and no ellipsis.
+        //
+        // This is Slint's own arrangement, from its LineEditBase: the input is
+        // as wide as its content wants, its x slides negative as the caret
+        // moves past the right-hand edge, and the parent clips. Adopted rather
+        // than reinvented, because the first version of this measured the text
+        // itself and it is exactly the sort of binding this project has
+        // already been bitten by - see the note in theme.slint about a
+        // position derived from a layout's own preferred width.
+        input := TextInput {
+            property <length> computed-x;
+
+            x: min(0px, max(inner.width - self.width - self.text-cursor-width,
+                            self.computed-x));
+            width: max(inner.width - self.text-cursor-width, self.preferred-width);
+            height: 100%;
+            vertical-alignment: center;
+            single-line: true;
+
+            text <=> root.text;
+            font-family: Theme.face-serif;
+            font-size: Theme.size-body;
+            // Transparent while masked, which takes the caret and the
+            // selection with it. See the header.
+            color: root.masked ? transparent : Theme.ink;
+            // A rule, and never a blinking one: main.rs's Platform returns
+            // Duration::ZERO for the flash cycle, because on this panel a
+            // blink is a refresh twice a second for as long as the field is
+            // open.
+            text-cursor-width: 3px;
+            // Two levels, like everything else that repaints under a finger. A
+            // grey selection would drag the whole damaged rect onto the slow
+            // waveform.
+            selection-background-color: root.masked ? transparent : Theme.ink;
+            selection-foreground-color: root.masked ? transparent : Theme.paper;
+
+            cursor-position-changed(cursor-position) => {
+                if cursor-position.x + self.computed-x < 0px {
+                    self.computed-x = 0px - cursor-position.x;
+                } else if cursor-position.x + self.computed-x
+                        > inner.width - self.text-cursor-width {
+                    self.computed-x =
+                        inner.width - cursor-position.x - self.text-cursor-width;
+                }
+            }
+
+            // The commit key emits Key::Return, the input raises this, and it
+            // becomes the caller's own commit. One path, whatever raised the
+            // board.
+            accepted => {
+                root.accepted();
+            }
+
+            edited => {
+                root.edited();
+            }
+        }
+
+        // The bullets, over the transparent input. They slide the other way -
+        // a mask longer than the field shows its END, because that is where
+        // the next character will land.
+        //
+        // NOT one of the three kinds, and on tests/41-slint-text-bounds.sh's
+        // allow-list. It is bounded by `inner`, which clips, and it is
+        // deliberately WIDER than the box it is drawn in: that is what makes
+        // the end of a long password visible. An ellipsis here would hide the
+        // character the reader has just typed, and a wrap would fold a
+        // password onto a second line inside a one-line field.
+        if root.masked && root.text != "": Text {
+            x: min(0px, inner.width - self.width);
+            y: 0;
+            height: parent.height;
+            text: root.mask;
+            font-family: Theme.face-serif;
+            font-size: Theme.size-body;
+            color: Theme.ink;
+            vertical-alignment: center;
+        }
+
+        // A LABEL, in the field's own clipped inset.
+        if root.text == "" && root.placeholder != "": Text {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            text: root.placeholder;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-value;
+            color: Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+}
+
+// --- the rename sheet -------------------------------------------------------
+//
+// The keyboard's first consumer, and it is deliberately the shape of stock's
+// own Create-new-collection modal (IMG_2533): a bordered box with a heading, a
+// single field and two buttons, with the keyboard under it covering the
+// navigation. That photograph is the closest thing in the reference set to
+// what this does, and its box measures 888 px wide on this panel, which is
+// within eight pixels of the 880 the delete confirmation already uses. So the
+// width is stock's and ours at the same time.
+//
+// Two ways it deliberately differs from ConfirmDelete, and both are about what
+// is at risk:
+//
+//   1. A TAP OUTSIDE DOES NOT DISMISS IT. The delete box cancels on any stray
+//      tap, because there the risk is deleting a file by accident and the safe
+//      answer is to do nothing. Here the risk runs the other way: what a stray
+//      tap would destroy is the name the reader has just spent half a minute
+//      typing on a 400 ms panel. So the scrim swallows, and Cancel is explicit.
+//
+//   2. CANCEL IS ON THE LEFT AND THE COMMIT ON THE RIGHT, which is stock's
+//      order and the ordinary one. The delete box reverses its buttons because
+//      the bin that opens it sits against the right bezel, so a repeated tap
+//      lands on the right and that button has to be the safe one. The rename
+//      pencil is inboard of the bin and nothing here destroys a file, so there
+//      is nothing to protect against and no reason to surprise anyone.
+export component RenameSheet inherits Rectangle {
+    /// What is in the field. Two-way: Rust seeds it with the current name when
+    /// the sheet is raised and reads it back when the rename is committed.
+    ///
+    /// There is no second copy of it anywhere. The keyboard does not hold the
+    /// text, it dispatches keystrokes at the window, and this TextInput is
+    /// what receives them - which is exactly why a terminal or a search box
+    /// will need no new plumbing at all.
+    in-out property <string> text;
+    /// The UTF-8 offset the caret opens at, from files::stem_bytes.
+    in property <int> caret: 0;
+    in property <bool> is-dir: false;
+    /// Why the last commit was refused. The sheet STAYS OPEN when this is set,
+    /// with the typing still in it: a refusal that closed the sheet would
+    /// throw the name away and tell the reader to type it again.
+    in property <string> notice;
+    in property <string> commit-label: "Rename";
+    /// The sheet's own heading. It defaults to what this sheet has always
+    /// said, so every existing caller is unchanged; round 26's Files app
+    /// raises the same sheet to make a folder, and a second copy of the field,
+    /// the caret rule and the refusal that keeps the typing would have been
+    /// two things to keep right.
+    in property <string> title: root.is-dir ? "Rename this folder" : "Rename this file";
+
+    /// THE SURFACE THIS SHEET IS RAISED ON (round 41c), and the box's own top
+    /// with it. Both are properties rather than Theme's own numbers for one
+    /// caller: the Notes app follows all four ways up, and on the landscape
+    /// there are 624 px above the board rather than 1040, so a box left at
+    /// `rename-y` would be half under the keyboard. Every other caller in this
+    /// tree draws on the fixed portrait and passes nothing, which is what
+    /// these defaults are.
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+    in property <length> box-y: Theme.rename-y;
+
+    callback cancelled();
+    callback committed();
+
+    x: 0;
+    y: 0;
+    width: root.surface-w;
+    height: root.surface-h;
+    background: transparent;
+
+    // Focus the field as the sheet appears. This is the whole of the
+    // keyboard's visibility trigger: focusing a TextInput sets Slint's own
+    // TextInputInterface.text-input-focused, and ui/app.slint shows the board
+    // while that is true. Nothing here knows the keyboard exists.
+    // Swallows, and does not cancel. See point 1 above.
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    box := Rectangle {
+        x: (root.surface-w - Theme.rename-w) / 2;
+        y: root.box-y;
+        width: Theme.rename-w;
+        height: Theme.rename-h;
+        background: Theme.paper;
+        border-color: Theme.ink;
+        border-width: 3px;
+        border-radius: 12px;
+
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: box.width;
+            height: box.height;
+        }
+
+        Text {
+            x: Theme.card-pad;
+            y: 44px;
+            width: box.width - 2 * Theme.card-pad;
+            text: root.title;
+            font-family: Theme.face-head;
+            font-size: 48px;
+            color: Theme.ink;
+            // A LABEL, in the sheet's own column.
+            overflow: elide;
+        }
+
+        // The field. One definition for all three surfaces that take
+        // typing: see TextField at the top of this file.
+        TextField {
+            // IN THE BOX'S OWN FRAME, and it lands on Theme's own coordinates
+            // when the box is where the portrait puts it: `field-x` is
+            // `(page-w - rename-w) / 2 + card-pad` and `field-y` is
+            // `rename-y + 140px`, so these two numbers ARE those two on the
+            // surface every caller but the Notes app draws on. That matters
+            // beyond tidiness: this rectangle is a two-tone zone and the
+            // launcher tells Rust where it is from Theme.field-*, and a field
+            // drawn at one place and quantised at another would show a hard
+            // edge across half of itself.
+            x: Theme.card-pad;
+            y: Theme.field-y - Theme.rename-y;
+            width: Theme.field-w;
+            height: Theme.field-h;
+            text <=> root.text;
+            caret: root.caret;
+            autofocus: true;
+            accepted => { root.committed(); }
+        }
+
+        // Why the last commit was refused, in words, where the reader is
+        // looking. Ink rather than the secondary grey, for the same waveform
+        // reason the field's border is.
+        if root.notice != "": Text {
+            x: Theme.card-pad;
+            y: 256px;
+            width: box.width - 2 * Theme.card-pad;
+            height: 52px;
+            text: root.notice;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-label;
+            color: Theme.ink;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+
+        // Cancel on the left, commit on the right. Both 120 px tall, which
+        // clears Onyx's 101 px edge minimum: stock's own buttons measure about
+        // 68, and the rule when stock is under the minimum is to grow ours
+        // rather than trim the target.
+        Rectangle {
+            x: Theme.card-pad;
+            y: 318px;
+            width: (box.width - 3 * Theme.card-pad) / 2;
+            height: Theme.confirm-button-h;
+            background: Theme.paper;
+            border-color: Theme.ink;
+            border-width: 3px;
+            border-radius: 8px;
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                text: "Cancel";
+                font-family: Theme.face-sans;
+                font-size: 36px;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                // A LABEL, in the button's own box.
+                overflow: elide;
+            }
+            TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                clicked => {
+                    root.cancelled();
+                }
+            }
+        }
+
+        Rectangle {
+            x: box.width - Theme.card-pad - (box.width - 3 * Theme.card-pad) / 2;
+            y: 318px;
+            width: (box.width - 3 * Theme.card-pad) / 2;
+            height: Theme.confirm-button-h;
+            background: Theme.ink;
+            border-radius: 8px;
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                text: root.commit-label;
+                font-family: Theme.face-sans;
+                font-size: 36px;
+                color: Theme.paper;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                // A LABEL, in the button's own box.
+                overflow: elide;
+            }
+            TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                clicked => {
+                    root.committed();
+                }
+            }
+        }
+    }
+}
+
+// --- the place sheet ---------------------------------------------------------
+//
+// The keyboard's second consumer, and the whole point of how the first one was
+// built: it needed no new plumbing. A focused TextInput raises the board, the
+// commit key emits Key::Return, the field raises `accepted`, and this turns
+// that into `committed` - the identical four links the rename walks.
+//
+// It is a SEARCH rather than a commit, which is the one thing it does
+// differently and the reason it is a second component rather than a flag on
+// the first. The heading asks a question, the commit key says "Search"
+// (src/main.rs, PLACE_COMMIT), and there is no name to open with, so the field
+// starts empty and the caret starts at nothing.
+//
+// The two rules the rename sheet argues for hold here unchanged and for the
+// same reasons: a tap outside SWALLOWS rather than cancels, because what a
+// stray tap would throw away is typing on a 400 ms panel, and Cancel is on the
+// left with the commit on the right, because nothing here destroys anything.
+export component PlaceSheet inherits Rectangle {
+    in-out property <string> text;
+    in property <bool> masked: false;
+    in property <string> mask;
+    callback edited();
+    /// Why the last search came back the way it did, in the reader's own
+    /// words. The sheet is closed by the time most of these are written, so
+    /// this carries only what is worth saying while it is still open.
+    in property <string> notice;
+    in property <string> commit-label: "Search";
+    /// The question at the top of the box. It defaults to the Weather page's,
+    /// which was the only caller until round 29 put a catalogue's address and
+    /// a catalogue's search behind the same field.
+    in property <string> title: "Which town?";
+
+    callback cancelled();
+    callback committed();
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    box := Rectangle {
+        x: (Theme.page-w - Theme.rename-w) / 2;
+        y: Theme.rename-y;
+        width: Theme.rename-w;
+        height: Theme.rename-h + 90px;
+        background: Theme.paper;
+        border-color: Theme.ink;
+        border-width: 3px;
+        border-radius: 12px;
+
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: box.width;
+            height: box.height;
+        }
+
+        Text {
+            x: Theme.card-pad;
+            y: 44px;
+            width: box.width - 2 * Theme.card-pad;
+            text: root.title;
+            font-family: Theme.face-head;
+            font-size: 48px;
+            color: Theme.ink;
+            // A LABEL, in the sheet's own column.
+            overflow: elide;
+        }
+
+        // The same field the rename sheet raises, because it IS the same
+        // field: one component, three callers.
+        TextField {
+            x: Theme.field-x - box.x;
+            y: Theme.field-y - box.y;
+            width: Theme.field-w;
+            height: Theme.field-h;
+            text <=> root.text;
+            masked: root.masked;
+            mask: root.mask;
+            edited => { root.edited(); }
+            autofocus: true;
+            accepted => { root.committed(); }
+        }
+
+        if root.notice != "": Text {
+            x: Theme.card-pad;
+            y: 256px;
+            width: box.width - 2 * Theme.card-pad;
+            height: 140px;
+            text: root.notice;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-label;
+            color: Theme.ink;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+
+        Rectangle {
+            x: Theme.card-pad;
+            y: 408px;
+            width: (box.width - 3 * Theme.card-pad) / 2;
+            height: Theme.confirm-button-h;
+            background: Theme.paper;
+            border-color: Theme.ink;
+            border-width: 3px;
+            border-radius: 8px;
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                text: "Cancel";
+                font-family: Theme.face-sans;
+                font-size: 36px;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                // A LABEL, in the button's own box.
+                overflow: elide;
+            }
+            TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                clicked => {
+                    root.cancelled();
+                }
+            }
+        }
+
+        Rectangle {
+            x: box.width - Theme.card-pad - (box.width - 3 * Theme.card-pad) / 2;
+            y: 408px;
+            width: (box.width - 3 * Theme.card-pad) / 2;
+            height: Theme.confirm-button-h;
+            background: Theme.ink;
+            border-radius: 8px;
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                text: root.commit-label;
+                font-family: Theme.face-sans;
+                font-size: 36px;
+                color: Theme.paper;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                // A LABEL, in the button's own box.
+                overflow: elide;
+            }
+            TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                clicked => {
+                    root.committed();
+                }
+            }
+        }
+    }
+}
+
+// --- the Wi Fi network login page --------------------------------------------
+//
+// The keyboard's third consumer, stock's IMG_2649, and the first one that is a
+// PAGE rather than a sheet. Stock draws no box: a back chevron, a title with no
+// rule under it, a sentence naming the network, a field the full width of the
+// page, a "Show password" tick, and the board underneath with its commit key
+// reading Join.
+//
+// It is here rather than in ui/screens.slint because it is a keyboard surface,
+// and everything that raises the board lives beside the board. The chain is the
+// same four links the rename and the place sheet walk, and it needed no new
+// plumbing again: a focused TextInput raises the keyboard, the commit key emits
+// Key::Return, the field raises `accepted`, and this turns that into
+// `committed`.
+//
+// TWO FIELDS WHEN A NETWORK IS BEING ADDED BY HAND. A hidden network is in no
+// scan by definition, so "Add network" opens this page with the name to fill in
+// as well as the password. That is why TextField's focus is a tap on the box
+// rather than something the page reaches in and does: with two fields on a
+// surface, which one is being typed into is the reader's choice.
+//
+// A FAILED JOIN LEAVES THIS PAGE UP with the typing still in it and the reason
+// in words, which is the rename sheet's rule and it holds for the same reason:
+// what a page that closed itself would throw away is half a minute of typing on
+// a 400 ms panel, and the reader is one character away from a password that
+// works.
+export component WifiLoginScreen inherits Rectangle {
+    /// The network being joined. Two-way while `adding`, because then it is a
+    /// field the reader fills in rather than a name the scan supplied.
+    in-out property <string> ssid: "";
+    in-out property <string> password: "";
+    /// One bullet per character of the password, composed in src/wifi.rs.
+    in property <string> mask: "";
+    /// Opened by "Add network" rather than by a row.
+    in property <bool> adding: false;
+    in-out property <bool> show-password: false;
+    /// Why the last attempt was refused, in the helper's own words.
+    in property <string> notice: "";
+    /// A join is out. The page says so where the reason would go.
+    in property <bool> joining: false;
+
+    callback back();
+    callback committed();
+    callback show-toggled();
+    /// A character went in or came out, so the mask needs recomposing. Rust
+    /// does it, because a repeat count is arithmetic and .slint has none.
+    callback password-edited();
+
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+
+    property <length> pass-y:
+        root.adding ? Theme.wifi-field-y + Theme.wifi-field-gap : Theme.wifi-field-y;
+
+    PageHead {
+        x: 0;
+        y: 0;
+        title: "Wi Fi network login";
+        rule: false;
+        back-pressed => { root.back(); }
+    }
+
+    // Stock's sentence, with the network's name in it. Composed here rather
+    // than in Rust because it is copy with one slot in it, and the guard test
+    // that keeps this UI's words in a reader's register walks .slint literals.
+    Text {
+        x: Theme.margin;
+        y: 288px;
+        width: Theme.page-w - 2 * Theme.margin;
+        text: root.adding
+            ? "Type the name of the network and its password."
+            : "The network \"\{root.ssid}\" requires a password.";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    if root.adding: TextField {
+        x: Theme.wifi-field-x;
+        y: Theme.wifi-field-y;
+        width: Theme.wifi-field-w;
+        height: Theme.wifi-field-h;
+        text <=> root.ssid;
+        placeholder: "Network name";
+        autofocus: true;
+        accepted => { root.committed(); }
+    }
+
+    TextField {
+        x: Theme.wifi-field-x;
+        y: root.pass-y;
+        width: Theme.wifi-field-w;
+        height: Theme.wifi-field-h;
+        text <=> root.password;
+        placeholder: "WPA/WPA2 password";
+        mask: root.mask;
+        masked: !root.show-password;
+        edited => { root.password-edited(); }
+        // The name field takes the focus when there is one, because that is
+        // the field the reader has to fill in first.
+        autofocus: !root.adding;
+        accepted => { root.committed(); }
+    }
+
+    TickRow {
+        y: root.pass-y + Theme.wifi-show-gap;
+        label: "Show password";
+        rule: false;
+        checked: root.show-password;
+        toggled => { root.show-toggled(); }
+    }
+
+    // What the last attempt did, where the reader is looking. Ink rather than
+    // the secondary grey, for the same waveform reason the field's border is,
+    // and because a refusal in a lighter tone than the thing that was refused
+    // is a refusal that gets missed.
+    if root.notice != "" || root.joining: Text {
+        x: Theme.margin;
+        y: root.pass-y + Theme.wifi-show-gap + Theme.row-h + 12px;
+        width: Theme.page-w - 2 * Theme.margin;
+        text: root.joining ? "Joining..." : root.notice;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-value;
+        color: Theme.ink;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+}
+
+// --- search -------------------------------------------------------------------
+//
+// The keyboard's fourth consumer and its second PAGE, from stock's IMG_2525: a
+// back chevron and a title with no rule under it, a bordered field the full
+// width of the page with a magnifier inside its left-hand end, and the board
+// underneath with its commit key reading Go.
+//
+// WHAT IS DROPPED FROM THE PHOTOGRAPH is the scope selector at the right-hand
+// end of stock's field - "Kobo Store" with a chevron, which opens a list of
+// five places to look (IMG_2526). Four of those five are the store, a purchase
+// history, the book you have open and a dictionary, none of which exists on
+// this device; the fifth is your library. With one scope there is nothing to
+// choose between, and a control that offers one option is a control that reads
+// as broken. So the field runs the full width instead.
+//
+// THE RESULTS ARE LAID OUT IN RUST. src/search.rs decides which rows fit above
+// the board, gives each one its y, and puts the bands between them; this file
+// draws what it is handed. That inverts the rule the rest of these screens
+// follow and it is the keyboard's own reason: a list whose rows are two
+// different heights cannot be placed from an index, and the arithmetic that
+// works out where the fold falls is arithmetic .slint has none of.
+export component SearchScreen inherits Rectangle {
+    in-out property <string> query: "";
+    in property <[SearchRow]> rows;
+    /// The empty states, and the line about what did not fit. Composed in
+    /// src/search.rs, which is where the state that decides it lives.
+    in property <string> notice: "";
+    in property <length> notice-y: 0px;
+
+    callback back();
+    callback edited();
+    /// The commit key, which is a different question from the typing (round
+    /// 55). Every keystroke re-runs the match over the names already in
+    /// memory; this one asks the card to be read, which is the one thing on
+    /// this page that costs anything.
+    callback committed();
+    callback picked(int);
+
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+
+    PageHead {
+        x: 0;
+        y: 0;
+        title: "Search";
+        rule: false;
+        back-pressed => { root.back(); }
+    }
+
+    TextField {
+        x: Theme.wifi-field-x;
+        y: Theme.search-field-y;
+        width: Theme.wifi-field-w;
+        height: Theme.field-h;
+        text <=> root.query;
+        placeholder: "Books, apps and settings";
+        indent: 60px;
+        autofocus: true;
+        edited => { root.edited(); }
+        // THE COMMIT KEY HAS A JOB SINCE ROUND 55. Every keystroke re-runs
+        // the match over the names, the apps and the settings, which are all
+        // in memory; Go is what sends the search INSIDE the books, which is a
+        // read of the card and is therefore something a reader asks for rather
+        // than something four letters set off by themselves.
+        accepted => { root.committed(); }
+    }
+
+    // Stock's magnifier, inside the field's own border (IMG_2525).
+    //
+    // AFTER the field rather than before it, and that is not tidiness: a
+    // TextField draws its own paper, so a glyph declared above one is a glyph
+    // painted over. The field keeps `indent` clear at its left-hand end so the
+    // two never overlap.
+    IcSearch {
+        x: Theme.wifi-field-x + 24px;
+        y: Theme.search-field-y + (Theme.field-h - 44px) / 2;
+        size: 44px;
+        tone: Theme.ink;
+    }
+
+    // Placed, not laid out, and the y comes from Rust: see the header.
+    for row[i] in root.rows: Rectangle {
+        x: Theme.margin;
+        y: row.y;
+        width: Theme.page-w - 2 * Theme.margin;
+        height: row.band ? Theme.band-h : Theme.row-h;
+        background: transparent;
+
+        Text {
+            x: row.band ? 14px : 0;
+            y: row.band ? 0 : 8px;
+            height: row.band ? parent.height : 52px;
+            width: parent.width - 60px;
+            text: row.label;
+            font-family: row.band ? Theme.face-sans-bold : Theme.face-serif;
+            font-size: row.band ? Theme.size-label : Theme.size-row;
+            color: Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // Where it is: the folder a book is in, the line under an app's name,
+        // the page a setting is on.
+        if !row.band && row.sub != "": Text {
+            x: 0;
+            y: 58px;
+            width: parent.width - 60px;
+            text: row.sub;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-value;
+            color: Theme.grey-soft;
+            overflow: elide;
+        }
+
+        if !row.band: IcChevronRight {
+            x: parent.width - 38px;
+            y: (parent.height - 46px) / 2;
+            size: 46px;
+            tone: Theme.grey-soft;
+        }
+
+        if !row.band: Rectangle {
+            y: parent.height - 1px;
+            width: parent.width;
+            height: Theme.hairline;
+            background: Theme.grey-rule;
+        }
+
+        // A band takes the press and does nothing, which is the rule this
+        // whole UI is built on: the safety is in what the press does. See
+        // search::Page::picked, which answers a band with nothing.
+        TouchArea {
+            x: 0; y: 0; width: parent.width; height: parent.height;
+            clicked => { root.picked(i); }
+        }
+    }
+
+    if root.notice != "": Text {
+        x: Theme.margin;
+        y: root.notice-y;
+        width: Theme.page-w - 2 * Theme.margin;
+        text: root.notice;
+        font-family: Theme.face-serif;
+        font-size: 30px;
+        color: Theme.grey-mid;
+        wrap: word-wrap;
+    }
+}

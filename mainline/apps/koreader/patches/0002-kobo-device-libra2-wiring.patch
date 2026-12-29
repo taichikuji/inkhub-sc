@@ -1,0 +1,269 @@
+Wire the kobo backend's KoboIo table to the libra2-linux hardware.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the unpacked
+koreader-kobo-v2026.07.1.zip tree; upstream file
+frontend/device/kobo/device.lua. Three hunks, each transcribed from
+a source read this round (docs/koreader-port.md sections 2-4):
+
+1. The frontlight, wired to the two channels this device actually
+   has.
+
+   WHAT CHANGED SINCE THIS PATCH LAST SPOKE. Until round 6c this
+   hunk set hasFrontlight = no, and said the reason was that "the
+   libra2-linux mainline kernel carries no driver for it, so the
+   path is absent". That was true when it was written and it is
+   false now. This device has a working frontlight: two Awinic
+   AW99703 single-channel chips at 0x36, one per i2c bus, lit and
+   holding on the bench with the owner watching the panel
+   (DEVIATIONS 223).
+
+       /sys/class/backlight/0-0036   FL1, the WARM channel, bus 0
+       /sys/class/backlight/1-0036   FL2, the COOL channel, bus 1
+
+   Both report max_brightness 2047 (aw99703.c registers props with
+   MAX_BRIGHTNESS, leds_aw99703.h:167). Which channel is which was
+   settled by eye with the device owner in the room and not with a
+   colourimeter; DEVIATIONS 223 says exactly that, and so does
+   mainline/src/libra2-launcher2/src/sysfs.rs, which addresses the
+   same two nodes by the same names. This is NOT the TI LM3630A that
+   Kobo's published E70K14 trees describe, and it is not upstream's
+   mxc_msp430 either.
+
+   So hasFrontlight goes back to upstream's yes, and the dead menu
+   entries the owner reported go with it: powerd guards its entire
+   frontlight init on that flag (frontend/device/kobo/powerd.lua:135)
+   and the menu builds its frontlight section on it
+   (frontend/ui/elements/common_settings_menu_table.lua:32).
+
+   WHICH SysfsLight ARRANGEMENT, AND WHY THE OTHER ONE CANNOT WORK.
+   frontend/device/sysfs_light.lua offers exactly two, and the choice
+   is forced rather than preferred:
+
+     - the MIXER arrangement (:70-86) writes the 0-100 brightness
+       RAW into one file and the warmth into a second "colour" file
+       that the chip's driver mixes internally. Upstream's KoboIo
+       used it: mxc_msp430.0/brightness plus whichever of the three
+       colour files the automagic probe finds (:746-757). We have
+       none of those three files - our aw99703.c is a backlight
+       class driver with no colour attribute - so there is no mixer
+       to point at, and inventing one is the thing this project does
+       not do. It would also be dim: 100 of 2047 is half the level
+       this tree's own boot default uses
+       (mainline/rootfs/etc/init.d/S20libra2-display writes 200).
+
+     - the PER-CHANNEL arrangement (:87-109) takes DIRECTORIES and
+       writes <dir>/brightness and <dir>/bl_power itself
+       (_set_light_value, :123-132). Two backlight directories is
+       exactly what this hardware is.
+
+   The per-channel arrangement it is: white = the cool channel, red
+   = the warm one, green left unset so _set_light_value returns at
+   :124 rather than reaching for a third emitter we do not have.
+   Both sliders therefore drive real hardware. hasNaturalLightMixer
+   stays no, which is correct rather than a compromise: without a
+   mixer, warmth and brightness are written together in one call
+   (powerd :258-264), and warmth moved while the light is off does
+   nothing until it is on (:283-291). That is upstream's honest
+   behaviour for this shape of hardware, not a control that lies.
+
+   THE MAPPING - ROUND 7B REPLACED IT, AND THIS IS WHAT IT REPLACED.
+   Until 1 September this hunk set exponent 1 with equal gains of
+   0.2047, so that white + red came to 2047 * brightness / 100 at
+   every warmth. The reasoning was that our device tree selects the
+   part's LINEAR map (aw99703,map-type = <1>, DEVIATIONS 223) and
+   passes the code through unscaled (aw99703,bl-map = <3>), so code
+   is proportional to LED current, and that this made KOReader and
+   libra2-launcher2 mean the same thing by a percentage.
+
+   Both halves were true. The conclusion was still wrong, because
+   the LAUNCHER was wrong: linear in percent is not what stock does.
+   Beside a stock unit at 20% and 50% warmth ours was about twice as
+   bright, and at 100% it was 30% too dim, because the pair was
+   capped at one channel's full scale while stock runs it to 2,961
+   (DEVIATIONS 230). The agreement held; what the two agreed on was
+   the wrong curve.
+
+   So both writers now use Kobo's own table instead. It is an NTX
+   firmware item at raw sector 1030 of the stock card, eleven colour
+   rows by a hundred percents by two channels, decoded by
+   tools/frontlight-table.py; patch 0009 carries it into this tree as
+   a Lua module and patch 0008 adds the branch in sysfs_light.lua
+   that reads it. The gains, the offsets and the exponent are gone
+   with the formula that used them, and patch 0008's header says why
+   neither of upstream's other two arrangements can reach these
+   numbers.
+
+   max_value stays at 2047 rather than going with them. The table
+   never asks for more than 1942, so it is no longer what keeps a
+   write inside the part's range - but patch 0006 made the ceiling a
+   device setting precisely because upstream's 255 is wrong here, and
+   deleting it would put 255 back.
+
+   THE 255 CEILING is why patch 0006 exists. The clamps at :94-99
+   are hardcoded to 255, which on a 2047-code part is 12.5% of the
+   light it can give, and would leave KOReader's slider unable to
+   reach even twice the boot level while the launcher's reaches all
+   of it. 0006 makes that ceiling a device setting, default 255, and
+   max_value = 2047 here is what claims the rest.
+
+   Warmth is native 0-100 here, so nl_min and nl_max say so.
+   Upstream's nl_max = 10 and nl_inverted = true were the MIXER's
+   scale - their own comment says those keys are mandatory *if
+   frontlight_mixer is set* - and a native maximum of 10 would give
+   the warmth slider ten positions where the table interpolates
+   across a hundred. nl_inverted is dropped with it: it is read only
+   inside the mixer branch (:81-85). What it described is real and
+   still applies, though, and it is now written where it can be read
+   rather than implied by a flag: the table's colour rows run from
+   the warm string alone at 0 to the cool one alone at 10, so
+   _table_codes takes (100 - warmth). Upstream having said "inverted"
+   for this family is a small independent confirmation that 0..10 is
+   the scale we took the table from.
+
+   LEFT AS UPSTREAM LEAVES IT: ramp_off_delay. The AW99703 note at
+   :803-809 sets 0.5 s to work around the part's hardware smooth
+   ramp swallowing a series that ends at 0, but it only applies to
+   mixer devices, and our device tree turns that ramp off at both
+   ends (aw99703,turn-on-ramp = <0>, aw99703,turn-off-ramp = <0>),
+   so the behaviour it compensates for cannot arise here. Adding the
+   delay anyway would be a workaround for a quirk we disabled.
+
+   ONE ASSUMPTION, NAMED, WITH ITS ON-DEVICE CHECK. _set_light_value
+   writes bl_power before brightness, 31 for on and 0 for off
+   (:125-130). That is Kobo's convention and the INVERSE of the
+   backlight class ABI, where 0 is unblanked. It is inert on this
+   driver: aw99703_bl_update_status reads props.brightness directly
+   and never calls backlight_get_brightness, so props.power is never
+   consulted, and the core's bl_power_store validates nothing before
+   storing it. A future driver revision that honoured props.power
+   would blank the panel on every set instead. Nothing off the
+   device can prove the light actually moves; the check is to drag
+   the brightness slider and watch the panel, and to read back
+   /sys/class/backlight/1-0036/brightness and 0-0036/brightness and
+   see them sum to about 2047 * slider / 100.
+
+2. A bd71828_bat probe in the automagic_sysfs battery discovery.
+   Upstream probes "battery" (sunxi-era), then bd71827_bat (stock
+   NTX), then falls back to mc13892_bat (:736-743). The mainline
+   bd71828-power driver this kernel ships (CONFIG_CHARGER_BD71828=y)
+   registers its battery as "bd71828_bat"
+   (drivers/power/supply/bd71828-power.c, BAT_NAME "bd71828_bat",
+   bd71828_bat_desc.name at :667-668) - one name none of the three
+   upstream probes hit. Without the hunk every battery read lands on
+   the absent mc13892_bat path and the tolerant read helpers
+   (frontend/device/generic/powerd.lua:177-186, return 0 on missing
+   file) report a permanent 0%.
+
+3. INPUT_POWER_BUTTON and INPUT_SLEEP_COVER dropped from the
+   fbink_input_scan match mask (:875). The app contract reserves the
+   power key to the system (docs/apps.md section 4: S46 owns the
+   ~2s-hold poweroff; "Apps must not open the power-key node"), and
+   KOReader's scan would otherwise claim the bd71828-pwrkey node
+   (KEY_POWER classifies as INPUT_POWER_BUTTON, FBInk
+   fbink_input_scan.c:211-212 with PLATFORM_KEY_POWER = KEY_POWER,
+   fbink_input_scan.h:128). The sleep-cover flag is dropped with it:
+   our DTS emits the cover as EV_SW SW_LID
+   (mainline/dts/imx6sll-kobo-libra2.dts:158-173), which FBInk never
+   classifies as INPUT_SLEEP_COVER (it matches EV_KEY KEY_H/KEY_F1,
+   fbink_input_scan.h:129-130), so the flag could only ever match a
+   node we do not have - removed so the mask states our intent.
+   Pagination and touch survive untouched: our gpio-keys node carries
+   KEY_F23+KEY_F24, exactly FBInk's PLATFORM_KEY_PGPREV/PGNEXT pair
+   (fbink_input_scan.h:131-134), and the Elan hid-multitouch node
+   classifies INPUT_TOUCHSCREEN (protocol B + BTN_TOUCH + DIRECT).
+   Cover SW_LID events still arrive on the pagination node KOReader
+   opens; they fall into Input:handleGenericEv
+   (frontend/device/input.lua:1709-1714) and are dropped unmapped,
+   so the cover cannot suspend the reader.
+
+--- a/frontend/device/kobo/device.lua
++++ b/frontend/device/kobo/device.lua
+@@ -465,13 +465,45 @@
+     touch_mirrored_x = false,
+     display_dpi = 300,
+     hasNaturalLight = yes,
++    -- libra2-linux: this board's frontlight is two INDEPENDENT Awinic
++    -- AW99703 backlight class devices, one per channel, and no mixer -
++    -- not the stock mxc_msp430 brightness file plus an in-driver colour
++    -- file. Both channels report max_brightness 2047. What maps a
++    -- percentage onto them is Kobo's OWN lookup table, decoded from the
++    -- raw slot of a stock card, because a curve fitted to it is wrong by
++    -- up to 40% at the ends. The whole argument, with its sources, is in
++    -- the two patch headers:
++    -- mainline/apps/koreader/patches/0002-kobo-device-libra2-wiring.patch
++    -- mainline/apps/koreader/patches/0008-sysfs-light-lookup-table.patch
+     frontlight_settings = {
+-        frontlight_white = "/sys/class/backlight/mxc_msp430.0/brightness",
+-        -- Warmth goes from 0 to 10 on the device's side (our own internal scale is still normalized to [0...100])
+-        -- NOTE: Those three extra keys are *MANDATORY* if frontlight_mixer is set!
++        -- FL2 on i2c bus 1 is the COOL channel, FL1 on bus 0 the WARM
++        -- one (DEVIATIONS 223: an eyeball observation, not a colourimeter,
++        -- and the table's own columns agree with it). These are
++        -- directories here, not files: the branch appends /brightness and
++        -- /bl_power itself. green stays nil - there is no third emitter
++        -- and _set_light_value returns on nil.
++        frontlight_white = "/sys/class/backlight/1-0036",
++        frontlight_red = "/sys/class/backlight/0-0036",
++        -- Warmth is native 0..100 here, because the table is indexed by a
++        -- colour position this scale interpolates across. nl_max = 10 and
++        -- nl_inverted were the MIXER's scale and are gone with it; the
++        -- inversion nl_inverted described is spelled out inside
++        -- _table_codes instead, where it can be read.
+         nl_min = 0,
+-        nl_max = 10,
+-        nl_inverted = true,
++        nl_max = 100,
++        -- The largest code written to a channel. Upstream's default is
++        -- 255, which on this part is 12.5% of the light it can give. The
++        -- table never asks for more than 1942, so this is a ceiling that
++        -- is no longer load-bearing - kept because patch 0006 made it a
++        -- device setting and 255 would still be wrong here.
++        max_value = 2047,
++        -- Kobo's table, generated into the tree by patch 0009 from the
++        -- same image and the same tool as the launcher's own copy
++        -- (mainline/src/libra2-launcher2/src/frontlight_table.rs). With
++        -- this set, sysfs_light.lua consults no gain, offset or exponent
++        -- at all, so none is given: two mappings in one table is how the
++        -- dead one gets read by mistake.
++        frontlight_table = require("device/kobo/frontlight_table_e70k14"),
+     },
+     -- It would appear that the Libra 2 inherited its ancestor's quirks, and more...
+     -- c.f., https://github.com/koreader/koreader/issues/8414 & https://github.com/koreader/koreader/issues/8664
+@@ -738,6 +770,11 @@
+             self.battery_sysfs = "/sys/class/power_supply/battery"
+         elseif util.fileExists("/sys/class/power_supply/bd71827_bat") then
+             self.battery_sysfs = "/sys/class/power_supply/bd71827_bat"
++        elseif util.pathExists("/sys/class/power_supply/bd71828_bat") then
++            -- libra2-linux: the mainline bd71828-power driver names its
++            -- battery supply bd71828_bat (drivers/power/supply/
++            -- bd71828-power.c, BAT_NAME), not the stock bd71827_bat.
++            self.battery_sysfs = "/sys/class/power_supply/bd71828_bat"
+         else
+             self.battery_sysfs = "/sys/class/power_supply/mc13892_bat"
+         end
+@@ -872,7 +909,24 @@
+     -- We care about: the touchscreen, the stylus, the power button, the sleep cover, and pagination buttons
+     -- (and technically rotation events, but we'll get it with the device that provides the buttons on NTX).
+     -- We exclude keyboards to play nice with the ExternalKeyboard plugin, which will handle potential keyboards on its own.
+-    local match_mask = bit.bor(C.INPUT_TOUCHSCREEN, C.INPUT_TABLET, C.INPUT_POWER_BUTTON, C.INPUT_SLEEP_COVER, C.INPUT_PAGINATION_BUTTONS)
++    -- libra2-linux: the power key belongs to the system, not to apps
++    -- (docs/apps.md section 4; S46libra2-powerkey owns poweroff), so the
++    -- scan must not claim the bd71828-pwrkey node. The cover is EV_SW
++    -- SW_LID on this DTS and never classifies as INPUT_SLEEP_COVER
++    -- anyway (FBInk matches KEY_H/KEY_F1); dropped from the mask for
++    -- symmetry and intent.
++    --
++    -- INPUT_ROTATION_EVENT is ADDED, and it is the whole of round 8d's
++    -- KOReader change. The comment above is upstream's and it is not true
++    -- here: on stock the rotation codes ride on the NTX button device, so
++    -- the scan gets them free with the buttons. On this port they come
++    -- from libra2-orientd's own uinput node, which advertises EV_MSC
++    -- MSC_RAW and nothing else - FBInk classifies exactly that as
++    -- INPUT_ROTATION_EVENT (fbink_input_scan.c:317-331), and without the
++    -- flag KOReader never opens it. Everything after it already works:
++    -- hasGSensor is yes, gyroTranslation turns MSC_RAW 0x17..0x1a into
++    -- DEVICE_ROTATED_*, and the page keys swap with the rotation.
++    local match_mask = bit.bor(C.INPUT_TOUCHSCREEN, C.INPUT_TABLET, C.INPUT_PAGINATION_BUTTONS, C.INPUT_ROTATION_EVENT)
+     local devices = FBInkInput.fbink_input_scan(match_mask, C.INPUT_KEYBOARD, 0, dev_count)
+     if devices ~= nil then
+         for i = 0, tonumber(dev_count[0]) - 1 do

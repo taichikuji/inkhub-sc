@@ -1,0 +1,68 @@
+# Busybox config fragment for libra2-linux.
+#
+# kmod is unavailable in this build (it needs a shared library and the rootfs
+# is static only), so busybox has to cover module handling on its own. The
+# stock kernel's /lib/modules is grafted in from a backup image and may or may
+# not carry a usable modules.dep, so depmod has to be present to rebuild it.
+CONFIG_DEPMOD=y
+CONFIG_MODINFO=y
+CONFIG_FEATURE_MODPROBE_BLACKLIST=y
+
+# Used by installer/flash-rootfs.sh to read the size of the target partition
+# rather than trusting layout.conf.
+CONFIG_BLOCKDEV=y
+
+# Round 2b: the DHCP server on the USB gadget link.
+#
+# Round 1 expected the host to be given a static 192.168.2.1 by hand. On macOS
+# that had to be redone every time the gadget re-enumerated, which is every
+# resume, until a persistent service config was set up by hand. Leasing the
+# host its address instead means any host configures itself and keeps working
+# across a suspend. udhcpc was already in; udhcpd was not.
+CONFIG_UDHCPD=y
+CONFIG_FEATURE_UDHCP_PORT=y
+
+# Round 9d: network time.
+#
+# The clock is 1970 until something sets it, and at 1970 every certificate on
+# the internet is not yet valid - which is how the first live weather fetch on
+# the working unit failed while the network itself was fine (DEVIATIONS 302).
+# /usr/share/udhcpc/default.script.d/50libra2-network-up runs this once, in
+# one shot mode, the moment an address arrives, and the weather fetch runs
+# after it.
+#
+# The CLIENT only. FEATURE_NTPD_SERVER would make this device answer time
+# queries from the network it has just joined, which is a service nobody asked
+# for on a reader. FEATURE_NTP_AUTH is off with it: the pool is unauthenticated
+# anyway, and it is code that would never run.
+CONFIG_NTPD=y
+# CONFIG_FEATURE_NTPD_SERVER is not set
+# CONFIG_FEATURE_NTP_AUTH is not set
+#
+# And no /etc/ntp.conf reader either: the servers are NTP_SERVERS in
+# layout.conf, passed as -p, so there is one place they are named rather than
+# two that can disagree.
+# CONFIG_FEATURE_NTPD_CONF is not set
+
+# Round 9c-3 (DEVIATIONS 404): stage 2 of libra2-update names its own
+# writers through readlink on /proc/*/fd, and freezes the quiesced root with
+# fsfreeze when it can. Both are busybox defaults today; pinned so that a
+# default that moves cannot take the guard away without this file saying so.
+CONFIG_READLINK=y
+CONFIG_FSFREEZE=y
+
+# Round 9c-4 (DEVIATIONS 404, and the read-backs that followed it): dd needs
+# to be able to read past the kernel's cache.
+#
+# An install reads the partition it has just written and compares it with the
+# release. On builds 394 and 397 that read came back wrong twice, on a
+# partition that was perfect, because the launcher init had respawned was
+# reading the same device through the same cache while it was written. Nothing
+# is respawned during a write any more and every read-back is preceded by a
+# flush and a cache drop, which is what makes the read true; iflag=direct is
+# the belt to those braces, and it is one option away.
+#
+# FEATURE_DD_IBS_OBS is what carries iflag, oflag, ibs, obs and conv in this
+# applet. The updater PROBES for it rather than assuming it, and says in the
+# log which way it read, so an image built without this still installs.
+CONFIG_FEATURE_DD_IBS_OBS=y

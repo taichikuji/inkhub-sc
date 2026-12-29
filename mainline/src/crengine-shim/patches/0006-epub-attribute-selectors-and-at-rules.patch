@@ -1,0 +1,178 @@
+EPUB attribute prefixes follow the engine's existing local-name matching.
+Skip unsupported at-rules as complete balanced constructs, and retain the
+first selector after @namespace. This does not implement namespace URI
+resolution or evaluate @media/@supports conditions.
+
+diff --git a/crengine/src/lvstsheet.cpp b/crengine/src/lvstsheet.cpp
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -442,16 +442,46 @@
+ }
+ 
+ static bool next_property(const char*& str) {
+-    // todo:
+-    // https://www.w3.org/TR/CSS2/syndata.html#parsing-errors
+-    // User agents must handle unexpected tokens encountered while
+-    // parsing a declaration by reading until the end of the
+-    // declaration, while observing the rules for matching pairs
+-    // of (), [], {}, "", and '', and correctly handling escapes.
+-    while (*str && *str != ';' && *str != '}')
++    // Recover one declaration while respecting CSS strings, escapes,
++    // comments and nested blocks. A semicolon inside an unknown value
++    // must not expose its following text as a new declaration.
++    int braces = 0;
++    int brackets = 0;
++    int parentheses = 0;
++    char quote = 0;
++    while (*str) {
++        char ch = *str;
++        if (quote) {
++            str++;
++            if (ch == '\\' && *str) str++;
++            else if (ch == quote) quote = 0;
++            continue;
++        }
++        if (ch == '\\' && str[1]) {
++            str += 2;
++            continue;
++        }
++        if (ch == '/' && str[1] == '*') {
++            str += 2;
++            while (*str && !(*str == '*' && str[1] == '/')) str++;
++            if (*str) str += 2;
++            continue;
++        }
++        if (ch == '\'' || ch == '"') quote = ch;
++        else if (ch == '(') parentheses++;
++        else if (ch == ')' && parentheses) parentheses--;
++        else if (ch == '[') brackets++;
++        else if (ch == ']' && brackets) brackets--;
++        else if (ch == '{') braces++;
++        else if (ch == '}') {
++            if (!braces && !brackets && !parentheses) break;
++            if (braces) braces--;
++        } else if (ch == ';' && !braces && !brackets && !parentheses) {
++            str++;
++            break;
++        }
+         str++;
+-    if (*str == ';')
+-        str++;
++    }
+     return skip_spaces(str);
+ }
+ 
+@@ -4040,6 +4070,15 @@
+     skip_spaces(str);
+     if (!parse_ident(str, attrname))
+         return NULL;
++    // EPUB selectors use [epub|type~="noteref"]. Attribute lookup in
++    // this engine already uses LXML_NS_ANY: retain the local name, as
++    // its built-in EPUB stylesheet does. This is not URI namespace matching.
++    // A |= operator is different and must retain its existing meaning.
++    if (*str == '|' && str[1] != '=') {
++        str++;
++        if (!parse_ident(str, attrname))
++            return NULL;
++    }
+     skip_spaces(str);
+     attrvalue[0] = 0;
+     bool parse_trailing_i = false;
+@@ -4282,6 +4321,55 @@
+     }
+ }
+ 
++// Unknown at-rules are one complete CSS construct, not a selector.
++// In particular @namespace ends at its semicolon, and an unsupported
++// @media/@supports block must not leak its inner rules into this sheet.
++static void skip_at_rule(const char*& str) {
++    int braces = 0;
++    int brackets = 0;
++    int parentheses = 0;
++    char quote = 0;
++    while (*str) {
++        char ch = *str++;
++        if (quote) {
++            if (ch == '\\' && *str)
++                str++;
++            else if (ch == quote)
++                quote = 0;
++            continue;
++        }
++        if (ch == '\\' && *str) {
++            str++;
++            continue;
++        }
++        if (ch == '/' && *str == '*') {
++            str++;
++            while (*str && !(*str == '*' && str[1] == '/'))
++                str++;
++            if (*str)
++                str += 2;
++            continue;
++        }
++        if (ch == '\'' || ch == '"') {
++            quote = ch;
++            continue;
++        }
++        if (ch == '(') parentheses++;
++        else if (ch == ')' && parentheses) parentheses--;
++        else if (ch == '[') brackets++;
++        else if (ch == ']' && brackets) brackets--;
++        else if (!parentheses && !brackets) {
++            if (ch == '{') braces++;
++            else if (ch == '}') {
++                if (!braces || --braces == 0)
++                    return;
++            } else if (ch == ';' && !braces) {
++                return;
++            }
++        }
++    }
++}
++
+ static bool skip_until_end_of_rule(const char*& str) {
+     while (*str && *str != '}')
+         str++;
+@@ -4472,13 +4560,17 @@
+     int rule_count = 0;
+     lUInt32 domVersionRequested = _doc->getDOMVersionRequested();
+     for (; *str;) {
++        if (!skip_spaces(str))
++            break;
++        if (*str == '@') {
++            if (!parseCharsetRule(str))
++                skip_at_rule(str);
++            continue;
++        }
+         // new rule
+         prev_selector = NULL;
+         bool err = false;
+         for (; *str;) {
+-            // parse charset, and... ignored it
+-            // just to avoid generating a parse error
+-            parseCharsetRule(str);
+             // parse selector(s)
+             // Have selector count number make the initial value
+             // of _specificity, so order of selectors is preserved
+@@ -4549,10 +4641,11 @@
+     // Parse rule '@charset' according https://developer.mozilla.org/en-US/docs/Web/CSS/@charset
+     if (!str || !*str)
+         return false;
++    const char* original = str;
+     skip_spaces(str);
+     if (*str == '@') {
+         str++;
+-        char word[64];
++        char word[512];
+         if (parse_ident(str, word)) {
+             lString8 keyword(word);
+             if (keyword == "charset") {
+@@ -4569,6 +4662,7 @@
+             }
+         }
+     }
++    str = original; // An unrecognized at-rule belongs to the caller.
+     return false;
+ }
+ 

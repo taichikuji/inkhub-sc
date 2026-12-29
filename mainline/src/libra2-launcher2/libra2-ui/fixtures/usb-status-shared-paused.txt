@@ -1,0 +1,6 @@
+gadget	ready
+cable	connected
+storage	shared
+card	unmounted
+holders	-
+paused	libra2-orientd

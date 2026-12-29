@@ -1,0 +1,12 @@
+# Nothing secret may ever land in this directory. The public keys are
+# committed by name below; anything that looks like a secret key is ignored so
+# that a mistyped path cannot put one in a commit.
+#
+# This is a second line of defence, not the first. The first is that
+# tools/release.sh writes the secret keys under ~/.config/inkhub/keys and
+# never anywhere near this repository.
+*.key
+*.sec
+*.secret
+!primary.pub
+!reserve.pub

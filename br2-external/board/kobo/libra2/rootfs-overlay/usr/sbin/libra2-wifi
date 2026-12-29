@@ -1,0 +1,655 @@
+#!/bin/sh
+#
+# libra2-wifi - the WiFi verbs, for the launcher and for a terminal.
+#
+# The libra2-bt shape, deliberately: one process per question, one line per
+# answer, a plain reason on stderr and a non-zero status whenever the answer is
+# no. The launcher runs this and reads its output, so anything that is not a
+# machine-readable line has to be on stderr and anything that failed has to say
+# so in the exit status.
+#
+#   libra2-wifi on              load the radio and start wpa_supplicant
+#   libra2-wifi off             stop wpa_supplicant and unload the radio
+#   libra2-wifi status          key<TAB>value lines: switch, radio, supplicant,
+#                               state, ssid, ip
+#   libra2-wifi scan            one network per line, strongest first:
+#                               ssid<TAB>signal<TAB>security<TAB>known|new
+#   libra2-wifi join SSID       join an open network
+#   ... | libra2-wifi join SSID join a secured one, passphrase on STDIN
+#   libra2-wifi forget SSID     remove a remembered network
+#   libra2-wifi known           remembered networks, one SSID per line
+#
+# WHY wpa_cli AND NOT THE CONTROL SOCKET DIRECTLY. wpa_cli is the client
+# wpa_supplicant ships for its own control interface and it is already in this
+# image (BR2_PACKAGE_WPA_SUPPLICANT_CLI=y). Speaking the socket protocol from a
+# shell script would be rebuilding what exists. The launcher can move to an
+# in-process client later without this file's contract changing, because the
+# contract is the lines above and not the mechanism behind them.
+#
+# THE PASSPHRASE NEVER REACHES A COMMAND LINE. It arrives on stdin and it is
+# turned into a PSK by wpa_passphrase, which also reads it on stdin
+# (wpa_passphrase.c: with no second argument it reads a line from stdin). What
+# goes to wpa_cli is the 64 character hash, which is derived from the words and
+# the SSID and is not the words. So the reader's password is never in argv,
+# never in /proc/<pid>/cmdline while another process is looking, never in a log
+# line and never written to the card in plain text. It is not encryption: the
+# hash works as the password for anyone who copies it off the card, which is
+# what wpa_supplicant.conf.example has always said.
+#
+# WHERE THE NETWORKS ARE KEPT. In the same wpa_supplicant.conf on the FAT
+# partition that a reader may have written by hand from a computer, through
+# wpa_supplicant's own save_config. There is exactly one file, so the page and
+# the hand-edited file cannot disagree, and a network joined from the page
+# survives a reflash of p1 like everything else on the card.
+#
+# POSIX sh, busybox ash on the device.
+#
+# shellcheck source=/dev/null
+
+set -u
+
+LAYOUT="${LIBRA2_WIFI_LAYOUT:-/etc/libra2-linux/layout.conf}"
+CLI="${LIBRA2_WIFI_CLI:-wpa_cli}"
+PASSPHRASE_TOOL="${LIBRA2_WIFI_PASSPHRASE:-wpa_passphrase}"
+INIT="${LIBRA2_WIFI_INIT:-/etc/init.d/S40libra2-wifi}"
+
+die() {
+	printf 'libra2-wifi: %s\n' "$*" >&2
+	exit 1
+}
+
+[ -f "${LAYOUT}" ] || die "no layout.conf at ${LAYOUT}"
+. "${LAYOUT}"
+
+WIFI_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${WIFI_CONF_SUBDIR}"
+SWITCH="${LIBRA2_WIFI_SWITCH:-${WIFI_DIR}/${WIFI_SWITCH_NAME}}"
+CONF="${LIBRA2_WIFI_CONF:-${WIFI_DIR}/wpa_supplicant.conf}"
+IFACE="${LIBRA2_WIFI_IFACE:-${WIFI_IFACE}}"
+CTRL="${LIBRA2_WIFI_CTRL:-${WIFI_CTRL_DIR}}"
+PROC_MODULES="${LIBRA2_WIFI_PROC_MODULES:-/proc/modules}"
+SYS_NET="${LIBRA2_WIFI_SYS_NET:-/sys/class/net}"
+
+TAB="$(printf '\t')"
+
+usage() {
+	cat <<'EOF'
+usage: libra2-wifi COMMAND [ARGS]
+
+  on                turn WiFi on. Writes the switch file that survives a
+                    reboot, then loads the radio and starts wpa_supplicant.
+  off               turn it off: stop wpa_supplicant and udhcpc, unload the
+                    module, and write the switch so the next boot agrees.
+  status            one "key<TAB>value" line each for switch, radio,
+                    supplicant, state, ssid, ip and connected signal (dBm).
+  scan              the networks in range, strongest first, one per line:
+                    ssid<TAB>signal<TAB>security<TAB>known|new
+  join SSID         join SSID. With a passphrase on STDIN for a secured
+                    network, with nothing on stdin for an open one. The
+                    network is remembered on success and forgotten again if
+                    the join fails.
+  disconnect        leave the current network; keep WiFi on and saved keys.
+  forget SSID       remove a remembered network and its key.
+  known             the remembered networks, one SSID per line.
+  borrow            bring a radio that idle-off took down back up, for a
+                    job that will give it back with idle-off (the hourly
+                    weather fetch). Refuses, changing nothing, unless the
+                    switch says on and the radio was idled off.
+
+Every command exits non-zero with a reason on stderr when it does not do what
+it was asked. The passphrase is read from stdin and never appears in a command
+line or a log.
+EOF
+}
+
+# have_cli - refuse early and plainly when there is no client to drive.
+have_cli() {
+	command -v "${CLI}" >/dev/null 2>&1 ||
+		die "no wpa_cli on this system (looked for \"${CLI}\").
+This image was built without BR2_PACKAGE_WPA_SUPPLICANT_CLI."
+}
+
+# run_wpa - run wpa_cli, keeping its exit status AND its words.
+#
+# Through a temporary file rather than a pipeline, for the reason libra2-bt's
+# run_ctl gives: in a pipeline the status a shell hands back is the LAST
+# command's, so a helper that parsed as it read would report how the parser got
+# on and never how the command went.
+WPA_OUT=""
+WPA_STATUS=0
+run_wpa() {
+	_tmp="$(mktemp 2>/dev/null)" || die "could not make a temporary file"
+	"${CLI}" -i "${IFACE}" -p "${CTRL}" "$@" >"${_tmp}" 2>&1
+	WPA_STATUS=$?
+	WPA_OUT="$(cat "${_tmp}")"
+	rm -f "${_tmp}"
+	return 0
+}
+
+# ok_or_fail - wpa_cli answers OK or FAIL in words, and exits 0 for both.
+#
+# Reading the status alone would call every refused command a success. Both are
+# read here, and either one is enough to call it a failure.
+ok_or_fail() {
+	[ "${WPA_STATUS}" -eq 0 ] || return 1
+	case "${WPA_OUT}" in
+	*FAIL*) return 1 ;;
+	esac
+	return 0
+}
+
+supplicant_running() {
+	command -v "${CLI}" >/dev/null 2>&1 || return 1
+	run_wpa ping
+	case "${WPA_OUT}" in
+	*PONG*) return 0 ;;
+	esac
+	return 1
+}
+
+# --- IDLED-OFF MARKER BEGIN ---
+#
+# Transparent idle (round 91) powers the radio down between uses while leaving
+# the switch saying on, which is the state stock sits in: the icon reads Wi-Fi
+# enabled and crossed out. Without a marker every later command could not tell
+# that state apart from a radio that failed, and would tell a reader to "turn
+# Wi-Fi off and on again" about a device whose icon says it is on.
+#
+# So idle-off leaves this file, and need_supplicant brings the radio back when
+# it finds it. on and off both remove it, because after either of those the
+# switch and the radio agree again and nothing needs healing.
+IDLED="${LIBRA2_WIFI_IDLED:-/run/libra2-wifi-idled}"
+
+idled_mark() { : >"${IDLED}" 2>/dev/null || true; }
+idled_clear() { rm -f "${IDLED}" 2>/dev/null || true; }
+idled_is_set() { [ -e "${IDLED}" ]; }
+# --- IDLED-OFF MARKER END ---
+
+need_supplicant() {
+	# The radio this daemon idled off comes back HERE, on the first Wi-Fi
+	# thing a person asks for, and nowhere else. Justin ruled on 22
+	# September 2026 that a reader taps Connect for an intentional connect
+	# rather than the radio returning because a menu opened, so this heals
+	# the switch-versus-radio mismatch and joins nothing by itself: the
+	# scan and the join above it are still the reader's own doing.
+	if ! supplicant_running && idled_is_set && [ "$(switch_state)" = on ]; then
+		idled_clear
+		run_init start || true
+	fi
+	supplicant_running ||
+		die "Wi-Fi is not responding. Turn Wi-Fi off and on again.
+(wpa_supplicant is not answering on ${CTRL}/${IFACE}; run \"libra2-wifi on\"
+first, and if it is already on, the WiFi log on the card says how far the
+last start got.)"
+}
+
+module_loaded() {
+	[ -r "${PROC_MODULES}" ] || return 1
+	cut -d' ' -f1 "${PROC_MODULES}" | grep -qx "$1"
+}
+
+# Which driver drives this radio on the kernel that is actually running. The
+# same choice S40libra2-wifi and /usr/sbin/wifi make, made the same way; see
+# S40's header for why it is copied rather than shared.
+case "$(uname -r)" in
+"${WIFI_STOCK_KERNEL_PREFIX}"*) WIFI_MODULE_SET="${WIFI_MODULES}" ;;
+*) WIFI_MODULE_SET="${WIFI_MODULES_MAINLINE}" ;;
+esac
+
+radio_state() {
+	for m in ${WIFI_MODULE_SET}; do
+		if module_loaded "${m}"; then
+			echo loaded
+			return 0
+		fi
+	done
+	if [ -e "${SYS_NET}/${IFACE}" ]; then
+		# No module of ours, but the interface is there: a driver built
+		# into the kernel, or one somebody loaded by hand.
+		echo present
+		return 0
+	fi
+	echo unloaded
+	return 0
+}
+
+iface_ipv4() {
+	ifconfig "${IFACE}" 2>/dev/null |
+		sed -n 's/.*inet addr:\([0-9][0-9.]*\).*/\1/p' | head -n 1
+}
+
+switch_state() {
+	[ -f "${SWITCH}" ] || {
+		echo absent
+		return 0
+	}
+	s="$(head -n 1 "${SWITCH}" 2>/dev/null | tr -d ' \t\r')"
+	case "${s}" in
+	on | off) echo "${s}" ;;
+	*) echo unknown ;;
+	esac
+	return 0
+}
+
+write_switch() {
+	want="$1"
+	dir="$(dirname "${SWITCH}")"
+	mkdir -p "${dir}" 2>/dev/null ||
+		die "Wi-Fi settings could not be saved. Check the device storage, then try again."
+	# Written to a neighbour and renamed, exactly as libra2-bt writes its
+	# own switch: a reader can never catch it half written, and rename over
+	# an existing name is still one operation on vfat.
+	{ printf '%s\n' "${want}" >"${SWITCH}.new"; } 2>/dev/null ||
+		die "Wi-Fi settings could not be saved. Check the device storage, then try again."
+	mv "${SWITCH}.new" "${SWITCH}" 2>/dev/null ||
+		die "Wi-Fi settings could not be saved. Check the device storage, then try again."
+}
+
+run_init() {
+	action="$1"
+	[ -x "${INIT}" ] ||
+		die "no ${INIT} on this system, so there is nothing to ${action}.
+The switch file has been written and will be read at the next boot of an image
+that has one."
+	"${INIT}" "${action}" 9>&- >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# The parsers
+# ---------------------------------------------------------------------------
+
+# known_ssids - the remembered networks, one per line.
+#
+# From the running supplicant when there is one, and from the config file on
+# the card when there is not. Both are needed: the page lists what the device
+# remembers while the radio is OFF, which is when there is no socket to ask.
+known_ssids() {
+	if supplicant_running; then
+		run_wpa list_networks
+		# network id / ssid / bssid / flags, tab separated, after a
+		# header line that has no tabs in it.
+		printf '%s\n' "${WPA_OUT}" | awk -F'\t' 'NF >= 2 && $1 ~ /^[0-9]+$/ { print $2 }'
+		return 0
+	fi
+	[ -f "${CONF}" ] || return 0
+	# ssid="Some network" out of the file the supplicant would have read.
+	sed -n 's/^[[:blank:]]*ssid="\(.*\)"[[:blank:]]*$/\1/p' "${CONF}"
+	return 0
+}
+
+# network_id SSID - the id wpa_supplicant holds for SSID, or nothing.
+network_id() {
+	run_wpa list_networks
+	printf '%s\n' "${WPA_OUT}" |
+		awk -F'\t' -v want="$1" 'NF >= 2 && $1 ~ /^[0-9]+$/ && $2 == want { print $1; exit }'
+}
+
+# security_word FLAGS - what a reader needs to know about a network's lock.
+#
+# One word, and WPA3 is named rather than folded into "secured": this
+# wpa_supplicant has no SAE, so a WPA3-only network cannot be joined and the
+# page should be able to say so instead of failing at the password sheet.
+#
+# THE WPA2-PSK TEST COMES FIRST. A router in WPA2/WPA3 transition mode
+# advertises both, [WPA2-PSK-CCMP][SAE][ESS], and every WPA2 client joins it
+# with a passphrase; only [WPA2-SAE-CCMP] with no WPA2-PSK anywhere is a
+# network this supplicant cannot join. Plain WPA, [WPA-PSK-TKIP], stays wpa. Bench, 2026-09-03: the owner's own router is
+# transition mode, stock joins it, and the old order named it wpa3 and refused.
+security_word() {
+	case "$1" in
+	*WPA2-PSK*) echo wpa2 ;;
+	*SAE*) echo wpa3 ;;
+	*WPA2*) echo wpa2 ;;
+	*WPA*) echo wpa ;;
+	*WEP*) echo wep ;;
+	*) echo open ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# The verbs
+# ---------------------------------------------------------------------------
+
+cmd_on() {
+	# The client is checked BEFORE the switch is written, exactly as
+	# libra2-bt checks bluetoothctl: writing "on" on an image that cannot
+	# carry it out would persist an intention nothing can act on, and every
+	# later boot would try. "off" is the safe word and must work anywhere.
+	have_cli
+	idled_clear
+	write_switch on
+	run_init start || die "Wi-Fi could not be turned on. Try again."
+	if supplicant_running; then
+		printf 'on\n'
+		return 0
+	fi
+	die "Wi-Fi is on but not responding. Turn Wi-Fi off and on again.
+(wpa_supplicant is not answering; the WiFi log on the card has the reason,
+usually that ${IFACE} never appeared because the radio module did not load.)"
+}
+
+cmd_off() {
+	write_switch off
+	run_init stop || die "Wi-Fi did not turn off completely. Try again."
+	# S40 is boot-tolerant and can return zero after a failed rmmod. Check
+	# the resulting radio state before claiming a successful power change.
+	[ "$(radio_state)" = unloaded ] ||
+		die "Wi-Fi did not turn off completely. Try again."
+	printf 'off\n'
+	return 0
+}
+
+# Disconnect without forgetting credentials or switching the radio off.
+cmd_disconnect() {
+	need_supplicant
+	run_wpa disconnect
+	ok_or_fail || die "Could not disconnect. Try again."
+	printf 'disconnect ok\n'
+}
+
+cmd_status() {
+	printf 'switch\t%s\n' "$(switch_state)"
+	printf 'radio\t%s\n' "$(radio_state)"
+
+	if ! supplicant_running; then
+		printf 'supplicant\tstopped\n'
+		printf 'state\t-\n'
+		printf 'ssid\t-\n'
+		printf 'ip\t-\n'
+		return 0
+	fi
+
+	printf 'supplicant\trunning\n'
+	run_wpa status
+	st="${WPA_OUT}"
+	state="$(printf '%s\n' "${st}" | sed -n 's/^wpa_state=//p' | head -n 1)"
+	ssid="$(printf '%s\n' "${st}" | sed -n 's/^ssid=//p' | head -n 1)"
+	printf 'state\t%s\n' "${state:-unknown}"
+	printf 'ssid\t%s\n' "${ssid:--}"
+	ip="$(iface_ipv4)"
+	printf 'ip\t%s\n' "${ip:--}"
+	if [ "$state" = COMPLETED ]; then
+		run_wpa signal_poll
+		signal="$(printf '%s\n' "$WPA_OUT" | sed -n 's/^RSSI=//p' | head -n 1)"
+		printf 'signal\t%s\n' "${signal:--}"
+	fi
+	return 0
+}
+
+cmd_scan() {
+	need_supplicant
+
+	# A scan already in flight answers FAIL-BUSY, which is not an error:
+	# the results of the one that is running are the results we want.
+	run_wpa scan
+	case "${WPA_OUT}" in
+	*FAIL-BUSY*) : ;;
+	*FAIL*) die "the radio refused to scan: ${WPA_OUT}" ;;
+	esac
+
+	# The card needs a few seconds to sweep the band before the results are
+	# worth reading. Bounded and named in layout.conf so the page and this
+	# helper cannot disagree about how long a refresh takes.
+	sleep "${WIFI_SCAN_SECONDS}"
+
+	run_wpa scan_results
+	results="${WPA_OUT}"
+	known="$(known_ssids)"
+
+	# scan_results is a header line with no tabs in it and then one tab
+	# separated row per BSS:
+	#   bssid <TAB> frequency <TAB> signal level <TAB> flags <TAB> ssid
+	# One SSID can be several BSSes; the strongest is the one that matters,
+	# so they are folded by SSID here rather than in the launcher. A hidden
+	# network has an empty SSID and there is nothing to draw for it.
+	printf '%s\n' "${results}" | awk -F'\t' -v known="${known}" '
+	BEGIN {
+		n = split(known, k, "\n")
+		for (i = 1; i <= n; i++)
+			if (k[i] != "") is_known[k[i]] = 1
+	}
+	NF >= 5 && $3 ~ /^-?[0-9]+$/ {
+		ssid = $5
+		if (ssid == "") next
+		if (!(ssid in best) || $3 + 0 > best[ssid] + 0) {
+			best[ssid] = $3 + 0
+			flags[ssid] = $4
+		}
+	}
+	END {
+		for (s in best)
+			printf "%s\t%d\t%s\t%s\n", s, best[s], flags[s],
+				(s in is_known) ? "known" : "new"
+	}
+	' | while IFS="${TAB}" read -r ssid signal flags state; do
+		[ -n "${ssid}" ] || continue
+		printf '%s\t%s\t%s\t%s\n' "${ssid}" "${signal}" \
+			"$(security_word "${flags}")" "${state}"
+	done | sort -t"${TAB}" -k2,2nr
+	return 0
+}
+
+# hex_ssid SSID - the SSID as hex, which is how it reaches wpa_cli.
+#
+# wpa_supplicant accepts an unquoted hex string wherever it accepts a quoted
+# SSID, and that is the only spelling with no quoting rules at all: an SSID
+# with a double quote or a backslash in it would otherwise have to be escaped
+# on the way through a shell, through wpa_cli's argument parser and into the
+# config file, and one of those three would get it wrong.
+hex_ssid() {
+	printf '%s' "$1" | od -An -tx1 | tr -d ' \n'
+}
+
+need_ssid() {
+	[ -n "${1:-}" ] || die "$2 needs a network name"
+	# An SSID that is really a flag would reach wpa_cli's own option parser.
+	case "$1" in
+	-*) die "\"$1\" starts with a dash, so it would be read as an option, not a network name" ;;
+	esac
+}
+
+# join_failed ID REASON - undo a join that did not work, then say why.
+#
+# The half-configured network is removed rather than left disabled: a page that
+# offers "forget" for a network that was never joined is a page describing
+# something the reader never did, and a saved config full of failed attempts is
+# a config nobody can read.
+join_failed() {
+	id="$1"
+	shift
+	if [ "${join_created:-0}" = 1 ]; then
+		run_wpa remove_network "${id}"
+	fi
+	run_wpa enable_network all
+	run_wpa save_config
+	die "$*"
+}
+
+cmd_join() {
+	need_ssid "${1:-}" join
+	ssid="$1"
+	need_supplicant
+
+	# The passphrase, on stdin and nowhere else. A terminal is not read
+	# from, so "libra2-wifi join SomeCafe" typed by hand joins an open
+	# network instead of hanging on a read nobody knew about.
+	pass=""
+	if [ ! -t 0 ]; then
+		pass="$(cat)"
+	fi
+
+	psk=""
+	if [ -n "${pass}" ]; then
+		command -v "${PASSPHRASE_TOOL}" >/dev/null 2>&1 ||
+			die "no wpa_passphrase on this system (looked for \"${PASSPHRASE_TOOL}\")"
+		# Both ends of this are stdin: the words come in on ours and go
+		# straight out on wpa_passphrase's. Nothing in between is a
+		# command line.
+		block="$(printf '%s' "${pass}" | "${PASSPHRASE_TOOL}" "${ssid}" 2>&1)"
+		# The commented "#psk=" line carries the plain words, so the
+		# pattern is anchored to a line that does NOT start with a #.
+		psk="$(printf '%s\n' "${block}" |
+			sed -n 's/^[[:blank:]]*psk=\([0-9a-f]*\)[[:blank:]]*$/\1/p' | head -n 1)"
+		if [ -z "${psk}" ]; then
+			# wpa_passphrase's own complaint, which for the usual
+			# mistake reads "Passphrase must be 8..63 characters".
+			reason="$(printf '%s\n' "${block}" | grep -v '^#' |
+				head -n 1 | sed 's/^[[:blank:]]*//')"
+			die "that password cannot be used: ${reason:-wpa_passphrase said nothing about why}"
+		fi
+	fi
+
+	# A saved network already carries its security settings. Reuse it when
+	# no replacement password was supplied; never turn it into an open entry.
+	join_created=0
+	id=""
+	if [ -z "${pass}" ]; then id="$(network_id "${ssid}")"; fi
+	if [ -z "${id}" ]; then
+		run_wpa add_network
+		id="$(printf '%s\n' "${WPA_OUT}" | grep -E '^[0-9]+$' | head -n 1)"
+		[ -n "${id}" ] ||
+			die "That network could not be added. (wpa_supplicant said: ${WPA_OUT})"
+
+		join_created=1
+		run_wpa set_network "${id}" ssid "$(hex_ssid "${ssid}")"
+		ok_or_fail || join_failed "${id}" "That network name was not accepted."
+
+		if [ -n "${psk}" ]; then
+			run_wpa set_network "${id}" psk "${psk}"
+			ok_or_fail || join_failed "${id}" "That password was not accepted."
+		else
+			run_wpa set_network "${id}" key_mgmt NONE
+			ok_or_fail || join_failed "${id}" "That network was not accepted."
+		fi
+	fi
+
+	# select_network disables every other network for the duration, which
+	# is what makes the chosen one the one that is tried. They are all
+	# enabled again below, before the config is saved, so a device that
+	# remembers three networks still walks into any of the three tomorrow.
+	run_wpa enable_network "${id}"
+	run_wpa select_network "${id}"
+	ok_or_fail || join_failed "${id}" "Joining that network could not start."
+
+	waited=0
+	while [ "${waited}" -lt "${WIFI_JOIN_TIMEOUT_SECONDS}" ]; do
+		run_wpa status
+		case "${WPA_OUT}" in
+		*wpa_state=COMPLETED*)
+			run_wpa enable_network all
+			run_wpa save_config
+			ok_or_fail ||
+				die "joined ${ssid}, but the network could not be saved to ${CONF}.
+The file needs update_config=1 in it for wpa_supplicant to be allowed to
+write it, and the card has to be mounted read-write."
+			printf 'join ok\n'
+			return 0
+			;;
+		esac
+		# A wrong password does not disconnect and it does not time out:
+		# wpa_supplicant marks the network temporarily disabled after
+		# the handshake fails, and list_networks is where that shows.
+		# Waiting for the timeout instead would tell the reader "could
+		# not connect" for something the device knows is a bad password.
+		run_wpa list_networks
+		case "$(printf '%s\n' "${WPA_OUT}" |
+			awk -F'\t' -v want="${id}" '$1 == want { print $4 }')" in
+		*TEMP-DISABLED*)
+			join_failed "${id}" "the password was not accepted by ${ssid}"
+			;;
+		esac
+		sleep 1
+		waited=$((waited + 1))
+	done
+
+	join_failed "${id}" "could not join ${ssid} within ${WIFI_JOIN_TIMEOUT_SECONDS}s"
+}
+
+cmd_forget() {
+	need_ssid "${1:-}" forget
+	ssid="$1"
+	need_supplicant
+
+	id="$(network_id "${ssid}")"
+	[ -n "${id}" ] || die "${ssid} is not one of the remembered networks"
+
+	run_wpa remove_network "${id}"
+	ok_or_fail || die "${ssid} could not be forgotten."
+	run_wpa save_config
+	ok_or_fail ||
+		die "removed ${ssid}, but the change could not be saved to ${CONF}.
+The file needs update_config=1 in it, and the card has to be mounted
+read-write."
+	printf 'forget ok\n'
+	return 0
+}
+
+cmd_known() {
+	known_ssids
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+# Serialize intentional radio changes with idle shutdown. Closing descriptor 9
+# for init children prevents long-lived DHCP/supplicant processes holding it.
+activity="${LIBRA2_WIFI_ACTIVITY:-/run/libra2-wifi-activity}"
+case "${cmd}" in
+on|off|disconnect|scan|join|forget)
+ printf '%s\n' "$$" >"${activity}" 2>/dev/null || true ;;
+esac
+case "${cmd}" in
+on|off|disconnect|scan|join|forget|idle-off|borrow)
+ exec 9>"${LIBRA2_WIFI_LOCK:-/run/libra2-wifi-operation.lock}"
+ flock -n 9 || die "Another Wi-Fi operation is finishing. Try again."
+ ;;
+esac
+case "${cmd}" in
+idle-off)
+ "${LIBRA2_RADIOD:-/usr/bin/libra2-radiod}" --wifi-can-idle 9>&- ||
+  die "Wi-Fi is in use; keeping it on."
+ # The switch is NOT written here: idle-off means the radio is down and
+ # Wi-Fi is still on, which is what the icon shows. cmd_off writes the
+ # switch, so the marker is set after it and the switch put back.
+ cmd_off
+ write_switch on
+ idled_mark ;;
+borrow)
+ # THE HOURLY WEATHER'S RADIO (23 September 2026). Justin asked for the
+ # weather to keep updating while the Kobo is in use, and the radio is idled
+ # off between uses (22 September ruling: Wi-Fi returns on Connect). This is
+ # the one other way back, and it is narrow: only a radio that idle-off took
+ # down with the switch still on, so a reader who turned Wi-Fi off is never
+ # overruled, and the caller hands it back with idle-off, which radiod still
+ # refuses while anything else is using Wi-Fi.
+ idled_is_set || die "Wi-Fi was not idled off; nothing to borrow."
+ [ "$(switch_state)" = on ] || die "Wi-Fi is switched off; not borrowing it."
+ idled_clear
+ run_init start || { idled_mark; die "Wi-Fi did not come back for the borrow."; }
+ printf 'borrowed\n' ;;
+on) cmd_on ;;
+# The reader's own off: switch and radio agree again, so an idled marker
+# from an earlier idle-off goes too (idle-off itself reuses cmd_off and then
+# sets the marker, which is why the clear is here and not in cmd_off).
+off) cmd_off && idled_clear ;;
+disconnect) cmd_disconnect ;;
+status) cmd_status ;;
+scan) cmd_scan ;;
+join) cmd_join "${1:-}" ;;
+forget) cmd_forget "${1:-}" ;;
+known) cmd_known ;;
+-h | --help | help)
+	usage
+	;;
+'')
+	usage >&2
+	exit 1
+	;;
+*)
+	printf 'libra2-wifi: no such command: %s\n' "${cmd}" >&2
+	usage >&2
+	exit 1
+	;;
+esac

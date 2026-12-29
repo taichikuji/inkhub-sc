@@ -1,0 +1,956 @@
+// Icons, drawn as paths on a 24x24 grid.
+//
+// Every one is authored against the reference photographs in
+// ~/Downloads/kobostockui/jpg, not improvised: Nickel's glyphs are light
+// single-weight strokes with open counters, and the status cluster keeps them
+// all at one optical size (IMG_2517).
+//
+// STROKE WIDTH IS IN DEVICE PIXELS AND DOES NOT SCALE WITH THE GLYPH, which
+// this file used to say the opposite of. The old comment read "1.7 on the
+// 24-grid ... about 3 device pixels at status size"; round 16c measured the
+// rendered ink and found 1.75 px on a 52px bar glyph and 1.76 px on a 210px
+// tile glyph, which is the same stroke at four times the size. Slint reads
+// stroke-width in the element's own pixels and the viewbox scales the path
+// under it, not the pen.
+//
+// So the number here is a device measurement, and it is stock's. Integrating
+// the ink across Nickel's search arc and across the three rules of its More
+// glyph in IMG_2517 gives 1.93 to 2.07 panel pixels, against our 1.75 - about
+// 4.2% of the glyph's own height either way once the glyphs are the same size.
+// 1.9 is that measurement at the box round 16c gives these glyphs, and it is
+// one number for the whole set, so the family stays single-weight from the
+// 52px slider buttons to the 210px dashboard cells.
+//
+// THE NUMBER ITSELF IS IN ui/theme.slint, as `icon-pen`, and it moved there in
+// round 35 so that one screen can multiply it: the app tile draws these same
+// four glyphs at one, three and five times this weight, at the reader's
+// choosing, and a second copy of the measurement is how the set would come to
+// disagree with itself. Nothing else passes `pen`, so the family is still
+// single-weight everywhere it was.
+
+import { Theme } from "theme.slint";
+
+component Glyph inherits Path {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+    /// The pen, in device pixels, for the callers that vary it. See above.
+    in property <length> pen: Theme.icon-pen;
+    width: self.size;
+    height: self.size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.tone;
+    stroke-width: root.pen;
+    fill: transparent;
+}
+
+// A mark whose weight is its AREA, drawn with no pen at all.
+//
+// Everything above is an outline at one stroke width, which is Nickel's idiom
+// and what makes this set read as one set. Two marks in it are not outlines:
+// the dot at the foot of the Wi-Fi fan, and the three rules of the menu glyph
+// on the item you are on. Stock draws both as solid ink.
+//
+// They have no stroke because STROKE WIDTH IS IN DEVICE PIXELS and does not
+// scale with the glyph (see the head of this file). A solid mark carrying a
+// pen as well as a fill is a mark whose ink is right at one size and wrong at
+// every other: the Wi-Fi fan is drawn at 70, 54 and 46 px in this UI, and a
+// 1.9px pen around a small disc is most of the disc at 46 and a third of it at
+// 70. What is drawn here is exactly the path, at every size.
+component Solid inherits Path {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+    width: self.size;
+    height: self.size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: root.tone;
+}
+
+// --- status cluster --------------------------------------------------------
+
+// The line that crosses a radio out, and the ONLY definition of it.
+//
+// A radio that is off is drawn at full ink weight with this line through it,
+// which is Nickel's own mark and the one this bar already used for Wi-Fi. It
+// is deliberately NOT a general "disabled" decoration that any glyph can opt
+// into: it belongs to Wi-Fi and Bluetooth, it means the radio is switched off,
+// and nothing else in this UI is drawn crossed out. Kept private to this file
+// so it cannot spread.
+//
+// One geometry, shared, so the two radios are struck at the same angle and the
+// same weight: a 45-degree line corner to corner across the 24 grid.
+component RadioSlash inherits Glyph {
+    commands: "M 5.0 4.6 L 19.6 19.2";
+}
+
+// Signal strength, and it actually varies.
+//
+// `commands` is read at COMPILE time, so no run-time value can ever reach a
+// path's geometry. A STROKE IS NOT read at compile time, so the whole fan is
+// three arcs that are always there and each one asks which of two tones it is
+// drawn in. That is fewer elements than one arc per condition, and it is what
+// stock does.
+//
+// ROUND 9D-2 TURNED THIS ROUND. Arcs above the reported strength used to be
+// omitted, on the argument that a light hairline on a two-level panel is
+// either invisible or drags the damaged rectangle onto the slow waveform.
+// fb-121512 is stock drawing this very list: `Ironside` at -83 dBm has its
+// inner arc and its dot at level 0 and the two arcs above them at 191, in a
+// panel whose other three rows are black throughout. So the fan is always
+// whole, the unlit arcs are `Theme.grey-fan`, and this is the one lighter tone
+// in this UI that is stock's own rather than a decoration of ours. Neither
+// concern applies here: a network list is not inside a two-tone zone, and it
+// repaints when a scan lands rather than under a finger.
+//
+// `bars` of `wifi::BARS_UNKNOWN` (-1) is every arc faint and the dot in ink,
+// which is the row the Wi-Fi panel draws from `status` in the seconds before a
+// scan has measured anything.
+export component IcWifi inherits Rectangle {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+    in property <int> bars: 3;
+    /// The arcs above `bars`. Stock's own weight, and the only place this UI
+    /// draws part of a mark lighter than the rest of it.
+    in property <color> faint: Theme.grey-fan;
+    // The radio is off, which is a different claim from "no signal". Off draws
+    // the whole fan with a slash through it, so the icon keeps its slot in the
+    // bar and still says what is true; the alternative - one lone dot, which
+    // is what bars 0 draws - reads as associated but out of range. The slot
+    // must not empty, because the cluster is laid out on a fixed pitch and a
+    // vanishing glyph would move the frontlight icon and its panel notch.
+    in property <bool> off: false;
+    in property <bool> disconnected: false;
+    in property <bool> connecting: false;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    if root.off: RadioSlash {
+        size: root.size;
+        tone: root.tone;
+    }
+
+    Glyph {
+        size: root.size;
+        tone: root.bars >= 3 || root.off ? root.tone : root.faint;
+        commands: "M 4.2 9.6 A 12.5 12.5 0 0 1 19.8 9.6";
+    }
+    Glyph {
+        size: root.size;
+        tone: root.bars >= 2 || root.off ? root.tone : root.faint;
+        commands: "M 7.2 13.2 A 8 8 0 0 1 16.8 13.2";
+    }
+    Glyph {
+        size: root.size;
+        tone: root.bars >= 1 || root.off ? root.tone : root.faint;
+        commands: "M 10.1 16.7 A 3.6 3.6 0 0 1 13.9 16.7";
+    }
+    // The base of the fan is the radio itself. It is drawn at every level,
+    // including none, so "associated but no signal" still reads as a Wi-Fi
+    // glyph.
+    //
+    // SOLID, AND A THIRD OF THE WIDTH IT WAS. It was a stroked circle, which
+    // on the glass is a small hollow ring hanging under the arcs, and it is
+    // the thing the owner named on build 294: stock's base is a filled dot
+    // and a small one. Measured off the stock half of bars-top-IMG_2654.jpg,
+    // at half maximum against the local paper: the dot covers 44 photo pixels,
+    // an equivalent diameter of 7.5, across a fan whose outer arc spans 105.
+    // That is 7.1% of the fan's own width, where the ring drew 21.3% of ours.
+    // This glyph's ink spans 16.25 units - 15.6 of path plus the pen either
+    // side - so stock's proportion is 1.16 units across and the radius is
+    // 0.58. It renders 3.4 px at the status bar's box of 70.
+    //
+    // The arc convention here is the one IcSun uses: the start point is the
+    // TOP of the circle and the centre is a radius below it, so a dot centred
+    // on 19.85 starts at 19.27. Stock puts 17% of the fan's width between the
+    // bottom of the third arc and the top of the dot, which at our geometry is
+    // 2.8 units under an arc whose ink ends at 16.49.
+    Solid {
+        size: root.size;
+        tone: root.tone;
+        commands: "M 12 19.27 A 0.58 0.58 0 1 1 11.99 19.27 Z";
+    }
+    if !root.off && (root.disconnected || root.connecting): Rectangle {
+        x: root.size * 16 / 24;
+        y: root.size * 16 / 24;
+        width: root.size * 8 / 24;
+        height: root.size * 8 / 24;
+        background: Theme.paper;
+    }
+    if !root.off && root.disconnected: Glyph {
+        size: root.size; tone: root.tone;
+        commands: "M 17 17 L 22 22 M 22 17 L 17 22";
+    }
+    if !root.off && root.connecting: Glyph {
+        size: root.size; tone: root.tone;
+        commands: "M 17 20 L 18 20 M 21 20 L 22 20";
+    }
+
+}
+
+// The rune, and the same slash Wi-Fi uses when the radio is off. A Rectangle
+// wrapper rather than a bare Glyph for exactly the reason IcWifi is one: the
+// slash is a second path, and which paths exist is the only lever a run-time
+// value has over geometry, since `commands` is read at compile time.
+export component IcBluetooth inherits Rectangle {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+    in property <bool> off: false;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    Glyph {
+        size: root.size;
+        tone: root.tone;
+        commands: "M 8.5 7.4 L 15.5 16.6 L 12 19.8 L 12 4.2 L 15.5 7.4 L 8.5 16.6";
+    }
+
+    if root.off: RadioSlash {
+        size: root.size;
+        tone: root.tone;
+    }
+}
+
+// The empty shell only. There is no `level` here: path data is compile-time,
+// so a level property on this element could never have moved anything, and a
+// property that cannot work is a promise the caller will believe. The charge
+// is drawn by IcBatteryFill, laid over this at the same size.
+export component IcBattery inherits Glyph {
+    // A wide glyph, as Nickel draws it: body and terminal nub.
+    //
+    // The body is DEEPER than it was. Stock's gauge in IMG_2517 measures 54.3
+    // x 26.0 panel pixels; at the bar's box ours came out 54.7 wide, which is
+    // stock's, and 21.1 tall, which is a fifth short. 7.9 to 16.1 puts the
+    // ink on 26.0. The nub grew with the body rather than staying where it
+    // was, so the two still read as one drawing.
+    commands: "M 2.6 7.9 L 18.4 7.9 L 18.4 16.1 L 2.6 16.1 Z M 19.4 10.4 L 21.2 10.4 L 21.2 13.6 L 19.4 13.6 Z";
+}
+
+export component IcBatteryFill inherits Rectangle {
+    in property <length> size: 40px;
+    // Empty until someone hands it a charge. 0.72 was a picture of a
+    // three-quarters-full battery that no gauge had ever reported.
+    in property <float> level: 0.0;
+    in property <color> tone: Theme.ink;
+    width: self.size;
+    height: self.size;
+    background: transparent;
+
+    // A Rectangle, not a Path: this is the one glyph whose geometry depends on
+    // a runtime value, and Slint reads path data at compile time.
+    // It tracks IcBattery's body, and it has to: the shell went from 8.6..15.4
+    // to 7.9..16.1 in round 16c, and a fill left where it was would have sat
+    // inside the shell with a white band under it.
+    Rectangle {
+        x: parent.width * (3.9 / 24);
+        y: parent.height * (9.2 / 24);
+        width: parent.width * (13.2 / 24) * root.level;
+        height: parent.height * (5.6 / 24);
+        background: root.tone;
+    }
+}
+
+// --- navigation ------------------------------------------------------------
+
+export component IcChevronRight inherits Glyph {
+    commands: "M 9.5 5.5 L 16 12 L 9.5 18.5";
+}
+
+export component IcChevronBack inherits Glyph {
+    commands: "M 14.5 5.5 L 8 12 L 14.5 18.5";
+}
+
+// Points down, because it opens a chooser rather than walking to a page. That
+// is the shape Nickel puts beside Bedtime in the frontlight panel (IMG_2499).
+export component IcChevronDown inherits Glyph {
+    commands: "M 5.5 9.5 L 12 16 L 18.5 9.5";
+}
+
+// The same shape turned over, for the open chooser: IMG_2528 shows the header
+// inverted and its chevron pointing up while the options are showing, so the
+// mark says "this is what closes it" rather than repeating the invitation.
+export component IcChevronUp inherits Glyph {
+    commands: "M 5.5 14.5 L 12 8 L 18.5 14.5";
+}
+
+// --- device ----------------------------------------------------------------
+
+export component IcSun inherits Glyph {
+    in property <bool> filled: true;
+    fill: root.filled ? root.tone : transparent;
+    // Body plus eight rays, the shape Nickel uses at both ends of its
+    // brightness slider (IMG_2499).
+    commands: "M 12 7.6 A 4.4 4.4 0 1 1 11.99 7.6 Z";
+}
+
+export component IcSunRays inherits Glyph {
+    commands: "M 12 1.4 L 12 4.0  M 12 20.0 L 12 22.6 M 1.4 12 L 4.0 12  M 20.0 12 L 22.6 12 M 4.5 4.5 L 6.3 6.3  M 17.7 17.7 L 19.5 19.5 M 19.5 4.5 L 17.7 6.3  M 6.3 17.7 L 4.5 19.5";
+}
+
+export component IcLock inherits Glyph {
+    commands: "M 6.8 10.6 L 17.2 10.6 L 17.2 19.4 L 6.8 19.4 Z M 9.0 10.6 L 9.0 8.0 A 3 3 0 0 1 15.0 8.0 L 15.0 10.6";
+}
+
+// Natural light uses this same crescent at both ends: outline for less
+// warmth and solid ink for more. A closed path keeps both variants legible.
+export component IcMoon inherits Glyph {
+    in property <bool> filled: false;
+    fill: root.filled ? root.tone : transparent;
+    commands: "M 18.4 15.6 A 7.6 7.6 0 1 1 8.6 5.4 A 8.2 8.2 0 0 0 18.4 15.6 Z";
+}
+
+// --- the top bar's remaining two -------------------------------------------
+//
+// Sync and search are in the bar because Nickel has them there (IMG_2517) and
+// the design is judged against Nickel side by side. Both are drawn in plain
+// ink, in every state, and both are tappable: each drops a card that says what
+// this device can and cannot do. Neither is ever crossed out - the slash means
+// "this radio is switched off" and belongs to Wi-Fi and Bluetooth alone.
+
+export component IcSync inherits Glyph {
+    // A circle open at the top right with a chevron head on the open end, which
+    // is the mark Nickel uses.
+    commands: "M 18.5 8.3 A 7.5 7.5 0 1 0 19.4 12.9 M 14.6 7.2 L 18.8 8.5 L 20.0 4.3";
+}
+
+export component IcSearch inherits Glyph {
+    commands: "M 10.6 4.4 A 6.2 6.2 0 1 1 10.59 4.4 Z M 15.1 15.1 L 20.0 20.0";
+}
+
+// --- the Bluetooth page's two ----------------------------------------------
+
+// The scanning mark: twelve radial ticks round a hollow centre, which is what
+// stock draws while its Bluetooth page is looking for devices (IMG_2636, big
+// in the middle of the page and small in the footer).
+//
+// TWO FRAMES AND NOT MORE, and the reason is the panel rather than the drawing.
+// `commands` is read at COMPILE time, so an angle cannot be a run-time value
+// and the only lever is which paths exist - IcWifi's own answer. That leaves a
+// choice of how many frames to author, and the answer is two: every frame
+// costs one GL16 partial over the spinner's rect, and this page turns one over
+// every scan cycle for as long as the reader is on it. Two frames half a tick
+// apart read as movement; twelve frames at any speed a partial can carry would
+// read as a stutter and cost six times the ink.
+export component IcSpinner inherits Rectangle {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+    /// 0 or 1. src/bt.rs turns the scan cycle count into it.
+    in property <int> frame: 0;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    if root.frame == 0: Glyph {
+        size: root.size;
+        tone: root.tone;
+        commands: "M 18.20 12.00 L 22.40 12.00 M 17.37 15.10 L 21.01 17.20 M 15.10 17.37 L 17.20 21.01 M 12.00 18.20 L 12.00 22.40 M 8.90 17.37 L 6.80 21.01 M 6.63 15.10 L 2.99 17.20 M 5.80 12.00 L 1.60 12.00 M 6.63 8.90 L 2.99 6.80 M 8.90 6.63 L 6.80 2.99 M 12.00 5.80 L 12.00 1.60 M 15.10 6.63 L 17.20 2.99 M 17.37 8.90 L 21.01 6.80";
+    }
+
+    if root.frame != 0: Glyph {
+        size: root.size;
+        tone: root.tone;
+        commands: "M 17.99 13.60 L 22.05 14.69 M 16.38 16.38 L 19.35 19.35 M 13.60 17.99 L 14.69 22.05 M 10.40 17.99 L 9.31 22.05 M 7.62 16.38 L 4.65 19.35 M 6.01 13.60 L 1.95 14.69 M 6.01 10.40 L 1.95 9.31 M 7.62 7.62 L 4.65 4.65 M 10.40 6.01 L 9.31 1.95 M 13.60 6.01 L 14.69 1.95 M 16.38 7.62 L 19.35 4.65 M 17.99 10.40 L 22.05 9.31";
+    }
+}
+
+// A question mark in a ring, which is the mark at the right-hand end of stock's
+// Bluetooth page footer (IMG_2636, IMG_2637).
+//
+// A Rectangle wrapper because the dot under the hook is an AREA and not an
+// outline: see Solid at the head of this file for why a small filled mark
+// carrying a 1.9px pen is a mark that is right at one size and wrong at every
+// other.
+export component IcHelp inherits Rectangle {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    Glyph {
+        size: root.size;
+        tone: root.tone;
+        // The ring, then the hook: up over the top, round to the right and
+        // down to where the stem stops short of the dot.
+        commands: "M 12 2.6 A 9.4 9.4 0 1 1 11.99 2.6 Z"
+            + " M 8.9 9.4 A 3.1 3.1 0 1 1 12 12.5 L 12 14.8";
+    }
+
+    Solid {
+        size: root.size;
+        tone: root.tone;
+        commands: "M 12 16.8 A 0.95 0.95 0 1 1 11.99 16.8 Z";
+    }
+}
+
+// --- the bottom bar --------------------------------------------------------
+//
+// Nickel's four: a house, books on a shelf, a compass and a stack of rules
+// (IMG_2517). EVERY ONE OF THEM IS INK, on the item you are on and on the
+// three you are not; the glyph FILLS and the label goes bold on the one you
+// are on, which is the whole of how Nickel marks it. Nothing here is dimmed.
+//
+// ALL FOUR FILL, and until round 16d only the house did. Three stock
+// photographs say what fill means for each mark:
+//
+//   IMG_2517  Home is the item you are on: the house is solid ink and the
+//             other four glyphs in the bar are outlines.
+//   IMG_2527  My Books is the item you are on: the books are solid ink and
+//             the house beside them is an outline.
+//   IMG_2536  More is the item you are on: its three rules do not fill,
+//             because a rule has no inside - they THICKEN. Measured against
+//             the rule pitch, which is the same geometry in both states and
+//             so is a scale nothing in a hand-held photograph can spoil, the
+//             ink is 0.390 of the pitch on the item you are on and 0.142 on
+//             the item you are not (IMG_2517's own More). Our pitch is 5.2
+//             units, so the two weights are 2.03 units and 0.74, and the
+//             second of those is the 1.9px pen this file already draws with.
+
+export component IcHome inherits Glyph {
+    in property <bool> filled: false;
+    fill: root.filled ? root.tone : transparent;
+    // SMALLER ON THE GRID THAN IT WAS, which is the opposite of the rest of
+    // this round and is measurement rather than taste. Stock's house is 40.2 x
+    // 41.2 panel pixels where its books are 47.8 x 42.3, so Nickel's house is
+    // the narrow one of the pair. Ours was drawn nearly corner to corner - 2.6
+    // to 21.4 across - and at the bar's new box it would have come out 53.8
+    // wide, half as wide again as stock's. 5.4 to 18.6 across and 5.0 to 18.4
+    // down puts the ink on 40.4 x 41.0.
+    commands: "M 12 5.0 L 18.6 11.6 L 16.6 11.6 L 16.6 18.4 L 7.4 18.4 L 7.4 11.6 L 5.4 11.6 Z";
+}
+
+// Three books and the shelf they stand on. Each book is three sides of a
+// rectangle drawn up off the shelf line, so filling closes it along the shelf
+// and the book goes solid; the shelf line itself encloses nothing and stays a
+// line. That is stock's active mark in IMG_2527, where the books are solid ink
+// and the gaps between them are still paper.
+export component IcBooks inherits Glyph {
+    in property <bool> filled: false;
+    fill: root.filled ? root.tone : transparent;
+    commands: "M 4.4 20.0 L 19.6 20.0 M 6.0 20.0 L 6.0 9.4 L 9.0 9.4 L 9.0 20.0 M 10.5 20.0 L 10.5 6.2 L 13.5 6.2 L 13.5 20.0 M 15.0 20.0 L 15.0 11.6 L 18.0 11.6 L 18.0 20.0";
+}
+
+// THE WEEK, AS SEVEN BARS: one a day for the last seven days, today at the
+// right, each one the day's share of the best day in the seven (round 47).
+//
+// NOT A PATH, unlike everything else in this file, and the head of this file is
+// the reason: `commands` is read at COMPILE time, so no run-time value can ever
+// reach a path's geometry - and every one of these seven heights is a
+// measurement somebody took this week. So the mark is seven rectangles of solid
+// ink, which is `Solid`'s idiom for a mark whose weight is its area, drawn with
+// no pen for `Solid`'s own reason.
+//
+// A DAY WITH NO READING IS A HAIRLINE AND NOT A GAP: a hole in a row of seven
+// cannot be read as a day, and a week with one heavy day in it would otherwise
+// be one bar standing on its own. It is drawn at the set's own line weight,
+// `Theme.icon-pen`, so the empty day is a line in the family's single weight
+// rather than a number this file chose for itself.
+//
+// The columns are the mark's own width in sevenths, five parts bar to two parts
+// paper, so the row reads as bars with air between them at whatever size it is
+// asked for.
+//
+// AND IT KEEPS THE SIDE BEARING EVERY OTHER MARK IN THIS FILE HAS (round 48).
+// From the bench on 6 September 2026, of the Reading stats card: the bars
+// "sit tight against the figure", where the weather card's sky glyph beside it
+// does not. Measured off that shot, 20260906-221929-home-47.png: the sun's ink
+// ends 21 px short of the temperature's first column and the bars ended 18 px
+// short of theirs, and the bars began ON the card's left edge where the sun
+// began 4 px inside it. The reason is that a path here is drawn between 1.4
+// and 22.6 of its 24 unit grid - `IcSkyClear`'s rays are the widest mark in
+// the set and that is where they stop - while seven rectangles laid across the
+// whole box fill it to the last unit. So the bars are laid inside THE SAME INK
+// BOX the sky marks keep, in both directions, and the two cards' glyphs are
+// one optical size with one gap to the figure beside them.
+export component IcWeekBars inherits Rectangle {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+    /// Seven fractions of the best day in the seven, oldest first. Composed in
+    /// src/stats.rs and published as a model, because a bar chart of a week is
+    /// exactly the thing a scene must not decide.
+    in property <[float]> bars;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    /// The paper a path in this file leaves inside its own box, in the box's
+    /// own length: 1.4 units of the 24 unit grid.
+    property <length> bearing: root.size * 1.4 / 24;
+    /// The mark itself, which is what the seven columns divide.
+    property <length> inner: root.size - 2 * root.bearing;
+
+    for h[i] in root.bars: Rectangle {
+        x: root.bearing + i * root.inner / 7;
+        width: root.inner * 5 / 49;
+        height: max(root.inner * h, Theme.icon-pen);
+        y: root.size - root.bearing - self.height;
+        background: root.tone;
+    }
+}
+
+// THE BOOK'S PROGRESS, AS A RING (round 62, mockup S2).
+//
+// A track the whole way round at the sliders' grey with the ink laid over it
+// from the top, clockwise, for the fraction of the book that has been read. It
+// is the one mark in this file whose GEOMETRY moves with a number, and the two
+// halves of it are drawn two different ways for that reason.
+//
+// THE TRACK IS A ROUNDED RECTANGLE and not a path: a circle whose radius never
+// changes is exactly what a border-radius of half the box draws, and the
+// software renderer inks that border at one weight the whole way round with no
+// arc arithmetic at all. It is the sliders' own track in a circle - the same
+// grey, and a pen instead of an 8 px bar.
+//
+// THE INK IS A PATH, IN TWO ARCS, and neither of them is ever more than half
+// the ring. `commands` is read at compile time (see the head of this file), so
+// the ink cannot be a command string with a number in it; it is `MoveTo` and
+// two `ArcTo` elements, whose properties ARE read at run time. Two rather than
+// one because an SVG arc from a point to itself draws nothing - a full ring
+// would vanish at exactly 100% - and because an arc of at most 180 degrees
+// needs no large-arc flag to say which way round it went. So the first goes to
+// the halfway point of the sweep and the second finishes it, and the pair is
+// right at every fraction from a hair to the whole.
+//
+// Nothing draws at 0: an arc of no length under a pen is a dot of ink where
+// the book has not been opened, which would be a claim about a measurement.
+export component IcRing inherits Rectangle {
+    in property <length> size: 112px;
+    in property <length> pen: Theme.home-card-ring-pen;
+    in property <color> tone: Theme.ink;
+    /// The unread part of the ring, at the sliders' own track level.
+    in property <color> track: Theme.grey-rule;
+    /// How far round the ink goes from the top, clockwise: 0 to 1.
+    in property <float> at;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    /// The sweep, held to the ring whatever arrives.
+    property <float> whole: Math.clamp(root.at, 0.0, 1.0);
+    property <float> half: root.whole / 2;
+    /// The ring in the path's own coordinates, which are the box's pixels: the
+    /// viewbox below is the box, so one unit is one pixel at this size.
+    property <float> mid: root.size / 2 / 1px;
+    /// The pen straddles the line it is drawn on, and the track's pen is drawn
+    /// INSIDE its rectangle, so the ink's radius is half the box less half the
+    /// pen either way and the two rings are one ring.
+    property <float> radius: (root.size - root.pen) / 2 / 1px;
+
+    Rectangle {
+        width: root.size;
+        height: root.size;
+        border-radius: root.size / 2;
+        border-width: root.pen;
+        border-color: root.track;
+        background: transparent;
+    }
+
+    if root.whole > 0.0: Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: root.size / 1px;
+        viewbox-height: root.size / 1px;
+        stroke: root.tone;
+        stroke-width: root.pen;
+        fill: transparent;
+
+        MoveTo {
+            x: root.mid;
+            y: root.mid - root.radius;
+        }
+        ArcTo {
+            x: root.mid + root.radius * Math.sin(root.half * 360deg);
+            y: root.mid - root.radius * Math.cos(root.half * 360deg);
+            radius-x: root.radius;
+            radius-y: root.radius;
+            sweep: true;
+        }
+        ArcTo {
+            x: root.mid + root.radius * Math.sin(root.whole * 360deg);
+            y: root.mid - root.radius * Math.cos(root.whole * 360deg);
+            radius-x: root.radius;
+            radius-y: root.radius;
+            sweep: true;
+        }
+    }
+}
+
+export component IcCompass inherits Glyph {
+    commands: "M 12 3.4 A 8.6 8.6 0 1 1 11.99 3.4 Z M 15.4 8.6 L 13.4 13.4 L 8.6 15.4 L 10.6 10.6 Z";
+}
+
+// SPREAD, not lengthened. The three rules were already stock's width to within
+// 3% once the box grew; what was wrong was the gap between them, which put
+// 24.1 panel pixels of ink where stock's More glyph has 32.6. 6.8, 12.0 and
+// 17.2 down the grid gives 32.2, and the rules keep the length they had.
+//
+// TWO DRAWINGS, one per state, for IcWifi's reason: `commands` is read at
+// compile time, so which paths exist is the only lever a run-time value has
+// over geometry, and the weight of a rule is its geometry here. Filling is not
+// available to this mark - a rule encloses nothing - so the item you are on
+// gets bars instead, at the 2.03 units measured off IMG_2536 and rounded to 2.
+//
+// The bars run 4.27 to 19.73 rather than 4.6 to 19.4 so that the two states
+// are the same width on the glass: the rules carry a 1.9px pen, which is 0.326
+// units at the bar's box of 70 and puts their ink half a pen past each end.
+// The mark thickens when you tap it and does not also grow.
+export component IcMenu inherits Rectangle {
+    in property <length> size: 40px;
+    in property <color> tone: Theme.ink;
+    in property <bool> filled: false;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    if !root.filled: Glyph {
+        size: root.size;
+        tone: root.tone;
+        commands: "M 4.6 6.8 L 19.4 6.8 M 4.6 12.0 L 19.4 12.0 M 4.6 17.2 L 19.4 17.2";
+    }
+    if root.filled: Solid {
+        size: root.size;
+        tone: root.tone;
+        commands: "M 4.27 5.8 L 19.73 5.8 L 19.73 7.8 L 4.27 7.8 Z M 4.27 11.0 L 19.73 11.0 L 19.73 13.0 L 4.27 13.0 Z M 4.27 16.2 L 19.73 16.2 L 19.73 18.2 L 4.27 18.2 Z";
+    }
+}
+
+// My Apps. Four boxes on a 2x2 grid, which is literally what the page shows -
+// the same arrangement as the tiles behind it, at bar size. Nickel has no
+// equivalent item, so this is drawn to match the rest of the set rather than
+// copied: single weight, open counters, square corners like IcFolder.
+//
+// Which is also why its filled state is four SOLID boxes: there is no stock
+// photograph of a My Apps to copy, so it takes the rule the two marks stock
+// does show follow - a closed shape fills - and the four boxes go solid the
+// way the house and the books do.
+export component IcApps inherits Glyph {
+    in property <bool> filled: false;
+    fill: root.filled ? root.tone : transparent;
+    commands: "M 4.4 4.4 L 10.8 4.4 L 10.8 10.8 L 4.4 10.8 Z M 13.2 4.4 L 19.6 4.4 L 19.6 10.8 L 13.2 10.8 Z M 4.4 13.2 L 10.8 13.2 L 10.8 19.6 L 4.4 19.6 Z M 13.2 13.2 L 19.6 13.2 L 19.6 19.6 L 13.2 19.6 Z";
+}
+
+// --- app tiles -------------------------------------------------------------
+
+export component IcBook inherits Glyph {
+    commands: "M 4.5 3.5 L 19.5 3.5 L 19.5 20.5 L 4.5 20.5 Z M 8.2 3.5 L 8.2 20.5 M 10.8 8.4 L 16.6 8.4  M 10.8 12 L 16.6 12 M 10.8 15.6 L 14.4 15.6";
+}
+
+export component IcText inherits Glyph {
+    commands: "M 5.5 3.5 L 18.5 3.5 L 18.5 20.5 L 5.5 20.5 Z M 8.4 8.0 L 15.6 8.0  M 8.4 11.5 L 15.6 11.5 M 8.4 15.0 L 12.6 15.0";
+}
+
+export component IcFolder inherits Glyph {
+    commands: "M 3.2 6.4 L 9.6 6.4 L 11.4 8.6 L 20.8 8.6 L 20.8 18.6 L 3.2 18.6 Z";
+}
+
+// The Calculator (round 41a): a body, a display and three rows of keys. Drawn
+// on the same 24 grid at the same single weight as the four above, so a tile
+// of it sits in the same family as the book, the page, the folder and the
+// shell. The keys are strokes rather than squares because a square at tile
+// size closes up into a block, and the display is an open rectangle because
+// that is the one part of a calculator a reader recognises at a glance.
+export component IcCalculator inherits Glyph {
+    commands: "M 5.6 2.6 L 18.4 2.6 L 18.4 21.4 L 5.6 21.4 Z M 8.2 5.6 L 15.8 5.6 L 15.8 8.8 L 8.2 8.8 Z M 8.4 12.2 L 9.8 12.2 M 11.3 12.2 L 12.7 12.2 M 14.2 12.2 L 15.6 12.2 M 8.4 15.2 L 9.8 15.2 M 11.3 15.2 L 12.7 15.2 M 14.2 15.2 L 15.6 15.2 M 8.4 18.2 L 9.8 18.2 M 11.3 18.2 L 12.7 18.2 M 14.2 18.2 L 15.6 18.2";
+}
+
+// Round 41b, the Games. Three more marks on the same 24 grid at the same
+// single weight as the book, the page, the folder, the shell and the
+// calculator, and each one is the thing a reader would draw if you asked them
+// what the game looks like rather than a picture of the app.
+//
+// A pawn for Chess. Not a knight, which is the piece every chess set on a
+// shelf puts on its box: a knight is a silhouette and this set has no
+// silhouettes in it, and at tile size a single-weight outline of a horse's
+// head is a shape nobody recognises. A pawn is a circle, two lines and a base.
+export component IcChess inherits Glyph {
+    commands: "M 12 3.8 A 2.6 2.6 0 1 1 11.99 3.8 Z M 9.4 9.6 L 14.6 9.6 M 10.8 9.6 L 9.4 17.0 M 13.2 9.6 L 14.6 17.0 M 7.4 17.0 L 16.6 17.0 L 17.6 20.6 L 6.4 20.6 Z";
+}
+
+// A nine-box grid for Sudoku: one square divided in three both ways, which is
+// the whole of what a sudoku looks like from across a room. The hairlines
+// INSIDE a box are deliberately not drawn, because at 210 px on the home grid
+// eighty-one cells is a grey rectangle.
+export component IcSudoku inherits Glyph {
+    commands: "M 3.6 3.6 L 20.4 3.6 L 20.4 20.4 L 3.6 20.4 Z M 9.2 3.6 L 9.2 20.4 M 14.8 3.6 L 14.8 20.4 M 3.6 9.2 L 20.4 9.2 M 3.6 14.8 L 20.4 14.8";
+}
+
+// A small tile and the tile it becomes, sitting on one line, for 2048. Not a
+// four by four grid, which would be the Sudoku glyph with more lines in it:
+// what this game IS is one tile turning into a bigger one, and two squares of
+// different sizes say that and nothing else.
+export component IcTiles inherits Glyph {
+    commands: "M 3.5 13.5 L 9.5 13.5 L 9.5 19.5 L 3.5 19.5 Z M 11.0 10.0 L 20.5 10.0 L 20.5 19.5 L 11.0 19.5 Z";
+}
+
+// Round 41c, Notes. A sheet with its top corner turned down and two written
+// lines on it, on the same 24 grid at the same single weight as the rest.
+//
+// IT IS NOT IcText, and the difference is the point: that glyph is a printed
+// page with three full rules on it and it means "a file this device can show
+// you". This one is a page somebody has WRITTEN on - a turned corner, and two
+// lines of which the second is short, which is what handwriting looks like at
+// tile size. A reader has to be able to tell the Notes tile from the Files
+// tile from across a room, and a fourth rectangle with lines in it would not
+// let them.
+export component IcNotes inherits Glyph {
+    commands: "M 5.6 3.2 L 14.4 3.2 L 18.4 7.2 L 18.4 20.8 L 5.6 20.8 Z M 14.4 3.2 L 14.4 7.2 L 18.4 7.2 M 8.6 11.6 L 15.4 11.6 M 8.6 15.4 L 13.0 15.4";
+}
+
+// Round 41d, two more games. Same 24 grid, same single weight as the eight
+// above, and each one is the thing a reader would draw if you asked them what
+// the game looks like rather than a picture of the app.
+//
+// A piece over a floor for Blocks: the T tetromino, drawn as its four cells
+// with the divisions between them, with a rule under it to say the piece is
+// falling towards something. Not a field of them, which at 210 px on the home
+// grid would be two hundred cells and a grey rectangle, and not one square,
+// which is IcTiles.
+export component IcBlocks inherits Glyph {
+    commands: "M 9.5 5.5 L 14.5 5.5 L 14.5 10.5 L 19.5 10.5 L 19.5 15.5 L 4.5 15.5 L 4.5 10.5 L 9.5 10.5 Z M 9.5 10.5 L 14.5 10.5 M 9.5 10.5 L 9.5 15.5 M 14.5 10.5 L 14.5 15.5 M 3.5 19.5 L 20.5 19.5";
+}
+
+// Two rows of five cells with one of them marked, for Five letters. The MARK
+// is what makes it this game rather than a table: a row of five boxes is a
+// crossword, and a row of five boxes one of which has another box inside it is
+// a guess that has been answered. The second row is what says there is more
+// than one guess.
+export component IcFiveLetters inherits Glyph {
+    commands: "M 2.0 5.5 L 22.0 5.5 L 22.0 9.5 L 2.0 9.5 Z M 6.0 5.5 L 6.0 9.5 M 10.0 5.5 L 10.0 9.5 M 14.0 5.5 L 14.0 9.5 M 18.0 5.5 L 18.0 9.5 M 6.9 6.4 L 9.1 6.4 L 9.1 8.6 L 6.9 8.6 Z M 2.0 11.5 L 22.0 11.5 L 22.0 15.5 L 2.0 15.5 Z M 6.0 11.5 L 6.0 15.5 M 10.0 11.5 L 10.0 15.5 M 14.0 11.5 L 14.0 15.5 M 18.0 11.5 L 18.0 15.5";
+}
+
+export component IcTerminal inherits Glyph {
+    commands: "M 3.2 5.2 L 20.8 5.2 L 20.8 18.8 L 3.2 18.8 Z M 7.0 9.6 L 10.4 12.2 L 7.0 14.8 M 12.4 15.4 L 17.0 15.4";
+}
+
+// --- the home dashboard ----------------------------------------------------
+
+// Weather: a sun with a cloud in front of it, which is the one arrangement
+// that reads as "weather" rather than as "sunny" at tile size.
+export component IcWeather inherits Glyph {
+    commands: "M 15.4 4.2 A 3.4 3.4 0 1 1 15.39 4.2 Z M 15.4 0.9 L 15.4 2.0 M 20.0 3.2 L 19.2 4.0 M 21.4 7.6 L 20.3 7.6 M 8.0 19.6 A 3.2 3.2 0 0 1 8.2 13.2 A 4.6 4.6 0 0 1 16.8 14.4 A 2.6 2.6 0 0 1 16.6 19.6 Z";
+}
+
+// --- the sky, in eight pictures --------------------------------------------
+//
+// One glyph per CLASS of WMO code, not one per code. src/weather.rs says why
+// the classes are the ones they are: at 210 px on a two-level panel there is
+// no picture that separates light drizzle from heavy drizzle, so drawing one
+// would be a difference nobody can see. The words under the glyph keep the
+// detail. The grouping itself is transcribed from
+// github.com/juicecultus/joan-dashboard (MIT), which drew these same eight
+// for a Visionect e-ink panel; the geometry here is ours, on this set's own
+// 24-unit grid at this set's own single weight.
+//
+// The cloud is the same shape in six of them, moved and scaled rather than
+// redrawn, so the family reads as one family: a flat base with a small lobe
+// left, a large lobe on top and a medium lobe right. It is NOT a shared
+// component, because Slint reads `commands` at compile time and a path can
+// only be one string - the alternative is six Rectangles stacking two Paths
+// each, which is more elements on the glass for no ink saved.
+
+// Clear. The disc from IcSun, one size up, inside IcSunRays' own eight rays,
+// so a clear sky and the brightness slider's sun are recognisably the same
+// drawing.
+export component IcSkyClear inherits Glyph {
+    commands: "M 12 6.8 A 5.2 5.2 0 1 1 11.99 6.8 Z M 12 1.4 L 12 4.0 M 12 20.0 L 12 22.6 M 1.4 12 L 4.0 12 M 20.0 12 L 22.6 12 M 4.5 4.5 L 6.3 6.3 M 17.7 17.7 L 19.5 19.5 M 19.5 4.5 L 17.7 6.3 M 6.3 17.7 L 4.5 19.5";
+}
+
+// Partly cloudy. A small sun high and right with four rays, and the cloud in
+// front of it and below, which is the arrangement that still reads as "some
+// sun" when the cloud is the larger shape.
+export component IcSkyPartly inherits Glyph {
+    commands: "M 16.0 4.0 A 3.4 3.4 0 1 1 15.99 4.0 Z M 16.0 0.9 L 16.0 2.2 M 21.1 7.4 L 19.8 7.4 M 19.6 3.8 L 18.7 4.7 M 19.6 11.0 L 18.7 10.1 M 6.6 19.4 A 3.3 3.3 0 0 1 6.8 12.8 A 4.7 4.7 0 0 1 15.8 14.1 A 2.7 2.7 0 0 1 15.6 19.4 Z";
+}
+
+// Overcast. One cloud, filling the grid, with no sun anywhere: the difference
+// between this and partly cloudy is whether anything is getting through.
+export component IcSkyOvercast inherits Glyph {
+    commands: "M 5.4 18.4 A 3.9 3.9 0 0 1 5.7 10.6 A 5.5 5.5 0 0 1 16.2 12.1 A 3.2 3.2 0 0 1 16.0 18.4 Z";
+}
+
+// Fog. The cloud lifted, and two rules under it for the layer you cannot see
+// through. Rules rather than a hatch: a hatch at this size is grey, and grey
+// is what this UI does not draw.
+export component IcSkyFog inherits Glyph {
+    commands: "M 7.0 13.4 A 3.3 3.3 0 0 1 7.2 6.8 A 4.7 4.7 0 0 1 16.4 8.1 A 2.7 2.7 0 0 1 16.2 13.4 Z M 4.4 17.0 L 19.6 17.0 M 6.4 20.4 L 17.6 20.4";
+}
+
+// Drizzle. The same cloud, two short strokes under it.
+export component IcSkyDrizzle inherits Glyph {
+    commands: "M 7.0 13.8 A 3.3 3.3 0 0 1 7.2 7.2 A 4.7 4.7 0 0 1 16.4 8.5 A 2.7 2.7 0 0 1 16.2 13.8 Z M 10.4 16.4 L 9.4 19.2 M 15.0 16.4 L 14.0 19.2";
+}
+
+// Rain. The same cloud, four longer strokes at the same angle. Four and long
+// against drizzle's two and short is the one comparison this pair has to
+// survive, and it survives it side by side.
+export component IcSkyRain inherits Glyph {
+    commands: "M 7.0 13.8 A 3.3 3.3 0 0 1 7.2 7.2 A 4.7 4.7 0 0 1 16.4 8.5 A 2.7 2.7 0 0 1 16.2 13.8 Z M 8.6 16.2 L 7.2 20.4 M 12.0 16.2 L 10.6 20.4 M 15.4 16.2 L 14.0 20.4 M 18.0 15.4 L 16.9 18.6";
+}
+
+// Snow. Three six-armed flakes, outlined like everything else here and never
+// filled: a filled dot at this size is a full stop.
+export component IcSkySnow inherits Glyph {
+    commands: "M 7.0 13.8 A 3.3 3.3 0 0 1 7.2 7.2 A 4.7 4.7 0 0 1 16.4 8.5 A 2.7 2.7 0 0 1 16.2 13.8 Z M 8.2 17.1 L 8.2 20.1 M 6.9 17.85 L 9.5 19.35 M 6.9 19.35 L 9.5 17.85 M 11.6 17.1 L 11.6 20.1 M 10.3 17.85 L 12.9 19.35 M 10.3 19.35 L 12.9 17.85 M 15.0 17.1 L 15.0 20.1 M 13.7 17.85 L 16.3 19.35 M 13.7 19.35 L 16.3 17.85";
+}
+
+// Thunder. The cloud raised again to leave the bolt its full height, and the
+// bolt closed rather than filled, so it holds at two levels like the rest.
+export component IcSkyThunder inherits Glyph {
+    commands: "M 7.0 12.2 A 3.0 3.0 0 0 1 7.2 6.2 A 4.4 4.4 0 0 1 15.8 7.4 A 2.5 2.5 0 0 1 15.6 12.2 Z M 13.4 13.6 L 9.4 18.8 L 12.0 18.8 L 10.6 22.2 L 15.0 16.8 L 12.4 16.8 Z";
+}
+
+// The card, for the storage widget. An SD card outline with its cut corner,
+// which is what is physically in the slot on a Libra 2.
+export component IcCard inherits Glyph {
+    commands: "M 6.4 3.4 L 15.6 3.4 L 19.0 6.8 L 19.0 20.6 L 6.4 20.6 Z M 9.4 6.0 L 9.4 9.0 M 12.0 6.0 L 12.0 9.0 M 14.6 6.0 L 14.6 9.0";
+}
+
+// --- the keyboard ----------------------------------------------------------
+//
+// Independently constructed keyboard marks on the shared 24-unit grid.
+// These replace the stock-traced paths documented in the earlier history.
+//
+// None of them is ever filled. When a modifier is on, the KEY behind it is
+// reversed and the mark is drawn in paper; the mark itself keeps its outline.
+// That way there is one idiom for "this control is on" across the whole board,
+// including the commit key, which is reversed for the same reason and by the
+// same rule.
+
+// Shift: an upward arrow with a distinct stem.
+export component IcShift inherits Glyph {
+    commands: "M 12 3 L 21 12 L 16 12 L 16 21 L 8 21 L 8 12 L 3 12 Z";
+}
+
+// Backspace: a rounded key with a return arrow, distinct from the delete cross.
+export component IcBackspace inherits Glyph {
+    commands: "M 5 4 L 19 4 Q 22 4 22 7 L 22 17 Q 22 20 19 20 L 5 20 Q 2 20 2 17 L 2 7 Q 2 4 5 4 Z M 17 8 L 17 12 L 7 12 M 10 9 L 7 12 L 10 15";
+}
+
+// The two caret keys. Plain arrows with a full shaft, which is what
+// distinguishes them from IcChevronBack and IcChevronRight: a chevron in this
+// UI means navigate, and these move a caret inside a field.
+export component IcArrowLeft inherits Glyph {
+    commands: "M 21 12 L 3 12 M 8 7 L 3 12 L 8 17";
+}
+
+export component IcArrowRight inherits Glyph {
+    commands: "M 3 12 L 21 12 M 16 7 L 21 12 L 16 17";
+}
+
+// The two vertical arrows, on the terminal key strip. The same arrow turned a
+// quarter, because they mean the same thing the horizontal pair does - move,
+// rather than navigate - and a shell reads up and down as its own history.
+export component IcArrowUp inherits Glyph {
+    commands: "M 12 19.4 L 12 4.6 M 6.2 10.4 L 12 4.6 L 17.8 10.4";
+}
+
+export component IcArrowDown inherits Glyph {
+    commands: "M 12 4.6 L 12 19.4 M 6.2 13.6 L 12 19.4 L 17.8 13.6";
+}
+
+// --- My Library ------------------------------------------------------------
+
+// A bin. The one destructive control in this UI, and it is drawn at full ink
+// weight like everything else: nothing here is greyed, and a control that is
+// hard to see is a control that gets tapped by accident.
+// A pencil, for rename. It sits inboard of the bin on a row, so it is a
+// CENTRAL control by Onyx's reckoning rather than an edge one, and its target
+// is sized to the same 132 px the bin uses so the pair reads as one strip.
+export component IcPencil inherits Glyph {
+    commands: "M 4.2 19.8 L 5.4 15.6 L 15.6 5.4 L 18.6 8.4 L 8.4 18.6 Z M 13.4 7.6 L 16.4 10.6 M 5.4 15.6 L 8.4 18.6";
+}
+
+export component IcTrash inherits Glyph {
+    commands: "M 4.6 6.6 L 19.4 6.6 M 9.2 6.6 L 9.2 4.2 L 14.8 4.2 L 14.8 6.6 M 6.6 6.6 L 7.6 20.2 L 16.4 20.2 L 17.4 6.6 M 10.4 9.8 L 10.4 17.0 M 13.6 9.8 L 13.6 17.0";
+}
+
+// The tick beside the network you are on (IMG_2645, IMG_2648).
+//
+// A mark rather than a word, because the word is already on the row: stock
+// writes CONNECTED under the name AND puts this at the right-hand end, and the
+// two say the same thing at two distances. Same stroke as every other chrome
+// glyph, and the same shape CheckRow draws inside its box - one tick in this
+// UI, at two sizes.
+export component IcTick inherits Glyph {
+    commands: "M 5.0 12.6 L 9.8 17.4 L 19.0 6.6";
+}
+
+// Listen: headphones, drawn as paths so the app tile needs no symbol-font glyph.
+export component IcListen inherits Glyph {
+    commands: "M 4 14 L 4 11 C 4 0 20 0 20 11 L 20 14 M 4 12 L 7 12 L 7 21 L 4 21 Z M 17 12 L 20 12 L 20 21 L 17 21 Z";
+}
+
+// LocalSend: two opposing transfer arrows in the existing stroke register.
+export component IcTransfer inherits Glyph {
+    commands: "M 4 6 L 18 6 M 14 2 L 18 6 L 14 10 M 20 18 L 6 18 M 10 14 L 6 18 L 10 22";
+}
+
+// Settings symbols use the same 24-unit grid and device-pixel pen.
+export component IcClock inherits Glyph { commands: "M12 3 A9 9 0 1 1 11.99 3 M12 6 V12 L16 14"; }
+export component IcGlobe inherits Glyph { commands: "M12 3 A9 9 0 1 1 11.99 3 M3 12 H21 M12 3 C6 7 6 17 12 21 C18 17 18 7 12 3"; }
+export component IcPerson inherits Glyph { commands: "M12 3 A4 4 0 1 1 11.99 3 M4 21 V18 C4 12 20 12 20 18 V21"; }
+export component IcDevice inherits Glyph { commands: "M5 2 H19 V22 H5 Z M8 5 H16 V17 H8 Z M11 20 H13"; }
+
+// Minesweeper: a flag planted in one square, on the shared 24-unit grid.
+export component IcMinesweeper inherits Glyph {
+    commands: "M 4 20 L 4 4 L 20 4 L 20 20 Z M 10 17 L 10 7 L 17 10 L 10 12 M 7 17 L 14 17";
+}
+export component IcMineFlag inherits Glyph {
+    commands: "M 8 21 L 8 3 L 21 8 L 8 13 M 3 21 L 15 21";
+}
+
+export component IcSolitaire inherits Rectangle {
+    in property <length> size: 48px;
+    in property <length> pen: 2px;
+    in property <color> tone: #000;
+    width: root.size; height: root.size;
+    Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.tone; stroke-width: root.pen; fill: transparent;
+        commands: "M 7 3 L 21 3 L 21 21 L 7 21 Z M 3 6 L 3 21 M 14 7 L 18 12 L 14 17 L 10 12 Z";
+    }
+}
+
+// The charging bolt on its own, in the same 24-unit box and at the same place
+// as inside BatteryGauge, so at the same box size it is the same bolt. Its ink
+// spans 8..14.8 across and 9.4..14.6 down. The Paper Pure's pen notice uses it.
+export component IcChargeBolt inherits Solid {
+    commands: "M 12.8 9.4 L 8 12.3 L 10.6 12.3 L 9.3 14.6 L 14.8 11.4 L 12 11.4 Z";
+}
+
+// Black bolt on empty paper, white only where the actual charge fill overlaps.
+// No badge or artificial fill behind the bolt.
+export component BatteryGauge inherits Rectangle {
+    in property <length> size: 70px;
+    in property <int> percent: -1;
+    in property <string> status: "";
+    property <bool> plugged: root.status == "Charging" || root.status == "Full" || root.status == "Not charging";
+    property <float> level: root.status == "Full" ? 1 : max(0, min(root.percent, 100)) / 100;
+    width: root.size; height: root.size; background: transparent;
+    IcBattery { size: root.size; tone: Theme.ink; }
+    IcBatteryFill { size: root.size; level: root.level; }
+    if root.plugged: Solid {
+        size: root.size; tone: Theme.ink;
+        commands: "M 12.8 9.4 L 8 12.3 L 10.6 12.3 L 9.3 14.6 L 14.8 11.4 L 12 11.4 Z";
+    }
+    if root.plugged && root.level > 0: Rectangle {
+        x: root.size * (3.9 / 24); y: root.size * (9.2 / 24);
+        width: root.size * (13.2 / 24) * root.level;
+        height: root.size * (5.6 / 24);
+        background: transparent;
+        clip: true;
+        Solid {
+            x: -root.size * (3.9 / 24); y: -root.size * (9.2 / 24);
+            size: root.size; tone: Theme.paper;
+            commands: "M 12.8 9.4 L 8 12.3 L 10.6 12.3 L 9.3 14.6 L 14.8 11.4 L 12 11.4 Z";
+        }
+    }
+}

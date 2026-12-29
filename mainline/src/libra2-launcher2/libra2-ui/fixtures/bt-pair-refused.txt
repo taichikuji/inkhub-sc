@@ -1,0 +1,1 @@
+libra2-bt: pair failed: Failed to pair: org.bluez.Error.AuthenticationCanceled

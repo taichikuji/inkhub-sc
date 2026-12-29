@@ -1,0 +1,6 @@
+heero	-42	wpa2	known
+c2f37b	-58	open	new
+heero	-71	wpa2	known
+	-60	wpa2	new
+guest	-83	wpa2	new
+oldbox	-77	wep	new

@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover stock reMarkable interface
+After=inkhub.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/rm -f /run/inkhub-startup/inkhub
+ExecStart=/bin/systemctl --no-block start xochitl.service

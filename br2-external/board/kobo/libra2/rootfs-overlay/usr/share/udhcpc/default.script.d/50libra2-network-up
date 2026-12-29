@@ -1,0 +1,273 @@
+#!/bin/sh
+#
+# 50libra2-network-up - the one place this system notices it has a network.
+#
+# busybox's own udhcpc script runs every executable in its "$0.d" directory
+# with the action as $1 (package/busybox/udhcpc.script, the HOOK_DIR loop at
+# the end), so this is called for deconfig, leasefail, nak, bound and renew,
+# with udhcpc's variables in the environment: interface, ip, router, dns.
+#
+# THREE THINGS HAPPEN HERE AND THEIR ORDER IS NOT A PREFERENCE.
+#
+#   0. the name on the network, up on bound and down on deconfig. Round 28c.
+#   1. ntpd, one shot. The clock is 1970 until something sets it.
+#   2. the weather fetch, which the crontab otherwise reaches every half hour.
+#
+# THE NAME IS FIRST AND IT IS THE ONLY ONE THAT IS NOT BACKGROUNDED, and round
+# 28c is why. avahi-daemon publishes an ADDRESS, so it can only be started once
+# there is one. Round 28b started it from S40libra2-wifi's wait for DHCP, and
+# on the bench the lease arrived after that wait had given up: the log read "no
+# address on wlan0 after 25s", the address came anyway, and the device spent
+# the session with an address and no name. The lease's own event cannot be
+# early or late, so this is where the start belongs, and a lease that changes
+# the address is a deconfig and a bound, which is a stop and a start.
+#
+# It runs in front of the lock rather than inside it because the two jobs below
+# are minutes of network time and this is at most a few seconds of the helper's
+# own bounded waits, and because it must not overtake the lease it belongs to:
+# a start that ran behind a deconfig would leave this device publishing an
+# address that has gone. udhcpc runs its script one at a time, so keeping the
+# name work in the script's own thread is what keeps it in the lease's order.
+#
+# At 1970 every certificate on the internet is "not yet valid", so on the
+# working unit's first live session the fetch failed with "the certificate
+# validity starts in the future" and the weather cell stayed empty while the
+# network was perfectly fine (DEVIATIONS 302). The clock has to be set before
+# anything opens a TLS connection, and the only way to guarantee that is for
+# one script to do both, in this order. Round 9a owns the rest of the clock -
+# the RTC read at boot, the write back, the time zone and the page; this is the
+# hook it was told to expect.
+#
+# NOTHING ELSE ON THIS DEVICE CALLS OUT BY ITSELF. Two programs open a socket:
+# busybox ntpd, here, and /usr/sbin/libra2-weather, here and from crond. Both
+# only ever run when a network is already up. That is the whole list, and
+# docs/apps.md says so where a reader will find it.
+#
+# It returns immediately. udhcpc runs its script synchronously and will not
+# process a renewal or a release while one is running, so the work goes into a
+# background subshell under a lock; a second lease arriving while the first
+# hook is still working finds the lock held and leaves it alone.
+#
+# POSIX sh, busybox ash on the device.
+#
+# shellcheck source=/dev/null
+
+ACTION="${1:-}"
+
+LAYOUT="${LIBRA2_NETUP_LAYOUT:-/etc/libra2-linux/layout.conf}"
+[ -r "${LAYOUT}" ] || exit 0
+. "${LAYOUT}"
+
+NTPD="${LIBRA2_NETUP_NTPD:-ntpd}"
+WEATHER="${LIBRA2_NETUP_WEATHER:-/usr/sbin/libra2-weather}"
+NTP_STAMP="${LIBRA2_NETUP_NTP_STAMP:-/var/lib/libra2/ntp-sync.stamp}"
+WEATHER_STATE="${LIBRA2_NETUP_WEATHER_STATE:-/var/lib/libra2/launcher}"
+
+# Reject missing, malformed and future stamps, including after a clock change.
+# Ten digits bound arithmetic on the device; leading zeroes are not octal.
+stamp_fresh() {
+	stamp=$(cat "$1" 2>/dev/null) || return 1
+	case "$stamp" in ''|*[!0-9]*) return 1 ;; esac
+	[ "${#stamp}" -le 10 ] || return 1
+	stamp=$(printf '%s' "$stamp" | sed 's/^0*//')
+	stamp=${stamp:-0}
+	now=$(date +%s) || return 1
+	[ "$stamp" -le "$now" ] && [ "$((now - stamp))" -lt "$2" ]
+}
+
+# The name on the network. ${MDNS_HELPER} owns the responder, the bus under it
+# and the name it publishes; this file owns nothing but WHEN.
+MDNS="${LIBRA2_NETUP_MDNS:-${MDNS_HELPER}}"
+
+# And it is the Wi-Fi link's name, on the Wi-Fi link's lease. The USB gadget
+# link is up whenever the cable is plugged in, including to charge, and the
+# responder answers on ${WIFI_IFACE} and no other interface (libra2-mdns writes
+# allow-interfaces). A lease on anything else says nothing about that name, and
+# a deconfig on anything else must not take it away.
+MDNS_IFACE="${LIBRA2_NETUP_MDNS_IFACE:-${WIFI_IFACE}}"
+
+# /run is tmpfs on this image; the stock Kobo rootfs has /var/run instead, and
+# this script has to survive being run there during a pre-flash test. The same
+# choice S40libra2-wifi makes, for the same reason.
+if [ -d /run ]; then
+	RUN_DIR="${LIBRA2_NETUP_RUN:-/run}"
+else
+	RUN_DIR="${LIBRA2_NETUP_RUN:-/var/run}"
+fi
+LOCK="${RUN_DIR}/libra2-network-up.lock"
+
+LOG_DIR="${LIBRA2_NETUP_LOG_DIR:-${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log}"
+LOG_FILE="${LOG_DIR}/${NETWORK_UP_LOG_NAME}"
+
+say() {
+	printf 'libra2-network-up: %s\n' "$*"
+	logger -t libra2-network-up "$*" 2>/dev/null || true
+	if [ -d "${LOG_DIR}" ]; then
+		printf '%s libra2-network-up: %s\n' \
+			"$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >>"${LOG_FILE}" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# clock_is_set - is the year past 2000?
+#
+# The test for "something has set this clock", and it is the same test the
+# weather fetcher will want: a device that has never been on a network reads
+# 1970, and no arithmetic on that date is worth doing.
+clock_is_set() {
+	year="$(date '+%Y' 2>/dev/null)"
+	case "${year}" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "${year}" -gt 2000 ]
+}
+
+# set_the_clock - busybox ntpd, one shot, bounded.
+#
+# -q exits as soon as the clock has been set and -n keeps it out of the
+# background so its exit status is this script's to read. There is no timeout
+# applet in this busybox, so the bound is kept by hand: a small killer subshell
+# ends ntpd if it is still running after NTP_ONESHOT_TIMEOUT_SECONDS, and the
+# wait below returns either way. Polling /proc for the pid would not do: a
+# process that has exited and not been waited for is a zombie, and its
+# directory is still there.
+set_the_clock() {
+	if clock_is_set && stamp_fresh "$NTP_STAMP" 86400; then
+		say "clock sync is fresh; skipping ntpd"
+		return 0
+	fi
+	command -v "${NTPD}" >/dev/null 2>&1 || {
+		say "no ntpd on this system, so the clock stays where it is"
+		return 1
+	}
+
+	peers=""
+	for p in ${NTP_SERVERS}; do
+		peers="${peers} -p ${p}"
+	done
+
+	# shellcheck disable=SC2086  # the peer list is built above, on purpose
+	# Child processes must not retain the lease-hook lock after we finish.
+	"${NTPD}" -n -q ${peers} >/dev/null 2>&1 9>&- &
+	ntpd_pid=$!
+	(
+		sleep "${NTP_ONESHOT_TIMEOUT_SECONDS}"
+		kill "${ntpd_pid}" 2>/dev/null
+	) 9>&- &
+	killer_pid=$!
+
+	wait "${ntpd_pid}"
+	ntpd_status=$?
+	kill "${killer_pid}" 2>/dev/null
+	wait "${killer_pid}" 2>/dev/null
+
+	if [ "${ntpd_status}" -ne 0 ]; then
+		say "ntpd gave up or was stopped after ${NTP_ONESHOT_TIMEOUT_SECONDS}s; the clock is unchanged"
+		return 1
+	fi
+
+	if clock_is_set; then
+		if mkdir -p "$(dirname "$NTP_STAMP")" && date +%s > "$NTP_STAMP.new"; then
+			mv "$NTP_STAMP.new" "$NTP_STAMP"
+		fi
+		say "clock set from ${NTP_SERVERS}: $(date '+%Y-%m-%dT%H:%M:%S')"
+		return 0
+	fi
+	say "ntpd finished and the clock still reads $(date '+%Y'), so nothing was set"
+	return 1
+}
+
+# run_mdns ACTION - the responder, and never a reason to fail a lease.
+#
+# Always returns 0, like say(): udhcpc reads this script's status and a hook
+# that failed would put "script failed" in the client's log for a comfort on
+# top of a network that is perfectly fine. What it does instead is put the
+# helper's own sentence in the network log, beside the lease it belongs to.
+#
+# Guarded twice over: the interface has to be the Wi-Fi one, and the helper has
+# to be there. A live image with no responder on it says so once and carries
+# on (mainline/phase2/live.conf).
+run_mdns() {
+	[ -n "${MDNS}" ] || return 0
+	if [ "${interface:-}" != "${MDNS_IFACE}" ]; then
+		return 0
+	fi
+	if [ ! -x "${MDNS}" ]; then
+		say "no ${MDNS} on this image, so this device has no name on the network"
+		return 0
+	fi
+	mdns_out="$("${MDNS}" "$1" 2>&1)"
+	if [ -n "${mdns_out}" ]; then
+		say "libra2-mdns $1: ${mdns_out}"
+	fi
+	return 0
+}
+
+fetch_the_weather() {
+	[ -x "${WEATHER}" ] || return 0
+	# Match the launcher's two-hour freshness window. Require the cached body
+	# as well as its stamp: a removed cache must be rebuilt on reconnect.
+	if clock_is_set && [ -s "$WEATHER_STATE/weather.json" ] &&
+		stamp_fresh "$WEATHER_STATE/weather.stamp" 7200; then
+		say "weather is fresh; skipping fetch"
+		return 0
+	fi
+	if "${WEATHER}" fetch >/dev/null 2>&1; then
+		say "weather fetched"
+	else
+		say "the weather fetch did not succeed; crond will try again within half an hour"
+	fi
+	return 0
+}
+
+case "${ACTION}" in
+bound)
+	# A new lease. A new network, or the same one after the radio came back.
+	# There is an address on the link now, so there is something to publish.
+	run_mdns start
+	;;
+renew)
+	# The same network, still there. The address is proof of that, so the
+	# responder is started here as well: a start with the daemon already up
+	# asks it one question and does nothing, and a responder that died in the
+	# night comes back within a lease rather than staying dead until the
+	# radio is switched off and on.
+	run_mdns start
+	;;
+deconfig)
+	# The address has gone, so the name goes with it. A responder publishing
+	# an address this device no longer has is worse than no name at all:
+	# whoever asked would be told to go somewhere nothing is answering.
+	#
+	# This is the belt to S40libra2-wifi's braces. A radio switched off runs
+	# S40's stop, which stops the responder before it takes the interface
+	# down; a lease that simply expired never reaches S40 at all.
+	#
+	# udhcpc also says deconfig once when it STARTS, before it has asked for
+	# anything, so a bring-up over a responder that was already running is a
+	# stop and then the bound's start a second later. That is the right way
+	# round: the address it was publishing is exactly the one about to be
+	# replaced.
+	run_mdns stop
+	exit 0
+	;;
+*)
+	exit 0
+	;;
+esac
+
+# Bound and renew both check freshness under the same lock. A failed sync
+# leaves no success stamp, so the next lease event can retry.
+
+(
+	# One at a time. flock on a file descriptor rather than the command
+	# form, so the body below stays readable shell instead of a quoted
+	# string. -n means "if somebody else holds it, this run has nothing to
+	# add", which is exactly right: they are doing the same two jobs.
+	flock -n 9 || exit 0
+	say "${interface:-a network} is up as ${ip:-no address}, action ${ACTION}"
+	set_the_clock
+	fetch_the_weather
+) 9>"${LOCK}" &
+
+exit 0

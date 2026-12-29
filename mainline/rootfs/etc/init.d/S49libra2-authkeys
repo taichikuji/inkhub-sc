@@ -1,0 +1,138 @@
+#!/bin/sh
+#
+# S49libra2-authkeys - give root an authorized_keys that dropbear will
+# actually read, before S50dropbear starts.
+#
+# Round 6c. Key auth is now the way in. The password path is not trusted
+# here any more: dropbear logs every password attempt through syslog()
+# BEFORE it answers the client, and musl's syslog() writes to /dev/log on a
+# blocking datagram socket. A syslogd that is alive but no longer draining
+# that socket makes every password login hang forever with no reply, which
+# is exactly what the bench saw. See /etc/default/dropbear for the rest.
+#
+# Two sources, merged in this order:
+#
+#   1. /usr/share/libra2-linux/authorized_keys, baked into the p1 image.
+#      It rides every flash, so a fresh rootfs is reachable by key with
+#      nothing dropped on the card.
+#   2. libra2-linux/authorized_keys on the FAT partition, the no-shell
+#      drop-in documented in README and docs/flashing.md. S00libra2-logs
+#      copies that file OVER /root/.ssh/authorized_keys earlier in rcS,
+#      which on its own would delete the baked key. This script runs after
+#      it and merges instead, so adding a key from another computer never
+#      costs you the one that got you in.
+#
+# Anything already in /root/.ssh/authorized_keys is kept too. A key you can
+# already use is never removed by a boot.
+#
+# Modes matter more than they look. dropbear's checkfileperm() rejects an
+# authorized_keys, or any directory above it up to the home directory, that
+# is owned by anyone but the user or root, or is writable by group or by
+# others. It says so only in its own log, never to the client: the client
+# just sees the key refused with no reason given. So the modes are set here
+# on every boot rather than trusted from whatever wrote the file last.
+#
+# S49 is the slot because it is after S00libra2-logs (the FAT partition is
+# mounted and its copy has been made) and before S50dropbear (the keys are
+# in place before anything can log in).
+
+# LIBRA2_ROOT is a test hook and nothing else. It is empty on the device, so
+# every path below is the absolute one it reads as. tests/44-ssh-access.sh
+# sets it to a scratch directory so the merge can be run and its results
+# read, rather than checked by grepping this file for strings.
+LIBRA2_ROOT="${LIBRA2_ROOT:-}"
+
+BAKED="${LIBRA2_ROOT}/usr/share/libra2-linux/authorized_keys"
+LAYOUT="${LIBRA2_ROOT}/etc/libra2-linux/layout.conf"
+HOME_DIR="${LIBRA2_ROOT}/root"
+SSH_DIR="${HOME_DIR}/.ssh"
+TARGET="${SSH_DIR}/authorized_keys"
+NEW="${SSH_DIR}/.authorized_keys.new"
+
+say() {
+	printf 'libra2-authkeys: %s\n' "$*"
+}
+
+# The FAT drop-in path comes from layout.conf, the same file S00libra2-logs
+# reads, so the two can never disagree about where the card is mounted.
+dropin_path() {
+	if [ -r "${LAYOUT}" ]; then
+		# shellcheck source=/dev/null
+		. "${LAYOUT}"
+	fi
+	if [ -n "${LOG_MOUNTPOINT:-}" ] && [ -n "${LOG_SUBDIR:-}" ]; then
+		printf '%s%s/%s/authorized_keys' \
+			"${LIBRA2_ROOT}" "${LOG_MOUNTPOINT}" "${LOG_SUBDIR}"
+	fi
+}
+
+start() {
+	dropin="$(dropin_path)"
+
+	if ! mkdir -p "${SSH_DIR}"; then
+		say "FAILED to create ${SSH_DIR} - key logins will not work"
+		return 0
+	fi
+
+	# Merge, in order, dropping blank lines, comments and exact
+	# duplicates. Nothing is sorted: the baked key stays first so it is
+	# the one you can always reason about.
+	{
+		[ -f "${BAKED}" ] && cat "${BAKED}"
+		[ -n "${dropin}" ] && [ -f "${dropin}" ] && cat "${dropin}"
+		[ -f "${TARGET}" ] && cat "${TARGET}"
+	} 2>/dev/null |
+		awk 'NF > 0 && substr($0, 1, 1) != "#" && !seen[$0]++' >"${NEW}"
+
+	keys="$(wc -l <"${NEW}" 2>/dev/null | tr -d ' ')"
+	if [ -z "${keys}" ] || [ "${keys}" = "0" ]; then
+		# Loud, not silent. An empty authorized_keys and no
+		# authorized_keys look identical to the client, and this is
+		# the difference between a device you can reach and one you
+		# cannot.
+		say "NO KEYS. ${BAKED} is missing or empty and nothing was"
+		say "dropped at ${dropin:-<no layout.conf>}. Key logins cannot work."
+		rm -f "${NEW}"
+		return 0
+	fi
+
+	if ! mv -f "${NEW}" "${TARGET}"; then
+		say "FAILED to write ${TARGET} - key logins will not work"
+		rm -f "${NEW}"
+		return 0
+	fi
+
+	# The three things dropbear checks, set every boot in the order it
+	# walks them: the file, its directory, and the home directory above.
+	chown 0:0 "${TARGET}" "${SSH_DIR}" "${HOME_DIR}" 2>/dev/null
+	chmod 0600 "${TARGET}"
+	chmod 0700 "${SSH_DIR}"
+	chmod 0700 "${HOME_DIR}"
+
+	if [ -n "${dropin}" ] && [ -f "${dropin}" ]; then
+		say "${keys} key(s) installed in ${TARGET} (baked + card drop-in)"
+	else
+		say "${keys} key(s) installed in ${TARGET} (baked)"
+	fi
+}
+
+stop() {
+	# Nothing to undo. The keys are not a running service, and removing
+	# them on shutdown is how a device stops answering.
+	:
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac
+
+exit 0

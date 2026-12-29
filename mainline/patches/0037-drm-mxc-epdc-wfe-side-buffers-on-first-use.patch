@@ -1,0 +1,338 @@
+drm/mxc-epdc: take the WFE side buffers on first use, so the engine can build at all
+
+Round 19d-2, and it is one defect: patch 0036's WFE path could never run.
+The two side buffers it needs were allocated as the display pipe came up
+and only when priv->pxp was already present, and patch 0033 brings the PXP
+up at the END of probe, after drm_client_setup, deliberately. The pipe
+comes up inside that same probe, so priv->pxp is NULL at pipe enable on
+every boot, the buffers were allocated on none of them, and every pass the
+parameter asked for was refused.
+
+MEASURED ON BUILD 328, patch 0036 exactly as committed, with
+"options mxc_epdc_drm pxp_wfe=1" in /etc/modprobe.d so the parameter is set
+at module load. The refusal prints a second BEFORE the PXP announces
+itself, which is the whole of the defect in two lines:
+
+  [    6.486069] mxc_epdc 20f4000.epdc: pxp_wfe: refused, the y4c and black side buffers were not allocated as the pipe came up; building on the CPU
+  [    7.579574] mxc_epdc 20f4000.epdc: pxp: version 3.0.0 at /soc/bus@2000000/pxp@20f0000, legacy irq 265, wfe irq 266 (not requested)
+
+DEVIATIONS 389 gives the reason the bring-up runs last, and that reason
+stands: nothing later in probe may be able to leak a clock, a mapping or an
+interrupt belonging to a node this platform device does not own. So the
+bring-up does not move. The allocation does.
+
+FIRST USE RATHER THAN AN EARLIER PIPE-UP. Both fix the dmesg above; the
+brief offered either and asked this header to argue. Three reasons for the
+first:
+
+  1. THE SHAPE IS ALREADY THERE, one line below. 0036 takes the WFE
+     interrupt lazily, on the first pass that wants it, in
+     mxc_epdc_pxp_wfe_ready, for its own good reason (a kernel that never
+     sets pxp_wfe must not hold a level-triggered line with no source).
+     Putting the memory on the same hook puts everything the pass needs in
+     one place, in the order the pass needs it, and the hook proves the
+     context allows it: the caller is epdc_submit_work_func, a work item;
+     request_irq sleeps there today and dma_alloc_wc with GFP_KERNEL may.
+  2. IT ORDERS NOTHING AT PIPE-UP, so no second place has to keep believing
+     anything about when the PXP comes up. Allocating at pipe enable
+     without consulting priv->pxp works today and works only because of
+     where the bring-up happens to sit; this round exists because that kind
+     of belief was wrong once already.
+  3. THE KNOB IS 0644, and a live knob should be live. A field session
+     arming the glass gate by writing 1 after boot, rather than through a
+     modprobe.d file and a reboot, now gets the buffers it asked for
+     instead of a refusal that lasts until the module is reloaded. That is
+     what 0036 offered 0644 for.
+
+WHAT FIRST USE COSTS, stated rather than discovered: two dma_alloc_wc calls
+inside one pass, so that one pass's build-end trace is longer than its
+successors by the allocation. Once per pipe-up, on a pass whose CPU
+alternative is 161 ms, and 0036's lazy request_irq already sits inside the
+same bracket for the same reason. Nothing about the shipped default moves:
+with pxp_wfe unset epdc_wfe_usable returns at its first line and neither
+buffer is asked for, exactly as before.
+
+ORDER INSIDE THE GATE. The side-buffer check moves from fifth to last, so
+it now runs AFTER the readiness check that takes the interrupt. Deliberate,
+and the smaller resource goes first: 4.2 MB of contiguous memory held for
+an engine whose interrupt could not be taken is worse on a 512 MB device
+than a quiet interrupt line held for an engine that could not get its
+memory, and the line is handed back on remove either way. It also means
+the pipe's own first full-screen update, which happens inside probe before
+the PXP is up, allocates nothing: mxc_epdc_pxp_wfe_ready returns false on a
+NULL priv->pxp without a word, as it did before this round.
+
+ONE ATTEMPT PER PIPE-UP, and a failure is still a refusal and the CPU
+build. dev_warn_once rather than 0036's dev_warn, because a function that
+used to run once at pipe enable now runs on a page turn; and
+priv->pxp_side_failed so that two 2.1 MB contiguous allocations which have
+just failed are not attempted again 30 ms later, on every page turn, for
+the rest of the boot. mxc_epdc_pxp_wfe_bufs_free clears the flag, so a pipe
+that comes down and up again gets its one attempt back.
+
+FREED WHERE 0036 FREED IT, at pipe disable, after the flush, beside every
+other buffer this pipe owns, and only if it was allocated: the frees are
+guarded on the pointers and were already, so a pipe no pass ever ran on
+frees nothing. The lazy allocation opens exactly one hole there, an
+allocation made after the free, and it is closed rather than argued away:
+epdc_wfe_bufs_ensure declines silently when priv->working_buffer_virt is
+NULL, because a pass with no working buffer to build into has nothing to
+allocate for.
+
+NOT TOUCHED. No default (pxp_wfe still ships 0 and is still 0644), no
+register, no table, no slot, no waveform decision, no trace string the
+stage table is built from, and not one line of the pass itself. The
+allocation's size, flags, stride argument and the reason it is
+write-combining are 0036's, unchanged: one byte per pixel each, dma_alloc_wc
+because the only reader and the only writer of either is the engine.
+
+Files: drivers/gpu/drm/mxc-epdc/epdc_update.c (the allocator becomes
+epdc_wfe_bufs_ensure, a static beside the refusal that reads it, and the
+gate calls it last), epdc_update.h (the allocator's declaration goes; the
+free's stays), mxc_epdc.h (one bool), mxc_epdc_drv.c (the pipe-enable call
+goes, and a comment says where it went and why).
+
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_update.c b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -1545,9 +1545,46 @@
+ 		 "external-WB: build the working buffer on the PXP's WFE engine instead of the CPU (default off; needs the glass leg of round 19d)");
+ 
+ /*
+- * The engine's two side buffers, allocated beside the working buffer and
+- * only when the parameter asked for them as the pipe came up.
++ * The engine's two side buffers, taken on the first pass that wants them
++ * and not before.
+  *
++ * ROUND 19D-2 MOVED THEM HERE, and it is a defect fix rather than a
++ * preference. Round 19d allocated both as the pipe came up, and only when
++ * priv->pxp was already present. Patch 0033 brings the PXP up at the END
++ * of probe, on purpose and for a reason that stands (DEVIATIONS 389: so
++ * that no later failure can leak a clock, a mapping or an interrupt
++ * belonging to a node this platform device does not own), and the pipe
++ * comes up inside the same probe, in drm_client_setup. So priv->pxp was
++ * NULL at every pipe enable on every boot, the pair was never allocated on
++ * any of them, and the WFE path refused every pass it was ever asked for.
++ * Measured on build 328 with pxp_wfe=1 in /etc/modprobe.d, where the
++ * refusal prints a second BEFORE the PXP announces itself:
++ *
++ *   [    6.486069] mxc_epdc 20f4000.epdc: pxp_wfe: refused, the y4c and
++ *   black side buffers were not allocated as the pipe came up; building on
++ *   the CPU
++ *   [    7.579574] mxc_epdc 20f4000.epdc: pxp: version 3.0.0 at
++ *   /soc/bus@2000000/pxp@20f0000, legacy irq 265, wfe irq 266 (not
++ *   requested)
++ *
++ * FIRST USE RATHER THAN AN EARLIER PIPE-UP, which is the other way to fix
++ * it, for three reasons. The pass already has a first-use hook of exactly
++ * this shape one line below, where 0036 takes the WFE interrupt, and that
++ * hook proves the context allows both: the caller is
++ * epdc_submit_work_func, a work item, request_irq sleeps there today and
++ * dma_alloc_wc with GFP_KERNEL may. Nothing at pipe-up means no second
++ * place has to keep believing anything about when the PXP comes up, so the
++ * round that moves the bring-up again cannot break this the way this round
++ * had to fix it. And the knob is 0644: a field session that writes 1 after
++ * boot, which is how the glass gate gets armed without a modprobe.d file,
++ * now gets the buffers it asked for instead of a refusal that lasts until
++ * the module is reloaded.
++ *
++ * WHAT IT COSTS is two dma_alloc_wc calls inside one pass, so that pass's
++ * build-end trace is longer than its successors by the allocation. Once
++ * per pipe-up, on a pass whose CPU alternative is 161 ms, and 0036's lazy
++ * request_irq is already inside the same bracket for the same reason.
++ *
+  * ONE BYTE PER PIXEL EACH. y4c is store CH0, at the panel's own stride,
+  * and its last row ends at height * width, so the panel's pixel count is
+  * the whole of what it needs; the vendor allocates twice that and uses the
+@@ -1558,14 +1595,35 @@
+  * dma_alloc_wc, not cached, for the reason patch 0034 gives for the update
+  * buffer: the only reader and the only writer of either is the engine, so
+  * there is nothing for a cache to hold and nothing to maintain.
++ *
++ * ONE ATTEMPT PER PIPE-UP. A failure is one warning and a refusal, never a
++ * retry on every page turn: two 2.1 MB contiguous allocations that have
++ * just failed are not worth attempting again 30 ms later, and a driver
++ * that has to say the engine is not building must not say it every time.
++ * pxp_side_failed remembers the refusal and mxc_epdc_pxp_wfe_bufs_free
++ * clears it, so a pipe that comes down and up again gets its attempt back.
+  */
+-void mxc_epdc_pxp_wfe_bufs_alloc(struct mxc_epdc *priv)
++static bool epdc_wfe_bufs_ensure(struct mxc_epdc *priv)
+ {
+ 	unsigned long size;
+ 
+-	if (!pxp_wfe || !priv->wb_external || !priv->pxp)
+-		return;
++	if (priv->pxp_y4c_virt && priv->pxp_black_virt)
++		return true;
+ 
++	if (priv->pxp_side_failed)
++		return false;
++
++	/*
++	 * The pipe is down. The working buffer these two sit beside has
++	 * been freed already, so there is nothing for a pass to build into
++	 * and nothing to allocate for. Silent, because it is not a refusal
++	 * of anything anybody asked for. It also closes the one hole the
++	 * lazy shape opens: mxc_epdc_pxp_wfe_bufs_free runs at pipe
++	 * disable, so an allocation made after it would never be freed.
++	 */
++	if (!priv->working_buffer_virt)
++		return false;
++
+ 	size = (unsigned long)priv->epdc_mem_width * priv->epdc_mem_height;
+ 
+ 	priv->pxp_y4c_virt = dma_alloc_wc(priv->drm.dev, size,
+@@ -1575,17 +1633,20 @@
+ 					    &priv->pxp_black_phys,
+ 					    GFP_DMA | GFP_KERNEL);
+ 	if (!priv->pxp_y4c_virt || !priv->pxp_black_virt) {
+-		dev_warn(priv->drm.dev,
+-			 "pxp_wfe: no memory for the %lu byte y4c and black buffers; the working buffer stays on the CPU\n",
+-			 size);
++		dev_warn_once(priv->drm.dev,
++			      "pxp_wfe: refused, no memory for the %lu byte y4c and black side buffers; building on the CPU\n",
++			      size);
+ 		mxc_epdc_pxp_wfe_bufs_free(priv);
+-		return;
++		priv->pxp_side_failed = true;
++		return false;
+ 	}
+ 
+ 	priv->pxp_side_size = size;
+ 	dev_info(priv->drm.dev,
+-		 "pxp_wfe: %lu byte y4c and black buffers allocated; the working-buffer build moves to the WFE engine (NOT photographed on this panel)\n",
++		 "pxp_wfe: %lu byte y4c and black buffers allocated on the first pass that wanted them; the working-buffer build moves to the WFE engine (NOT photographed on this panel)\n",
+ 		 size);
++
++	return true;
+ }
+ 
+ void mxc_epdc_pxp_wfe_bufs_free(struct mxc_epdc *priv)
+@@ -1608,6 +1669,8 @@
+ 	priv->pxp_black_virt = NULL;
+ 	priv->pxp_black_phys = 0;
+ 	priv->pxp_side_size = 0;
++	/* Round 19d-2: one attempt per pipe-up, and this is the new pipe-up. */
++	priv->pxp_side_failed = false;
+ }
+ 
+ /*
+@@ -2016,10 +2079,12 @@
+  *     cannot both own the working buffer, so the pair is refused. It costs
+  *     nothing to refuse: 0027 is worth about 18 ms of the 161 the engine
+  *     replaces.
+- *  5. The two side buffers exist, which they only do when the parameter
+- *     was already set as the pipe came up.
+- *  6. The block is up, has not been stood down, and its WFE interrupt can
++ *  5. The block is up, has not been stood down, and its WFE interrupt can
+  *     be taken.
++ *  6. The two side buffers exist. Round 19d-2 allocates them here, on the
++ *     first pass that asks, because the pipe-up allocation round 19d wrote
++ *     could never see the PXP; the whole argument is above
++ *     epdc_wfe_bufs_ensure.
+  */
+ static bool epdc_wfe_usable(struct mxc_epdc *priv)
+ {
+@@ -2044,13 +2109,17 @@
+ 		return false;
+ 	}
+ 
+-	if (!priv->pxp_y4c_virt || !priv->pxp_black_virt) {
+-		dev_warn_once(priv->drm.dev,
+-			      "pxp_wfe: refused, the y4c and black side buffers were not allocated as the pipe came up; building on the CPU\n");
++	if (!mxc_epdc_pxp_wfe_ready(priv))
+ 		return false;
+-	}
+ 
+-	return mxc_epdc_pxp_wfe_ready(priv);
++	/*
++	 * Round 19d-2, and it is last of the two that take a resource on
++	 * purpose: 4.2 MB of contiguous memory held for an engine whose
++	 * interrupt could not be taken is worse on a 512 MB device than a
++	 * quiet interrupt line held for an engine that could not get its
++	 * memory, and the line is handed back on remove either way.
++	 */
++	return epdc_wfe_bufs_ensure(priv);
+ }
+ 
+ /*
+diff -urN a/drivers/gpu/drm/mxc-epdc/epdc_update.h b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+@@ -54,11 +54,15 @@
+ void mxc_epdc_extwb_shadow_free(struct mxc_epdc *priv);
+ 
+ /*
+- * libra2 round 19d: the WFE pass's two side buffers, allocated beside the
+- * working buffer and only when pxp_wfe asked for them. Both are no-ops
+- * with the parameter unset, so the shipped default costs not even the
+- * allocation.
++ * libra2 round 19d: the WFE pass's two side buffers, freed at pipe disable
++ * beside every other buffer this pipe owns, and a no-op when no pass ever
++ * asked for them, so the shipped default costs not even the free.
++ *
++ * Round 19d-2: there is no allocator to declare here any more. The buffers
++ * are taken on the first pass that wants them, by a static in
++ * epdc_update.c beside the refusal that reads them, because a pipe-up
++ * allocation could never see the PXP: patch 0033 brings it up at the end
++ * of probe and the pipe comes up inside probe (DEVIATIONS 389).
+  */
+-void mxc_epdc_pxp_wfe_bufs_alloc(struct mxc_epdc *priv);
+ void mxc_epdc_pxp_wfe_bufs_free(struct mxc_epdc *priv);
+ 
+diff -urN a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -216,6 +216,13 @@
+ 	void *pxp_black_virt;
+ 	dma_addr_t pxp_black_phys;
+ 	unsigned long pxp_side_size;
++	/*
++	 * libra2 round 19d-2: the pair could not be had, so the engine is
++	 * refused without trying again on every page turn. One attempt per
++	 * pipe-up: mxc_epdc_pxp_wfe_bufs_free clears this, so a pipe that
++	 * comes down and up again gets its attempt back.
++	 */
++	bool pxp_side_failed;
+ 
+ 	/*
+ 	 * libra2 round 19d: completed LUTs whose working-buffer entries
+diff -urN a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -429,13 +429,14 @@
+ 	mxc_epdc_extwb_shadow_alloc(priv);
+ 
+ 	/*
+-	 * libra2 round 19d: the WFE engine's y4c store and the clear
+-	 * pass's black fetch, beside the working buffer they belong to. A
+-	 * no-op unless pxp_wfe was set, and a failure to allocate is a
+-	 * warning and a refusal of the engine, never a failure to bring
+-	 * the panel up.
++	 * libra2 round 19d allocated the WFE engine's two side buffers
++	 * here, and round 19d-2 does not: nothing at pipe enable can see the
++	 * PXP, because patch 0033 brings it up at the END of probe and the
++	 * pipe comes up inside probe, in drm_client_setup (DEVIATIONS 389
++	 * gives the reason the bring-up runs last, and it stands). They are
++	 * taken on the first pass that wants them instead, beside the
++	 * interrupt patch 0036 already takes there.
+ 	 */
+-	mxc_epdc_pxp_wfe_bufs_alloc(priv);
+ 
+ 	if (priv->working_buffer_virt && priv->epdc_mem_virt) {
+ 		struct drm_rect clip;
+@@ -479,7 +480,12 @@
+ 	 */
+ 	mxc_epdc_extwb_shadow_free(priv);
+ 
+-	/* libra2 round 19d, after the flush above for the same reason */
++	/*
++	 * libra2 round 19d, after the flush above for the same reason.
++	 * Round 19d-2: the pair is allocated on the first pass that wants
++	 * them rather than at pipe enable, so this is the only place either
++	 * is freed and it is a no-op on a pipe no pass ever ran on.
++	 */
+ 	mxc_epdc_pxp_wfe_bufs_free(priv);
+ }
+ 

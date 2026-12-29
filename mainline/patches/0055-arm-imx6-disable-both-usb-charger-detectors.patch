@@ -1,0 +1,82 @@
+ARM: imx6: disable both USB charger detectors, as stock does
+
+Stock turns both off unconditionally at anatop init: vendor
+arch/arm/mach-imx/anatop.c:210-218 writes EN_B | CHK_CHRG_B to
+ANADIG_USB1_CHRG_DETECT (0x1b0) and ANADIG_USB2_CHRG_DETECT (0x210), and
+imx_anatop_init() calls it at :287.
+
+Mainline has no equivalent. The only code that disables a detector is
+mxs_phy_hw_init() in drivers/usb/phy/phy-mxs-usb.c, which selects the
+register from the PHY's own port_id. The single probed PHY on this board
+is usbphy1 with port_id 0, so it disables USB2's detector; usbotg2 and
+usbphy2 are status = "disabled" in this board's device tree, so USB1's
+detector is never touched by anything and stays enabled from reset.
+
+The block lives in the always-on anatop analog, not in the Mega/Fast mix
+that patches 0041-0043 power down, so it is alive in BOTH suspend tiers.
+It is unrelated to the USB gadget exonerated in earlier rounds: that was
+the controller, this is the analog detector.
+
+UNMEASURED. Neither the reference manual nor NXP's notes give a figure for
+this block, so the expected saving is a guess; the code fact is not. If it
+is worth nothing it costs two register writes at boot.
+
+--- a/arch/arm/mach-imx/anatop.c
++++ b/arch/arm/mach-imx/anatop.c
+@@ -21,6 +21,10 @@
+ #define ANADIG_REG_CORE		0x140
+ #define ANADIG_ANA_MISC0	0x150
+ #define ANADIG_DIGPROG		0x260
++#define ANADIG_USB1_CHRG_DETECT	0x1b0
++#define ANADIG_USB2_CHRG_DETECT	0x210
++#define BM_ANADIG_USB_CHRG_DETECT_EN_B			0x100000
++#define BM_ANADIG_USB_CHRG_DETECT_CHK_CHRG_B		0x80000
+ #define ANADIG_DIGPROG_IMX6SL	0x280
+ #define ANADIG_DIGPROG_IMX7D	0x800
+ 
+@@ -240,9 +244,44 @@
+ }
+ late_initcall(imx_anatop_ddr_readout);
+ 
++/*
++ * BOTH USB CHARGER DETECTORS OFF, which is what stock does and we did not.
++ *
++ * Stock disables both unconditionally at anatop init (vendor
++ * arch/arm/mach-imx/anatop.c:210-218, called from :287), writing EN_B and
++ * CHK_CHRG_B to ANADIG_USB1_CHRG_DETECT and ANADIG_USB2_CHRG_DETECT.
++ *
++ * Mainline has no such function. The only code that disables a detector is
++ * mxs_phy_hw_init() in drivers/usb/phy/phy-mxs-usb.c, and it picks the
++ * register from the PHY's own port_id, so the single probed PHY on this
++ * board (usbphy1, port_id 0) disables USB2's detector. usbotg2 and usbphy2
++ * are disabled in this board's device tree, so USB1's detector is left
++ * enabled from reset and nothing ever turns it off.
++ *
++ * This block is in the always-on anatop analog rather than the Mega/Fast
++ * mix, so it is powered in both suspend tiers. It is unrelated to the USB
++ * gadget, which earlier rounds exonerated: that was the controller.
++ *
++ * UNMEASURED. Neither the reference manual nor NXP's notes give a figure
++ * for this block, so the saving is unknown; the code fact is not.
++ */
++static void imx_anatop_usb_chrg_detect_disable(void)
++{
++	regmap_write(anatop, ANADIG_USB1_CHRG_DETECT,
++		     BM_ANADIG_USB_CHRG_DETECT_EN_B |
++		     BM_ANADIG_USB_CHRG_DETECT_CHK_CHRG_B);
++	regmap_write(anatop, ANADIG_USB2_CHRG_DETECT,
++		     BM_ANADIG_USB_CHRG_DETECT_EN_B |
++		     BM_ANADIG_USB_CHRG_DETECT_CHK_CHRG_B);
++}
++
+ void __init imx_anatop_init(void)
+ {
+ 	anatop = syscon_regmap_lookup_by_compatible("fsl,imx6q-anatop");
+-	if (IS_ERR(anatop))
++	if (IS_ERR(anatop)) {
+ 		pr_err("%s: failed to find imx6q-anatop regmap!\n", __func__);
++		return;
++	}
++
++	imx_anatop_usb_chrg_detect_disable();
+ }

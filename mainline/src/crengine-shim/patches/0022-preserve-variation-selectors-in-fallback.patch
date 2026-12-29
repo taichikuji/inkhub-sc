@@ -1,0 +1,96 @@
+--- a/crengine/src/lvfont/lvfreetypeface.cpp
++++ b/crengine/src/lvfont/lvfreetypeface.cpp
+@@ -1020,9 +1020,19 @@
+     return true;
+ }
+ 
++static bool isVariationSelector(lUInt32 code) {
++    return (code >= 0xFE00 && code <= 0xFE0F) ||
++           (code >= 0xE0100 && code <= 0xE01EF);
++}
++
+ #if USE_HARFBUZZ == 1
+ 
+ lChar32 LVFreeTypeFace::filterChar(lChar32 code, lChar32 def_char) {
++    // Variation selectors have no standalone glyph. Preserve them for
++    // HarfBuzz even at the end of the fallback chain: replacing one with '?'
++    // turns an invisible selector into visible text and loses its semantics.
++    if (isVariationSelector(code))
++        return code;
+     if (code == '\t') // (FreeSerif doesn't have \t, get a space
+         code = ' ';   // rather than a '?')
+     FT_UInt ch_glyph_index = FT_Get_Char_Index(_face, code);
+@@ -1618,6 +1628,10 @@
+ #endif
+ 
+ bool LVFreeTypeFace::getGlyphInfo(lUInt32 code, LVFont::glyph_info_t* glyph, lChar32 def_char, lUInt32 fallbackPassMask) {
++    if (isVariationSelector(code)) {
++        *glyph = LVFont::glyph_info_t();
++        return true;
++    }
+     //FONT_GUARD
+     FT_UInt glyph_index = getCharIndex(code, 0);
+     if (glyph_index == 0) {
+@@ -2076,6 +2090,14 @@
+         triplet.Char = 0;
+         for (i = 0; i < (unsigned int)len; i++) {
+             lChar32 ch = text[i];
++            // Non-full shaping cannot apply variation sequences, but must
++            // leave their selectors invisible and preserve character offsets.
++            if (isVariationSelector(ch)) {
++                flags[i] = LCHAR_IS_CLUSTER_TAIL;
++                widths[i] = prev_width;
++                lastFitChar = i + 1;
++                continue;
++            }
+             bool isHyphen = (ch == UNICODE_SOFT_HYPHEN_CODE);
+             if (isHyphen) {
+                 // do just what would be done below if zero width (no change
+@@ -2128,6 +2150,14 @@
+ #endif
+         for (i = 0; i < (unsigned int)len; i++) {
+             lChar32 ch = text[i];
++            // Non-full shaping cannot apply variation sequences, but must
++            // leave their selectors invisible and preserve character offsets.
++            if (isVariationSelector(ch)) {
++                flags[i] = LCHAR_IS_CLUSTER_TAIL;
++                widths[i] = prev_width;
++                lastFitChar = i + 1;
++                continue;
++            }
+             bool isHyphen = (ch == UNICODE_SOFT_HYPHEN_CODE);
+             if (isHyphen) {
+                 // do just what would be done below if zero width (no change
+@@ -3166,6 +3196,8 @@
+                 ch = UNICODE_SOFT_HYPHEN_CODE;
+                 isHyphen = false; // an hyphen, but not one to not draw
+             }
++            if (isVariationSelector(ch))
++                continue;
+             LVFontGlyphCacheItem* item = getGlyph(ch, def_char, fallbackPassMask);
+             if (!item)
+                 continue;
+@@ -3243,6 +3275,8 @@
+                     kerning_26_6 = delta.x;
+             }
+ #endif
++            if (isVariationSelector(ch))
++                continue;
+             LVFontGlyphCacheItem* item = getGlyph(ch, def_char, fallbackPassMask);
+             if (!item)
+                 continue;
+--- a/crengine/src/lvtinydom/lvtinydom_private.h
++++ b/crengine/src/lvtinydom/lvtinydom_private.h
+@@ -26,10 +26,10 @@
+ /// change in case of incompatible changes in swap/cache file format to avoid using incompatible swap file
+ // Publisher alignment, numeral features and column layout changed in 0011-0014.
+ // Discard earlier resolved styles as well as their pagination.
+-#define CACHE_FILE_FORMAT_VERSION "3.12.87"
++#define CACHE_FILE_FORMAT_VERSION "3.12.88"
+ 
+ /// increment following value to force re-formatting of old book after load
+-#define FORMATTING_VERSION_ID 0x0035
++#define FORMATTING_VERSION_ID 0x0036
+ 
+ #define COMPRESS_NODE_DATA         true
+ #define COMPRESS_NODE_STORAGE_DATA true

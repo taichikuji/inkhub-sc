@@ -1,0 +1,100 @@
+#!/bin/sh
+#
+# libra2-appsync - make /apps-user match the artifacts on the FAT partition.
+#
+# Round 5c-1's user-app install path (docs/apps.md section 3, DEVIATIONS
+# round 5c-1). The shape, in one paragraph: a user app is ONE file,
+# <name>.tar.gz, dropped into /mnt/onboard/libra2-linux/apps/ over scp (or
+# any computer, once USB mass storage exists). FAT can hold no execute
+# bits, so the archive is unpacked into /apps-user/<name>/ on p1's ext4,
+# where permissions work. The p3 FILE is the app; /apps-user is only a
+# CACHE of it - deleted artifacts are uninstalled here, changed artifacts
+# are re-unpacked, and after a factory gesture or a p1 rebuild the first
+# boot repopulates the cache from p3 unaided. That is what squares "users
+# install apps" with the rebuild-from-nothing rule: the deterministic
+# build owns everything on p1 EXCEPT this one directory, and this one
+# directory can always be reproduced from the user's own files.
+#
+# The md5 marker is the sync key: an artifact is (re)installed when its
+# md5 differs from the .artifact.md5 the last install left behind.
+#
+# House rule: nothing here may fail or stall a boot. Every failure logs
+# and continues; a bad archive costs that one app, not the launcher.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+SRC="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/apps"
+DST=/apps-user
+
+say() {
+	printf 'libra2-appsync: %s\n' "$*"
+	logger -t libra2-appsync "$*" 2>/dev/null || true
+	d="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log"
+	if [ -d "${d}" ]; then
+		printf '%s libra2-appsync: %s\n' \
+			"$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null)" "$*" \
+			>>"${d}/launcher.log" 2>/dev/null || true
+	fi
+	return 0
+}
+
+mkdir -p "${DST}" 2>/dev/null || {
+	say "cannot create ${DST} - user apps disabled this boot"
+	exit 0
+}
+
+if [ ! -d "${SRC}" ]; then
+	# Not an error: S00 creates LOG_SUBDIR, the user creates apps/ the
+	# first time they install something. Make it for them if p3 is up,
+	# so the drop point exists and is visible over USB.
+	mkdir -p "${SRC}" 2>/dev/null || true
+fi
+
+# Install / refresh: one artifact at a time, failures contained.
+for artifact in "${SRC}"/*.tar.gz; do
+	[ -f "${artifact}" ] || continue
+	base="$(basename "${artifact}" .tar.gz)"
+	target="${DST}/${base}"
+	want="$(md5sum "${artifact}" | cut -d' ' -f1)"
+	have=""
+	[ -f "${target}/.artifact.md5" ] && have="$(cat "${target}/.artifact.md5")"
+	[ "${want}" = "${have}" ] && continue
+
+	say "installing ${base} (md5 ${want})"
+	rm -rf "${target}"
+	mkdir -p "${target}" || {
+		say "cannot create ${target}"
+		continue
+	}
+	if ! tar -xzf "${artifact}" -C "${target}" 2>/dev/null; then
+		say "unpack of ${base} FAILED - removing the partial install"
+		rm -rf "${target}"
+		continue
+	fi
+	# The contract's minimum: an app.conf naming an exec that exists.
+	exec_rel="$(sed -n 's/^exec=//p' "${target}/app.conf" 2>/dev/null | head -1)"
+	if [ -z "${exec_rel}" ] || [ ! -f "${target}/${exec_rel}" ]; then
+		say "${base} has no valid app.conf/exec - not an app, removing"
+		rm -rf "${target}"
+		continue
+	fi
+	# FAT carried no execute bit through the archive's journey; restore
+	# the one the contract requires.
+	chmod 0755 "${target}/${exec_rel}" 2>/dev/null || true
+	printf '%s\n' "${want}" >"${target}/.artifact.md5"
+	say "installed ${base}"
+done
+
+# Uninstall: a cache entry with no artifact behind it is deleted. This is
+# the whole uninstall story: remove the file from p3, reboot (or relaunch).
+for target in "${DST}"/*/; do
+	[ -d "${target}" ] || continue
+	base="$(basename "${target}")"
+	if [ ! -f "${SRC}/${base}.tar.gz" ]; then
+		say "removing ${base} (artifact gone from ${SRC})"
+		rm -rf "${target}"
+	fi
+done
+
+exit 0

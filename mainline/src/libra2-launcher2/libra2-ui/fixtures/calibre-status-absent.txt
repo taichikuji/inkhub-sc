@@ -1,0 +1,4 @@
+daemon	absent
+wifi	up
+note	-
+dir	/mnt/onboard/books

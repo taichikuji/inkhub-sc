@@ -1,0 +1,38 @@
+# busybox syslogd arguments, read by /etc/init.d/S01syslogd.
+#
+# Logs go to the FAT partition so they can be read from any computer over USB
+# mass storage without a working system on the device. S00libra2-logs mounts it
+# and guarantees the directory exists before syslogd starts.
+#
+# EXCEPT WHILE THE CARD IS ON A COMPUTER. Round 13 hands that partition to a
+# host as a drive, which means unmounting it, which cannot happen while syslogd
+# is holding a file open on it. Stopping the logger for the duration would lose
+# the log of exactly the minutes worth having, and leaving it pointed at the
+# card would be worse than that: with the partition unmounted the same path is
+# an ordinary directory on the rootfs, so every line would be written to a
+# place that looks like the card, is not, and is hidden again the moment the
+# card comes back.
+#
+# So /usr/sbin/libra2-usb drops the marker below and restarts the logger, and
+# takes the marker away and restarts it again afterwards. The off-card path is
+# in RAM (/var/log is a symlink to /tmp on this rootfs), which is the right
+# trade for a few minutes and is written down in layout.conf beside the key.
+#
+# shellcheck source=/dev/null
+[ -r /etc/libra2-linux/layout.conf ] && . /etc/libra2-linux/layout.conf
+
+: "${LOG_MOUNTPOINT:=/mnt/onboard}"
+: "${LOG_SUBDIR:=libra2-linux}"
+: "${USB_SHARE_RUN_DIR:=/run/libra2-usb}"
+: "${USB_SHARE_SYSLOG_MARKER:=syslog-off-card}"
+: "${USB_SHARE_SYSLOG_OFF_CARD:=/var/log/messages}"
+
+if [ -f "${USB_SHARE_RUN_DIR}/${USB_SHARE_SYSLOG_MARKER}" ]; then
+	SYSLOGD_TARGET="${USB_SHARE_SYSLOG_OFF_CARD}"
+else
+	SYSLOGD_TARGET="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log/messages"
+fi
+
+# This file is sourced, so the variable it sets is read by its caller.
+# shellcheck disable=SC2034
+SYSLOGD_ARGS="-n -O ${SYSLOGD_TARGET} -s 512 -b 4"

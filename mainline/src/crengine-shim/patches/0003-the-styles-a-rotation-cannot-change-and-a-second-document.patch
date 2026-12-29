@@ -1,0 +1,382 @@
+diff --git a/crengine/include/ldomdocument.h b/crengine/include/ldomdocument.h
+--- a/crengine/include/ldomdocument.h
++++ b/crengine/include/ldomdocument.h
+@@ -143,8 +143,24 @@ public:
+ 
+     /// save document formatting parameters after render
+     void updateRenderContext();
++    /* libra2-linux round 58c: WHICH of the six render parameters moved.
++     *
++     * checkRenderContext() compares six fields and answers one bool, so a
++     * caller cannot tell a page that changed shape from a book whose styles
++     * changed. render() has to: a page size that moved needs the formatter and
++     * nothing else, because not one computed style in a book depends on how
++     * wide the page is. These are the bits it reads. */
++#define RENDER_CONTEXT_ROOT_FONT_UNSET 0x01
++#define RENDER_CONTEXT_STYLE_HASH      0x02
++#define RENDER_CONTEXT_STYLESHEET_HASH 0x04
++#define RENDER_CONTEXT_DOC_FLAGS       0x08
++#define RENDER_CONTEXT_PAGE_WIDTH      0x10
++#define RENDER_CONTEXT_PAGE_HEIGHT     0x20
++/// everything a rotation is allowed to move, and nothing else
++#define RENDER_CONTEXT_PAGE_SIZE (RENDER_CONTEXT_PAGE_WIDTH | RENDER_CONTEXT_PAGE_HEIGHT)
+     /// check document formatting parameters before render - whether we need to reformat; returns false if render is necessary
+-    bool checkRenderContext();
++    /// changed, when given, receives the RENDER_CONTEXT_ bits of every field that differs
++    bool checkRenderContext(int* changed = NULL);
+ 
+     /// try opening from cache file, find by source file name (w/o path) and crc32
+     virtual bool openFromCache(CacheLoadingCallback* formatCallback, LVDocViewCallback* progressCallback = NULL);
+diff --git a/crengine/include/lvdocview.h b/crengine/include/lvdocview.h
+--- a/crengine/include/lvdocview.h
++++ b/crengine/include/lvdocview.h
+@@ -411,6 +411,13 @@ private:
+ 
+     bool m_swapDone;
+ 
++    /* libra2-linux round 58c: whether the document this view builds may have a
++     * cache file. See tinyNodeCollection::_docCacheAllowed. True is every view
++     * upstream builds; a caller that keeps two documents of ONE book sets it
++     * false on the second. It is read in createEmptyDocument(), so it must be
++     * set before LoadDocument(). */
++    bool m_doc_cache_allowed;
++
+     /// edit cursor position
+     ldomXPointer m_cursorPos;
+ 
+@@ -1082,6 +1089,15 @@ public:
+         m_props->setInt(PROP_MIN_FILE_SIZE_TO_CACHE, size);
+     }
+ 
++    /// libra2-linux round 58c: whether the document this view opens may have a
++    /// cache file of its own. Set it BEFORE LoadDocument().
++    void setDocumentCacheAllowed(bool allowed) {
++        m_doc_cache_allowed = allowed;
++    }
++    bool isDocumentCacheAllowed() const {
++        return m_doc_cache_allowed;
++    }
++
+     /// render (format) document
+     void Render(int dx = 0, int dy = 0, LVRendPageList* pages = NULL);
+     /// set properties before rendering
+diff --git a/crengine/include/lvtinynodecollection.h b/crengine/include/lvtinynodecollection.h
+--- a/crengine/include/lvtinynodecollection.h
++++ b/crengine/include/lvtinynodecollection.h
+@@ -167,6 +167,26 @@ protected:
+     bool _mapped;
+     bool _maperror;
+     int _mapSavingStage;
++    /* libra2-linux round 58c: may this document have a cache file at all?
++     *
++     * The document cache is keyed on the source file's name, its CRC and the
++     * persistence flags, so TWO documents of ONE book map to ONE cache file.
++     * A reader that keeps a second layout of the book it is showing has
++     * exactly that: two ldomDocuments over the same EPUB, laid out for two
++     * page sizes. Sharing one cache file between them would let one document's
++     * render rects be read back as the other's.
++     *
++     * openCacheFile() and createCacheFile() are the only two places a
++     * _cacheFile is ever made, so refusing both leaves this document with
++     * _cacheFile == NULL for its whole life. Every write path the engine has
++     * is already guarded on that: saveChanges() returns CR_DONE, updateMap()
++     * returns CR_DONE, swapToCacheIfNecessary() returns false, and
++     * ldomDataStorageManager::compact() writes only "if (_cache)", which is
++     * set from those same two functions. So such a document neither reads nor
++     * writes one byte of any cache file, and it parses its book instead.
++     *
++     * True by default, which is every document upstream builds. */
++    bool _docCacheAllowed;
+ 
+     img_scaling_options_t _imgScalingOptions;
+     int _spaceWidthScalePercent;
+@@ -293,6 +313,14 @@ public:
+ 
+     bool createCacheFile();
+ 
++    /// libra2-linux round 58c: whether this document may have a cache file
++    void setDocumentCacheAllowed(bool allowed) {
++        _docCacheAllowed = allowed;
++    }
++    bool isDocumentCacheAllowed() const {
++        return _docCacheAllowed;
++    }
++
+     bool getHangingPunctiationEnabled() const {
+         return _hangingPunctuationEnabled;
+     }
+diff --git a/crengine/src/lvdocview.cpp b/crengine/src/lvdocview.cpp
+--- a/crengine/src/lvdocview.cpp
++++ b/crengine/src/lvdocview.cpp
+@@ -239,6 +239,7 @@ LVDocView::LVDocView(int bitsPerPixel, bool noDefaultDocument)
+         , m_doc_format(doc_format_none)
+         , m_callback(NULL)
+         , m_swapDone(false)
++        , m_doc_cache_allowed(true) // libra2-linux round 58c
+         , m_drawBufferBits(GRAY_BACKBUFFER_BITS) {
+ #if (COLOR_BACKBUFFER == 1)
+     m_backgroundColor = 0xFFFFFF;
+@@ -4940,6 +4941,8 @@ void LVDocView::createEmptyDocument() {
+     m_swapDone = false;
+ 
+     m_doc->setProps(m_doc_props);
++    // libra2-linux round 58c: before anything can ask for a cache file.
++    m_doc->setDocumentCacheAllowed(m_doc_cache_allowed);
+     m_doc->setDocFlags(0);
+     m_doc->setDocFlag(DOC_FLAG_PREFORMATTED_TEXT, m_props->getBoolDef(
+                                                           PROP_TXT_OPTION_PREFORMATTED, false));
+diff --git a/crengine/src/lvtinydom/ldomdocument.cpp b/crengine/src/lvtinydom/ldomdocument.cpp
+--- a/crengine/src/lvtinydom/ldomdocument.cpp
++++ b/crengine/src/lvtinydom/ldomdocument.cpp
+@@ -492,55 +492,92 @@ bool ldomDocument::render(LVRendPageList* pages, LVDocViewCallback* callback, in
+     //        CRLog::trace("reusing existing format data...");
+     //    }
+ 
++    int render_context_changed = 0;
+     bool was_just_rendered_from_cache = _just_rendered_from_cache; // cleared by checkRenderContext()
+-    if (!checkRenderContext()) {
++    if (!checkRenderContext(&render_context_changed)) {
++        /* libra2-linux round 58c: A PAGE THAT CHANGED SHAPE IS NOT A BOOK
++         * WHOSE STYLES CHANGED.
++         *
++         * Everything from here to _stylesheet.pop() below drops every computed
++         * style in the document, throws away every font instance with two
++         * gc() passes, and walks the whole DOM computing the styles again. On
++         * this project's device that is 800 ms on a 3,589 page book and 1,700
++         * on one carrying embedded fonts, out of a 2,400 ms relayout, and it
++         * is run on every quarter turn of the device.
++         *
++         * NOT ONE COMPUTED STYLE IN A BOOK DEPENDS ON HOW WIDE THE PAGE IS.
++         * setNodeStyle() (lvrend.cpp) reads no page dimension anywhere in its
++         * seven hundred lines; this engine has no media queries; and a length
++         * in percent, em, ex, ch, rem, vw, vh, vmin or vmax is STORED in the
++         * style as that unit and turned into pixels by lengthToPx() during the
++         * formatter, which is the only place getPageWidth() and getPageHeight()
++         * are ever read. So on a page size change, and only on one, the whole
++         * style phase would compute the values it already holds.
++         *
++         * initNodeRendMethodRecursive() below is NOT skipped with it, and that
++         * is deliberate rather than an oversight: initNodeRendMethod() reads
++         * only style->display and the shape of the DOM, so the methods it
++         * decides do not depend on the width either, but the same walk also
++         * clears every node's render rect, which this engine's own comment on
++         * updateRendMethod() says matters to the render that follows
++         * ("noticeable with table elements"). It is 60 ms of the 2,400 on the
++         * larger of the two books measured, so it is kept whole. */
++        bool page_size_only = (render_context_changed & ~RENDER_CONTEXT_PAGE_SIZE) == 0;
+         if (_nodeDisplayStyleHashInitial == NODE_DISPLAY_STYLE_HASH_UNINITIALIZED) { // happen when just loaded
+             // For knowing/debugging cases when node styles set up during loading
+             // is invalid (should happen now only when EPUB has embedded fonts
+             // or some pseudoclass like :last-child has been met).
+             CRLog::warn("CRE: styles re-init needed after load, re-rendering\n");
++            // A document that has never been rendered has no styles to keep.
++            page_size_only = false;
+         }
+-        CRLog::info("rendering context is changed - full render required...");
++        CRLog::info("rendering context is changed (%x) - %s render required...",
++                    render_context_changed,
++                    page_size_only ? "page size only, styles kept," : "full");
+         // libra2-linux round 58b: everything from here to the stylesheet being
+         // restored is phase 0, which is every node's style computed again.
+         unsigned long long phase_began = renderPhaseNowUs();
+-        // Clear LFormattedTextRef cache
++        // Clear LFormattedTextRef cache. IN BOTH CASES: it holds formatted text
++        // at the width it was formatted for, so a page that changed shape
++        // invalidates every entry in it.
+         _renderedBlockCache.clear();
+-        CRLog::trace("init format data...");
+-        //CRLog::trace("validate 1...");
+-        //validateDocument();
+-        CRLog::trace("Dropping existing styles...");
+-        //CRLog::debug( "root style before drop style %d", getNodeStyleIndex(getRootNode()->getDataIndex()));
+-        dropStyles();
+-        //CRLog::debug( "root style after drop style %d", getNodeStyleIndex(getRootNode()->getDataIndex()));
+-
+-        // After having dropped styles, which should have dropped most references
+-        // to fonts instances, we want to drop these fonts instances.
+-        // Mostly because some fallback fonts, possibly synthetized (fake bold and
+-        // italic) may have been instantiated in the late phase of text rendering.
+-        // We don't want such instances to be used for styles as it could cause some
+-        // cache check issues (perpetual "style hash mismatch", as these synthetised
+-        // fonts would not yet be there when loading from cache).
+-        // We need 2 gc() for a complete cleanup. The performance impact of
+-        // reinstantiating the fonts is minimal.
+-        gc(); // drop font instances that were only referenced by dropped styles
+-        gc(); // drop fallback font instances that were only referenced by dropped fonts
+-
+-        //ldomNode * root = getRootNode();
+-        //css_style_ref_t roots = root->getStyle();
+-        //CRLog::trace("validate 2...");
+-        //validateDocument();
+-
+-        // Reset counters (quotes nesting levels...)
+-        TextLangMan::resetCounters();
+-
+-        CRLog::trace("Save stylesheet...");
+-        _stylesheet.push();
+-        CRLog::trace("Init node styles...");
+-        applyDocumentStyleSheet();
+-        getRootNode()->initNodeStyleRecursive(callback);
+-        CRLog::trace("Restoring stylesheet...");
+-        _stylesheet.pop();
++        if (!page_size_only) {
++            CRLog::trace("init format data...");
++            //CRLog::trace("validate 1...");
++            //validateDocument();
++            CRLog::trace("Dropping existing styles...");
++            //CRLog::debug( "root style before drop style %d", getNodeStyleIndex(getRootNode()->getDataIndex()));
++            dropStyles();
++            //CRLog::debug( "root style after drop style %d", getNodeStyleIndex(getRootNode()->getDataIndex()));
++
++            // After having dropped styles, which should have dropped most references
++            // to fonts instances, we want to drop these fonts instances.
++            // Mostly because some fallback fonts, possibly synthetized (fake bold and
++            // italic) may have been instantiated in the late phase of text rendering.
++            // We don't want such instances to be used for styles as it could cause some
++            // cache check issues (perpetual "style hash mismatch", as these synthetised
++            // fonts would not yet be there when loading from cache).
++            // We need 2 gc() for a complete cleanup. The performance impact of
++            // reinstantiating the fonts is minimal.
++            gc(); // drop font instances that were only referenced by dropped styles
++            gc(); // drop fallback font instances that were only referenced by dropped fonts
++
++            //ldomNode * root = getRootNode();
++            //css_style_ref_t roots = root->getStyle();
++            //CRLog::trace("validate 2...");
++            //validateDocument();
++
++            // Reset counters (quotes nesting levels...)
++            TextLangMan::resetCounters();
++
++            CRLog::trace("Save stylesheet...");
++            _stylesheet.push();
++            CRLog::trace("Init node styles...");
++            applyDocumentStyleSheet();
++            getRootNode()->initNodeStyleRecursive(callback);
++            CRLog::trace("Restoring stylesheet...");
++            _stylesheet.pop();
++        } // libra2-linux round 58c: end of the style phase, skipped above
+         noteRenderPhase(RENDER_PHASE_STYLES, renderPhaseNowUs() - phase_began);
+ 
+         CRLog::trace("init render method...");
+@@ -1862,8 +1899,16 @@ void ldomDocument::updateRenderContext() {
+ }
+ 
+ /// check document formatting parameters before render - whether we need to reformat; returns false if render is necessary
+-bool ldomDocument::checkRenderContext() {
++bool ldomDocument::checkRenderContext(int* changed) {
+     bool res = true;
++    /* libra2-linux round 58c: WHICH of the six moved, and not only whether one
++     * did. The six tests below were an if / else-if chain, which stopped at
++     * the first mismatch and so could not tell a page that changed shape from
++     * a book whose styles changed as well. They are independent tests now.
++     * Every one of them is a pure comparison of values already computed, so
++     * running all six rather than stopping at the first costs nothing and
++     * changes no answer: res is false in exactly the same cases. */
++    int moved = 0;
+     ldomNode* node = getRootNode();
+     if (node != NULL && node->getFont().isNull()) {
+         // This may happen when epubfmt.cpp has called forceReinitStyles()
+@@ -1871,6 +1916,7 @@ bool ldomDocument::checkRenderContext() {
+         // re-init is needed to use the new fonts (only available at end
+         // of loading)
+         CRLog::info("checkRenderContext: style is not set for root node");
++        moved |= RENDER_CONTEXT_ROOT_FONT_UNSET;
+         res = false;
+     }
+     int dx = _page_width;
+@@ -1879,30 +1925,41 @@ bool ldomDocument::checkRenderContext() {
+     lUInt32 stylesheetHash = (((_stylesheet.getHash() * 31) + calcHash(_def_style)) * 31 + calcHash(_def_font));
+     if (styleHash != _hdr.render_style_hash) {
+         CRLog::info("checkRenderContext: Style hash doesn't match %x!=%x", styleHash, _hdr.render_style_hash);
++        moved |= RENDER_CONTEXT_STYLE_HASH;
+         res = false;
+         if (_just_rendered_from_cache)
+             CRLog::warn("CRE WARNING: cached rendering is invalid (style hash mismatch): doing full rendering\n");
+-    } else if (stylesheetHash != _hdr.stylesheet_hash) {
++    }
++    if (stylesheetHash != _hdr.stylesheet_hash) {
+         CRLog::info("checkRenderContext: Stylesheet hash doesn't match %x!=%x", stylesheetHash, _hdr.stylesheet_hash);
++        moved |= RENDER_CONTEXT_STYLESHEET_HASH;
+         res = false;
+         if (_just_rendered_from_cache)
+             CRLog::warn("CRE WARNING: cached rendering is invalid (stylesheet hash mismatch): doing full rendering\n");
+-    } else if (_docFlags != _hdr.render_docflags) {
++    }
++    if (_docFlags != _hdr.render_docflags) {
+         CRLog::info("checkRenderContext: Doc flags don't match %x!=%x", _docFlags, _hdr.render_docflags);
++        moved |= RENDER_CONTEXT_DOC_FLAGS;
+         res = false;
+         if (_just_rendered_from_cache)
+             CRLog::warn("CRE WARNING: cached rendering is invalid (doc flags mismatch): doing full rendering\n");
+-    } else if (dx != (int)_hdr.render_dx) {
++    }
++    if (dx != (int)_hdr.render_dx) {
+         CRLog::info("checkRenderContext: Width doesn't match %x!=%x", dx, (int)_hdr.render_dx);
++        moved |= RENDER_CONTEXT_PAGE_WIDTH;
+         res = false;
+         if (_just_rendered_from_cache)
+             CRLog::warn("CRE WARNING: cached rendering is invalid (page width mismatch): doing full rendering\n");
+-    } else if (dy != (int)_hdr.render_dy) {
++    }
++    if (dy != (int)_hdr.render_dy) {
+         CRLog::info("checkRenderContext: Page height doesn't match %x!=%x", dy, (int)_hdr.render_dy);
++        moved |= RENDER_CONTEXT_PAGE_HEIGHT;
+         res = false;
+         if (_just_rendered_from_cache)
+             CRLog::warn("CRE WARNING: cached rendering is invalid (page height mismatch): doing full rendering\n");
+     }
++    if (changed)
++        *changed = moved;
+     // no need to check for _nodeDisplayStyleHash != _hdr.node_displaystyle_hash:
+     // this is implicitely done by styleHash != _hdr.render_style_hash (whose _nodeDisplayStyleHash is a subset)
+     _just_rendered_from_cache = false;
+diff --git a/crengine/src/lvtinydom/lvtinynodecollection.cpp b/crengine/src/lvtinydom/lvtinynodecollection.cpp
+--- a/crengine/src/lvtinydom/lvtinynodecollection.cpp
++++ b/crengine/src/lvtinydom/lvtinynodecollection.cpp
+@@ -299,6 +299,7 @@ tinyNodeCollection::tinyNodeCollection()
+         , _mapped(false)
+         , _maperror(false)
+         , _mapSavingStage(0)
++        , _docCacheAllowed(true) // libra2-linux round 58c
+         , _spaceWidthScalePercent(DEF_SPACE_WIDTH_SCALE_PERCENT)
+         , _minSpaceCondensingPercent(DEF_MIN_SPACE_CONDENSING_PERCENT)
+         , _unusedSpaceThresholdPercent(DEF_UNUSED_SPACE_THRESHOLD_PERCENT)
+@@ -340,6 +341,7 @@ tinyNodeCollection::tinyNodeCollection(tinyNodeCollection& v)
+         , _mapped(false)
+         , _maperror(false)
+         , _mapSavingStage(0)
++        , _docCacheAllowed(true) // libra2-linux round 58c
+         , _spaceWidthScalePercent(DEF_SPACE_WIDTH_SCALE_PERCENT)
+         , _minSpaceCondensingPercent(DEF_MIN_SPACE_CONDENSING_PERCENT)
+         , _unusedSpaceThresholdPercent(DEF_UNUSED_SPACE_THRESHOLD_PERCENT)
+@@ -429,6 +431,14 @@ bool tinyNodeCollection::openCacheFile() {
+         delete f;
+         return false;
+     }
++    if (!_docCacheAllowed) {
++        // libra2-linux round 58c: a second document of a book that is already
++        // open shares this book's one cache file with the first, so it is
++        // given none at all and parses instead. See _docCacheAllowed.
++        CRLog::info("Not opening a cache file: this document may not have one");
++        delete f;
++        return false;
++    }
+ 
+     CRLog::info("ldomDocument::openCacheFile() - looking for cache file %s", UnicodeToUtf8(fname).c_str());
+ 
+@@ -477,6 +487,14 @@ bool tinyNodeCollection::createCacheFile() {
+         delete f;
+         return false;
+     }
++    if (!_docCacheAllowed) {
++        // libra2-linux round 58c: see openCacheFile(). With no cache file this
++        // document keeps every chunk in RAM, which is what a document with the
++        // cache turned off does today.
++        CRLog::info("Not creating a cache file: this document may not have one");
++        delete f;
++        return false;
++    }
+ 
+     CRLog::info("ldomDocument::createCacheFile() - initialized swapping of document %s to cache file", UnicodeToUtf8(fname).c_str());
+ 

@@ -1,0 +1,329 @@
+iio: accel: kx022a: the KX122's tilt interrupt wakes a shallow sleep
+
+Stock Kobo keeps the accelerometer's tilt position interrupt armed as a
+wake source while it sleeps behind the screen, so turning the device in
+the hand turns the page with it. Its driver (Libra 2 GPL drop,
+drivers/input/touchscreen/kx122.c and kx122_registers.h) sets the tilt
+engine up in the probe and again after every deep sleep: INC4 = TPI1
+(bit 0, tilt to INT1), CNTL1 |= TPE (bit 0) and TILT_ANGLE_LL (0x32) =
+0x11, with CNTL3 and TILT_TIMER left at the part's defaults. Its suspend
+enables the interrupt as a wake source in the shallow tier and lets it
+go in the deep one (gSleep_Mode_Suspend). Its interrupt handler reads
+INS2 (0x13, bit 0 is TPS), the new position from TSCP (0x10), and INT_REL
+(0x17), which releases the latch.
+
+This does the same, opted into with the standard wakeup-source property
+and only for the KX122:
+
+- kx022a_chip_init() arms the engine as stock does. The pin keeps the
+  polarity and latching kx022a_prepare_irq_pin() gives it. Every value
+  goes through the register cache, so patch 0059's restore after a supply
+  loss puts the tilt settings back with everything else.
+
+- The hard handler wakes the thread when tilt is on, and the thread
+  reads INS2 and, for a tilt, reads INT_REL to let the line go, calls
+  pm_wakeup_event() and says it handled the interrupt. Anything else is
+  IRQ_NONE, as before. An unclaimed level interrupt on this line is what
+  took the IRQ away once already ("irq 122: nobody cared", patch 0059).
+  The position is not read here: libra2-orientd reads the axes itself.
+
+- The suspend arms the interrupt as a wake source (enable_irq_wake)
+  instead of disabling it only when the node asked for it, userspace has
+  enabled power/wakeup and the tier is the shallow one; the resume undoes
+  exactly what the suspend did. Every other case is patch 0059's
+  behaviour unchanged. The deep tier keeps the interrupt off because LDO5
+  is dropped there (patch 0058), and an unpowered part must not hold a
+  live wake line.
+
+- The probe takes back what the I2C core did with wakeup-source: the core
+  enables wake and registers INT1 as a wake IRQ the PM core would arm on
+  every suspend, in either tier. The wake IRQ is cleared and wake starts
+  disabled, as touch's does (patch 0049), so
+  /sys/bus/i2c/devices/0-001e/power/wakeup exists and reads "disabled"
+  until libra2-powerd enables it for a transparent idle.
+
+--- a/drivers/iio/accel/kionix-kx022a.c
++++ b/drivers/iio/accel/kionix-kx022a.c
+@@ -17,6 +17,8 @@
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+@@ -290,6 +292,14 @@
+ 
+ 	bool trigger_enabled;
+ 	/*
++	 * The tilt position interrupt is armed as a wake source (patch
++	 * 0061): a KX122 whose node says wakeup-source. wake_armed is
++	 * whether this suspend took the wake path, so the resume undoes
++	 * exactly what the suspend did.
++	 */
++	bool tilt_wake;
++	bool wake_armed;
++	/*
+ 	 * Prevent toggling the sensor stby/active state (PC1 bit) in the
+ 	 * middle of a configuration, or when the fifo is enabled. Also,
+ 	 * protect the data stored/retrieved from this structure from
+@@ -1050,7 +1060,8 @@
+ 	data->old_timestamp = data->timestamp;
+ 	data->timestamp = iio_get_time_ns(idev);
+ 
+-	if (data->state & KX022A_STATE_FIFO || data->trigger_enabled)
++	if (data->state & KX022A_STATE_FIFO || data->trigger_enabled ||
++	    data->tilt_wake)
+ 		return IRQ_WAKE_THREAD;
+ 
+ 	return IRQ_NONE;
+@@ -1061,6 +1072,51 @@
+  * TILT/WAKE or other IRQs - then we may need to implement the acking
+  * (which is racy).
+  */
++/*
++ * A TILT IS CLAIMED, AND ITS LATCH IS LET GO, OR THE LINE STAYS DOWN.
++ *
++ * INT1 is a latched level interrupt (kx022a_prepare_irq_pin), so a tilt
++ * holds the line low until INT_REL is read. An unclaimed level interrupt
++ * here is exactly what cost this sensor its IRQ once already ("irq 122:
++ * nobody cared", patch 0059), so the status is read first and the latch
++ * released only for a tilt, which is what stock's kx122_irq_handler does
++ * (INS2, then TSCP, then INT_REL). The new position is not read here:
++ * libra2-orientd reads the axes and decides the orientation itself.
++ *
++ * pm_wakeup_event() makes the turn a wakeup event of this device's own,
++ * so a tilt that lands while a suspend is on its way down aborts it
++ * rather than being lost, and the event counts against this device.
++ *
++ * A failed read is IRQ_NONE, said once per burst. Returning HANDLED on a
++ * line nobody released would spin this thread for ever; IRQ_NONE lets
++ * the spurious detector take the line away and say so in the log.
++ */
++static irqreturn_t kx022a_tilt_irq(struct kx022a_data *data)
++{
++	unsigned int ins2, rel;
++	int ret;
++
++	ret = regmap_read(data->regmap, KX022A_REG_INS2, &ins2);
++	if (ret) {
++		dev_err_ratelimited(data->dev,
++				    "tilt: could not read INS2: %d\n", ret);
++		return IRQ_NONE;
++	}
++	if (!(ins2 & KX022A_MASK_INS2_TPS))
++		return IRQ_NONE;
++
++	ret = regmap_read(data->regmap, KX022A_REG_INT_REL, &rel);
++	if (ret) {
++		dev_err_ratelimited(data->dev,
++				    "tilt: could not release the latch: %d\n", ret);
++		return IRQ_NONE;
++	}
++
++	pm_wakeup_event(data->dev, 0);
++
++	return IRQ_HANDLED;
++}
++
+ static irqreturn_t kx022a_irq_thread_handler(int irq, void *private)
+ {
+ 	struct iio_dev *idev = private;
+@@ -1069,6 +1125,9 @@
+ 
+ 	guard(mutex)(&data->mutex);
+ 
++	if (data->tilt_wake)
++		ret = kx022a_tilt_irq(data);
++
+ 	if (data->trigger_enabled) {
+ 		iio_trigger_poll_nested(data->trig);
+ 		ret = IRQ_HANDLED;
+@@ -1117,6 +1176,38 @@
+ 	.set_trigger_state = kx022a_trigger_set_state,
+ };
+ 
++/*
++ * THE TILT ENGINE, SET UP AS STOCK SETS IT UP.
++ *
++ * Stock's kx122.c (Libra 2 GPL drop, drivers/input/touchscreen/kx122.c,
++ * the probe's "Set Register" block and kx122_set_reg) writes INC4 = TPI1,
++ * CNTL1 = TPE | GSEL_2G and TILT_ANGLE_LL = 0x11, and leaves CNTL3 and
++ * TILT_TIMER at the part's defaults, which is what is done here. The
++ * pin's polarity and latching stay as kx022a_prepare_irq_pin() set them.
++ *
++ * Called with PC1 clear, since the part ignores configuration writes
++ * while it is running. The engine itself only runs with PC1 set, which
++ * libra2-orientd's reads keep true. Every value lands in the register
++ * cache, so the restore after a supply loss (patch 0059) puts them back
++ * with everything else.
++ */
++static int kx022a_arm_tilt(struct kx022a_data *data)
++{
++	int ret;
++
++	ret = regmap_write(data->regmap, KX022A_REG_TILT_ANGLE_LL,
++			   KX122_TILT_ANGLE_LL_STOCK);
++	if (ret)
++		return ret;
++
++	ret = regmap_set_bits(data->regmap, data->chip_info->cntl,
++			      KX022A_MASK_TPE);
++	if (ret)
++		return ret;
++
++	return regmap_set_bits(data->regmap, data->ien_reg, KX022A_MASK_TPI);
++}
++
+ static int kx022a_chip_init(struct kx022a_data *data)
+ {
+ 	int ret, val;
+@@ -1161,7 +1252,11 @@
+ 		return ret;
+ 	}
+ 
+-	return kx022a_prepare_irq_pin(data);
++	ret = kx022a_prepare_irq_pin(data);
++	if (ret || !data->tilt_wake)
++		return ret;
++
++	return kx022a_arm_tilt(data);
+ }
+ 
+ const struct kx022a_chip_info kx022a_chip_info = {
+@@ -1417,6 +1512,13 @@
+ 	data->regmap = regmap;
+ 	data->dev = dev;
+ 	data->irq = irq;
++	/*
++	 * OPT IN, AND ONLY ON THE PART THIS WAS WRITTEN FOR. The other
++	 * chips this driver binds have their tilt engines at different
++	 * addresses or none at all (the KX132ACR-LBZ had it removed).
++	 */
++	data->tilt_wake = chip_info == &kx122_chip_info &&
++			  device_property_read_bool(dev, "wakeup-source");
+ 	data->odr_ns = KX022A_DEFAULT_PERIOD_NS;
+ 	mutex_init(&data->mutex);
+ 
+@@ -1480,6 +1582,28 @@
+ 	if (ret)
+ 		return dev_err_probe(data->dev, ret, "Could not request IRQ\n");
+ 
++	/*
++	 * THE WAKE IS THIS DRIVER'S, AND IT STARTS OFF.
++	 *
++	 * The I2C core has already seen wakeup-source: it enabled wake
++	 * and registered INT1 as this device's wake IRQ, which the PM core
++	 * would then arm on every suspend it was enabled for, in either
++	 * tier. That is taken back here. The suspend below arms the line
++	 * itself, and only in the shallow tier, as stock's does. Wake starts
++	 * disabled, as touch does (patch 0049), so an explicit sleep is not
++	 * woken by a turn: libra2-powerd enables it for a transparent idle
++	 * through power/wakeup and disables it again afterwards.
++	 */
++	if (data->tilt_wake) {
++		dev_pm_clear_wake_irq(dev);
++		device_set_wakeup_capable(dev, true);
++		ret = device_set_wakeup_enable(dev, false);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "could not start with tilt wake off\n");
++		dev_info(dev, "tilt wake available, off until asked for\n");
++	}
++
+ 	ret = devm_iio_trigger_register(dev, indio_trig);
+ 	if (ret)
+ 		return dev_err_probe(data->dev, ret,
+@@ -1513,10 +1637,37 @@
+  * while PC1 is set, then PC1 goes back to what it was. A chip that kept its
+  * supply is left alone.
+  */
++/*
++ * THE TILT WAKE (patch 0061). Stock keeps this interrupt as a wake source
++ * in its shallow tier, so turning the device rotates the page while it
++ * sleeps behind the screen, and lets it go in the deep tier
++ * (kx122_suspend: kx122_irq1_wake_enable() when gSleep_Mode_Suspend is
++ * clear, free_irq() when it is set). Here the wake path is taken only
++ * when the node asked for it, userspace enabled it through power/wakeup,
++ * and the tier is the shallow one. In the deep tier LDO5 is dropped
++ * (patch 0058) and an unpowered part cannot be trusted with a live wake
++ * line, so that tier keeps the interrupt off exactly as before. Every
++ * other case is patch 0059's behaviour, unchanged.
++ */
++extern int gSleep_Mode_Suspend;
++
+ static int kx022a_suspend(struct device *dev)
+ {
+ 	struct iio_dev *idev = dev_get_drvdata(dev);
+ 	struct kx022a_data *data = iio_priv(idev);
++	int ret;
++
++	data->wake_armed = false;
++	if (data->tilt_wake && device_may_wakeup(dev) &&
++	    !gSleep_Mode_Suspend) {
++		ret = enable_irq_wake(data->irq);
++		if (!ret) {
++			data->wake_armed = true;
++			return 0;
++		}
++		dev_err(dev, "could not arm the tilt wake: %d; the interrupt is off for this sleep\n",
++			ret);
++	}
+ 
+ 	disable_irq(data->irq);
+ 
+@@ -1569,7 +1720,12 @@
+ 	dev_err(dev, "could not restore the sensor after the sleep: %d\n", ret);
+ out:
+ 	mutex_unlock(&data->mutex);
+-	enable_irq(data->irq);
++	if (data->wake_armed) {
++		data->wake_armed = false;
++		disable_irq_wake(data->irq);
++	} else {
++		enable_irq(data->irq);
++	}
+ 
+ 	return 0;
+ }
+--- a/drivers/iio/accel/kionix-kx022a.h
++++ b/drivers/iio/accel/kionix-kx022a.h
+@@ -26,6 +26,7 @@
+ #define KX022A_MASK_SRST	BIT(7)
+ #define KX022A_REG_CNTL		0x18
+ #define KX022A_MASK_PC1		BIT(7)
++#define KX022A_MASK_TPE		BIT(0)
+ #define KX022A_MASK_RES		BIT(6)
+ #define KX022A_MASK_DRDY	BIT(5)
+ #define KX022A_MASK_GSEL	GENMASK(4, 3)
+@@ -37,6 +38,7 @@
+ 
+ #define KX022A_REG_INS2		0x13
+ #define KX022A_MASK_INS2_DRDY	BIT(4)
++#define KX022A_MASK_INS2_TPS	BIT(0)
+ #define KX122_MASK_INS2_WMI	BIT(5)
+ 
+ #define KX022A_REG_XHP_L	0x0
+@@ -50,6 +52,13 @@
+ #define KX022A_REG_ODCNTL	0x1b
+ 
+ #define KX022A_REG_BTS_WUF_TH	0x31
++#define KX022A_REG_TILT_ANGLE_LL	0x32
++/*
++ * The tilt engine's lower angle limit as the Kobo Libra 2 ships it: stock's
++ * kx122.c writes Tilt_LL = 0x11 in its probe and again after every deep
++ * sleep (kx122_set_reg).
++ */
++#define KX122_TILT_ANGLE_LL_STOCK	0x11
+ #define KX022A_REG_MAN_WAKE	0x2c
+ 
+ #define KX022A_REG_BUF_CNTL1	0x3a
+@@ -78,6 +87,7 @@
+ 
+ #define KX022A_REG_INC4		0x1f
+ #define KX022A_MASK_WMI		BIT(5)
++#define KX022A_MASK_TPI		BIT(0)
+ 
+ #define KX022A_REG_SELF_TEST	0x60
+ #define KX022A_MAX_REGISTER	0x60

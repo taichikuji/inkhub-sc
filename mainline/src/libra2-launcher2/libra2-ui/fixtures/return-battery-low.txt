@@ -1,0 +1,6 @@
+libra2-return-to-kobo: Read what this device says it is. (E70K10, F, 0x00, mx6sll-ntx, out of the record at sector 1024)
+libra2-return-to-kobo: Opened Kobo's own recovery files. (reading them from /tmp/rec/recovery, already mounted)
+libra2-return-to-kobo: Checked that this really is Kobo's recovery area. (its /etc/init.d/rcS arms itself, flashes the slots and reformats, and /upgrade/mx6sll-ntx is there)
+libra2-return-to-kobo: Found Kobo's own start-up files for this device. (zImage-E70K10 4969904 bytes, mx6sll-E70K10F0x00.dtb 36826 bytes)
+libra2-return-to-kobo: Checked the small record the device reads to find its start-up file. (the sector built here is byte for byte the one Kobo ships beside mx6sll-E70K10F0x00.dtb)
+libra2-return-to-kobo: Battery too low to do this. Charge to 30 percent and try again. (the battery is at 11 percent, and Kobo's restore runs for minutes after the writes)

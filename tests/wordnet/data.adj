@@ -1,0 +1,13 @@
+  1 This fixture is a hand written excerpt in WordNet's own database file  
+  2 format. Every gloss in it was written for this test. None of them is  
+  3 WordNet's, and the words are the ones a book is made of so that a  
+  4 failure reads like something rather than like a hash.  
+  5   
+  6 A WordNet database file opens with its licence, one numbered line at a  
+  7 time, and the converter lifts that header out and writes it beside the  
+  8 dictionary as LICENSE. This text is what tests/89d asserts it copied.  
+00000520 00 a 01 light 0 000 | having plenty of light; easy to read in; "a light room"  
+00000609 00 s 01 dog-eared 0 001 & 00000914 a 0000 | worn at the corners from much reading; "a dog-eared paperback"  
+00000727 00 s 01 foxed 0 001 & 00000914 a 0000 | stained with the brown spots that age gives paper  
+00000828 00 a 01 uncut 0 000 | still having the folded edges of its sheets unopened  
+00000914 00 a 01 wide 0 000 | having a large measure from side to side; "wide margins"  

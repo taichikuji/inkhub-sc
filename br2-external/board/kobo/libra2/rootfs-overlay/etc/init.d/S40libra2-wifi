@@ -1,0 +1,648 @@
+#!/bin/sh
+#
+# WiFi, and only if someone asked for it.
+#
+# WHO ASKED, AND HOW. Round 9d gave this a switch, at
+# ${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${WIFI_CONF_SUBDIR}/${WIFI_SWITCH_NAME}, on
+# the Bluetooth switch's pattern: one line, "on" or "off", written by
+# /usr/sbin/libra2-wifi when the reader uses the WiFi page or the quick
+# settings card. With the switch on, the radio comes up whether or not there is
+# a config yet, because the page has to be able to scan before there is
+# anything to remember. With it off, nothing here touches the radio.
+#
+# The round-2a rule is still here, one step down, and it has to be: a card with
+# NO switch file on it falls back to "no wpa_supplicant.conf, no radio". That
+# is how every device shipped before this round behaves, it is how a reader who
+# writes a config from a computer with no shell turns WiFi on, and it means an
+# upgrade does not switch somebody's radio off. So:
+#
+#   switch says off       nothing is touched
+#   switch says on        the radio comes up, config or no config
+#   no switch, a config   the radio comes up, exactly as in round 2a
+#   no switch, no config  nothing is touched
+#
+# The config is on the FAT partition, at
+# ${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${WIFI_CONF_SUBDIR}/, which is on purpose
+# twice over: it is editable from any computer over USB, and it is the same
+# file wpa_supplicant writes through save_config when the page joins a network.
+#
+# Nothing here may block or fail the boot. The lifeline is still SSH over USB
+# gadget ethernet (S30), and a device stuck in an init script has no console to
+# say so. Every wait is bounded, every failure is logged and stepped over, and
+# start() always returns success.
+#
+# Measured on the dev device, none of it guessed:
+#   - the chip is a Realtek RTL8723DS on SDIO. Stock /etc/init.d/rcS reads
+#     WIFI=RTL8723DS out of hwconfig and picks WIFI_MODULE=8723ds with
+#     INTERFACE=wlan0;
+#   - sdio_wifi_pwr.ko powers the chip, then 8723ds.ko brings up wlan0. Both
+#     are in the round-1 graft, at Kobo's /drivers/mx6sll-ntx/wifi and under
+#     /lib/modules/$(uname -r);
+#   - the driver downloads its own firmware (dmesg: rtl8723d_FirmwareDownload,
+#     29262 bytes), so there is no blob to install;
+#   - under the mainline kernel it is none of that. The same radio is driven by
+#     rtw88_8723ds, one module, and it asks request_firmware() for
+#     rtw88/rtw8723d_fw.bin, which the image now carries. WIFI_MODULE_SET below
+#     picks the set that belongs to the running kernel;
+#   - the quarter second settle after each insmod and the second before
+#     ifconfig up are Kobo's own timings, from the KOReader enable-wifi.sh on
+#     this device's FAT partition. Its comment reads "race-y as hell, don't try
+#     to optimize this", and it is not wrong.
+#
+# The module search below is deliberately a copy of the one in S30libra2-usbnet
+# rather than a shared file both source. S30 is the debug lifeline and it is
+# field-verified; nothing WiFi does may be able to break it, including a
+# missing include.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+WIFI_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/${WIFI_CONF_SUBDIR}"
+WPA_CONF="${WIFI_DIR}/wpa_supplicant.conf"
+WIFI_SWITCH="${WIFI_DIR}/${WIFI_SWITCH_NAME}"
+LOG_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log"
+LOG_FILE="${LOG_DIR}/wifi.log"
+
+# ROUND 28b: THE NAME ON THE NETWORK GOES DOWN WITH THIS LINK.
+# ROUND 28c: AND IT COMES UP WITH THE LEASE, WHICH IS NOT THE SAME MOMENT.
+#
+# /usr/sbin/libra2-mdns starts avahi-daemon so the device answers to
+# "<the os-name file, lower cased>.local", and so that /usr/sbin/libra2-resolve
+# can look a ".local" name up. A responder publishes an ADDRESS, so the start
+# belongs to the address rather than to this script.
+#
+# Round 28b started it from log_address_when_up, which is the function that
+# WAITS for DHCP, and on the bench that wait was not long enough: the log read
+# "no address on wlan0 after 25s; udhcpc is still trying", the lease landed
+# afterwards, and the device sat there with an address and no name on the
+# network for the rest of the session. A wait is a guess about how long a DHCP
+# server takes.
+#
+# So the start is the DHCP client's own event now. udhcpc runs busybox's
+# default.script on every lease, that script runs everything in
+# /usr/share/udhcpc/default.script.d, and 50libra2-network-up there starts the
+# responder on bound and stops it on deconfig. However late the address comes,
+# the name follows it. This script keeps the log line and starts nothing.
+#
+# The STOP is still here, first on the way down, before the interface is taken
+# down and the modules are unloaded, for the reason /usr/sbin/pm stops the
+# Wi-Fi share before the radio: it is holding a multicast socket on that
+# interface. A stop that waited for udhcpc's deconfig would be racing the
+# rmmod below.
+#
+# Nothing here may fail the boot, so it is run through run_mdns, which says
+# what happened and returns 0 whatever the helper did. A device with no name on
+# the network is a device that is otherwise perfectly fine.
+MDNS_HELPER="${LIBRA2_WIFI_MDNS_HELPER:-${MDNS_HELPER}}"
+
+# /run is tmpfs here, from /etc/fstab. The STOCK Kobo rootfs has no /run at all
+# - it has /var/run, mounted tmpfs by its own rcS - and this script is also run
+# by hand on the stock system when a build is tested before it is flashed. Pick
+# whichever exists rather than writing a pidfile into a directory that is not
+# there and then wondering why wpa_supplicant would not start.
+if [ -d /run ]; then
+	RUN_DIR=/run
+else
+	RUN_DIR=/var/run
+fi
+WPA_PIDFILE="${RUN_DIR}/wpa_supplicant.${WIFI_IFACE}.pid"
+DHCP_PIDFILE="${RUN_DIR}/udhcpc.${WIFI_IFACE}.pid"
+
+# Which driver drives this radio on the kernel that is actually running.
+# Kobo's 4.1.15 has the vendor pair; ours has rtw88. Decided here, once, and
+# used by both load and unload so the two can never disagree. Copied verbatim
+# into /usr/sbin/wifi for the same reason the module search below is copied
+# from S30 rather than shared - see the header.
+case "$(uname -r)" in
+"${WIFI_STOCK_KERNEL_PREFIX}"*) WIFI_MODULE_SET="${WIFI_MODULES}" ;;
+*) WIFI_MODULE_SET="${WIFI_MODULES_MAINLINE}" ;;
+esac
+
+# Always returns 0: this is called in condition position all over the script.
+say() {
+	printf 'libra2-wifi: %s\n' "$*"
+	logger -t libra2-wifi "$*" 2>/dev/null || true
+	if [ -d "${LOG_DIR}" ]; then
+		printf '%s libra2-wifi: %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" \
+			>>"${LOG_FILE}" 2>/dev/null || true
+	fi
+	return 0
+}
+
+iface_exists() {
+	[ -e "/sys/class/net/${WIFI_IFACE}" ]
+}
+
+# How big wifi.log is allowed to get before the last one is set aside.
+#
+# 262144 bytes and one generation, the number and the shape libra2-session
+# gives launcher.log and powerd gives power.log. This log takes a handful of
+# lines a boot and a few more per join, so the bound is months of ordinary use
+# and days of a radio that will not associate, which is the case worth keeping.
+LOG_MAX_BYTES=262144
+
+# rotate - set wifi.log aside when it has reached the bound.
+#
+# libra2-session's rotate(), copied rather than shared: these init scripts have
+# no library between them and six lines is not a reason to give them one. It
+# runs at the start of start(), which is this writer's own start, and every
+# path through it returns 0 because nothing here may fail a boot.
+rotate() {
+	[ -f "${LOG_FILE}" ] || return 0
+	size="$(wc -c <"${LOG_FILE}" 2>/dev/null || echo 0)"
+	case "${size}" in
+	'' | *[!0-9]*) return 0 ;;
+	esac
+	[ "${size}" -ge "${LOG_MAX_BYTES}" ] || return 0
+	if mv "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null; then
+		say "wifi.log had reached ${size} bytes, so it is now wifi.log.1"
+	else
+		say "wifi.log is ${size} bytes and could not be set aside - is the card read only?"
+	fi
+	return 0
+}
+
+# run_mdns ACTION - the name on the network, and never a reason to fail a boot.
+#
+# Called with "stop" and only with "stop" since round 28c: the start belongs to
+# the lease and lives in the udhcpc hook. The action is still an argument
+# because a stop that could not be spelled the same way as a start would be two
+# things to keep in step.
+#
+# Always returns 0, like say(): this is a comfort on top of a link, and an
+# init script that failed the boot because a responder would not start would
+# be trading the whole device for a name. What it does instead is put the
+# helper's own sentence in the WiFi log, which is where the link's story is
+# told and where somebody looking for "why is it not max.local" will look.
+run_mdns() {
+	action="$1"
+	if [ -z "${MDNS_HELPER}" ] || [ ! -x "${MDNS_HELPER}" ]; then
+		say "no ${MDNS_HELPER:-mDNS helper} on this image, so this device has no name on the network"
+		return 0
+	fi
+	mdns_out="$("${MDNS_HELPER}" "${action}" 2>&1)"
+	if [ -n "${mdns_out}" ]; then
+		say "libra2-mdns ${action}: ${mdns_out}"
+	fi
+	return 0
+}
+
+# switch_state - on, off, unknown or absent. Never guesses.
+#
+# The same reading /usr/sbin/libra2-wifi does, written out again here rather
+# than shared, for the reason the module search below is copied from S30: this
+# script is the one that must still work when everything else is missing.
+switch_state() {
+	[ -f "${WIFI_SWITCH}" ] || {
+		echo absent
+		return 0
+	}
+	s="$(head -n 1 "${WIFI_SWITCH}" 2>/dev/null | tr -d ' \t\r')"
+	case "${s}" in
+	on | off) echo "${s}" ;;
+	*) echo unknown ;;
+	esac
+	return 0
+}
+
+# ensure_conf - a config for wpa_supplicant to start with, and to save into.
+#
+# Only ever called with the switch ON, and only when there is no config yet:
+# the reader has asked for WiFi on a device that has never joined anything, so
+# there is nothing to remember and something has to be handed to
+# wpa_supplicant -c. Three lines, and the third is the important one:
+# update_config=1 is what allows save_config, which is how the page remembers a
+# network at all. The reader's own file, if there is one, is never touched.
+#
+# Returns non-zero when the card will not take it, which is the live session
+# without the tmpfs overlay and a card mounted read only.
+ensure_conf() {
+	[ -f "${WPA_CONF}" ] && return 0
+	mkdir -p "${WIFI_DIR}" 2>/dev/null || {
+		say "cannot create ${WIFI_DIR} - is the card mounted?"
+		return 1
+	}
+	{
+		echo "# Written by ${WIFI_SWITCH} being turned on."
+		echo "# Networks joined from the WiFi page are saved here by"
+		echo "# wpa_supplicant itself. See wpa_supplicant.conf.example beside"
+		echo "# this file for what may be put in it by hand, and for the"
+		echo "# warning about passwords on a partition any computer can read."
+		echo "ctrl_interface=${WIFI_CTRL_DIR}"
+		echo "update_config=1"
+	} >"${WPA_CONF}.new" 2>/dev/null || {
+		say "cannot write ${WPA_CONF} - is the card mounted read-only?"
+		rm -f "${WPA_CONF}.new" 2>/dev/null
+		return 1
+	}
+	mv "${WPA_CONF}.new" "${WPA_CONF}" 2>/dev/null || {
+		say "cannot replace ${WPA_CONF}"
+		return 1
+	}
+	say "wrote a first ${WPA_CONF}, with update_config=1 so networks can be saved"
+	return 0
+}
+
+# The address udhcpc gave us, or nothing.
+iface_ipv4() {
+	ifconfig "${WIFI_IFACE}" 2>/dev/null |
+		sed -n 's/.*inet addr:\([0-9][0-9.]*\).*/\1/p' | head -n 1
+}
+
+module_loaded() {
+	[ -r /proc/modules ] || return 1
+	cut -d' ' -f1 /proc/modules | grep -qx "$1"
+}
+
+# find_module NAME - print the path of NAME.ko, wherever this device keeps it.
+find_module() {
+	name="$1"
+	for d in "/lib/modules/$(uname -r)" ${WIFI_STOCK_MODULE_DIR}; do
+		[ -d "${d}" ] || continue
+		found="$(find "${d}" -name "${name}.ko" 2>/dev/null | head -n 1)"
+		if [ -n "${found}" ]; then
+			printf '%s\n' "${found}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# A quarter of a second, Kobo's settle time between module operations. Falls
+# back to a whole second where usleep is missing.
+settle() {
+	usleep 250000 2>/dev/null || sleep 1
+}
+
+# Load sdio_wifi_pwr then 8723ds, tolerantly: modprobe first, insmod by path
+# second, and a 0-byte file recognised for what it is. Kobo ships a zero length
+# .ko wherever a driver is built into the kernel; insmod on one of those fails
+# and means nothing.
+load_modules() {
+	loaded_any=0
+	for m in ${WIFI_MODULE_SET}; do
+		if module_loaded "${m}"; then
+			say "  ${m} already loaded"
+			loaded_any=1
+			continue
+		fi
+		if modprobe "${m}" 2>/dev/null && module_loaded "${m}"; then
+			say "  modprobe ${m}"
+			loaded_any=1
+			settle
+			continue
+		fi
+		path="$(find_module "${m}")" || {
+			say "  ${m} not found on this device, skipping"
+			continue
+		}
+		if [ ! -s "${path}" ]; then
+			say "  ${m} is a 0-byte stub, so it is builtin - nothing to load"
+			loaded_any=1
+			continue
+		fi
+		if insmod "${path}" 2>/dev/null; then
+			say "  insmod ${path}"
+			loaded_any=1
+			settle
+		else
+			say "  insmod ${path} FAILED"
+		fi
+	done
+	[ "${loaded_any}" -eq 1 ]
+}
+
+wait_for_iface() {
+	i=0
+	while [ "${i}" -lt "${WIFI_IFACE_WAIT_SECONDS}" ]; do
+		iface_exists && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# pid_running PID - true when PID is a process that is still running.
+#
+# S30libra2-usbnet's own, copied here for the reason the module search above is
+# copied rather than shared. A directory in /proc is not enough: a process that
+# has been signalled and has gone but has not been reaped yet still has one and
+# is not running. On the device its parent is init, which reaps at once; under
+# a test that drives this file the parent is the shell that started it and may
+# never reap it at all. Those read Z in the State line, and nothing else does.
+pid_running() {
+	[ -n "$1" ] || return 1
+	[ -d "/proc/$1" ] || return 1
+	pid_state="$(awk '$1 == "State:" { print $2; exit }' \
+		"/proc/$1/status" 2>/dev/null || true)"
+	[ "${pid_state}" != "Z" ]
+}
+
+# pid_alive PIDFILE - true when the file names a process that still exists.
+pid_alive() {
+	[ -f "$1" ] || return 1
+	pid="$(cat "$1" 2>/dev/null)"
+	[ -n "${pid}" ] || return 1
+	pid_running "${pid}"
+}
+
+# How long a stop waits for the DHCP client to go, a fifth of a second at a
+# time. S30's own number and S30's own reasoning: two seconds is far longer
+# than udhcpc needs to release and exit, and short enough that a resume nobody
+# is watching stays a resume nobody is watching.
+DHCP_STOP_TRIES=10
+
+# A fifth of a second where busybox carries the applet and a whole one where it
+# does not. Both are bounded by DHCP_STOP_TRIES.
+dhcp_nap() {
+	usleep 200000 2>/dev/null || sleep 1
+}
+
+start_supplicant() {
+	if pid_alive "${WPA_PIDFILE}"; then
+		say "wpa_supplicant is already running (pid $(cat "${WPA_PIDFILE}"))"
+		return 0
+	fi
+	rm -f "${WPA_PIDFILE}"
+	mkdir -p "${WIFI_CTRL_DIR}" 2>/dev/null || true
+
+	if wpa_supplicant -B -i "${WIFI_IFACE}" -c "${WPA_CONF}" \
+		-D "${WIFI_WPA_DRIVER}" -C "${WIFI_CTRL_DIR}" \
+		-P "${WPA_PIDFILE}" 2>&1; then
+		say "wpa_supplicant started, driver ${WIFI_WPA_DRIVER}"
+		return 0
+	fi
+
+	say "wpa_supplicant FAILED with driver ${WIFI_WPA_DRIVER}"
+	# Said out loud rather than swallowed: if the nl80211 path will not
+	# initialise, plain wext is what Kobo itself has shipped for this chip for
+	# years, and it is worth one more try before giving up on the radio.
+	case "${WIFI_WPA_DRIVER}" in
+	wext) return 1 ;;
+	esac
+	say "retrying with -Dwext, the driver KOReader uses for this chip"
+	if wpa_supplicant -B -i "${WIFI_IFACE}" -c "${WPA_CONF}" \
+		-D wext -C "${WIFI_CTRL_DIR}" -P "${WPA_PIDFILE}" 2>&1; then
+		say "wpa_supplicant started, driver wext"
+		say "set WIFI_WPA_DRIVER=wext in /etc/libra2-linux/layout.conf to skip this"
+		return 0
+	fi
+	say "wpa_supplicant FAILED with -Dwext as well - no WiFi this boot"
+	return 1
+}
+
+# THIS BRING-UP OWNS EXACTLY ONE udhcpc, AND ROUND 14i-3 IS WHY.
+#
+# DEVIATIONS 415 measured five udhcpd processes on the USB link, one per
+# resume, and named this script in the same breath: the guard that used to be
+# here asked whether `${DHCP_PIDFILE}` named a live process, and busybox in
+# this image is built without FEATURE_PIDFILE -
+#
+#     # CONFIG_FEATURE_PIDFILE is not set
+#     CONFIG_PID_FILE_PATH=""
+#
+# - so libbb compiles write_pidfile away to nothing. udhcpc still accepts -p
+# and still keeps the path, and then writes no file at all. The guard asked
+# about a path that was never going to be there and answered "nothing is
+# running" every single time. WiFi was never seen stacking clients only
+# because its stop runs before its start and swept up by name; the guard was
+# exactly as blind as the one that leaked.
+#
+# So this does for udhcpc what round 14i-3 did for udhcpd. -f keeps udhcpc in
+# the foreground, which is what makes the shell's own $! the real pid rather
+# than the pid of a process that has already forked and gone - and with -b
+# that fork is not hypothetical, it is what -b IS. The script writes the
+# pidfile itself, and every bring-up replaces the client it finds rather than
+# leaving it, so "one client on this radio" is true whatever state the last
+# one was left in.
+#
+# Backgrounded with &, so this returns at once whatever the network is doing,
+# which is what -b was here for. Without -b and without -n udhcpc keeps
+# retrying rather than giving up, so a radio that has not associated yet still
+# gets its address when it does.
+start_dhcp() {
+	stop_dhcp
+
+	udhcpc -f -i "${WIFI_IFACE}" -p "${DHCP_PIDFILE}" </dev/null >/dev/null 2>&1 &
+	dhcp_pid=$!
+	printf '%s\n' "${dhcp_pid}" >"${DHCP_PIDFILE}" 2>/dev/null ||
+		say "could not write ${DHCP_PIDFILE}, so the next bring-up will not know about this client"
+
+	# One look after a moment, because a backgrounded command reports that the
+	# fork worked and nothing else. A udhcpc that could not open its socket is
+	# gone by now, and that is worth a line.
+	dhcp_nap
+	if pid_running "${dhcp_pid}"; then
+		say "udhcpc running in the background on ${WIFI_IFACE} (pid ${dhcp_pid})"
+		return 0
+	fi
+	rm -f "${DHCP_PIDFILE}"
+	say "udhcpc FAILED to start on ${WIFI_IFACE}"
+	return 1
+}
+
+# stop_dhcp - the client this script started, by the pidfile this script wrote,
+# and nothing else.
+#
+# BY THE PIDFILE AND NEVER BY NAME. The killall that used to be here would take
+# out a udhcpc serving some other interface - the USB link's own, on a device
+# that ever runs one - which is not this script's to stop, and it papered over
+# the blind guard above rather than fixing it: on the way down it looked like
+# it worked.
+#
+# Waited for, not just signalled: udhcpc holds a raw socket on the interface
+# until it goes, and a fresh client started under the old one is the state
+# round 14i-3 exists to end.
+stop_dhcp() {
+	if ! pid_alive "${DHCP_PIDFILE}"; then
+		rm -f "${DHCP_PIDFILE}"
+		return 0
+	fi
+	dhcp_old="$(cat "${DHCP_PIDFILE}" 2>/dev/null)"
+	kill "${dhcp_old}" 2>/dev/null || true
+
+	dhcp_waited=0
+	while [ "${dhcp_waited}" -lt "${DHCP_STOP_TRIES}" ]; do
+		pid_running "${dhcp_old}" || break
+		dhcp_nap
+		dhcp_waited=$((dhcp_waited + 1))
+	done
+
+	if pid_running "${dhcp_old}"; then
+		say "udhcpc ${dhcp_old} would not go, so it is being taken down hard"
+		kill -9 "${dhcp_old}" 2>/dev/null || true
+		dhcp_nap
+	else
+		say "stopped the udhcpc that was on ${WIFI_IFACE} (pid ${dhcp_old})"
+	fi
+	rm -f "${DHCP_PIDFILE}"
+	return 0
+}
+
+# One line in the LOG, once there is an address to put on it.
+#
+# Round 6c: this used to draw the address on the panel with fbink, under the
+# boot splash. Both draws are gone. fbink writes in the framebuffer's native
+# orientation, which on this panel is landscape 1680x1264, while the launcher
+# rotates to portrait in software - so every boot-time draw was a landscape
+# frame flashing up before the portrait UI took over, and it read as a broken
+# device. The launcher owns what the reader sees now, and this address is
+# reachable through the log and through `wifi status` over USB. Nothing in
+# rc.d may draw at boot; tests/35-fbink-flags.sh holds that line.
+log_address_when_up() {
+	i=0
+	ip=""
+	while [ "${i}" -lt "${WIFI_DHCP_WAIT_SECONDS}" ]; do
+		ip="$(iface_ipv4)"
+		[ -n "${ip}" ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+
+	if [ -z "${ip}" ]; then
+		say "no address on ${WIFI_IFACE} after ${WIFI_DHCP_WAIT_SECONDS}s"
+		say "udhcpc is still trying; run 'wifi status' over USB to see where it got to"
+		say "the name on the network follows the lease, so it will come up with it"
+		return 0
+	fi
+	say "${WIFI_IFACE} is ${ip}"
+	# And nothing else. Round 28c: the responder is started by the DHCP
+	# client's own bound event, in
+	# /usr/share/udhcpc/default.script.d/50libra2-network-up, because this
+	# wait can end before the lease does and did. See the header.
+	return 0
+}
+
+start() {
+	# The log is set aside before the first line of this boot goes into it,
+	# so a file that has reached the bound is moved whole rather than moved
+	# with today's first line already on the end of it.
+	rotate
+
+	# The switch first, the config second. Every path out of this block
+	# either returns 0 having touched nothing, or leaves a config in place
+	# for wpa_supplicant to be started with.
+	case "$(switch_state)" in
+	off)
+		say "the WiFi switch is off, leaving the radio alone"
+		return 0
+		;;
+	unknown)
+		say "${WIFI_SWITCH} says neither on nor off, so it is read as off"
+		say "leaving the radio alone, and leaving that file exactly as it is"
+		return 0
+		;;
+	absent)
+		if [ ! -f "${WPA_CONF}" ]; then
+			say "no switch and no ${WPA_CONF}, leaving the radio alone"
+			say "turn WiFi on from Settings, or copy"
+			say "wpa_supplicant.conf.example next to it from a computer"
+			return 0
+		fi
+		say "no switch file, and ${WPA_CONF} is there, so WiFi is on"
+		;;
+	on)
+		say "the WiFi switch is on"
+		if ! ensure_conf; then
+			say "continuing to boot without WiFi - USB gadget ethernet is unaffected"
+			return 0
+		fi
+		;;
+	esac
+	say "found ${WPA_CONF}"
+
+	if iface_exists; then
+		say "${WIFI_IFACE} already present, no module load needed"
+	else
+		load_modules || say "no WiFi module loaded"
+		if ! wait_for_iface; then
+			say "${WIFI_IFACE} did not appear within ${WIFI_IFACE_WAIT_SECONDS}s"
+			say "loaded modules: $(cut -d' ' -f1 /proc/modules 2>/dev/null | tr '\n' ' ')"
+			say "continuing to boot without WiFi - USB gadget ethernet is unaffected"
+			return 0
+		fi
+		say "${WIFI_IFACE} appeared"
+	fi
+
+	# A whole second between the module load and ifconfig, which is Kobo's own
+	# timing rather than a guess: KOReader sleeps 1s here, Nickel sleeps 2, and
+	# the comment above it in enable-wifi.sh reads "race-y as hell, don't try
+	# to optimize this". The interface also has to be up before wpa_supplicant
+	# will talk to it at all.
+	sleep 1
+	ifconfig "${WIFI_IFACE}" up 2>&1 || say "ifconfig ${WIFI_IFACE} up FAILED"
+
+	if ! start_supplicant; then
+		say "continuing to boot without WiFi - USB gadget ethernet is unaffected"
+		return 0
+	fi
+	start_dhcp || say "continuing to boot without an address on ${WIFI_IFACE}"
+
+	# Backgrounded so the boot carries on: waiting for a DHCP lease is the one
+	# thing here that can take real time.
+	log_address_when_up &
+	return 0
+}
+
+stop() {
+	# Bluetooth has a separate runtime-PM claim on the same supply. Ensure
+	# it is held before the SDIO Wi-Fi driver's last reference is dropped.
+	radio_power="${LIBRA2_WIFI_POWER_HELPER:-/usr/sbin/libra2-radio-power}"
+	if [ -x "${radio_power}" ]; then
+		"${radio_power}" protect || { say "retaining Wi-Fi: Bluetooth supply is not protected"; return 1; }
+	elif [ -d /sys/class/bluetooth/hci0 ]; then
+		say "retaining Wi-Fi: shared Bluetooth power helper is missing"
+		return 1
+	fi
+	# FIRST, and before the address goes. The responder is publishing this
+	# interface's address and holding a multicast socket on it, so it is
+	# taken down while the interface it is talking about is still there.
+	# Round 28b.
+	run_mdns stop
+
+	stop_dhcp
+
+	if pid_alive "${WPA_PIDFILE}"; then
+		kill "$(cat "${WPA_PIDFILE}")" 2>/dev/null || true
+	fi
+	killall -q wpa_supplicant 2>/dev/null || true
+	rm -f "${WPA_PIDFILE}"
+
+	if iface_exists; then
+		ifconfig "${WIFI_IFACE}" 0.0.0.0 2>/dev/null || true
+		ifconfig "${WIFI_IFACE}" down 2>/dev/null || true
+	fi
+
+	# Unload in reverse: the radio first, its power rail second. Leaving
+	# sdio_wifi_pwr loaded holds the chip powered, which is the whole reason
+	# "wifi down" exists.
+	rev=""
+	for m in ${WIFI_MODULE_SET}; do
+		rev="${m} ${rev}"
+	done
+	for m in ${rev}; do
+		if module_loaded "${m}"; then
+			settle
+			if rmmod "${m}" 2>/dev/null; then
+				say "rmmod ${m}"
+			else
+				say "rmmod ${m} FAILED"
+			fi
+		fi
+	done
+	say "WiFi is down"
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

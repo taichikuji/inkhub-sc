@@ -1,0 +1,165 @@
+// What this device says about itself, in the terminal.
+//
+// Round 7i. The terminal is 68 columns by 17 rows - 68 by 21 until round 7h
+// put the key strip above the board and term::ROWS gave the height back
+// (mainline/src/libra2-launcher2/src/keyboard.rs:118-123, DEVIATIONS 268). The
+// logo is 30 of those columns and two more are the gap, so a module line has
+// 36 columns for its key, its separator and its value, and there are 17 rows
+// for a 16-row logo. Every line below was measured against that with
+// tools/fastfetch-capture.sh, which runs this binary under qemu-arm against
+// the dev unit's own /proc and /sys and fails if anything is wider.
+//
+// NOTHING HERE MAY REPORT "unknown". A field that cannot be read is worse than
+// a field that is not there: it teaches the reader to distrust the ones that
+// can. So four of these modules are not the built-in one, and each has a
+// measured reason:
+//
+//   Display   fastfetch's own module, but formatted portrait. Its DRM reader
+//             finds /sys/class/drm/card0-Unknown-1 reporting 1680x1264, which
+//             is the panel in the framebuffer's landscape axes; the UI turns
+//             it, so {height}x{width} is what a reader sees. The panel's make
+//             and its 300 ppi are not discoverable - the connector carries no
+//             EDID - so they are stated.
+//   CPU       a command, because the built-in module's name for this silicon
+//             is 38 characters wide and the line has 36, and because
+//             /proc/cpuinfo is the one file a bench capture cannot trust.
+//             The comment on the module has the detail.
+//   Battery   a command, because fastfetch's Battery module requires
+//             /sys/class/power_supply/<node>/capacity and this kernel's
+//             bd71828 driver does not publish one (measured on the dev unit,
+//             2026-09-01: type, status, voltage_now, current_now, technology,
+//             health, temp, and no capacity). Status and volts are what the
+//             node has, so status and volts are what this prints.
+//   Build     a command, because the build number lives in
+//             /etc/libra2-linux-release, which is the launcher's file and not
+//             an os-release field.
+//
+// No Colors module: eight blocks of colour on a one-bit panel are eight blocks
+// of grey. No Title, no Separator rule: at 36 columns the space goes to
+// answers.
+{
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+
+    "logo": {
+        // Generated from the shipped splash mark by tools/gen-fastfetch-logo.py
+        // and regenerated into the image on every p1 build, so it follows the
+        // mark. "file-raw" because it is text and carries no colour codes.
+        "type": "file-raw",
+        "source": "/etc/fastfetch/logo.txt",
+        "padding": {
+            "top": 0,
+            "left": 0,
+            // Two, not the default four: every column here is a column the
+            // Display line does not get.
+            "right": 2
+        }
+    },
+
+    "display": {
+        // No colour, and not because it would look wrong: the panel is
+        // one bit, the terminal parses colour sequences and drops them
+        // (term.rs), and a capture of this output should be the same
+        // characters the reader gets.
+        "pipe": true,
+        "separator": ": ",
+        // A module that cannot answer says so, on the line where its answer
+        // would have been. The default hides it, and a line that silently
+        // disappears is the same fault as a line that says "unknown" - worse,
+        // because nobody notices it went.
+        "showErrors": true
+    },
+
+    "modules": [
+        {
+            // /etc/os-release, which is written at build time by
+            // scripts/in-container/write-os-release.sh. PRETTY_NAME alone:
+            // the architecture is on the Kernel line and saying armv7l twice
+            // costs a column each time.
+            "type": "os",
+            "key": "OS",
+            "format": "{pretty-name}"
+        },
+        {
+            // /sys/firmware/devicetree/base/model, which the mainline DTS
+            // sets to "Kobo Libra 2".
+            "type": "host",
+            "key": "Host"
+        },
+        {
+            "type": "kernel",
+            "key": "Kernel",
+            "format": "{release} {arch}"
+        },
+        {
+            "type": "uptime",
+            "key": "Uptime"
+        },
+        {
+            "type": "shell",
+            "key": "Shell"
+        },
+        {
+            "type": "display",
+            "key": "Display",
+            "format": "{height}x{width}, 300 ppi"
+        },
+        {
+            "type": "custom",
+            "key": "Panel",
+            "format": "E Ink Carta 1200"
+        },
+        {
+            // A command, and the reason is the width. fastfetch's own CPU
+            // module takes the name on arm32 from /proc/cpuinfo's Hardware
+            // line (cpu_linux.c: "arm32 does have model name but its value is
+            // not useful"), which this kernel writes as "Freescale i.MX6
+            // SoloLite (Device Tree)" - 38 characters on a line that has 36,
+            // and 43 with the key. Its Cortex-A9 decode of the implementer and
+            // part IDs is only reached when that line is absent, which here it
+            // is not.
+            //
+            // So the SoC names itself instead: /sys/devices/soc0/soc_id is
+            // "i.MX6SLL" and the cpufreq policy's ceiling is 996000 kHz, both
+            // measured on the dev unit on 2026-09-01. Reading sysfs rather
+            // than /proc/cpuinfo has a second virtue: qemu-user answers
+            // /proc/cpuinfo itself with a synthetic ARMv8, so a capture on the
+            // bench would have been measuring qemu's idea of the machine.
+            "type": "command",
+            "key": "CPU",
+            "text": "s=$(cat /sys/devices/soc0/soc_id) || exit 1; f=$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq) || exit 1; printf '%s @ %d MHz' \"$s\" $((f / 1000))"
+        },
+        {
+            // "used of total" rather than the default "used / total (nn%)":
+            // the percentage is arithmetic the reader can do and the two
+            // columns it costs are two the widest line does not have.
+            "type": "memory",
+            "key": "Memory",
+            "format": "{used} of {total}"
+        },
+        {
+            // The card first, because it is the one that fills up. p3, the
+            // FAT partition the reader's books live on.
+            "type": "disk",
+            "key": "Card",
+            "folders": "/mnt/onboard",
+            "format": "{size-used} of {size-total}"
+        },
+        {
+            // p1, the system partition, 256 MiB of it.
+            "type": "disk",
+            "key": "Root",
+            "folders": "/",
+            "format": "{size-used} of {size-total}"
+        },
+        {
+            "type": "command",
+            "key": "Battery",
+            "text": "for d in /sys/class/power_supply/*; do [ \"$(cat \"$d/type\" 2>/dev/null)\" = Battery ] || continue; s=$(cat \"$d/status\" 2>/dev/null) || exit 1; v=$(cat \"$d/voltage_now\" 2>/dev/null) || exit 1; printf '%s, %d.%03d V' \"$s\" $((v / 1000000)) $((v / 1000 % 1000)); exit 0; done; exit 1"
+        },
+        {
+            "type": "command",
+            "key": "Build",
+            "text": ". /etc/libra2-linux-release || exit 1; printf '%s (%s)' \"${LIBRA2_LINUX_BUILD_NUMBER:?}\" \"${LIBRA2_LINUX_COMMIT:?}\""
+        }
+    ]
+}

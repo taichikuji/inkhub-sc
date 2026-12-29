@@ -1,0 +1,2 @@
+libra2-bt: pair failed: the pairing did not finish within 30 seconds, and bluetoothctl said nothing about why
+bluetoothctl exited 1 and its whole transcript was: Attempting to pair with A0:8C:FD:32:19:07

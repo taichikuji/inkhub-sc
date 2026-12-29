@@ -1,0 +1,30 @@
+# dropbear arguments, read by /etc/init.d/S50dropbear.
+#
+# Round 1 shipped with a root password and one way in: USB gadget ethernet, on
+# a cable, with the device in your hand. Round 2a adds WiFi, so from the moment
+# a wpa_supplicant.conf appears on the FAT partition the same root password is
+# answering on whatever network the device joins. That is a real change in
+# exposure and it is why this file exists.
+#
+# The intended posture, in order:
+#
+#   1. Put your public key on the device. Drop it in as
+#      libra2-linux/authorized_keys on the FAT partition and reboot;
+#      S00libra2-logs copies it to /root/.ssh/authorized_keys on every boot.
+#   2. Log in with the key and check it works, without closing the session you
+#      already have.
+#   3. Then uncomment the line below and reboot.
+#
+# -g disables password logins for root. Keys keep working, so this is the one
+# to use once step 2 has passed.
+#
+#DROPBEAR_ARGS="-g"
+#
+# Not -w. Dropbear's -w disallows root logins outright, keys included, and root
+# is the only account on this system: it would lock you out of your own device
+# with no console to fix it from. The round-2 spec asked for "-w (no root
+# password)"; -g is the flag that means that, and this note is here so nobody
+# reaches for the other one. See DEVIATIONS.md item 21.
+#
+# Other flags worth knowing: -s disables password logins for every account, -B
+# allows blank passwords (never do that here).

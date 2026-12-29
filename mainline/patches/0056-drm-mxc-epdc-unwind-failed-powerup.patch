@@ -1,0 +1,101 @@
+drm/mxc-epdc: unwind a failed power-up instead of leaking its rails
+
+mxc_epdc_powerup() enables V3P3, takes a runtime-PM reference and
+prepares both EPDC clocks before it enables the DISPLAY and VCOM rails.
+If either of those two failed, it unlocked and returned with all of the
+first three still held and priv->powered still false.
+
+Everything that could have released them tests that flag and bails:
+mxc_epdc_powerdown() returns at once on !priv->powered, and so does the
+forced power-down on the suspend path. So one failed power-up parked
+V3P3, a runtime-PM reference and both clocks (the pixel clock is parented
+on PLL3_USB_OTG in this board's device tree, so a PLL as well) until
+reboot, and every suspend after it paid for them.
+
+The DISPLAY enable is the call that genuinely fails: it blocks on the
+fp9931's PGOOD interrupt with a 200 ms timeout, which is the -ETIMEDOUT
+path patch 0051 already balances on the regulator side.
+
+Stock cannot get into this state. Its suspend hook refuses to suspend at
+all unless the EPD power state is OFF (mxc_epdc_v2_fb.c, vendor 4.1.15).
+
+The unwind runs in exactly mxc_epdc_powerdown()'s order. The three error
+tests also change from IS_ERR((void *)ret) to a plain if (ret):
+regulator_enable() returns an int errno, and casting it to a pointer only
+worked because a small negative number happens to fall inside the
+IS_ERR range on a 32-bit build.
+
+Found by the adversarial review of 22 September 2026. LATENT: dmesg on
+the dev unit shows no failed power-up, so this changes no measured
+number. It closes the one path by which a transient PGOOD timeout could
+cost milliamps for the rest of a session.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+@@ -207,7 +207,7 @@
+ 
+ 	/* Enable the v3p3 regulator */
+ 	ret = regulator_enable(priv->v3p3_regulator);
+-	if (IS_ERR((void *)ret)) {
++	if (ret) {
+ 		dev_err(priv->drm.dev,
+ 			"Unable to enable V3P3 regulator. err = 0x%x\n",
+ 			ret);
+@@ -227,25 +227,49 @@
+ 
+ 	/* Enable power to the EPD panel */
+ 	ret = regulator_enable(priv->display_regulator);
+-	if (IS_ERR((void *)ret)) {
++	if (ret) {
+ 		dev_err(priv->drm.dev,
+-			"Unable to enable DISPLAY regulator. err = 0x%x\n",
++			"Unable to enable DISPLAY regulator. err = %d\n",
+ 			ret);
+-		mutex_unlock(&priv->power_mutex);
+-		return;
++		goto err_clocks;
+ 	}
+ 	ret = regulator_enable(priv->vcom_regulator);
+-	if (IS_ERR((void *)ret)) {
++	if (ret) {
+ 		dev_err(priv->drm.dev,
+-			"Unable to enable VCOM regulator. err = 0x%x\n",
++			"Unable to enable VCOM regulator. err = %d\n",
+ 			ret);
+-		mutex_unlock(&priv->power_mutex);
+-		return;
++		goto err_display;
+ 	}
+ 
+ 	priv->powered = true;
+ 
+ 	mutex_unlock(&priv->power_mutex);
++	return;
++
++	/*
++	 * THE UNWIND, in exactly mxc_epdc_powerdown()'s order.
++	 *
++	 * Without it, a failed DISPLAY or VCOM enable returned holding V3P3, a
++	 * runtime-PM reference and both EPDC clocks (the pixel clock parented
++	 * on PLL3, so a PLL too), with priv->powered still false. Every guard
++	 * that could have released them, mxc_epdc_powerdown() and the forced
++	 * power-down on the suspend path, tests priv->powered and bails, so
++	 * they stayed held until reboot and in every suspend after it. The
++	 * DISPLAY enable is the one that genuinely fails: it waits on the
++	 * fp9931's PGOOD interrupt with a 200 ms timeout.
++	 *
++	 * Stock cannot reach this state: its suspend refuses outright unless
++	 * the EPD power state is OFF (mxc_epdc_v2_fb.c, the suspend hook).
++	 */
++err_display:
++	regulator_disable(priv->display_regulator);
++err_clocks:
++	epdc_write(priv, EPDC_CTRL_SET, EPDC_CTRL_CLKGATE);
++	clk_disable_unprepare(priv->epdc_clk_pix);
++	clk_disable_unprepare(priv->epdc_clk_axi);
++	pm_runtime_put_sync_suspend(priv->drm.dev);
++	regulator_disable(priv->v3p3_regulator);
++	mutex_unlock(&priv->power_mutex);
+ }
+ 
+ void mxc_epdc_powerdown(struct mxc_epdc *priv)

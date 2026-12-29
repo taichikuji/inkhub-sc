@@ -1,0 +1,180 @@
+#!/bin/sh
+#
+# S46libra2-powerkey - the power off, round 5c-1, round 14f and round 14g.
+#
+# What the p1 init did with the power key before round 5c-1: NOTHING.
+# The only consumer this repo ever had was libra2-powerd, and its S45 was
+# the deliberately neutered stub (DEVIATIONS item 172) - so on a
+# standalone boot the machine could be turned on but not off, short of
+# holding the button through a hard PMIC cut.
+#
+# This is a background watcher on the bd71828-pwrkey node (found by
+# capability, not by number) that runs a clean poweroff when the PMIC
+# reports its own MID push. Apps never see this node: the power key is
+# the system's (docs/apps.md, lifecycle).
+#
+# ROUND 14g: THE HOLD IS THE PMIC'S TO MEASURE, NOT OURS.
+#
+# Until build 294 this script ran "libra2-input powerwait DEV 2000" and
+# waited for KEY_POWER to be held down for two seconds. That never
+# happened, on any press, and the owner's report was the plain fact:
+# holding the key for two seconds or more did not power the device off.
+#
+# The key is an IRQ-only gpio-keys button. The PMIC MFD driver creates
+# the cell with .gpio = -1 and gives it an interrupt for its only source,
+# and an IRQ-only button with no debounce_interval has its press and its
+# release reported in the same instant (gpio_keys_irq_isr, the
+# !bdata->release_delay branch). Measured on the dev unit, build 294, on
+# a raw capture of the node: KEY_POWER value 1 at 1788387083.844139 and
+# value 0 at .844169, THIRTY MICROSECONDS apart. There is no hold in that
+# stream for this script to time.
+#
+# The same capture showed a four-second hold delivering NO KEY_POWER at
+# all, because the chip had already classified it. Read afterwards over
+# I2C:
+#
+#   BD71828 DCIN2 interrupt status  0xe2  0x28  MIDPUSH 0x08, PUSH 0x20
+#   BD71828 DCIN2 interrupt mask    0xd5  0x10  SHORTPUSH, and only that
+#
+# So the chip has three push interrupts, it decides which one a press was
+# against thresholds of its own, and SHORTPUSH - the only one the driver
+# had ever unmasked - fires only for a press SHORTER than the mid one.
+#
+# Mainline patch 0031 asks for the other one. The BD71828's gpio-keys
+# cell now carries a second button, KEY_POWER2 (356), on the virq of
+# BD71828_INT_MIDPUSH, on the same node. This script waits for that key
+# and powers off on it. Nothing is timed here any more.
+#
+# THE THRESHOLD ITSELF, measured on build 300 on 2026-09-03: holds of
+# one, two and three seconds each arrived as an instant KEY_POWER and
+# never crossed it; a five-second hold delivered KEY_POWER2 and the
+# device powered off cleanly. So the chip's mid threshold is about four
+# seconds, and a four-second hold on 294 had already latched MIDPUSH.
+# The exact number could not be asked before patch 0031 because until
+# then nothing reported it. The chip's LONG push, which
+# patch 0031 deliberately leaves alone, is the hardware rail cut and was
+# seen on this unit at about ten seconds with the charger attached: the
+# device dropped and came back up on its own.
+#
+# THE KEY HAS THREE OWNERS AND THE SPLIT IS THE CHIP'S (DEVIATIONS 376,
+# 377, 382; docs/power/sleep.md 4.1 and 13):
+#
+#   - a press shorter than the chip's mid threshold is a SHORTPUSH, comes
+#     up as KEY_POWER, and is a SLEEP. That is libra2-powerd's, which
+#     S45libra2-power starts;
+#   - a press past that threshold is a MIDPUSH, comes up as KEY_POWER2,
+#     and is a POWER OFF. That is this script's;
+#   - a press past the chip's long threshold is the hardware cut and
+#     belongs to nobody in software.
+#
+# The first two do not fight, for three independent reasons:
+#
+#   - both open the node without EVIOCGRAB, and the kernel fans every
+#     event out to every client on the device's client_list unless one
+#     holds the grab (evdev_events, drivers/input/evdev.c:296-316 in the
+#     pinned tree). Neither this script's libra2-input nor powerd calls
+#     EVIOCGRAB anywhere, so each gets its own queue and its own copy;
+#   - the chip sends ONE of them per press, never both. A press is a
+#     short push or a mid push, decided in hardware, and on the bench a
+#     mid push produced no KEY_POWER whatsoever;
+#   - and powerd drops a KEY_POWER that arrives within three seconds of a
+#     KEY_POWER2 anyway (powerd_core.c, PD_MIDPUSH_TAIL_MS), so even a
+#     chip that did send a trailing short push would not sleep a device
+#     that is on its way down.
+#
+# long_press_ms in power.conf no longer decides anything about the power
+# off: the threshold is the chip's and it is not settable from userspace.
+# It still guards powerd against a KEY_POWER held past it, which on this
+# hardware cannot happen, and that is now a belt on a device wearing
+# braces rather than the rule.
+#
+# House rule holds: nothing here can block or fail the boot. The watcher
+# is backgrounded, its find is bounded, and start() always returns 0.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+# KEY_POWER2, from the kernel's linux/input-event-codes.h (0x164). Mainline
+# patch 0031 puts the BD71828's own mid push on it.
+KEY_POWER2=356
+PIDFILE=/var/run/libra2-powerkey.pid
+FIND_TRIES=10
+
+say() {
+	printf 'libra2-powerkey: %s\n' "$*"
+	logger -t libra2-powerkey "$*" 2>/dev/null || true
+	return 0
+}
+
+watch() {
+	dev=""
+	i=0
+	while [ -z "${dev}" ] && [ "${i}" -lt "${FIND_TRIES}" ]; do
+		dev="$(libra2-input find powerkey 2>/dev/null)"
+		[ -n "${dev}" ] || sleep 1
+		i=$((i + 1))
+	done
+	if [ -z "${dev}" ]; then
+		say "no power-key device found - poweroff on the mid push disabled"
+		return 0
+	fi
+	say "watching ${dev} (the PMIC's mid push = poweroff; a shorter press is libra2-powerd's, and sleeps)"
+	while :; do
+		act="$(libra2-input keywait "${dev}" "${KEY_POWER2}")" || {
+			# The node went away or the read failed; do not spin.
+			sleep 2
+			continue
+		}
+		if [ "${act}" = "key ${KEY_POWER2} press" ]; then
+			say "the PMIC reported a mid push - powering off"
+			# Nothing is drawn here. Round 7c gave the halt one picture,
+			# the splash, and put it in S21libra2-splash's stop -
+			# which rcK runs on the way down, and which busybox poweroff
+			# reaches from here as from every other power-off path. A
+			# draw here as well would put a line of fbink text on the
+			# glass and then spend a second waveform replacing it, and it
+			# would be the only fbink call left on this driver that still
+			# risks the explicit-update latch (see libra2-splash.c).
+			#
+			# The feedback the reader needs is not lost: the splash
+			# arrives within a second of the key being released, and it
+			# says "off" better than the word did.
+			sync
+			poweroff
+			# init takes it from here; if it somehow returns,
+			# keep watching rather than exit.
+			sleep 10
+		fi
+	done
+}
+
+start() {
+	command -v libra2-input >/dev/null 2>&1 || {
+		say "no libra2-input helper - poweroff on the mid push disabled"
+		return 0
+	}
+	watch &
+	echo $! >"${PIDFILE}" 2>/dev/null || true
+	return 0
+}
+
+stop() {
+	if [ -f "${PIDFILE}" ]; then
+		kill "$(cat "${PIDFILE}")" 2>/dev/null || true
+		rm -f "${PIDFILE}"
+	fi
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

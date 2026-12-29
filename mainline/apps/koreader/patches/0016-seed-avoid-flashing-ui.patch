@@ -1,0 +1,216 @@
+The menus stop flashing black, through KOReader's own setting.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the KOReader v2026.07.1
+payload. Round 9c-3, from the build 231 bench (DEVIATIONS 334) and the
+owner's complaint that the menus flash where stock Nickel's do not. The
+finding, the policy and the open kernel question are DEVIATIONS 333; the
+reader-facing write-up is docs/koreader-port.md section 12.
+
+ROUND 25 MOVED IT, AND THAT IS WHY THIS PATCH IS NO LONGER CALLED
+0016-simpleui-seed-avoid-flashing-ui. The seed used to be written from
+inside the SimpleUI plugin's applyFirstRunDefaults, because that was the
+one function in the payload that ran once per start and already knew what
+a default was. SimpleUI is gone (docs/koreader-port.md section 8) and this
+setting is not: avoid_flashing_ui is KOReader's own key, about KOReader's
+own refresh path on this panel, and it would have been just as true if the
+plugin had never shipped. So the seed moves to a file of ours in the
+payload and a one-line call from reader.lua, and it takes its two
+neighbours with it - 0017's plugin list and 0019's sleep screen, which are
+also KOReader's own keys. What LEFT with the plugin is the two patches
+that only ever configured the plugin: 0011's update check and 0013's first
+start.
+
+Upstream files touched:
+  reader.lua                  one call, ten lines of comment
+
+New file:
+  frontend/libra2seed.lua     the seed itself, and the argument for it
+
+WHY reader.lua AND WHY THERE. G_reader_settings is opened at :38 and the
+device_id block at :42 is the last thing before anything reads a setting
+for its own purposes. plugins_disabled, which patch 0017 adds to this same
+file, has to be written BEFORE PluginLoader reads it or the start that
+seeds it still pays for every plugin on the list, which is exactly what
+happened under SimpleUI. One call site for all three keeps that ordering a
+property of the file rather than a thing to remember.
+
+WHAT WAS MEASURED, on the dev unit on 2026-09-02 with the patch 0010
+update trace. A menu open reaches the driver as WAVEFORM_MODE_AUTO with
+UPDATE_MODE_FULL, and the driver resolves an AUTO full to GC16, which
+drives every pixel to black and back. That is the flash, and KOReader
+asked for it. A page turn is a different path and is already right: AUTO
+or REAGL with a PARTIAL update, resolved to GL16 (wv=3 in the same trace),
+273 ms of panel drive rather than 343.
+
+The chain, all of it read out of the staged v2026.07.1 tree rather than
+assumed:
+
+  frontend/ui/uimanager.lua:1071   flashui -> Screen.refreshFlashUI
+  ffi/framebuffer.lua:232          -> refreshFlashUIImp
+  ffi/framebuffer_mxcfb.lua:794    passes is_flashing = true, which
+                                   mxc_update turns into
+                                   UPDATE_MODE_FULL
+  ffi/framebuffer_mxcfb.lua:952    the Kobo table: waveform_ui = AUTO
+                                   and waveform_flashui = waveform_ui.
+                                   The Mark 7 block that follows, and
+                                   the Libra 2 is isMk7 = yes, changes
+                                   waveform_partial only, so flashui
+                                   is still AUTO on this device
+
+WHY THIS IS A SEEDED SETTING AND NOT A PATCH TO THE REFRESH PATH.
+KOReader already has the switch and it is exactly the right one:
+UIManager:_refresh downgrades flashui to ui and flashpartial to partial
+when avoid_flashing_ui is true (uimanager.lua:1141-1152). "ui" is the same
+AUTO waveform with a PARTIAL update, so the menu open that flashed lands
+on GL16 instead. Nothing about the periodic full refresh changes: KOReader
+names GC16 for that explicitly, the scrub still happens, and the ghosting
+still gets cleared.
+
+It also stays the reader's. The menu item is Menu, Screen, E-ink
+settings, "Avoid mandatory black flashes in UI"
+(frontend/ui/elements/screen_eink_opt_menu_table.lua:21-26). It shows
+ticked on this image, and one tap turns the flashes back on.
+
+THE ONE PLACE THIS DIFFERS FROM A PLAIN ABSENT-KEY SEED, and it is the
+finding worth reading twice. The menu item toggles with flipNilOrFalse,
+and flipNilOrFalse DELETES the key when it is true
+(frontend/luasettings.lua). Off, for this setting, is an ABSENT KEY. An
+absent-key seed would therefore put the flash back on the next start, and
+a reader who turned it off would keep that choice for exactly one session.
+So the gate is a key of ours, libra2_avoid_flashing_ui_seeded, written
+once beside the value. The contract readers actually care about is
+unchanged: turn the flashes back on and they stay on for ever; wipe the
+library and the quiet menus come back, because both keys go together.
+
+--- a/reader.lua	2026-09-04 00:00:00
++++ b/reader.lua	2026-09-04 00:00:01
+@@ -44,6 +44,16 @@
+     local random = require("random")
+     G_reader_settings:saveSetting("device_id", random.uuid())
+ end
++
++-- libra2-linux: this image's own defaults, written once each and behind
++-- markers of ours, before anything else reads a setting. It is here, and this
++-- early, because plugins_disabled is one of them and PluginLoader reads that
++-- before it loads a plugin: seeded from a plugin's own init, as it was until
++-- round 25, the start that wrote the seed still paid for every plugin on the
++-- list. frontend/libra2seed.lua carries the whole argument, and
++-- docs/koreader-port.md section 8 says why these three settings outlived the
++-- plugin they used to be seeded from.
++require("libra2seed").apply()
+ 
+ -- Apply the JIT opt tweaks ASAP when the C BB is disabled,
+ -- because we want to avoid the jit.flush() from bb:enableCBB,
+--- /dev/null	1970-01-01 00:00:00
++++ b/frontend/libra2seed.lua	2026-09-04 00:00:01
+@@ -0,0 +1,110 @@
++--[[--
++libra2-linux: the defaults this image writes into KOReader, once each.
++
++WHY THIS FILE EXISTS AT ALL. Three of this port's settings are KOReader's
++own - the flashing menus, the plugins that cannot do anything on this
++device, and the face a sleeping book shows - and until round 25 all three
++were seeded from inside the SimpleUI plugin's applyFirstRunDefaults,
++because that was the one function in the payload that ran once per start
++and knew what a default was. SimpleUI is gone (docs/koreader-port.md
++section 8): our own Home and Library do the job it was carrying, and the
++payload is 7 MB smaller without it. The three settings are not: every one
++of them is about KOReader and this panel, so they moved here rather than
++leaving with the plugin.
++
++WHAT A "DEFAULT" MEANS HERE, and it is the same contract SimpleUI's def()
++gave them. Each block writes its value only behind a MARKER key of ours,
++written once. A reader who changes any of these keeps their change for
++ever; a wiped library gets the default back, because the marker goes with
++it. A default the build re-imposes on every start is not a default, it is
++a lock.
++
++The markers are keys and not absences on purpose, and the reason is in
++each block: for two of these three settings "the reader turned it off" IS
++an absent key, so an absent-key seed would undo their choice on the next
++start.
++
++WHEN IT RUNS. reader.lua calls this immediately after it opens
++G_reader_settings and before anything else reads a setting, so a value
++seeded here is in force on the START THAT WROTE IT, plugins_disabled
++included. Under SimpleUI it ran from a plugin's init, which is to say
++after the plugin scan it was trying to shorten, so the start that wrote
++the seed still paid for every plugin on the list. That is one fewer slow
++start on a fresh device, and it is the only behaviour that changed in the
++move.
++
++It writes nothing when there is nothing to write, and flushes once when
++there is: a start that changes no key does not fsync a file on the card.
++]]
++
++local logger = require("logger")
++
++local M = {}
++
++--- Write this image's own defaults, once each, into G_reader_settings.
++function M.apply()
++    local wrote = false
++
++    -- libra2-linux: the menus do not flash black on this device (round 9c-3).
++    --
++    -- WHAT FLASHES, AND WHY IT IS THE MENUS AND NOT THE PAGE. KOReader asks
++    -- for a menu open with the refresh type "flashui". On the Kobo backend
++    -- the Mark 7 table sets waveform_flashui = waveform_ui =
++    -- WAVEFORM_MODE_AUTO (ffi/framebuffer_mxcfb.lua:952-953, and the Mark 7
++    -- block below it changes waveform_partial only), and refreshFlashUIImp
++    -- passes is_flashing = true (:794-796), which mxc_update turns into
++    -- UPDATE_MODE_FULL. So a menu open arrives at the driver as AUTO with a
++    -- FULL update, and this tree's driver answers an AUTO full with GC16 on
++    -- purpose, because the flashing refresh is the scrub that clears the
++    -- ghosting the partials leave
++    -- (mainline/patches/0024-drm-mxc-epdc-auto-partials-are-gl16.patch).
++    -- GC16 drives every pixel to black and back. That is the flash, and
++    -- KOReader asked for it.
++    --
++    -- A page turn is a different path and is already right: it goes out as
++    -- REAGL or as AUTO with a PARTIAL update and comes back GL16 (kernel
++    -- patches 0016 and 0024), measured at wv=3 on the dev unit on
++    -- 2026-09-02. Nothing here touches it.
++    --
++    -- WHAT THIS SEEDS, AND WHY IT IS KOREADER'S OWN SWITCH RATHER THAN A
++    -- PATCH TO THE REFRESH PATH. UIManager:_refresh downgrades flashui to ui
++    -- and flashpartial to partial when avoid_flashing_ui is true
++    -- (frontend/ui/uimanager.lua:1141-1152). "ui" is the same AUTO waveform
++    -- with a PARTIAL update, so the identical menu open lands on GL16, with
++    -- no flash and about seventy milliseconds less panel drive. Stock
++    -- Nickel's menus do not flash and neither should ours, so this image
++    -- ships the switch on.
++    --
++    -- It stays the reader's setting. Menu, Screen, E-ink settings, "Avoid
++    -- mandatory black flashes in UI"
++    -- (frontend/ui/elements/screen_eink_opt_menu_table.lua:21-26) shows it
++    -- ticked and turns it off, and the periodic full refresh KOReader names
++    -- GC16 explicitly is not touched either way.
++    --
++    -- WHY A MARKER OF OUR OWN AND NOT AN ABSENT-KEY SEED. That menu item
++    -- toggles with flipNilOrFalse, and flipNilOrFalse DELETES the key when
++    -- it is true (frontend/luasettings.lua). For this setting "off" IS an
++    -- absent key, so a plain absent-key seed would put the flash back on the
++    -- next start and the reader's choice would last exactly one session. The
++    -- gate is therefore a key of ours, written once, and the contract a
++    -- reader meets is the usual one: turn the flashes back on and they stay
++    -- on for ever, wipe the library and the quiet menus come back, because
++    -- both keys go together.
++    local FLASH_KEY = "avoid_flashing_ui"
++    local FLASH_SEEDED = "libra2_avoid_flashing_ui_seeded"
++    if G_reader_settings:hasNot(FLASH_SEEDED) then
++        G_reader_settings:saveSetting(FLASH_SEEDED, true)
++        wrote = true
++        if G_reader_settings:hasNot(FLASH_KEY) then
++            G_reader_settings:saveSetting(FLASH_KEY, true)
++            logger.info("libra2-linux: seeding", FLASH_KEY,
++                        "true so the menus do not flash black")
++        end
++    end
++
++    if wrote then
++        G_reader_settings:flush()
++    end
++end
++
++return M

@@ -1,0 +1,19 @@
+Add the Kobo Libra 2 device tree to the build.
+
+mainline/dts/imx6sll-kobo-libra2.dts is copied into the tree by
+scripts/in-container/build-mainline.sh; this is the one line that makes
+kbuild aware of it. Kept as a patch rather than a sed so that the change to
+the upstream tree is visible and reviewable in one place.
+
+--- a/arch/arm/boot/dts/nxp/imx/Makefile
++++ b/arch/arm/boot/dts/nxp/imx/Makefile
+@@ -341,7 +341,8 @@
+ 	imx6sll-kobo-clarahd-b.dtb \
+ 	imx6sll-kobo-clara2e-a.dtb \
+ 	imx6sll-kobo-clara2e-b.dtb \
+-	imx6sll-kobo-librah2o.dtb
++	imx6sll-kobo-librah2o.dtb \
++	imx6sll-kobo-libra2.dtb
+ dtb-$(CONFIG_SOC_IMX6SX) += \
+ 	imx6sx-nitrogen6sx.dtb \
+ 	imx6sx-sabreauto.dtb \

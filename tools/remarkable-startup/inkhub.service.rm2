@@ -1,0 +1,38 @@
+[Unit]
+Description=InkHub
+Requires=inkhub-select.service
+After=inkhub-select.service dbus.socket
+ConditionPathExists=/run/inkhub-startup/inkhub
+OnFailure=inkhub-stock-recovery.service
+
+[Service]
+# NO ExecStartPre. The reMarkable 1 runs remarkable-display-init here to
+# take its panel from stock; on the reMarkable 2 that helper exits 1 by
+# design (it is RM1 hardware), which would fail the unit into the
+# recovery path before ExecStart ever ran. This board takes its panel
+# through the session's vendor helper (or the explicit swtcon alternative).
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/session.sh
+# WHAT PUTS THE PANEL AND THE CLOCK BACK ON AN ORDINARY STOP. The session
+# handles SIGTERM itself (it quiesces the software TCON and gives the
+# governor back before it returns), but SIGKILL, an OOM and a panic under
+# panic=abort run no destructor at all, and a stop is not a failure, so
+# OnFailure never sees it. This line runs after the main process is gone,
+# whatever took it: slot 16 zeroed and panned, FB_BLANK_POWERDOWN, and the
+# governor put back from what the session recorded, or ondemand. It cannot
+# become a second writer on the LCDIF, because there is no longer a first.
+# The leading dash: the backstop may not manufacture a failure. Without
+# it a helper that exits non-zero (a moved fb0, a binary a --rollback has
+# taken away) fails the unit on an ordinary stop, and OnFailure above then
+# starts the recovery underneath whoever asked for the stop.
+ExecStopPost=-/home/root/inkhub-dev/bin/remarkable2-fb-neutral --governor ondemand
+InaccessiblePaths=-/usr/lib/libfontconfig.so.1 -/lib/libfontconfig.so.1
+BindReadOnlyPaths=/usr/lib/libfontconfig.so.1:/run/inkhub-vendor-libs/libfontconfig.so.1
+Environment=INKHUB_VENDOR_LIBRARY_PATH=/run/inkhub-vendor-libs
+# Allow the adapter's bounded 30-second graceful Qt shutdown before the
+# service manager's kill and neutral-frame backstop.
+TimeoutStopSec=35
+# A crash recovers stock instead of repeatedly restarting a broken interface.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

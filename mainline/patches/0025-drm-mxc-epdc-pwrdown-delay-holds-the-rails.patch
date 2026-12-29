@@ -1,0 +1,357 @@
+drm/mxc-epdc: hold the panel rails for 20 ms after an update, as stock does
+
+Display parity phase 2 (docs/display-parity/epdc-parity.md section 4).
+One number this driver never assigned, and the knob that makes it
+sweepable on the glass.
+
+WHAT WAS HAPPENING. priv->pwrdown_delay was never written, so it was
+the zero that kzalloc left, and every completed update scheduled the
+power-down work with a zero delay. The rails therefore came down as
+soon as the panel finished: VCOM off, DISPLAY off, the pixel and AXI
+clocks gated, v3p3 off. The next update paid the whole power-up again,
+and that power-up is not free. epdc_hw.c's sequence is v3p3, a 1 ms
+settle, pm_runtime_get_sync, both clocks, the CLKGATE clear, then the
+DISPLAY regulator, whose fp9931 enable blocks on the chip's power-good
+interrupt with a 200 ms timeout (drivers/regulator/fp9931.c:308-329),
+then VCOM. The parity report priced the whole of it at 10 to 40 ms per
+update, inferred, sitting inside the measured 36 to 62 ms queue gap.
+
+The vendor sets 20 ms at probe (mxc_epdc_v2_fb.c:8927, and the "= 0"
+it replaced is still commented out on the line above it), so on stock
+the rails stay up across the updates of a burst and only drop once the
+burst is over.
+
+WHAT THIS DOES NOT CHANGE, said before the numbers rather than after
+them. A page turn is not a burst. KOReader turns a page, the panel
+drives for 273 ms, the rails come down 20 ms later, and the next turn
+arrives seconds afterwards and pays the full power-up exactly as
+before. Twenty milliseconds cannot reach it and is not meant to. What
+it reaches is every case where a second update follows within the
+hold: a KOReader menu tap and its dismissal, the launcher redrawing
+two regions, a keystroke in the terminal, the flashing refresh that
+follows a turn's partial. That is what the burst leg below measures,
+and it is why the parameter exists.
+
+THE PARAMETER IS THE VALUE, not a copy of it. Every other knob in this
+driver is read where it is used -- mxcfb_gl16, auto_du, conv_wide,
+extwb_build_v1 -- and that is what makes an A/B on the glass one write
+and no reflash. A delay whose entire purpose is to be swept from 0 to
+a few hundred milliseconds is the last one that should need a reboot
+per leg. So pwrdown_delay_ms is read at the scheduling sites through
+one accessor, and the struct field that used to hold the number is
+REMOVED rather than left behind: two places holding one value is how
+the dead one gets read by mistake, which is the rule patch 0002's
+header already states about the frontlight table.
+
+THE VENDOR'S IOCTL KEEPS ITS MEANING. MXCFB_SET_PWRDOWN_DELAY writes
+the same variable and MXCFB_GET_PWRDOWN_DELAY reads it, so a client
+that sets the delay gets what it asked for and an operator reading
+sysfs sees the same number the client set. There is one EPDC on this
+SoC and one instance of this driver, so module-wide and device-wide
+are the same scope here; the vendor reaches its single g_fb_data for
+exactly that reason. FB_POWERDOWN_DISABLE (-1) still means never power
+the panel down.
+
+THREE SITES, ONE HELPER. The power-down was scheduled from three
+places -- the working-buffer completion, the LUT completion, and the
+empty-build drop patch 0022 added -- with the same eight lines copied
+into each. epdc_schedule_powerdown carries them once. It reads the
+delay ONCE into a local, because an operator or a client can change it
+between the FB_POWERDOWN_DISABLE test and the msecs_to_jiffies that
+follows, and a driver that tests one value and schedules another is a
+bug waiting for a sweep to find it.
+
+epdc_update.c now includes its own header, which is what lets the two
+new exported helpers be declared rather than implicit. It also silences
+the five -Wmissing-prototypes warnings that file has emitted since it
+was written, for mxc_epdc_send_single_update, mxc_epdc_send_explicit_
+update, mxc_epdc_draw_mode0, mxc_epdc_init_update and
+mxc_epdc_flush_updates. That is a side effect and is named here rather
+than left to be found in a build-log diff. The one warning it ADDED was
+real and is fixed in the same patch: MXCFB_SET_PWRDOWN_DELAY was the
+last user of the ioctl entry point's local priv, so the local goes with
+it. Nothing else in that function needed it.
+
+NO PHOTOGRAPH LEG. No waveform, no register, no pixel changes. The
+panel is driven by exactly the same updates with exactly the same
+modes; the only difference is how soon its rails go away afterwards.
+The risk this carries is battery, not glass, and it is measured below.
+
+MEASURED ON THE DEV UNIT, and the number is larger than the parity
+report's estimate. The stimulus is a pair of writes into /dev/fb0 450 ms
+apart, sixteen rows each so that one write is one update, and to two
+different rows so that every update has a rect no other update in the
+capture shares and its levels line pairs with its own build-start line
+exactly. Pairs are six seconds apart, so the FIRST write of every pair
+always finds the rails down and is the control. Script and capture in
+docs/display-perf/round7m-rails/. Medians of ten pairs per leg, queue
+gap (levels to build-start), in ms:
+
+    pwrdown_delay_ms      first of pair    second of pair
+    0                              32.2              32.3
+    20                             33.3              34.4
+    300                            35.8               0.9
+
+At 450 ms the second update finds the rails down at a hold of 0 or 20
+and up at a hold of 300, so the last row is what a power-up costs:
+about 31 ms, at the top of the parity report's 10-to-40 estimate. When
+the rails are already up the whole queue gap is 0.9 ms, which also
+prices the submit workqueue's own dispatch at well under a millisecond
+and says the 32 ms was ALL power-up.
+
+WHAT 20 MS ACTUALLY REACHES, stated plainly because the answer is
+"less than the number above suggests". Twenty milliseconds covers an
+update whose submit arrives within 20 ms of the previous one
+completing. On the deferred-io path that is unreachable by
+construction: fbdev's own flush delay is 50 ms (patch 0014's window),
+so a second write can never produce a submit less than 20 ms after
+the first update finished. On the ioctl path there is no such delay
+and KOReader's own UI bursts can land inside it. So 20 ms is the
+vendor's number, it is what this ships, and it is not what a sweep
+would choose.
+
+THE PAGE TURN IS UNCHANGED and was never going to change. Medians,
+twelve turns, before and after: press to glass 698.3 and 695.5, queue
+gap 51.8 and 51.2, drive 272.8 and 272.9. Turns are seconds apart, so
+the rails are long gone by the next one whatever the hold is.
+
+FOR REVIEW, NOT DECIDED HERE. A hold of 300 ms takes 31 ms off every
+update that follows another within it, which is every KOReader menu
+burst, every terminal keystroke after the first, and the flashing
+refresh that follows a partial. Whether to ship that instead of the
+vendor's 20 is a product judgement about idle current against
+snappiness, and the brief named the vendor's default, so the vendor's
+default is what the parameter carries. One write to
+/sys/module/mxc_epdc_drm/parameters/pwrdown_delay_ms tries the other.
+
+THE BATTERY SIDE, and the honest limit of it. The PMIC's current_now
+on this unit reads in 333 uA steps on the cable and gave -333, 0 and 0
+uA as the medians of twenty samples per leg: it cannot resolve the
+difference and no claim is made from it. The bound that can be stated
+without it is arithmetic. The hold only ever runs after an update, so
+at a hold of 20 the rails are up for at most 20 ms more per update
+than before, and at true idle -- no updates at all -- the rails are
+down in every leg because the hold has expired.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -18,6 +18,7 @@
+ #include "mxc_epdc.h"
+ #include "epdc_hw.h"
+ #include "epdc_regs.h"
++#include "epdc_update.h"
+ #include "epdc_waveform.h"
+ 
+ #define EPDC_V2_NUM_LUTS	64
+@@ -385,8 +386,82 @@
+ 		list_del(&plist->list);
+ 		kfree(plist);
+ 	}
++}
++
++/*
++ * Round 7m: how long the panel rails stay up after the last update
++ * completes, in milliseconds, and the vendor's own default for it.
++ *
++ * This driver never assigned the delay at all, so it was the zero
++ * kzalloc left behind and every update ended in a full power-down:
++ * VCOM off, DISPLAY off, the pixel and AXI clocks gated, v3p3 off. The
++ * next update then paid the whole power-up again, and that power-up is
++ * not free -- v3p3, a 1 ms settle, the clocks, then the DISPLAY
++ * regulator, whose fp9931 enable blocks on the chip's power-good
++ * interrupt (drivers/regulator/fp9931.c:308-329). The vendor sets 20
++ * (mxc_epdc_v2_fb.c:8927, with the "= 0" it replaced still commented
++ * out above it), so on stock the rails stay up between the updates of
++ * a burst and only drop when the burst is over.
++ *
++ * IT IS THE PARAMETER THAT IS READ, not a copy taken at probe. Every
++ * other knob in this driver is read where it is used (mxcfb_gl16,
++ * auto_du, conv_wide, extwb_build_v1), which is what makes an A/B on
++ * the glass one write and no reflash, and a delay whose whole purpose
++ * is to be swept from 0 to a few hundred milliseconds is the last one
++ * that should need a reboot per leg. The struct field that used to
++ * hold it is gone rather than left behind: two places holding one
++ * number is how the dead one gets read by mistake.
++ *
++ * THE VENDOR'S IOCTL STILL OWNS IT. MXCFB_SET_PWRDOWN_DELAY writes
++ * here and MXCFB_GET_PWRDOWN_DELAY reads here, so a client that sets
++ * the delay gets exactly what it asks for and the operator sees the
++ * same number in sysfs. There is one EPDC on this SoC and one instance
++ * of this driver, so module-wide and device-wide are the same scope;
++ * the vendor reaches its single g_fb_data for the same reason.
++ *
++ * FB_POWERDOWN_DISABLE (-1) keeps its meaning: never power the panel
++ * down at all. Anything else is a millisecond count.
++ */
++static int pwrdown_delay_ms = 20;
++module_param(pwrdown_delay_ms, int, 0644);
++MODULE_PARM_DESC(pwrdown_delay_ms,
++		 "How long the panel rails stay up after the last update, in ms (default 20, the vendor's own; -1 never powers down)");
++
++int mxc_epdc_pwrdown_delay(void)
++{
++	return READ_ONCE(pwrdown_delay_ms);
+ }
+ 
++void mxc_epdc_set_pwrdown_delay(int delay_ms)
++{
++	WRITE_ONCE(pwrdown_delay_ms, delay_ms);
++}
++
++/*
++ * The scheduling sites want one value, not two reads of a number an
++ * operator or a client can change between them.
++ */
++static bool epdc_schedule_powerdown(struct mxc_epdc *priv)
++{
++	int delay = mxc_epdc_pwrdown_delay();
++
++	if (delay == FB_POWERDOWN_DISABLE)
++		return false;
++
++	/*
++	 * Set variable to prevent overlapping enable/disable requests
++	 */
++	priv->powering_down = true;
++
++	/* Schedule EPDC disable */
++	schedule_delayed_work(&priv->epdc_done_work, msecs_to_jiffies(delay));
++
++	/* Reset counter to reduce chance of overflow */
++	priv->order_cnt = 0;
++
++	return true;
++}
++
+ static void epdc_done_work_func(struct work_struct *work)
+ {
+ 	struct mxc_epdc *priv =
+@@ -1531,20 +1606,7 @@
+ 
+ 		priv->updates_active = false;
+ 
+-		if (priv->pwrdown_delay != FB_POWERDOWN_DISABLE) {
+-			/*
+-			 * Set variable to prevent overlapping
+-			 * enable/disable requests
+-			 */
+-			priv->powering_down = true;
+-
+-			/* Schedule EPDC disable */
+-			schedule_delayed_work(&priv->epdc_done_work,
+-				msecs_to_jiffies(priv->pwrdown_delay));
+-
+-			/* Reset counter to reduce chance of overflow */
+-			priv->order_cnt = 0;
+-		}
++		epdc_schedule_powerdown(priv);
+ 
+ 		if (priv->waiting_for_idle)
+ 			complete(&priv->updates_done);
+@@ -2437,21 +2499,8 @@
+ 
+ 		priv->updates_active = false;
+ 
+-		if (priv->pwrdown_delay != FB_POWERDOWN_DISABLE) {
+-			/*
+-			 * Set variable to prevent overlapping
+-			 * enable/disable requests
+-			 */
+-			priv->powering_down = true;
++		epdc_schedule_powerdown(priv);
+ 
+-			/* Schedule task to disable EPDC HW until next update */
+-			schedule_delayed_work(&priv->epdc_done_work,
+-				msecs_to_jiffies(priv->pwrdown_delay));
+-
+-			/* Reset counter to reduce chance of overflow */
+-			priv->order_cnt = 0;
+-		}
+-
+ 		if (priv->waiting_for_idle)
+ 			complete(&priv->updates_done);
+ 	}
+@@ -2601,22 +2650,8 @@
+ 
+ 				priv->updates_active = false;
+ 
+-				if (priv->pwrdown_delay !=
+-						FB_POWERDOWN_DISABLE) {
+-					/*
+-					 * Set variable to prevent overlapping
+-					 * enable/disable requests
+-					 */
+-					priv->powering_down = true;
++				epdc_schedule_powerdown(priv);
+ 
+-					/* Schedule EPDC disable */
+-					schedule_delayed_work(&priv->epdc_done_work,
+-						msecs_to_jiffies(priv->pwrdown_delay));
+-
+-					/* Reset counter to reduce chance of overflow */
+-					priv->order_cnt = 0;
+-				}
+-
+ 				if (priv->waiting_for_idle)
+ 					complete(&priv->updates_done);
+ 			}
+--- a/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
+@@ -364,7 +364,6 @@
+ static int mxc_epdc_fb_ioctl(struct fb_info *info, unsigned int cmd,
+ 			     unsigned long arg)
+ {
+-	struct mxc_epdc *priv = fb_info_to_mxc_epdc(info);
+ 	u32 val;
+ 
+ 	switch (cmd) {
+@@ -382,11 +381,19 @@
+ 	case MXCFB_SET_PWRDOWN_DELAY:
+ 		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
+ 			return -EFAULT;
+-		priv->pwrdown_delay = (int)val;
++		/*
++		 * Round 7m: the delay lives in epdc_update.c's
++		 * pwrdown_delay_ms, which is also the module parameter an
++		 * operator sweeps, because there is one EPDC on this SoC
++		 * and one instance of this driver. A client that sets it
++		 * here gets exactly what it asks for and sysfs shows the
++		 * same number back.
++		 */
++		mxc_epdc_set_pwrdown_delay((int)val);
+ 		return 0;
+ 
+ 	case MXCFB_GET_PWRDOWN_DELAY:
+-		val = (u32)priv->pwrdown_delay;
++		val = (u32)mxc_epdc_pwrdown_delay();
+ 		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
+ 			return -EFAULT;
+ 		return 0;
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+@@ -16,3 +16,14 @@
+ int mxc_epdc_init_update(struct mxc_epdc *priv);
+ void mxc_epdc_flush_updates(struct mxc_epdc *priv);
+ 
++/*
++ * The panel-rail power-down delay, in milliseconds (libra2 round 7m).
++ * It is the module parameter pwrdown_delay_ms, read where it is used
++ * rather than copied into the device, so that an operator sweeping it
++ * on the glass needs one write and no reflash. The vendor's
++ * MXCFB_SET_PWRDOWN_DELAY and MXCFB_GET_PWRDOWN_DELAY ioctls are the
++ * two callers outside epdc_update.c. FB_POWERDOWN_DISABLE keeps its
++ * meaning.
++ */
++int mxc_epdc_pwrdown_delay(void);
++void mxc_epdc_set_pwrdown_delay(int delay_ms);
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -169,7 +169,6 @@
+ 	bool powering_down;
+ 	bool updates_active;
+ 	int wait_for_powerdown;
+-	int pwrdown_delay;
+ 
+ 	/* elements related to EPDC updates */
+ 	int num_luts;

@@ -1,0 +1,44 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0009] Preserve already ordered table header rows
+
+Advance the header destination after every header row, including one that
+already occupies its destination. Otherwise a two-row THEAD is reversed and
+a rowspan in its first row extends into TBODY, creating a phantom column.
+Keep the existing relocation of a header authored after body rows.
+Invalidate cached pagination produced with the incorrect row order.
+
+diff --git a/crengine/src/lvrend.cpp b/crengine/src/lvrend.cpp
+--- a/crengine/src/lvrend.cpp
++++ b/crengine/src/lvrend.cpp
+@@ -723,8 +723,10 @@
+                         if (j != dest_idx) {
+                             rows.move(dest_idx, j); // move(indexTo, indexFrom)
+                             rows_rendering_reordered = true;
+-                            dest_idx++;
+                         }
++                        // A row already at its destination still consumes it.
++                        // Otherwise later header rows move ahead of this one.
++                        dest_idx++;
+                         group_met = true;
+                     } else if (group_met) {
+                         // Not a row part of first_header_group: we moved
+diff --git a/crengine/src/lvtinydom/lvtinydom_private.h b/crengine/src/lvtinydom/lvtinydom_private.h
+--- a/crengine/src/lvtinydom/lvtinydom_private.h
++++ b/crengine/src/lvtinydom/lvtinydom_private.h
+@@ -24,12 +24,12 @@
+ #define __LV_TINYDOM_PRIVATE_H_INCLUDED__
+ 
+ /// change in case of incompatible changes in swap/cache file format to avoid using incompatible swap file
+-// libra2-linux engine patches 0006-0008: corrected CSS and persisted
+-// table font overrides must not reuse the old styles or pagination.
+-#define CACHE_FILE_FORMAT_VERSION "3.12.84"
++// libra2-linux engine patches 0006-0009: corrected CSS, table type and row order
++// must not reuse old styles or pagination.
++#define CACHE_FILE_FORMAT_VERSION "3.12.85"
+ 
+ /// increment following value to force re-formatting of old book after load
+-#define FORMATTING_VERSION_ID 0x0032
++#define FORMATTING_VERSION_ID 0x0033
+ 
+ #define COMPRESS_NODE_DATA         true
+ #define COMPRESS_NODE_STORAGE_DATA true

@@ -1,0 +1,99 @@
+--- a/crengine/include/lvimagesource.h
++++ b/crengine/include/lvimagesource.h
+@@ -48,6 +48,8 @@
+     virtual CR9PatchInfo* DetectNinePatch();
+     virtual ldomNode* GetSourceNode() = 0;
+     virtual LVStream* GetSourceStream() = 0;
++    // Optional owned decoder for a smaller draw. The layout source stays unchanged.
++    virtual LVImageSource* ScaledSource(int width, int height) { return NULL; }
+     virtual void Compact() = 0;
+     virtual int GetWidth() const = 0;
+     virtual int GetHeight() const = 0;
+--- a/crengine/src/lvdrawbuf/lvgraydrawbuf.cpp
++++ b/crengine/src/lvdrawbuf/lvgraydrawbuf.cpp
+@@ -381,6 +381,8 @@
+     //fprintf( stderr, "LVGrayDrawBuf::Draw( img(%d, %d), %d, %d, %d, %d\n", img->GetWidth(), img->GetHeight(), x, y, width, height );
+     if (width <= 0 || height <= 0)
+         return;
++    LVImageSourceRef small(img->ScaledSource(width, height));
++    if (!small.isNull()) img = small;
+     LVImageScaledDrawCallback drawcb(this, img, x, y, width, height, _ditherImages, _invertImages, _smoothImages);
+     img->Decode(&drawcb);
+ 
+--- a/crengine/src/lvimg/lvjpegimagesource.cpp
++++ b/crengine/src/lvimg/lvjpegimagesource.cpp
+@@ -265,7 +265,7 @@
+ }
+ 
+ LVJpegImageSource::LVJpegImageSource(ldomNode* node, LVStreamRef stream)
+-        : LVNodeImageSource(node, stream) {
++        : LVNodeImageSource(node, stream), scale_denom(1) {
+     //CRLog::trace("creating LVJpegImageSource");
+ 
+     // testing setjmp
+@@ -276,6 +276,22 @@
+     //            return;
+     //        }
+     //        longjmp(buf, -1);
++}
++
++LVImageSource* LVJpegImageSource::ScaledSource(int width, int height) {
++    if (scale_denom != 1 || width <= 0 || height <= 0 || GetNinePatchInfo())
++        return NULL;
++    int denom = 1;
++    // Keep 1.5 decoded pixels per displayed pixel before the normal scaler.
++    for (int n = 2; n <= 8; n *= 2)
++        if (((long long)_width + n - 1) / n * 2 >= (long long)width * 3
++            && ((long long)_height + n - 1) / n * 2 >= (long long)height * 3)
++            denom = n;
++    if (denom == 1) return NULL;
++    LVJpegImageSource* small = new LVJpegImageSource(NULL, _stream);
++    small->scale_denom = denom;
++    if (!small->Decode(NULL)) { delete small; return NULL; }
++    return small;
+ }
+ 
+ bool LVJpegImageSource::Decode(LVImageDecoderCallback* callback) {
+@@ -325,8 +341,11 @@
+              *   (b) we passed TRUE to reject a tables-only JPEG file as an error.
+              * See libjpeg.doc for more info.
+              */
+-    _width = cinfo.image_width;
+-    _height = cinfo.image_height;
++    cinfo.scale_num = 1;
++    cinfo.scale_denom = scale_denom;
++    jpeg_calc_output_dimensions(&cinfo);
++    _width = cinfo.output_width;
++    _height = cinfo.output_height;
+     //fprintf(stderr, "    jpeg_read_header() finished succesfully: image size = %d x %d\n", _width, _height);
+ 
+     if (callback) {
+--- a/crengine/src/lvimg/lvjpegimagesource.h
++++ b/crengine/src/lvimg/lvjpegimagesource.h
+@@ -47,11 +47,13 @@
+ 
+ class LVJpegImageSource: public LVNodeImageSource
+ {
++    int scale_denom;
+     my_error_mgr jerr;
+     jpeg_decompress_struct cinfo;
+ public:
+     LVJpegImageSource(ldomNode* node, LVStreamRef stream);
+     virtual ~LVJpegImageSource() { }
++    virtual LVImageSource* ScaledSource(int width, int height);
+     virtual void Compact() { }
+     virtual bool Decode(LVImageDecoderCallback* callback);
+     static bool CheckPattern(const lUInt8* buf, int);
+--- a/crengine/src/lvtinydom/nodeimageproxy.h
++++ b/crengine/src/lvtinydom/nodeimageproxy.h
+@@ -50,6 +50,10 @@
+         return NULL;
+     }
+ 
++    virtual LVImageSource* ScaledSource(int width, int height) {
++        LVImageSourceRef img = _node->getDocument()->getObjectImageSource(_refName);
++        return img.isNull() ? NULL : img->ScaledSource(width, height);
++    }
+     virtual void Compact() { }
+     virtual int GetWidth() const {
+         return _dx;

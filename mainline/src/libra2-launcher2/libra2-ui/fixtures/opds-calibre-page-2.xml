@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The second and last page of the same listing: five entries, a previous link,
+  and no next one. See fixtures/opds-calibre-page-1.xml for what the pair is
+  for.
+
+  The title is the same string page one carries, which is what a server sends:
+  a catalogue does not rename its listing half way through it, and the client
+  keeps the name it entered under rather than taking this one.
+-->
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:opds="http://opds-spec.org/2010/catalog" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+<id>https://max.local:8083/opds/navcatalog/4e6577657374?offset=4</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<title>calibre Library :: By Title</title>
+<author><name>calibre</name><uri>https://calibre-ebook.com</uri></author>
+<opensearch:totalResults>9</opensearch:totalResults>
+<opensearch:itemsPerPage>4</opensearch:itemsPerPage>
+<opensearch:startIndex>5</opensearch:startIndex>
+<link rel="self" type="application/atom+xml;profile=opds-catalog" href="/opds/navcatalog/4e6577657374?offset=4"/>
+<link rel="start" type="application/atom+xml;profile=opds-catalog" href="/opds"/>
+<link rel="previous" type="application/atom+xml;profile=opds-catalog" href="/opds/navcatalog/4e6577657374?offset=0"/>
+<entry>
+<title>Persuasion</title>
+<id>urn:uuid:5</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>Jane Austen</name></author>
+<dcterms:publisher>Standard Ebooks</dcterms:publisher>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="393216" href="/get/EPUB/5/Calibre%20Library"/>
+</entry>
+<entry>
+<title>Persuasion</title>
+<id>urn:uuid:6</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>Jane Austen</name></author>
+<dcterms:publisher>Project Gutenberg</dcterms:publisher>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="655360" href="/get/EPUB/6/Calibre%20Library"/>
+</entry>
+<entry>
+<title>Silas Marner</title>
+<id>urn:uuid:7</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>George Eliot</name></author>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="262144" href="/get/EPUB/7/Calibre%20Library"/>
+</entry>
+<entry>
+<title>The Woman in White</title>
+<id>urn:uuid:8</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>Wilkie Collins</name></author>
+<dcterms:publisher>Standard Ebooks</dcterms:publisher>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="1310720" href="/get/EPUB/8/Calibre%20Library"/>
+</entry>
+<entry>
+<title>Wuthering Heights</title>
+<id>urn:uuid:9</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>Emily Bront&#235;</name></author>
+<dcterms:publisher>Standard Ebooks</dcterms:publisher>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="458752" href="/get/EPUB/9/Calibre%20Library"/>
+</entry>
+</feed>

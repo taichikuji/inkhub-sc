@@ -1,0 +1,150 @@
+pm: the two suspend tiers stock has, and the pad gate that goes with them
+
+Stock's kernel carries a global, gSleep_Mode_Suspend, written from
+userspace through /sys/power/state-extended, and every driver that cares
+reads it to tell a SHALLOW suspend from a DEEP one. In the shallow tier
+the touch controller keeps its wake interrupt and a tap brings the device
+back (drivers/input/touchscreen/elants_i2c.c: enable_irq_wake); in the
+deep tier the same driver holds the controller in reset and frees the
+interrupt. That is what lets stock suspend behind whatever is on the
+screen and still come back on a finger.
+
+THE PART THAT MATTERS HERE IS NOT THE TOUCH DRIVER. Stock also patches
+pinctrl_pm_select_sleep_state() itself (drivers/pinctrl/core.c):
+
+	int pinctrl_pm_select_sleep_state(struct device *dev)
+	{
+		extern int gSleep_Mode_Suspend;
+
+		if (!gSleep_Mode_Suspend)
+			return 0;
+		...
+	}
+
+So a "sleep" pinctrl state is applied ONLY in the deep tier. In the
+shallow tier stock parks no pads at all.
+
+Mainline has no such gate: it applies every sleep state on every suspend.
+Measured on the bench, 22 September 2026, and this patch exists because of
+it: adding stock's own usdhc2 and usdhc3 sleep groups to our device tree
+took a 20 minute off-cable sleep from 90,296 coulomb counts to 219,980,
+4.25 mA to 10.4 mA, two and a half times WORSE. Stock's values, stock's
+pads, our timing. The vendor's sdhci-esdhc-imx.c never selects that state
+from its suspend path either; it does so only from wifi_card_detect(),
+after mmc_sdio_force_remove() has taken the card away. Parking the bus
+pins of a card that is still enumerated and still powered is what cost the
+six milliamps.
+
+This restores the gate, so that the sleep pad groups this board's own
+device tree defines (usdhc1/2/3, ecspi1, uart2, the g-sensor, the touch
+reset, and the Fiti JD9930 EPD PMIC) can be adopted without repeating that
+result. It changes nothing on its own: the flag defaults to 0, which is
+the shallow tier, which is mainline's behaviour minus the pad parking.
+
+/sys/power/state-extended is the same name and the same semantics stock
+uses, so /usr/sbin/pm's existing use_state_extended support drives it with
+no change: it writes 1 before a deep suspend and 0 after.
+
+--- a/kernel/power/main.c
++++ b/kernel/power/main.c
+@@ -830,6 +830,65 @@
+ 
+ power_attr(state);
+ 
++#ifdef CONFIG_SUSPEND
++/*
++ * THE SUSPEND TIER, as stock names it.
++ *
++ * 0 is the shallow tier: the device suspends behind whatever is on the
++ * screen, the touch controller keeps its wake interrupt, and a tap brings
++ * it back. 1 is the deep tier: the peripherals are genuinely going away,
++ * so a driver may hold its part in reset and a "sleep" pinctrl state may
++ * be applied.
++ *
++ * The name and the semantics are stock's (gSleep_Mode_Suspend, written
++ * through this same /sys/power/state-extended), so userspace that already
++ * knows how to drive a Kobo drives this unchanged.
++ *
++ * It is a plain int and not an atomic on purpose: it is written once by
++ * one userspace process before a suspend and read on the way down, which
++ * is exactly how stock uses it.
++ */
++int gSleep_Mode_Suspend;
++EXPORT_SYMBOL_GPL(gSleep_Mode_Suspend);
++
++static ssize_t state_extended_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", gSleep_Mode_Suspend);
++}
++
++static ssize_t state_extended_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t n)
++{
++	int want;
++
++	if (n < 1)
++		return -EINVAL;
++	switch (buf[0]) {
++	case '0':
++		want = 0;
++		break;
++	case '1':
++		want = 1;
++		break;
++	default:
++		return -EINVAL;
++	}
++	gSleep_Mode_Suspend = want;
++	return n;
++}
++
++static struct kobj_attribute state_extended_attr = {
++	.attr	= {
++		.name = "state-extended",
++		.mode = 0644,
++	},
++	.show	= state_extended_show,
++	.store	= state_extended_store,
++};
++#endif /* CONFIG_SUSPEND */
++
+ #ifdef CONFIG_PM_SLEEP
+ /*
+  * The 'wakeup_count' attribute, along with the functions defined in
+@@ -1084,6 +1143,7 @@
+ #ifdef CONFIG_SUSPEND
+ 	&mem_sleep_attr.attr,
+ 	&sync_on_suspend_attr.attr,
++	&state_extended_attr.attr,
+ #endif
+ #ifdef CONFIG_PM_AUTOSLEEP
+ 	&autosleep_attr.attr,
+--- a/drivers/pinctrl/core.c
++++ b/drivers/pinctrl/core.c
+@@ -1696,6 +1696,24 @@
+  */
+ int pinctrl_pm_select_sleep_state(struct device *dev)
+ {
++#ifdef CONFIG_SUSPEND
++	/*
++	 * THE DEEP TIER ONLY, which is stock's rule and not ours.
++	 *
++	 * A "sleep" pad state is for peripherals that are going away. In the
++	 * shallow tier they are not: the card is still enumerated, its supply
++	 * is still up, and muxing its bus pins to GPIO pulls against a live
++	 * part. On this board that cost six milliamps of a four milliamp
++	 * sleep, measured 22 September 2026, which is how this gate was
++	 * found. Stock has the identical test in this identical function.
++	 */
++	extern int gSleep_Mode_Suspend;
++
++	if (!gSleep_Mode_Suspend)
++		return 0;
++#endif
++
++
+ 	if (!dev->pins)
+ 		return 0;
+ 

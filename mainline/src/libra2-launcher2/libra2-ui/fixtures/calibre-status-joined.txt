@@ -1,0 +1,4 @@
+daemon	running
+wifi	up
+note	Connected to calibre on max.
+dir	/mnt/onboard/books

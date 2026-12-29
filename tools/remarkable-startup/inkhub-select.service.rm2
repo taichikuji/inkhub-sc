@@ -1,0 +1,114 @@
+[Unit]
+Description=Choose reMarkable interface
+# NO RequiresMountsFor ON THIS BOARD, and the reason is an ordering
+# cycle that would have cost the cable.
+#
+# /home is not systemd's here. /etc/fstab carries
+#   /dev/unknown /home ext4 defaults,nofail,noauto,x-systemd.after=xochitl.service,x-systemd.device-timeout=0
+# so the generated /run/systemd/generator/home.mount is ordered
+# After=xochitl.service, its What is a placeholder device that does not
+# exist, and its condition fails every boot ("Condition check resulted in
+# /home being skipped"). What actually mounts /dev/mmcblk2p4 on /home is
+# xochitl itself, four seconds after it starts (ensureHomeIsMounted, in
+# its own binary). All read on the unit on 16 September 2026, read-only,
+# and written down in docs/platform-sdk.md.
+#
+# RequiresMountsFor=/home/root/inkhub-dev expands to Requires=home.mount
+# and After=home.mount. With the drop-in adding After=inkhub-select.service
+# to xochitl.service, the boot transaction would then close
+#   xochitl.service -> inkhub-select.service -> home.mount -> xochitl.service
+# and systemd breaks an ordering cycle by deleting one of the three start
+# jobs, with no say in which. Losing home.mount takes /home down, and
+# dropbear-usb0.socket Requires=home.mount: that is the cable, and the
+# cable is every way back.
+#
+# So this unit mounts /home itself, before it reads anything from it, and
+# nothing here is ordered after home.mount.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target xochitl.service inkhub.service
+# Where xochitl starts from: var-lib-uboot.mount is Before=xochitl.service
+# on this tablet, so the mmcblk2 partitions are enumerated by the time
+# this runs, and nothing in that chain is ordered after xochitl.
+#
+# AND AFTER THE FACTORY RESET, BECAUSE IT FORMATS THE PARTITION MOUNTED
+# BELOW. /usr/lib/systemd/system/factory-reset.service is
+# DefaultDependencies=no, After=var-lib-uboot.mount, Before=home.mount
+# xochitl.service, WantedBy=local-fs.target, so it is queued on every
+# boot; /usr/sbin/factory-reset runs `mkfs.ext4 -F /dev/mmcblk2p4` when
+# /var/lib/uboot/factory-reset-requested exists. Both stock consumers of
+# /home are ordered after it. Without this name here we share its anchor
+# and its Before, which leaves us unordered against it: our mount and its
+# mkfs would be free to run at the same time, on the one way back that
+# exists when nothing else is left. It closes no cycle:
+# factory-reset -> inkhub-select -> xochitl -> home.mount, and
+# factory-reset -> home.mount already. Read on the unit on 16 September
+# 2026, read-only.
+After=var-lib-uboot.mount factory-reset.service systemd-journald.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# NINETY SECONDS, AND THE ARITHMETIC IS HERE BECAUSE THE UNIT HAS TO HOLD THE
+# WHOLE OF THE START AND NOT ONLY THE CHOOSER. It was 20 until round 2 put the
+# probe and the chooser on this path:
+#
+#    0.3  select.sh's own shell reads, measured on the boot of 17 September
+#         2026 (ExecMainStartTimestampMonotonic 6,956,145 to
+#         ExecMainExitTimestampMonotonic 7,267,106, so 311 ms)
+#    3.5  the probe at its worst case, a 2,500 ms node wait plus a 1,000 ms
+#         read window (400 ms until the bench of 18 September 2026)
+#   20.0  the chooser's own deadline: the open, the draw, the node open and
+#         the wait
+#   30.0  the park and the blank, at the crate's own flush ceiling, which
+#         bounds the flush inside the quiesce and not the join, the buffer
+#         clears and the park after it
+#   -----
+#   53.8  before the ExecStartPre mount below
+#
+# plus the ext4 mount of a 6.5 GB partition, which nothing has measured yet
+# and which this same timeout covers. 90 s is that sum with about 36 s left
+# for the mount and the margin. 45 would have been a number the code cannot
+# keep: a chooser that met its own deadline and then met a thirty second
+# quiesce would be killed mid-quiesce by systemd, which is the one outcome
+# this whole arrangement is written to avoid.
+TimeoutStartSec=90
+# The partition xochitl would have mounted, mounted here first because
+# select.sh lives on it. Already mounted is the normal case on a manual
+# start and is left alone. On a cold boot, InkHub or stock, this is what
+# mounts /home, several seconds before xochitl would have: xochitl's own
+# mount then finds it there and is a no-op, which this tablet's journal
+# already shows it surviving (five "Started reMarkable main application"
+# records this boot against one ext4 mount of mmcblk2p4). If it will not
+# mount, this unit fails, the run mark is never written, and xochitl
+# comes up as it always does: the drop-in Wants this unit rather than
+# Requires it.
+#
+# The test is on field 5 of the mountinfo line, the mount point, rather
+# than anywhere a " /home " could fall: field 4 is the root of the mount
+# inside its filesystem, and a bind mount whose source is /home would
+# read as /home being mounted when it is not.
+ExecStartPre=/bin/sh -c 'grep -qE "^[0-9]+ [0-9]+ [0-9]+:[0-9]+ [^ ]+ /home " /proc/self/mountinfo || /bin/mount -t ext4 /dev/mmcblk2p4 /home'
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/select.sh
+# THE ONE THING THAT PUTS THE PANEL BACK IF THIS UNIT IS KILLED. The chooser
+# drives this panel through the vendored crate, so a start that hits the
+# timeout above leaves the panel mid-drive with the rails up, both crate
+# threads gone with the process, and the governor still at performance with
+# /run/inkhub-startup/governor-previous still on tmpfs. This line rewrites
+# slot 16 with the zero pan buffer, blanks with FB_BLANK_POWERDOWN and puts
+# the clock back from that record, and it runs after the main process is gone
+# whatever took it. The same backstop line and the same leading dash
+# inkhub.service.rm2 carries, and for the same reason: the backstop may not
+# manufacture a failure.
+#
+# IT RUNS ON ORDINARY SHUTDOWNS TOO, which is worth saying so that a bench
+# reader does not read it as a fault. This unit is Type=oneshot with
+# RemainAfterExit=yes, so ExecStopPost fires whenever it is stopped: on an
+# InkHub boot that is after inkhub.service has already run its own identical
+# backstop, and the second line in the journal is harmless. On a STOCK boot it
+# is the only neutral-helper run of that boot, and it blanks and pans a panel
+# nothing of ours ever drove and writes the governor file on a tablet InkHub
+# did not touch. Both writes are harmless, and the ordering is safe:
+# xochitl.service carries the drop-in's After=inkhub-select.service, so
+# systemd stops xochitl first and this runs on a panel it has already let go.
+ExecStopPost=-/home/root/inkhub-dev/bin/remarkable2-fb-neutral --governor ondemand

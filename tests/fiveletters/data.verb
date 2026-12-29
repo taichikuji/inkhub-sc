@@ -1,0 +1,8 @@
+  1 This fixture is a hand written excerpt in WordNet's own database file  
+  2 format. Not one line of it is WordNet's: every gloss was written for  
+  3 tests/89h-games.sh, and the words are the ones the rules have to be  
+  4 right about. A database file's licence header is these numbered lines,  
+  5 which every reader of these files skips.  
+00001101 29 v 01 erase 0 000 | to rub a mark out
+00001202 29 v 01 crane 0 000 | to stretch the neck to see
+00001303 29 v 01 read 0 000 | to take in what is written

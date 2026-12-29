@@ -1,0 +1,121 @@
+Program EPDC_TCE_HSCAN2/EPDC_TCE_VSCAN with the back porch as
+LINE_BEGIN/FRAME_BEGIN and the front porch as LINE_END/FRAME_END,
+matching every Freescale-authored user of these registers. The
+mainline formula had them swapped.
+
+The follow-up to round 4c's watch item (DEVIATIONS 143): mainline's
+epdc_init_settings computes the begin fields from the DRM mode's
+FRONT porch (hsync_start - hdisplay) and the end fields from the BACK
+porch, where the vendor kernel passes left_margin/upper_margin -- the
+fbdev BACK porch -- as begin (mxc_epdc_v2_fb.c:2547-2555).
+
+The semantics, established without the reference manual (the EPDC
+chapter is NXP-gated; every public mirror probed 404s), from three
+independent Freescale-lineage codebases in this repo plus the
+register layout itself:
+
+ 1. Vendor v2 kernel driver: epdc_set_horizontal_timing(
+    screeninfo->left_margin, screeninfo->right_margin, ...) and
+    epdc_set_vertical_timing(screeninfo->upper_margin,
+    screeninfo->lower_margin, ...) -- vendor
+    mxc_epdc_v2_fb.c:2547-2555.
+ 2. Vendor v1 kernel driver, same calls: vendor
+    mxc_epdc_fb.c:1080-1088.
+ 3. Vendor U-Boot splash driver, same calls with
+    vl_left_margin/vl_upper_margin: vendor/src/boot
+    drivers/video/mxc_epdc_fb.c:199-207. (Freescale's upstream
+    U-Boot mxc_epdc_fb.c is identical.)
+ 4. The register packs its fields in temporal order: EPDC_TCE_VSCAN
+    holds FRAME_SYNC (bits 0-7), FRAME_BEGIN (8-15), FRAME_END
+    (16-23) -- sync first, begin next, end last (epdc_regs.h:303-309)
+    -- i.e. the hardware frame runs sync -> begin-blank -> data ->
+    end-blank, and begin is the sync-adjacent porch: fbdev's
+    upper_margin, DRM's vtotal - vsync_end.
+
+The slip is a transcription artifact of the fbdev-to-DRM port: a DRM
+mode line orders the intervals active, front, sync, back, so "the
+first blanking number" in DRM-speak (hsync_start - hdisplay, the
+front porch) landed in the vendor's first positional argument -- which
+in fbdev-speak is left_margin, the back porch. Total line and frame
+lengths are unchanged either way, which is why nothing ever failed to
+fit; only the placement of the data window relative to sync moves.
+
+Why no tested panel ever showed it: not porch symmetry. The sibling
+panels in the pinned tree carry ASYMMETRIC horizontal porches
+(hback 16 / hfront 102: e60k02.dtsi:115-124,
+imx6sl-tolino-shine2hd.dts:162-171,
+imx6sll-kobo-clara2e-common.dtsi:136-145; hback 12 / hfront 76:
+imx6ull-kobo-nia-common.dtsi:124-133), so those devices have run the
+swapped horizontal window all along and render acceptably -- the
+visible effect of a window shift inside unchanged blanking is small
+to nil. The vertical swap WAS masked there (vback 4 / vfront 4 on
+the e60k02 family). This board's porches are asymmetric on both axes
+(24/200, 4/14), and no measured artifact of sections 17-23 is
+attributed to the swap either. The reason to fix it is correctness:
+the vendor's gate timings (GDCLK_HP 912, GDSP 611, GDCLK_OFFS 59,
+taken digit-for-digit into our DTS) were tuned against a data window
+that begins 24 pixclks after sync, not 200; this patch restores that
+constellation.
+
+Before/after, this board (1680x1264, hsync 36 / hback 24 / hfront
+200, vsync 1 / vback 4 / vfront 14), the only registers that change:
+
+  EPDC_TCE_HSCAN2:  0x001800C8 -> 0x00C80018
+                    (LINE_BEGIN 200 -> 24, LINE_END 24 -> 200)
+  EPDC_TCE_VSCAN:   0x00040E01 -> 0x000E0401
+                    (FRAME_BEGIN 14 -> 4, FRAME_END 4 -> 14,
+                     FRAME_SYNC 1 unchanged)
+
+The stock device is the existence proof: 0x00C80018 / 0x000E0401 are
+exactly what the shipped kernel programs on this glass every boot of
+its life (left_margin 24, right_margin 200, upper_margin 4,
+lower_margin 14: ed070kh3_mode, mxc_epdc_v2_fb.c:854-868). Scope,
+provable: the fix is two argument swaps in epdc_init_settings; no
+other register write changes, no DTS number changes (the round-3
+timings were transcribed correctly -- the driver formula was the
+wrong half of the pair).
+
+Predictions, honest: most likely NOTHING visibly changes -- no
+current artifact is attributed to this row, and sibling devices run
+the swapped horizontal window without complaint. If anything moves,
+it is marginal drive quality at the first/last source columns and
+first/last gate lines (the source-latch-to-gate-clock phase shifts
+by 176 pixclks horizontally, 10 lines vertically, back to the
+vendor's tuned alignment). Falsification clause: if a render
+regresses in a way that photographs (edge columns, first/last lines),
+this patch is the first suspect and reverts cleanly on its own.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+@@ -406,15 +406,25 @@
+ 		reg_val |= EPDC_TCE_CTRL_PIXELS_PER_SDCLK_4;
+ 	epdc_write(priv, EPDC_TCE_CTRL, reg_val);
+ 
+-	/* EPDC_TCE_HSCAN */
+-	epdc_set_horizontal_timing(priv, m->hsync_start - m->hdisplay,
+-				   m->htotal - m->hsync_end,
++	/*
++	 * EPDC_TCE_HSCAN / EPDC_TCE_VSCAN
++	 *
++	 * The TCE line runs sync -> BEGIN blank -> data -> END blank, so
++	 * LINE_BEGIN/FRAME_BEGIN take the sync-adjacent (back) porch and
++	 * LINE_END/FRAME_END the front porch.  Every Freescale-authored
++	 * user of these helpers (the fbdev EPDC drivers and the U-Boot
++	 * splash driver) passes left_margin/upper_margin -- the fbdev
++	 * back porch -- as begin.  A DRM mode line describes the porches
++	 * in the other order (active, front, sync, back), hence the
++	 * expressions below are NOT in mode-line order.
++	 */
++	epdc_set_horizontal_timing(priv, m->htotal - m->hsync_end,
++				   m->hsync_start - m->hdisplay,
+ 				   m->hsync_end - m->hsync_start,
+ 				   m->hsync_end - m->hsync_start);
+ 
+-	/* EPDC_TCE_VSCAN */
+-	epdc_set_vertical_timing(priv, m->vsync_start - m->vdisplay,
+-				 m->vtotal - m->vsync_end,
++	epdc_set_vertical_timing(priv, m->vtotal - m->vsync_end,
++				 m->vsync_start - m->vdisplay,
+ 				 m->vsync_end - m->vsync_start);
+ 
+ 	/* EPDC_TCE_OE */

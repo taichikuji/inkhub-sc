@@ -1,0 +1,21 @@
+# libra2-linux launcher: what every book on this card says about itself.
+#
+# One line a book, tab separated, in this order:
+#
+#   path  size  mtime  thumb  format  series-index  title  author  series
+#
+# size is bytes and mtime is seconds since the epoch; together they are how
+# the launcher tells whether a line still describes the file it names. thumb
+# is p for a book whose cover is in thumb/, under the sha256 of the path in
+# the first column, or - for one nobody has looked for yet, or x for a book
+# that carries no artwork. A number there is a plate from before round 66 and
+# is renamed onto its book on the next scan. series-index is a number or -.
+#
+# A tab, a newline or a backslash inside a field is written \t, \n and \\.
+#
+# Safe to delete: the launcher builds it again, one book at a time, in the
+# background. Not safe to edit while the launcher is running - it writes this
+# file whole and your edit would go with the next save.
+/mnt/onboard/books/Middlemarch.epub	5140	1757030400	-	EPUB	-	Middlemarch	George Eliot	
+/mnt/onboard/books/Tolkien/Fellowship.epub	900123	1757030401	p	EPUB	1	The Fellowship of the Ring	J R R Tolkien	The Lord of the Rings
+/mnt/onboard/books/odd.epub	12	1757030402	x	EPUB	-	A\ttitle with a tab	Somebody\\Else	

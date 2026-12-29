@@ -1,0 +1,26 @@
+[package]
+name = "libra2-ui"
+description = "libra2-linux: everything more than one binary on this device needs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+paper-pure = ["inkhub-platform-linux/paper-pure"]
+# The reMarkable 2 software TCON, forwarded to the adapter crate. Off by
+# default: see that crate for why (the vendored crate is
+# GPL-3.0-or-later and only the session binary links it).
+remarkable2 = ["inkhub-platform-linux/remarkable2"]
+
+[dependencies]
+inkhub-platform = { path = "../inkhub-platform" }
+inkhub-platform-linux = { path = "../inkhub-platform-linux" }
+slint.workspace = true
+i-slint-common.workspace = true
+i-slint-core.workspace = true
+libc.workspace = true
+vt100.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+fontdue.workspace = true

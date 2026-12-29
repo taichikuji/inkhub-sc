@@ -1,0 +1,6 @@
+switch	off
+radio	unloaded
+supplicant	stopped
+state	-
+ssid	-
+ip	-

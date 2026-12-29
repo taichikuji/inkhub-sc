@@ -1,0 +1,28 @@
+imx6: preload the IOMUXC GPR translation before DDR self-refresh
+
+0041 added a separately mapped GPR block, but its first access was after
+DDR entered self-refresh. A TLB miss there needs a page-table walk in the
+RAM that this routine has just made unavailable. Preload the translation
+beside the existing CCM, GPC and IOMUXC preloads, before touching DDR.
+Only boards carrying the added MMDC table have a GPR mapping.
+
+This fixes a missing prerequisite in the suspend path. Whether it explains
+the 19 September Kobo hang still requires repeated hardware sleep tests.
+
+--- a/arch/arm/mach-imx/suspend-imx6.S
++++ b/arch/arm/mach-imx/suspend-imx6.S
+@@ -311,6 +311,14 @@
+ 	ldr	r11, [r0, #PM_INFO_MX6Q_IOMUXC_V_OFFSET]
+ 	ldr	r6, [r11, #0x0]
+ 
++	/* GPR is a separate mapping: fault it in while DDR is accessible. */
++	ldr	r6, [r0, #PM_INFO_MMDC_NUM_OFFSET]
++	cmp	r6, #0x0
++	beq	gpr_tlb_ready
++	ldr	r11, [r0, #PM_INFO_MX6Q_GPR_V_OFFSET]
++	ldr	r6, [r11, #0x8]
++gpr_tlb_ready:
++
+ 	/* use r11 to store the IO address */
+ 	ldr	r11, [r0, #PM_INFO_MX6Q_SRC_V_OFFSET]
+ 	/* store physical resume addr and pm_info address. */

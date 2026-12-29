@@ -1,0 +1,134 @@
+hid: i2c-hid: do not sleep 60 ms after a PWR_ON the controller never lost
+
+Round 14p part C (docs/plans/round-14p-blit-and-the-double-sleep.md, "The
+touch controller's last 60 ms"). Patch 0038 stopped this device rebooting
+its touch firmware on every wake. What is left of the touch resume is
+mostly one unconditional sleep, and this is that sleep.
+
+MEASURED, working reader, 5 September 2026, with 0038 in:
+
+    PM: resume devices took 0.190 s   (was 0.410 before 0038)
+      i2c_hid_of 1-0010               115 ms   (was 399)
+      aw99703 1-0036, 0-0036           58 ms   (the frontlight, in parallel)
+
+115 ms of a 190 ms resume is still the touch controller and still the
+largest single device on it. The frontlight's 58 ms is the next ceiling,
+so what is worth taking here is the difference between them, and 60 ms
+is exactly what is sitting there to be taken.
+
+WHERE THE 60 MS COMES FROM. i2c_hid_set_power sleeps msleep(60) after
+every successful I2C_HID_PWR_ON, for every device on every transport,
+and the comment above it says why: the Windows driver sleeps 1 ms
+between PWR_ON and RESET, Goodix waits 60 ms after "(other?) PWR_ON
+requests", and several devices will not work properly without a delay
+after one. Every case that comment names is a controller coming up from
+cold: the sleep guards the RESET that follows a power-up, and it was
+written for devices that had just had their supplies or their reset line
+restored underneath them.
+
+WHY IT IS NOT OWED HERE. With keep-power-in-suspend set (patch 0038)
+i2c_hid_core_suspend calls no power_down and i2c_hid_core_resume calls
+no power_up: the supplies are untouched, TP_RST never moves, and the
+controller sits in HID sleep across the whole system suspend with its
+firmware still running. The PWR_ON on the way out is one I2C command to
+a device that is already awake enough to have acknowledged the address.
+There is no boot to wait for, because nothing was rebooted. The delay
+that guards a cold controller is not a delay this one has earned.
+
+NO NEW DEVICETREE PROPERTY, and that is deliberate. A board that says
+keep-power-in-suspend has already said the only thing this needs to
+know, which is that the controller keeps its power and its reset line
+across a suspend. A second property would be a second way to say the
+same sentence and a second way to get it half right.
+
+WHAT IT ADDS. i2c_hid_set_power keeps its name and its two arguments and
+becomes a one-line wrapper over __i2c_hid_set_power(ihid, power_state,
+settle_after_power_on), which is the old function with the msleep(60)
+gated on that third argument. The wrapper passes true, so every one of
+the seven existing call sites is unchanged, character for character, in
+what it does. One call site reads the flag instead: the PWR_ON in
+i2c_hid_core_resume, on the branch that is not the RESET_ON_RESUME
+quirk. A device that IS reset on resume was reset, so it still pays.
+
+BIT-IDENTICAL FOR EVERY EXISTING USER, for the same provable reason 0038
+was: keep_power_in_suspend is false wherever the devicetree property is
+absent, so !ihid->ops->keep_power_in_suspend is true, so the resume path
+sleeps 60 ms exactly as it does today. The probe path, both hardware
+reset paths, the QTEC re-power quirk and the two shutdown paths reach
+the sleep through the wrapper and cannot skip it at all.
+
+A WAKEUP SOURCE IS DELIBERATELY NOT INCLUDED, though the argument would
+carry. device_may_wakeup() skips the same power_down and power_up, so
+such a controller also keeps its power and by this reasoning is also
+owed nothing. It is left alone because no board here is one, because the
+wakeup path is somebody else's tested behaviour on hardware this
+repository has never seen, and because the flag is the narrow ask: this
+patch changes exactly the devices whose devicetree opted in.
+
+EXPECTED, and this is the falsification clause. "PM: resume devices
+took" about 0.130 s, the i2c_hid_of line under 60 ms, and the
+frontlight's 58 ms left as the ceiling of a device resume. WRONG if the
+controller answers the PWR_ON and then is not ready for the traffic that
+follows it, which shows on the glass as a tap after a wake that does not
+turn a page, and in dmesg as the section 26 signature of
+docs/kernel-boot-experiments.md, an interrupt storm and then silence.
+That check is the reviewer's, on the device, and it cannot be made
+anywhere else: every assertion this round makes is on the patch text, on
+the patched tree and on the compiler. THE RETREAT IS THIS PATCH, dropped
+whole. It is one line in mainline/patches/series, it leaves 0038 and its
+340 ms in place, and the device goes back to a 190 ms resume.
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -417,7 +417,8 @@
+ 	return i2c_hid_xfer(ihid, ihid->cmdbuf, length, NULL, 0);
+ }
+ 
+-static int i2c_hid_set_power(struct i2c_hid *ihid, int power_state)
++static int __i2c_hid_set_power(struct i2c_hid *ihid, int power_state,
++			       bool settle_after_power_on)
+ {
+ 	int ret;
+ 
+@@ -448,11 +449,22 @@
+ 	 * According to Goodix Windows even waits 60 ms after (other?)
+ 	 * PWR_ON requests. Testing has confirmed that several devices
+ 	 * will not work properly without a delay after a PWR_ON request.
++	 *
++	 * What it guards is a controller coming up from cold: the RESET
++	 * requests it is measured against follow a power-up, and a device
++	 * that has just had its supplies or its reset line restored is the
++	 * device that needs the time. A caller that knows the controller was
++	 * neither powered down nor reset can say so and not pay it.
+ 	 */
+-	if (!ret && power_state == I2C_HID_PWR_ON)
++	if (!ret && power_state == I2C_HID_PWR_ON && settle_after_power_on)
+ 		msleep(60);
+ 
+ 	return ret;
++}
++
++static int i2c_hid_set_power(struct i2c_hid *ihid, int power_state)
++{
++	return __i2c_hid_set_power(ihid, power_state, true);
+ }
+ 
+ static int i2c_hid_start_hwreset(struct i2c_hid *ihid)
+@@ -1038,7 +1050,17 @@
+ 			ret = i2c_hid_finish_hwreset(ihid);
+ 		mutex_unlock(&ihid->reset_lock);
+ 	} else {
+-		ret = i2c_hid_set_power(ihid, I2C_HID_PWR_ON);
++		/*
++		 * The 60 ms settle after a PWR_ON is owed by a controller that
++		 * has just been powered up or reset. A transport that asked to
++		 * keep power was neither: the supplies never dropped, the
++		 * reset line never moved, and the device has been sitting in
++		 * HID sleep waiting for this one command. So it is skipped
++		 * here and nowhere else, and every other PWR_ON in this driver
++		 * still pays it.
++		 */
++		ret = __i2c_hid_set_power(ihid, I2C_HID_PWR_ON,
++					  !ihid->ops->keep_power_in_suspend);
+ 	}
+ 
+ 	if (ret)

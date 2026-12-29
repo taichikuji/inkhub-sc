@@ -1,0 +1,3 @@
+libra2-update: Reading a release from a folder rather than asking the network. (/tmp/rec/fake-release)
+libra2-update: Checked that this release is genuine. (the signature matches primary.pub)
+libra2-update: This device is up to date. (it is on build 300 and the release is build 201)

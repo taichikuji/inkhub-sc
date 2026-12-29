@@ -1,0 +1,35 @@
+# Firmware blobs the phase 2 payload carries onto the device.
+#
+# Same shape and the same rules as sources.lock: pinned URL, SHA-256 verified
+# on every fetch, fails loud on a mismatch. An all-zero hash means "not pinned
+# yet" and the first fetch records the real one.
+#
+# Round 2a could say the device needed no WiFi firmware at all, because the
+# vendor 8723ds driver carries its own inside the module and pushes it to the
+# chip at load time. Mainline's rtw88 does not work that way: it calls
+# request_firmware() for the file below, and without it wlan0 never appears no
+# matter what the radio is doing. That is a new proprietary blob in an image
+# that previously had none for WiFi, and README's "Not everything here is free
+# software" section says so. See DEVIATIONS.md item 65.
+#
+# The licence file is fetched alongside it and staged next to it, because
+# redistributing the firmware without it would be wrong and because the phase 2
+# payload is copied onto a FAT partition where anyone can read both.
+#
+# Format, one record per line, whitespace separated:
+#   <sha256>  <path under the FAT payload directory>  <url>
+#
+# Why gitlab.com and not git.kernel.org: kernel.org's cgit is behind a
+# proof-of-work bot challenge and does not serve files to curl at all, the same
+# obstacle docs/mainline.md records for lore.kernel.org. gitlab.com/kernel-firmware
+# is the project's own GitLab mirror. Both URLs below are pinned to a commit id,
+# so the bytes cannot move even if the mirror does; the SHA-256 is checked on
+# every fetch regardless.
+#
+# The firmware blob has been touched by exactly one commit in its whole history
+# (11bdc578e, "rtw88: RTL8723D: add firmware file v48", 2019-11-04) and has never
+# been revised. The licence moved into LICENSES/ upstream in June 2026, so it is
+# pinned at the commit that moved it, where the new path resolves.
+
+9c64e079815a333a3f7b731be7cc0be65206ebc883891659dc8ff5ed36a5e2f5  rtw88/rtw8723d_fw.bin  https://gitlab.com/kernel-firmware/linux-firmware/-/raw/11bdc578ec861c7797ec614d60737a0448b68195/rtw88/rtw8723d_fw.bin
+a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e  rtw88/LICENCE.rtlwifi_firmware.txt  https://gitlab.com/kernel-firmware/linux-firmware/-/raw/1221848f23764faab10ff63bc5d9ea5d5b39a506/LICENSES/LICENCE.rtlwifi_firmware.txt

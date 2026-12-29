@@ -1,0 +1,21 @@
+config BR2_PACKAGE_FASTFETCH
+	bool "fastfetch"
+	depends on BR2_USE_MMU # fork()
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on BR2_TOOLCHAIN_GCC_AT_LEAST_13
+	help
+	  A system information tool, in C, MIT. It prints what the
+	  machine is beside a text logo, which on this device is the
+	  terminal's answer to "what am I running".
+
+	  Not in Buildroot 2025.02.6 (its package/ has no fastfetch), so
+	  it is carried here as a br2-external package: an upstream
+	  release tarball pinned by SHA-256, built with cmake, with every
+	  optional back end off. Static under musl like everything else
+	  in this image.
+
+	  https://github.com/fastfetch-cli/fastfetch
+
+comment "fastfetch needs a toolchain w/ threads, gcc >= 13"
+	depends on BR2_USE_MMU
+	depends on !BR2_TOOLCHAIN_HAS_THREADS || !BR2_TOOLCHAIN_GCC_AT_LEAST_13

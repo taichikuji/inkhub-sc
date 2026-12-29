@@ -1,0 +1,244 @@
+#!/bin/sh
+#
+# /init - the first thing that runs in the backup payload.
+#
+# The backup pass is the FIRST step of a browser install. The page RAM-boots
+# this payload before it writes anything at all, and the device copies its own
+# boot region, its stock system and its recovery partition onto its own books
+# partition, takes the two Realtek Bluetooth blobs off that system while they
+# are still there, and stops. Then the reader powers the device off, repeats
+# the fastboot button sequence, and the install runs against a device that has
+# a backup for the first time on this route.
+#
+# The product name is NOT written down here. It is read at runtime out of
+# /usr/share/libra2-linux/os-name, which is the one place in this tree that
+# holds it (tests/36 enforces that), so a rename never leaves a stale banner
+# behind in a payload nobody thought to grep.
+#
+# The order below is the safety design, and it is the finisher's order with
+# one gate in front of it:
+#
+#   0. the RAM-boot gate, before anything at all. Everything downstream is
+#      written on the assumption that the root filesystem is in RAM and the
+#      card is not in use, and a copy of these scripts running off a real
+#      partition would be reading and writing a filesystem it is living on;
+#   1. the board revision gate, before anything is started;
+#   2. the USB lifeline, because a message nobody can read is not a message;
+#   3. the display, so the reader can be told what is happening on the glass
+#      they are looking at;
+#   4. only then, the backup, which is the only thing here that writes, and
+#      which writes files in one folder on the FAT partition and nothing else.
+#
+# THE BOARD GATE'S REFUSAL DOES NOT DRAW, and that is deliberate, for the
+# reason mainline/phase2/live.conf gives at length: bringing the panel up
+# means raising the EPD PMIC's rails and programming a VCOM on a board whose
+# bytes we do not recognise, which is the exact thing the gate exists to
+# prevent. A refused session starts the USB network and ssh and nothing else,
+# and the refusal is in the report where a person with a cable can read it.
+# See DEVIATIONS 335.
+#
+# THE RAM GATE'S REFUSAL STARTS NOTHING AT ALL, not even the lifeline. If that
+# gate refuses, the filesystem these scripts are running from is on the card,
+# and starting ssh would put host keys on somebody's system partition to say
+# so. It says it on the console and on the kernel log and waits.
+#
+# NOTHING IS WRITTEN BEFORE BOTH GATES PASS.
+#
+# POSIX sh: busybox ash is the shell.
+
+set -u
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+CONF=/etc/libra2-linux/backup.conf
+
+say() { printf 'libra2-backup-init: %s\n' "$*"; }
+
+# The product's own name, from the one file that holds it. Falls back to a
+# generic word rather than to a guess: this is a banner, not a decision.
+OS_NAME="$(head -1 /usr/share/libra2-linux/os-name 2>/dev/null)"
+[ -n "${OS_NAME}" ] || OS_NAME="libra2-linux"
+
+# --- the mounts this script needs -------------------------------------------
+#
+# devtmpfs because both gates and the backup itself need /dev/mmcblk0 to
+# exist, and the kernel does not mount it for us on an initramfs boot
+# (devtmpfs_mount runs from prepare_namespace, which an initramfs skips). proc
+# because the RAM gate reads /proc/cmdline and /proc/mounts out of it, and
+# everything downstream reads it too. Then the fstab's own list, which is
+# kernel filesystems and tmpfs and carries no card partition at all: that is
+# what gives this payload a /tmp to work in, and the build checks the list.
+#
+# The card partitions are NOT mounted here. /sbin/libra2-backup mounts the FAT
+# partition once, read-write, to put the folder on it, and the system
+# partition once, READ ONLY, for the Bluetooth blobs, and it unmounts both.
+# Those are its mounts and its own header states them.
+/bin/mount -t proc proc /proc 2>/dev/null
+/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null
+/bin/mkdir -p /dev/pts /dev/shm
+/bin/mount -a 2>/dev/null
+/bin/mkdir -p /run/lock/subsys
+/bin/hostname -F /etc/hostname 2>/dev/null
+
+if [ ! -f "${CONF}" ]; then
+	say "FATAL: ${CONF} is missing from this payload. It has nothing to act"
+	say "on, so nothing starts and nothing is written. Power the device off."
+	while :; do sleep 3600; done
+fi
+
+# shellcheck source=/dev/null
+. "${CONF}"
+if [ -f /etc/libra2-linux/layout.conf ]; then
+	# shellcheck source=/dev/null
+	. /etc/libra2-linux/layout.conf
+fi
+
+REPORT="${BACKUP_REPORT}"
+
+# THE GATES WRITE TO THEIR OWN FILE, not to the report. /sbin/libra2-backup
+# truncates the report when it starts, because it owns it and is runnable on
+# its own; it then seeds it from this file, so the log that reaches the card
+# begins with what the gates said rather than losing it.
+GATES="${REPORT}.gates"
+
+{
+	echo "${OS_NAME} install, the backup pass"
+	echo "-------------------------------------------------------------"
+	echo ""
+	echo "RAM-boot gate"
+	echo "-------------"
+} >"${GATES}"
+
+# echo_gates FROM - print the lines this gate added, to the console and to the
+# kernel log, so they also reach dmesg over ssh.
+echo_gates() {
+	tail -n +"$1" "${GATES}" | while IFS= read -r gate_line; do
+		printf '%s\n' "${gate_line}"
+		printf '%s\n' "${gate_line}" >/dev/kmsg 2>/dev/null
+	done
+}
+
+# --- 0. the RAM-boot gate ----------------------------------------------------
+
+say "asking whether this is the RAM boot this payload was written for"
+from=$(($(wc -l <"${GATES}") + 1))
+"${BACKUP_RAM_GATE}" >>"${GATES}" 2>&1
+ram_status=$?
+echo_gates "${from}"
+
+if [ "${ram_status}" -ne 0 ]; then
+	say "RAM-BOOT GATE FAILED - nothing is started, nothing is mounted and"
+	say "nothing is written. This payload is meant to be sent with"
+	say "'fastboot boot' and run out of memory. Power the device off."
+	while :; do sleep 3600; done
+fi
+
+# --- 1. the board revision gate ----------------------------------------------
+
+{
+	echo ""
+	echo "board revision gate"
+	echo "-------------------"
+} >>"${GATES}"
+
+say "reading the hwconfig record before anything else starts"
+from=$(($(wc -l <"${GATES}") + 1))
+"${BACKUP_HWCFG_GATE}" >>"${GATES}" 2>&1
+gate_status=$?
+echo_gates "${from}"
+
+# --- 2. the lifeline ---------------------------------------------------------
+#
+# Started on both gate-passed paths and on the board gate's refusal, which is
+# the wifi test payload's choice and the finisher's. This payload reads a
+# stranger's whole device and writes 700 MB to their card, and a session that
+# goes wrong is a session somebody needs to be able to look at without opening
+# the case.
+#
+# S05 first, or there is no interface for S30 to find: round 13 turned
+# CONFIG_USB_ETH off (DEVIATIONS 359), so the gadget is built out of configfs
+# in userspace and usb0 does not exist until it binds. This init never hands
+# over to rc.d, so these three lines are the only place the lifeline starts.
+#
+# The gadget this payload builds is the network and NO DRIVE:
+# /etc/libra2-linux/gadget.conf says so and S05 reads it. A drive would be a
+# way for a computer to write to the very card this payload is copying, which
+# is not on its write list.
+
+lifeline() {
+	say "building the USB gadget, then the network on it and dropbear"
+	/etc/init.d/S05libra2-usbgadget start
+	/etc/init.d/S30libra2-usbnet start
+	/etc/init.d/S50dropbear start
+}
+
+if [ "${gate_status}" -ne 0 ]; then
+	{
+		echo ""
+		echo "REFUSED. The gate did not pass, so this payload started the USB"
+		echo "network and ssh and nothing else. No display, no regulator"
+		echo "changes, nothing mounted and NOT ONE BYTE WRITTEN."
+		echo "Power the device off."
+	} >>"${GATES}"
+	say "GATE FAILED - starting the lifeline only, so the refusal can be read"
+	lifeline
+	say "refused. The gate transcript is ${GATES}, readable over ssh at ${USB_NET_ADDR:-192.168.2.2}"
+	while :; do sleep 3600; done
+fi
+
+say "gate passed"
+lifeline
+
+if ! /sbin/ram-storage-clock >>"${GATES}" 2>&1; then
+	say "Storage clock guard failed. No backup attempted; read ${GATES} over USB."
+	while :; do sleep 3600; done
+fi
+
+# --- 3. the display ----------------------------------------------------------
+#
+# The SHIPPED bring-up, not a second one: /etc/init.d/S20libra2-display is the
+# p1 system's own script, in this payload byte for byte, and the build checks
+# that. It loads the EPD PMIC, reads this unit's own VCOM out of its own
+# hwconfig record, puts this panel's own waveform into /lib/firmware here in
+# the initramfs (which is RAM), loads the EPDC and lights the frontlight. A
+# fork of that sequence would be a second thing to get wrong on somebody
+# else's glass.
+#
+# It never fails a boot, by its own house rule. A panel that will not come up
+# leaves the backup running anyway, with every line going over ssh and into
+# the log on the card, because a copy nobody watched is still a copy.
+
+say "bringing the display up, so the reader can be told what is happening"
+/etc/init.d/S20libra2-display start 2>&1 | while IFS= read -r display_line; do
+	printf '%s\n' "${display_line}"
+	printf '%s\n' "${display_line}" >>"${GATES}"
+done
+
+i=0
+while [ ! -e /dev/fb0 ] && [ "${i}" -lt "${BACKUP_FB_WAIT_SECONDS}" ]; do
+	sleep 1
+	i=$((i + 1))
+done
+if [ -e /dev/fb0 ]; then
+	say "/dev/fb0 is up after ${i}s"
+else
+	say "no /dev/fb0 after ${BACKUP_FB_WAIT_SECONDS}s: every line still reaches the log and the card"
+fi
+
+# --- 4. the backup -----------------------------------------------------------
+#
+# Run rather than exec'd, because this is PID 1 and PID 1 exiting is a kernel
+# panic. What happens after it is the same on every path: nothing. This
+# payload never reboots the device, and it must not: the reader has to power
+# it off by hand and enter fastboot again for the install, because there is no
+# way into fastboot from a running kernel on this device
+# (docs/fastboot-entry.md section 2.7).
+
+/sbin/libra2-backup
+backup_status=$?
+say "libra2-backup exited ${backup_status}"
+
+say "nothing here reboots this device. The log is ${REPORT} and, unless the"
+say "card could not be mounted, a copy is in the folder beside the backup."
+while :; do sleep 3600; done

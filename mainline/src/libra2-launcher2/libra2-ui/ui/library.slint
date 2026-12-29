@@ -1,0 +1,1399 @@
+// MY LIBRARY, at parity with stock's My Books (round 23).
+//
+// Every coordinate in this file comes out of ui/theme.slint's `lib-` block,
+// which was measured to the pixel off stock's own framebuffer captures. The
+// header of that block names each capture and what was taken from it, and
+// src/bin/preview.rs holds this render to those same numbers band by band.
+//
+// WHAT THIS FILE DECIDES: nothing. Which rows there are, what is on them, which
+// tab is current, which menu is open and where its box goes are all Rust's
+// (src/library.rs), published as models. This draws what it is handed, which is
+// the same division ui/keyboard.slint keeps with src/keyboard.rs and for the
+// same reason: the arrangement is arithmetic and arithmetic belongs where
+// `cargo test` can walk it.
+//
+// THE HOUSE RULE HOLDS. Everything on this screen is at full ink weight and
+// everything drawn can be tapped. Stock greys two rows of its own overflow out
+// (`Download all` and `Cancel all downloads` in fb-113607, which are about a
+// store this device cannot reach); ours does not have those rows at all. The
+// only grey on this screen is typography - a row separator, a plate's frame,
+// the count beside a filter - and never state.
+
+import { Theme } from "theme.slint";
+import { IcChevronBack, IcChevronRight, IcBook, IcTick } from "icons.slint";
+// The paging bar down the right-hand edge is shared furniture since round 24:
+// My Apps pages on the same bar, so it lives with the rest of the furniture
+// rather than being a private component of this file that a second screen
+// would have had to copy.
+// The paging bar, and the head a list page carries: Manage books' own head
+// since round 59, so Get books draws the head the design language has rather
+// than a strip in the tab row's register.
+import { PagingBar, ListHead } from "chrome.slint";
+// AND SO IS THE REST OF THE REGISTER SINCE ROUND 40d. The two structs, the
+// ellipsis, the chip, the menu box, the tab strip and the row itself moved to
+// ui/list.slint, because My Apps is drawn in this same register now and a
+// second copy of a measured number is a second screen to keep in step. What is
+// still private to this file is what is only ever a book's: the jacket plate,
+// the cover view's tile, the name row, the group strip and the two sheets.
+import {
+    LibraryRow, MenuRow, Dots, LibChip, LibMenu, TabStrip, ListingRow, AppPlate,
+} from "list.slint";
+export { LibraryRow, MenuRow, LibMenu }
+
+// A cover, in stock's own frame.
+//
+// The frame is drawn OVER the outermost ring of the picture rather than around
+// it, so the plate is exactly the size the capture measures whatever is inside
+// it. Stock's frame here is grey 170, which is darker than the 204 it uses on
+// Home: a small plate in a list needs its edge said more loudly than a big one
+// on its own.
+component CoverPlate inherits Rectangle {
+    in property <image> cover;
+    in property <bool> has-cover: true;
+    /// ROUND 39B: DOES THIS PLATE HUG ITS JACKET?
+    ///
+    /// The reader writes `<sha>.thumb.pgm` at the jacket's own size now, with
+    /// no paper round it, so a plate whose WIDTH came from that jacket
+    /// (`home::plate_w`) is exactly the picture's shape and fills it. A plate
+    /// whose box is a fixed measured one - the My Books stack, My Library's
+    /// list row, the details sheet - is not, and filling it would stretch the
+    /// artwork into a shape nobody would recognise. Those set this false and
+    /// get the picture fitted inside the box with paper either side, which is
+    /// exactly what they drew before this round, when the paper was in the
+    /// file.
+    in property <bool> hugs: true;
+    background: Theme.paper;
+    border-color: Theme.lib-plate-frame;
+    border-width: Theme.hairline;
+    clip: true;
+
+    if root.has-cover: Image {
+        x: Theme.hairline;
+        y: Theme.hairline;
+        width: parent.width - 2 * Theme.hairline;
+        height: parent.height - 2 * Theme.hairline;
+        source: root.cover;
+        image-fit: root.hugs ? ImageFit.fill : ImageFit.contain;
+        image-rendering: smooth;
+    }
+    // A book with no artwork gets the book glyph, which is what My Library has
+    // always drawn for a file it can open and what Home's row draws for a book
+    // whose file carries no cover.
+    if !root.has-cover: IcBook {
+        x: (parent.width - parent.height / 2) / 2;
+        y: parent.height / 4;
+        size: parent.height / 2;
+        tone: Theme.ink;
+    }
+}
+
+// ONE BOOK IN THE LIST VIEW, which is `ListingRow` with a jacket in it.
+//
+// Round 40d: everything that is not the plate - the title, the author, the
+// state, the format line, the ellipsis, the two targets and the separator -
+// is `ListingRow`'s and is shared with My Apps. What is a book's own is the plate
+// itself, and it is handed to the row as its child so that the row places it
+// on its own rounded rows without knowing what is in it.
+component BookRow inherits Rectangle {
+    in property <LibraryRow> entry;
+    /// The first row of a page draws no separator above it, which is stock's
+    /// own arrangement: the rule under the tab row is the top of the list.
+    in property <bool> first: false;
+    /// Which row of the page this is, which is what the row's rounding needs.
+    in property <int> index: 0;
+    callback opened();
+    callback menu();
+
+    background: transparent;
+
+    ListingRow {
+        width: parent.width;
+        height: parent.height;
+        title: root.entry.title;
+        sub: root.entry.sub;
+        state: root.entry.state;
+        meta: root.entry.meta;
+        first: root.first;
+        index: root.index;
+        opened => { root.opened(); }
+        menu => { root.menu(); }
+
+        CoverPlate {
+            x: Theme.lib-plate-x;
+            y: parent.plate-dy;
+            width: Theme.lib-plate-w;
+            height: Theme.lib-plate-h;
+            cover: root.entry.cover;
+            has-cover: root.entry.has-cover;
+            // THE LIST ROW'S PLATE IS A MEASURED BOX and round 39b did not
+            // move it, so the jacket is fitted inside it rather than filled:
+            // the paper that used to be in the file is drawn here instead, and
+            // the row looks exactly as it did.
+            hugs: false;
+        }
+    }
+}
+
+// One book in the cover view.
+component BookTile inherits Rectangle {
+    in property <LibraryRow> entry;
+    callback opened();
+    callback menu();
+
+    width: Theme.lib-cover-w;
+    height: Theme.lib-cover-h + Theme.lib-cover-dots-y + Theme.lib-dot;
+    background: transparent;
+
+    // ROUND 39B: THE PLATE IS THE JACKET'S WIDTH, CENTRED IN THE SLOT, which
+    // is the same rule Home's row and the carousel keep. The tile, the state
+    // line under it, the ellipsis and both touch targets are all still the
+    // measured 254 wide, so the four columns line up under covers that are each
+    // their own width.
+    CoverPlate {
+        // A wide jacket must fit both dimensions of its column. Keep its
+        // aspect ratio and align the bottom edges above the reading labels.
+        property <float> fit: Math.min(1, Theme.lib-cover-w / Math.max(1px, root.entry.cover-w));
+        x: Math.round((Theme.lib-cover-w - self.width) / 1px / 2) * 1px;
+        y: Theme.lib-cover-h - self.height;
+        width: Math.round(root.entry.cover-w / 1px * fit) * 1px;
+        height: Math.round(Theme.lib-cover-h / 1px * fit) * 1px;
+        cover: root.entry.cover;
+        has-cover: root.entry.has-cover;
+    }
+
+    Text {
+        x: 0;
+        y: Theme.lib-cover-h + Theme.lib-cover-state-y;
+        width: parent.width;
+        height: 48px;
+        text: root.entry.state;
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-state-size;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    Dots {
+        x: Theme.lib-cover-dots-x;
+        y: Theme.lib-cover-h + Theme.lib-cover-dots-y;
+        tone: Theme.ink;
+    }
+
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: Theme.lib-cover-h + Theme.lib-cover-state-y;
+        clicked => { root.opened(); }
+    }
+    TouchArea {
+        x: 0;
+        y: Theme.lib-cover-h + Theme.lib-cover-state-y;
+        width: parent.width;
+        height: parent.height - Theme.lib-cover-h - Theme.lib-cover-state-y;
+        clicked => { root.menu(); }
+    }
+}
+
+// One author, series or collection.
+// The strip stock puts above a list that was opened into rather than tabbed
+// to: a back arrow on the tab row's own line and a name beside it, where the
+// four tabs would have been (screen_005).
+//
+// It is a component since round 29 and was four elements inside LibraryScreen
+// before, because Get books uses exactly this strip and a second copy of it
+// would be a second set of numbers to keep in step with stock's.
+component GroupStrip inherits Rectangle {
+    in property <string> heading;
+    callback back();
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    // Tall enough to hold its own target, which reaches 30 px above the row
+    // and 110 px down from there because a tab strip is a thin thing to hit.
+    // The strip draws nothing below the name, so the extra paper costs the
+    // rows under it nothing.
+    height: 240px;
+    background: transparent;
+
+    // BELOW THE STATUS BAR'S PAINT, AND CENTRED ON THE HEADING'S CAPS. The
+    // status bar is an opaque band down to Theme.status-fill-h (157) drawn
+    // over every screen (round 26 found it cutting the tab labels), and a
+    // 46 px mark at lib-tab-y (132) had its top two thirds under it: the
+    // "ink mark" Justin saw on Get books on 5 September was the bottom of
+    // this chevron. The glyph inks rows 5.5 to 18.5 of its 24, so a 42 px
+    // box at 147 inks 157 to 180, which is exactly where the heading's
+    // capitals stand, and nothing of it is under the band.
+    IcChevronBack {
+        x: Theme.lib-edge + 13px;
+        y: Theme.status-fill-h - 10px;
+        size: 42px;
+        tone: Theme.ink;
+    }
+    TouchArea {
+        x: 0;
+        y: Theme.lib-tab-y - 30px;
+        width: 180px;
+        height: 110px;
+        clicked => { root.back(); }
+    }
+    Text {
+        x: 180px;
+        y: Theme.lib-tab-y;
+        width: Theme.lib-edge-right - 180px;
+        height: Theme.lib-tab-h;
+        text: root.heading;
+        font-family: Theme.face-sans;
+        font-size: Theme.lib-tab-size;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component NameRow inherits Rectangle {
+    in property <LibraryRow> entry;
+    in property <bool> first: false;
+    callback opened();
+    callback menu();
+    /// Only a collection has a menu of its own; an author and a series are
+    /// groupings and there is nothing to do to one.
+    in property <bool> has-menu: false;
+    /// How much of the row the right-hand column may take.
+    ///
+    /// 300 for My Library, whose counts are `3 books` and never come near it.
+    /// Get books passes more, because its values are a catalogue's host and a
+    /// book's format and size, and `standardebooks.org` is eighteen characters
+    /// of serif. IT IS A CAP AND NOT A COLUMN: the box is the words' own width
+    /// up to this, so a short value still sits against the right margin.
+    ///
+    /// The cap has to hold, and this is why it is a property rather than one
+    /// number for both: a right-aligned Text that elides draws its ellipsis at
+    /// the box's right edge and its last glyphs under it, so a value that is
+    /// too wide for its box does not read as shortened, it reads as smudged.
+    in property <length> value-w: 300px;
+
+    background: Theme.paper;
+
+    Text {
+        x: Theme.lib-name-x;
+        y: Theme.lib-name-y;
+        width: Theme.lib-content-right - Theme.lib-name-x - root.value-w;
+        height: 56px;
+        text: root.entry.title;
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.lib-title-size;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // THE SECOND LINE (round 59), which is the entry's author.
+    //
+    // Ruled 6 September 2026: "a catalogue row's second line, where My Library
+    // shows the author, is the entry's author(s)". A feed row used to be a
+    // title and a right-hand column and nothing else, so `Middlemarch` on a
+    // catalogue that serves two editions of it was two identical rows.
+    //
+    // The same face and size the book row's own author line is set in, in ink,
+    // and drawn only where there is one: a name row on My Library's Authors
+    // tab hands this an empty string and is the single line it always was.
+    if root.entry.sub != "": Text {
+        x: Theme.lib-name-x;
+        y: Theme.lib-name-sub-y;
+        width: Theme.lib-content-right - Theme.lib-name-x - root.value-w;
+        height: 44px;
+        text: root.entry.sub;
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-author-size;
+        color: Theme.ink;
+        // A LABEL: an author is as long as somebody made it and the column it
+        // sits in stops well short of the value at the other end.
+        overflow: elide;
+    }
+
+    // A FIXED BOX WITH THE WORDS RIGHT-ALIGNED IN IT, and not a box measured
+    // from the words. `min(self.preferred-width, ...)` is what this was, and
+    // on a value long enough to reach the cap it drew the ellipsis at the
+    // box's right edge with the last two glyphs still under it - a value that
+    // read as smudged rather than as shortened. A fixed box has no
+    // self-reference to round, and a short value right-aligns to exactly the
+    // same column it always did, which is why My Library's own counts are
+    // unmoved.
+    // WHERE THE VALUE'S COLUMN ENDS, and it is not the page's right margin
+    // when there is an ellipsis on the row.
+    //
+    // A FAULT FOUND IN ROUND 29 AND FIXED HERE. Round 23 put both the count
+    // and the ellipsis at `lib-content-right - lib-value-inset`, so on the
+    // Collections tab - the one tab whose rows have both - stock's three dots
+    // were drawn straight over the last two letters of `2 books`. It was
+    // invisible for two rounds because the only capture anybody compared this
+    // register against is the Authors tab, whose rows have no menu. Get books'
+    // shelf has both on every row and a host is longer than a count, which is
+    // what made it obvious.
+    //
+    // 52 = the ellipsis's own 26 px, the 6 px of paper round 23 left after it,
+    // and 20 px of gap, which is `lib-value-inset` again.
+    property <length> value-right: Theme.lib-content-right - Theme.lib-value-inset
+        - (root.has-menu ? 52px : 0px);
+
+    Text {
+        x: root.value-right - root.value-w;
+        width: root.value-w;
+        y: Theme.lib-name-count-y;
+        height: 48px;
+        text: root.entry.state;
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-state-size;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        // A VALUE that stays on one line, in the fixed box above.
+        overflow: elide;
+    }
+
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: root.has-menu ? Theme.lib-content-right - 150px : Theme.page-w;
+        height: parent.height;
+        clicked => { root.opened(); }
+    }
+    if root.has-menu: Dots {
+        x: Theme.lib-content-right - Theme.lib-value-inset - 32px;
+        y: (parent.height - Theme.lib-dot) / 2;
+        tone: Theme.ink;
+    }
+    if root.has-menu: TouchArea {
+        x: Theme.lib-content-right - 150px;
+        y: 0;
+        width: 150px + Theme.page-w - Theme.lib-content-right;
+        height: parent.height;
+        clicked => { root.menu(); }
+    }
+
+    if !root.first: Rectangle {
+        x: Theme.lib-edge;
+        y: 0;
+        width: Theme.lib-content-right - Theme.lib-edge;
+        height: Theme.hairline;
+        background: Theme.grey-mid;
+    }
+}
+
+// --- the screen ------------------------------------------------------------
+
+export component LibraryScreen inherits Rectangle {
+    /// The rows or tiles on this page, already filtered, sorted and cut by
+    /// src/library.rs.
+    in property <[LibraryRow]> rows;
+    /// The four tab labels, from Rust, which owns the list.
+    in property <[string]> tabs;
+    in property <int> tab: 0;
+    /// Cover view rather than list view. Only the Books tab has two views.
+    in property <bool> cover: false;
+    /// False when the card is not there. Then there is no library, and saying
+    /// so is the whole content of the page.
+    in property <bool> mounted: false;
+    /// The name of the author, series or collection whose books are on the
+    /// glass, or empty when the tab itself is.
+    in property <string> heading: "";
+    /// The chips, or empty for a tab that has no such control.
+    in property <string> filter: "";
+    in property <string> sort: "";
+    /// Where the Sort chip begins, measured off the two words by MainWindow
+    /// (round 26). Handed in rather than worked out here so that this screen,
+    /// the two menus, src/main.rs and both harnesses read ONE number.
+    in property <length> sort-x: Theme.lib-edge;
+    /// One line, when something refused to happen or a scan is still running.
+    in property <string> notice: "";
+    in property <string> empty-head: "";
+    in property <string> empty-line: "";
+    in property <bool> add-button: false;
+    in property <bool> collection-tools: false;
+    in property <int> page: 0;
+    in property <int> pages: 1;
+
+    /// Which menu is open: "", "filter", "sort", "over", "book", "collection".
+    /// One string rather than five bools, for the reason `open-card` is one
+    /// string: two menus open at once is a state nothing should be able to
+    /// reach.
+    in property <string> menu: "";
+    in property <[MenuRow]> menu-rows;
+    in property <bool> menu-ticks: false;
+    in property <length> menu-x: 0px;
+    in property <length> menu-y: 0px;
+    in property <length> menu-w: 380px;
+    in property <int> menu-notch: 0;
+    in property <length> menu-notch-at: 0px;
+
+    callback tab-picked(int);
+    callback row-opened(int);
+    callback row-menu(int);
+    callback back();
+    callback chip(string);
+    callback overflow();
+    callback paged(int);
+    callback add-books();
+    callback menu-chosen(int);
+    callback menu-dismissed();
+
+    /// Is a page of NAME rows on the glass rather than a page of books?
+    ///
+    /// The Authors, Series and Collections tabs are names until one of them is
+    /// opened, and then the page is that author's books again. It is the same
+    /// question `src/main.rs`'s `per_page` asks, said once here so the rows and
+    /// the rail cannot answer it differently.
+    out property <bool> names: root.tab != 0 && root.heading == "";
+
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+
+    // --- the tab row --------------------------------------------------------
+    //
+    // Laid out left to right from the first label's own column, each tab as
+    // wide as its word and stock's own paper between them. The current one
+    // carries a 6 px ink rule reaching `lib-tab-pad` past the word either side.
+    //
+    // The tabs are hidden while a group is open, because then the page is one
+    // author's books and the strip above it is a back arrow and a name, which
+    // is what stock does with a collection (screen_005).
+    if root.heading == "": TabStrip {
+        tabs: root.tabs;
+        // FOUR FIXED COLUMNS, and they are stock's own: 80, 221, 391 and 532,
+        // measured off screen_002. A layout would put each word after the last
+        // one and neither harness could then say where a tab is, and stock's
+        // own four columns hold our four words without one reaching the next.
+        columns: Theme.lib-tab-x;
+        tab: root.tab;
+        picked(i) => { root.tab-picked(i); }
+    }
+
+    // The strip a group is opened into: stock's back arrow and the name.
+    if root.heading != "": GroupStrip {
+        heading: root.heading;
+        back => { root.back(); }
+    }
+
+    Rectangle {
+        x: Theme.lib-edge;
+        y: Theme.lib-tab-rule-y;
+        width: Theme.lib-edge-right - Theme.lib-edge + 1px;
+        height: Theme.hairline;
+        background: Theme.grey-mid;
+    }
+
+    // --- the filter and sort row -------------------------------------------
+    if root.mounted && root.filter != "": LibChip {
+        x: Theme.lib-edge;
+        y: Theme.lib-chip-y;
+        label: "Filter";
+        value: root.filter;
+        open: root.menu == "filter";
+        pressed => { root.chip("filter"); }
+    }
+    if root.mounted && root.sort != "": LibChip {
+        // A FIXED GAP AFTER WHEREVER THE FILTER CHIP ENDED, which is stock's
+        // own rule and is the thing that makes two hugging chips safe: the
+        // Sort box begins 9 px past the Filter box whatever the Filter chip
+        // says, so `Filter: Finished` moves Sort along instead of running into
+        // it. On a tab with no Filter chip it sits on the page's own edge,
+        // which is what stock's Authors tab draws (screen_004: one chip, on
+        // the left margin). `sort-x` is measured by MainWindow, because Slint
+        // is the only thing here that can measure a string in a face and Rust
+        // has to know the same number to place the menu under it.
+        x: root.sort-x;
+        y: Theme.lib-chip-y;
+        label: "Sort";
+        value: root.sort;
+        open: root.menu == "sort";
+        pressed => { root.chip("sort"); }
+    }
+    // The overflow. Only the Books tab has one, because it is where the two
+    // views and Manage books live.
+    // While its menu is open the ellipsis inverts into a filled disc, which is
+    // stock's own signal that the box below belongs to it (fb-113607).
+    if root.mounted && root.heading == "" && (root.tab == 0 || (root.collection-tools && root.tab == 3)) && root.menu == "over": Rectangle {
+        x: Theme.lib-over-x + Theme.lib-dot + Theme.lib-dot-pitch - 36px;
+        y: Theme.lib-over-y + Theme.lib-dot / 2 - 36px;
+        width: 72px;
+        height: 72px;
+        border-radius: 36px;
+        background: Theme.ink;
+    }
+    if root.mounted && root.heading == "" && (root.tab == 0 || (root.collection-tools && root.tab == 3)): Dots {
+        x: Theme.lib-over-x;
+        y: Theme.lib-over-y;
+        tone: root.menu == "over" ? Theme.paper : Theme.ink;
+    }
+    if root.mounted && root.heading == "" && (root.tab == 0 || (root.collection-tools && root.tab == 3)): TouchArea {
+        x: Theme.lib-over-x - 60px;
+        y: Theme.lib-over-y - 55px;
+        width: 180px;
+        height: 120px;
+        clicked => { root.overflow(); }
+    }
+
+    // --- the rows -----------------------------------------------------------
+    //
+    // Each row's top is rounded once, which is what puts our separators on
+    // stock's own rows: the pitch is 242 and two thirds and rounding the pitch
+    // instead of the position walks two pixels off by the fourth row.
+    if root.mounted && !root.cover && root.tab == 0: Rectangle {
+        x: 0; y: 0; width: 0; height: 0; background: transparent;
+        for row[i] in root.rows: BookRow {
+            x: 0;
+            y: Math.round((Theme.lib-list-top + i * Theme.lib-list-row) / 1px) * 1px;
+            width: Theme.page-w;
+            height: Theme.lib-list-row;
+            entry: row;
+            index: i;
+            first: i == 0;
+            opened => { root.row-opened(i); }
+            menu => { root.row-menu(i); }
+        }
+    }
+
+    if root.mounted && root.cover && root.tab == 0: Rectangle {
+        x: 0; y: 0; width: 0; height: 0; background: transparent;
+        for row[i] in root.rows: BookTile {
+            x: Theme.lib-grid-x + Math.mod(i, Theme.lib-grid-cols) * Theme.lib-grid-pitch-x;
+            y: Theme.lib-grid-y
+                + Math.floor(i / Theme.lib-grid-cols) * Theme.lib-grid-pitch-y;
+            entry: row;
+            opened => { root.row-opened(i); }
+            menu => { root.row-menu(i); }
+        }
+    }
+
+    // The Authors, Series and Collections tabs, and a group opened out of one
+    // of them, which is a list of books again.
+    if root.mounted && root.tab != 0 && root.heading == "": Rectangle {
+        x: 0; y: 0; width: 0; height: 0; background: transparent;
+        for row[i] in root.rows: NameRow {
+            x: 0;
+            y: Theme.lib-name-top + i * Theme.lib-name-row;
+            width: Theme.page-w;
+            height: Theme.lib-name-row;
+            entry: row;
+            first: i == 0;
+            has-menu: root.tab == 3;
+            opened => { root.row-opened(i); }
+            menu => { root.row-menu(i); }
+        }
+    }
+    if root.mounted && root.tab != 0 && root.heading != "": Rectangle {
+        x: 0; y: 0; width: 0; height: 0; background: transparent;
+        for row[i] in root.rows: BookRow {
+            x: 0;
+            y: Math.round((Theme.lib-list-top + i * Theme.lib-list-row) / 1px) * 1px;
+            width: Theme.page-w;
+            height: Theme.lib-list-row;
+            entry: row;
+            index: i;
+            first: i == 0;
+            opened => { root.row-opened(i); }
+            menu => { root.row-menu(i); }
+        }
+    }
+
+    // --- what is said when there is nothing ---------------------------------
+    if !root.mounted: Text {
+        x: Theme.lib-edge;
+        y: Theme.lib-list-top + 80px;
+        width: Theme.page-w - 2 * Theme.lib-edge;
+        height: 200px;
+        text: "The card is not there yet. Books live on the card, and this comes back on its own the moment it does.";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+    if root.mounted && root.rows.length == 0 && root.empty-head != "": Text {
+        x: Theme.lib-edge;
+        y: Theme.lib-list-top + 60px;
+        width: Theme.page-w - 2 * Theme.lib-edge;
+        text: root.empty-head;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-head;
+        color: Theme.ink;
+        overflow: elide;
+    }
+    if root.mounted && root.rows.length == 0 && root.empty-line != "": Text {
+        x: Theme.lib-edge;
+        y: Theme.lib-list-top + 150px;
+        width: Theme.page-w - 2 * Theme.lib-edge;
+        height: 120px;
+        text: root.empty-line;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+    // An empty collection, which stock answers with a button rather than a
+    // sentence alone (screen_005).
+    if root.mounted && root.add-button: Rectangle {
+        x: (Theme.page-w - 300px) / 2;
+        y: Theme.lib-list-top + 300px;
+        width: 300px;
+        height: Theme.confirm-button-h;
+        background: Theme.grey-fill;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: "Add books";
+            font-family: Theme.face-serif-italic;
+            font-size: Theme.size-italic;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.add-books(); }
+        }
+    }
+
+    // A line where the reader is looking, for a refusal and for a scan that
+    // is still running. Not a toast: this device has no notification surface.
+    if root.notice != "": Text {
+        x: Theme.lib-edge;
+        y: Theme.page-h - Theme.nav-h - 60px;
+        width: Theme.page-w - 2 * Theme.lib-edge;
+        height: 52px;
+        text: root.notice;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // --- the paging bar -----------------------------------------------------
+    //
+    // TWO LISTS BEHIND ONE BAR (round 60), and the bar is told which: the
+    // books are the 242.5 px library row and the Authors, Series and
+    // Collections tabs are the 120 px name row, so the rail that spans one
+    // does not span the other. The cover grid is the third and it is the one
+    // shape here that is not a list of rows; it keeps the book list's own
+    // band, which is the two rows of plates it draws.
+    if root.mounted && root.pages > 1: PagingBar {
+        page: root.page;
+        pages: root.pages;
+        list-top: root.names ? Theme.lib-name-top : Theme.lib-list-top;
+        list-pitch: root.names ? Theme.lib-name-row : Theme.lib-list-row;
+        list-rows: root.names ? Theme.lib-name-rows : Theme.lib-list-rows;
+        to-page(p) => { root.paged(p); }
+    }
+
+    // --- the menu -----------------------------------------------------------
+    //
+    // Last, so it lies over the list rather than inside it, and with a paper
+    // dismiss under it: a tap anywhere else closes the menu and must not press
+    // whatever is beneath.
+    if root.menu != "": TouchArea {
+        x: 0;
+        y: 0;
+        width: Theme.page-w;
+        height: Theme.page-h;
+        clicked => { root.menu-dismissed(); }
+    }
+    if root.menu != "": LibMenu {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: root.menu-w;
+        rows: root.menu-rows;
+        ticks: root.menu-ticks;
+        notch: root.menu-notch;
+        notch-at: root.menu-notch-at;
+        chosen(i) => { root.menu-chosen(i); }
+    }
+}
+
+// --- the details sheet -----------------------------------------------------
+
+// The book details sheet, as My Library opens it (fb-113900).
+//
+// A DIALOG AND NOT A PAGE: docs/reader-survey/photos.md 4.2 measured every
+// full-screen sheet in stock's set as a box inset 25 px on all four sides over
+// a backdrop of level 77, with a one pixel black frame. That is what this is,
+// and it is the same geometry the reader's own sheets use.
+//
+// The reader has a details sheet of its own for the book it is IN. This one is
+// the launcher's, drawn from the index, for a book nobody has opened yet: the
+// two exist for different moments and neither can do the other's job.
+export component DetailsSheet inherits Rectangle {
+    in property <string> title;
+    in property <string> author;
+    in property <image> cover;
+    in property <bool> has-cover: false;
+    /// "synopsis" or "details".
+    in property <string> pane: "synopsis";
+    in property <string> synopsis;
+    /// The Details pane, as a list of label and value already composed in Rust.
+    in property <[string]> labels;
+    in property <[string]> values;
+    /// ROUND 40d: THE THREE PARAMETERS MY APPS NEEDED, and no more than three.
+    ///
+    /// My Apps' rows are in this screen's register and its Details row opens
+    /// this sheet, about an app instead of a book. What differs is the word at
+    /// the top, the word on the button and what is in the plate; everything
+    /// else - the box, the backdrop, the two panes, the label and value rows -
+    /// is the same sheet, so it is the same component with three properties
+    /// rather than a second copy of fb-113900's geometry.
+    in property <string> heading: "My Library";
+    in property <string> action: "Read now";
+    /// -1 for a book, whose plate is its jacket; 0 to 3 for an app, whose
+    /// plate is its glyph in the reader's chosen treatment (round 35).
+    in property <int> icon: -1;
+    in property <string> tile-style: "ink";
+    callback read-now();
+    callback pane-picked(string);
+    callback closed();
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    // The backdrop, and it takes the tap: everything outside the box closes
+    // the sheet.
+    background: #4d4d4d;
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.closed(); }
+    }
+
+    Rectangle {
+        x: 25px;
+        y: 25px;
+        width: Theme.page-w - 50px;
+        height: Theme.page-h - 50px;
+        background: Theme.paper;
+        border-color: Theme.ink;
+        border-width: Theme.hairline;
+        // Nothing inside the box may fall through to the backdrop.
+        TouchArea { width: parent.width; height: parent.height; }
+
+        Text {
+            x: 0;
+            y: 40px;
+            width: parent.width;
+            height: 56px;
+            text: root.heading;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-status;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Path {
+            x: parent.width - 96px;
+            y: 52px;
+            width: 32px;
+            height: 32px;
+            viewbox-width: 32;
+            viewbox-height: 32;
+            fill: transparent;
+            stroke: Theme.ink;
+            stroke-width: 2px;
+            commands: "M 1 1 L 31 31 M 31 1 L 1 31";
+        }
+        TouchArea {
+            x: parent.width - 150px;
+            y: 10px;
+            width: 140px;
+            height: 130px;
+            clicked => { root.closed(); }
+        }
+
+        if root.icon < 0: CoverPlate {
+            x: 55px;
+            y: 110px;
+            width: 285px;
+            height: 377px;
+            cover: root.cover;
+            has-cover: root.has-cover;
+            // A MEASURED BOX, as the list row's is.
+            hugs: false;
+        }
+        // AN APP'S SHEET DRAWS THE APP'S OWN PLATE (round 40d), in the same
+        // box and in the treatment the reader chose: this sheet is the row it
+        // was opened from, made bigger.
+        if root.icon >= 0: AppPlate {
+            x: 55px;
+            y: 110px;
+            width: 285px;
+            height: 377px;
+            icon: root.icon;
+            tile-style: root.tile-style;
+        }
+
+        Text {
+            x: 370px;
+            y: 110px;
+            width: parent.width - 420px;
+            height: 60px;
+            text: root.title;
+            font-family: Theme.face-serif;
+            font-size: Theme.lib-title-size;
+            color: Theme.ink;
+            overflow: elide;
+        }
+        Text {
+            x: 370px;
+            y: 180px;
+            width: parent.width - 420px;
+            height: 50px;
+            text: root.author;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-row;
+            color: Theme.ink;
+            overflow: elide;
+        }
+        Rectangle {
+            x: 370px;
+            y: 250px;
+            width: 245px;
+            height: 90px;
+            background: Theme.grey-fill;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.action;
+                font-family: Theme.face-serif-italic;
+                font-size: Theme.size-italic;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.read-now(); }
+            }
+        }
+
+        // The two panes, on stock's own underlined tabs.
+        HorizontalLayout {
+            x: 45px;
+            y: 760px;
+            height: 60px;
+            spacing: Theme.lib-tab-gap;
+            alignment: start;
+            for name[i] in ["Synopsis", "Details"]: Rectangle {
+                preferred-width: word.preferred-width;
+                horizontal-stretch: 0;
+                background: transparent;
+                word := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: name;
+                    font-family: (i == 0 ? "synopsis" : "details") == root.pane
+                        ? Theme.face-sans-bold : Theme.face-sans;
+                    font-size: Theme.lib-tab-size;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TouchArea {
+                    x: -Theme.lib-tab-gap / 2;
+                    y: -20px;
+                    width: parent.width + Theme.lib-tab-gap;
+                    height: parent.height + 40px;
+                    clicked => { root.pane-picked(i == 0 ? "synopsis" : "details"); }
+                }
+                if (i == 0 ? "synopsis" : "details") == root.pane: Rectangle {
+                    x: -Theme.lib-tab-pad;
+                    y: parent.height;
+                    width: parent.width + 2 * Theme.lib-tab-pad;
+                    height: Theme.lib-tab-mark-h;
+                    background: Theme.ink;
+                }
+            }
+        }
+        Rectangle {
+            x: 45px;
+            y: 826px;
+            width: parent.width - 90px;
+            height: Theme.hairline;
+            background: Theme.grey-mid;
+        }
+
+        if root.pane == "synopsis": Text {
+            x: 45px;
+            y: 870px;
+            width: parent.width - 90px;
+            height: parent.height - 940px;
+            text: root.synopsis;
+            font-family: Theme.face-serif;
+            font-size: Theme.size-body;
+            color: Theme.ink;
+            wrap: word-wrap;
+            // A RUNNING LINE. Stock pages a long synopsis over two screens;
+            // ours ends it with an ellipsis, because paging text needs the
+            // font-metric wrap the reader has and this launcher does not.
+            overflow: elide;
+        }
+
+        if root.pane == "details": Rectangle {
+            x: 45px;
+            y: 870px;
+            width: parent.width - 90px;
+            height: parent.height - 940px;
+            background: transparent;
+            for label[i] in root.labels: Rectangle {
+                x: 0;
+                y: i * 90px;
+                width: parent.width;
+                height: 90px;
+                background: transparent;
+                Text {
+                    x: 0;
+                    y: 0;
+                    width: 360px;
+                    height: parent.height;
+                    text: label;
+                    font-family: Theme.face-sans;
+                    font-size: Theme.size-value;
+                    color: Theme.grey-mid;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    x: 380px;
+                    y: 0;
+                    width: parent.width - 380px;
+                    height: parent.height;
+                    text: root.values[i];
+                    font-family: Theme.face-serif;
+                    font-size: Theme.size-row;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+// --- the Add books sheet ----------------------------------------------------
+
+// `Add books to collection` (fb-114307): the same dialog, a page of books with
+// a tick or a plus at the end of each, the two counts at the foot and Cancel
+// and Save.
+export component AddBooksSheet inherits Rectangle {
+    in property <string> collection;
+    in property <[LibraryRow]> rows;
+    in property <string> counts;
+    in property <int> page: 0;
+    in property <int> pages: 1;
+    callback toggled(int);
+    callback paged(int);
+    callback saved();
+    callback cancelled();
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: #4d4d4d;
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.cancelled(); }
+    }
+
+    Rectangle {
+        x: 25px;
+        y: 25px;
+        width: Theme.page-w - 50px;
+        height: Theme.page-h - 50px;
+        background: Theme.paper;
+        border-color: Theme.ink;
+        border-width: Theme.hairline;
+        TouchArea { width: parent.width; height: parent.height; }
+
+        Text {
+            x: 0;
+            y: 40px;
+            width: parent.width;
+            height: 56px;
+            text: root.collection;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-status;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 55px;
+            y: 165px;
+            width: parent.width - 400px;
+            height: 70px;
+            text: "Add books to collection";
+            font-family: Theme.face-serif;
+            font-size: Theme.size-head;
+            color: Theme.ink;
+            overflow: elide;
+        }
+        Text {
+            width: min(self.preferred-width, 320px);
+            x: parent.width - 55px - self.width;
+            y: 180px;
+            height: 50px;
+            text: "Page " + (root.page + 1) + " of " + root.pages;
+            font-family: Theme.face-serif-italic;
+            font-size: Theme.size-italic;
+            color: Theme.ink;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        Rectangle {
+            x: 40px;
+            y: 245px;
+            width: parent.width - 80px;
+            height: Theme.hairline;
+            background: Theme.grey-mid;
+        }
+
+        for row[i] in root.rows: Rectangle {
+            x: 0;
+            y: 280px + i * 150px;
+            width: parent.width;
+            height: 150px;
+            background: transparent;
+            Text {
+                x: 60px;
+                y: 20px;
+                width: parent.width - 220px;
+                height: 56px;
+                text: row.title;
+                font-family: Theme.face-serif-italic;
+                font-size: Theme.lib-title-size;
+                color: Theme.ink;
+                overflow: elide;
+            }
+            Text {
+                x: 60px;
+                y: 82px;
+                width: parent.width - 220px;
+                height: 46px;
+                text: row.sub;
+                font-family: Theme.face-serif;
+                font-size: Theme.lib-author-size;
+                color: Theme.ink;
+                overflow: elide;
+            }
+            // A filled tick for a book on the shelf and an outlined plus for
+            // one that is not, which is stock's own pair.
+            Rectangle {
+                x: parent.width - 130px;
+                y: (parent.height - 56px) / 2;
+                width: 56px;
+                height: 56px;
+                border-radius: 28px;
+                background: row.ticked ? Theme.ink : Theme.grey-fill;
+                if row.ticked: IcTick {
+                    x: 12px;
+                    y: 12px;
+                    size: 32px;
+                    tone: Theme.paper;
+                }
+                if !row.ticked: Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "+";
+                    font-family: Theme.face-sans;
+                    font-size: 40px;
+                    color: Theme.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.toggled(i); }
+            }
+            Rectangle {
+                x: 40px;
+                y: parent.height - Theme.hairline;
+                width: parent.width - 80px;
+                height: Theme.hairline;
+                background: Theme.grey-mid;
+            }
+        }
+
+        Text {
+            x: 60px;
+            y: parent.height - 150px;
+            width: 520px;
+            height: 60px;
+            text: root.counts;
+            font-family: Theme.face-serif;
+            font-size: Theme.size-row;
+            color: Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            x: parent.width - 460px;
+            y: parent.height - 160px;
+            width: 210px;
+            height: 90px;
+            background: Theme.grey-fill;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Cancel";
+                font-family: Theme.face-serif-italic;
+                font-size: Theme.size-italic;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.cancelled(); }
+            }
+        }
+        Rectangle {
+            x: parent.width - 230px;
+            y: parent.height - 160px;
+            width: 210px;
+            height: 90px;
+            background: Theme.grey-fill;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Save";
+                font-family: Theme.face-serif-italic;
+                font-size: Theme.size-italic;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.saved(); }
+            }
+        }
+
+        if root.page > 0: IcChevronBack {
+            x: 40px;
+            y: parent.height - 295px;
+            size: 60px;
+            tone: Theme.ink;
+        }
+        if root.page > 0: TouchArea {
+            x: 0px;
+            y: parent.height - 340px;
+            width: 150px;
+            height: 150px;
+            clicked => { root.paged(root.page - 1); }
+        }
+        if root.page < root.pages - 1: IcChevronRight {
+            x: 170px;
+            y: parent.height - 295px;
+            size: 60px;
+            tone: Theme.ink;
+        }
+        if root.page < root.pages - 1: TouchArea {
+            x: 150px;
+            y: parent.height - 340px;
+            width: 150px;
+            height: 150px;
+            clicked => { root.paged(root.page + 1); }
+        }
+    }
+}
+
+// --- Get books: the catalogues, and one catalogue's feed --------------------
+
+// ONE SCREEN WITH TWO STAGES, which is the shape LibraryScreen already has:
+// the same strip, the same nine-row register, the same band and the same
+// paging bar, showing either the saved catalogues or the feed one of them
+// serves. Two components would have been two copies of every number on the
+// page for the sake of one chip.
+//
+// The register is My Library's Authors tab, and it is the closest thing stock
+// has to a page of names that go somewhere: rows of 120 from y 327, the name
+// in the italic serif at 41 on x 97 and a word at the right-hand column. What
+// is NOT stock's is the page itself - stock has no catalogue browser at all -
+// so the parts that had to be chosen are the Wi-Fi page's: a row is a thing
+// you press, and a line at the foot says what the last press did.
+//
+// NINE ROWS AND NOT TEN. My Library draws ten and lets a notice sit over the
+// foot of the tenth, which is fine for a line that is rare. This page's band
+// is not rare: it carries a running download's percentage for as long as the
+// download runs, and a percentage drawn across the bottom of a book's title
+// would be two things in one place for a minute at a time. Nine rows end at
+// 1407 and the band has the space below to itself. See opds::ROWS.
+export component GetBooksScreen inherits Rectangle {
+    /// "Get books" on the shelf, and the feed's own name inside one - the part
+    /// before the `::` a catalogue writes a path into its title with.
+    in property <string> heading: "Get books";
+    /// Where in the catalogue the rows come from: `By Title`, or the words a
+    /// search was made with. Empty on the shelf.
+    in property <string> crumb: "";
+    /// `30 of 128`, where the catalogue publishes how many there are.
+    in property <string> count: "";
+    in property <[LibraryRow]> rows;
+    /// What the Search chip says, or empty on a page with no search behind it:
+    /// the shelf, and a catalogue whose feed advertises none.
+    in property <string> search: "";
+    /// One line at the foot, in whoever's words it is: a download's progress,
+    /// a helper's refusal, or what the last press did.
+    in property <string> note: "";
+    /// Said in the middle of the page when there are no rows at all.
+    in property <string> empty-line: "";
+    in property <int> page: 0;
+    in property <int> pages: 1;
+
+    /// Which menu is open: "" or "row". One string rather than a bool, so this
+    /// page and My Library are read the same way.
+    in property <string> menu: "";
+    in property <[MenuRow]> menu-rows;
+    in property <length> menu-x: 0px;
+    in property <length> menu-y: 0px;
+    in property <length> menu-w: 380px;
+    in property <int> menu-notch: 0;
+    in property <length> menu-notch-at: 0px;
+
+    callback back();
+    callback row-opened(int);
+    callback row-menu(int);
+    callback paged(int);
+    callback searched();
+    callback menu-chosen(int);
+    callback menu-dismissed();
+
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+
+    // THE PAGE HEAD MANAGE BOOKS DRAWS (round 59), and it was the tab strip's
+    // own back arrow and heading until the bench read the difference: "Get
+    // books page header is not in line with the design language, smaller
+    // font". `GroupStrip` sets its words in the sans at the status bar's size
+    // on the tab row's rows, which is right for a group opened out of a tab of
+    // My Library and wrong for a page of its own; `ListHead` is the chevron
+    // and the title in the body serif at the page-title size, over the
+    // hairline Manage books has, and it is the same component Manage books
+    // draws so the two heads cannot come to sit differently.
+    ListHead {
+        title: root.heading;
+        crumb: root.crumb;
+        count: root.count;
+        back-pressed => { root.back(); }
+    }
+
+    // The Search chip, under the head's hairline where My Library's chips sit
+    // under the tab rule, and at the Filter chip's own left edge. It is drawn only where there is a search behind it: a
+    // catalogue that advertises none has nothing for this control to do, and a
+    // control that cannot act is not drawn at all (round 23's rule).
+    //
+    // It does not open a menu, it raises the keyboard, so its chevron never
+    // turns over: `open` is false always, and that is the honest drawing of a
+    // chip whose box is not what appears next.
+    if root.search != "": LibChip {
+        x: Theme.lib-edge;
+        y: Theme.opds-chip-y;
+        label: "Search";
+        value: root.search;
+        open: false;
+        pressed => { root.searched(); }
+    }
+
+    for row[i] in root.rows: NameRow {
+        x: 0;
+        y: Theme.opds-top + i * Theme.lib-name-row;
+        width: Theme.page-w;
+        height: Theme.lib-name-row;
+        entry: row;
+        first: i == 0;
+        has-menu: row.is-book;
+        // 480, measured off the longest value this page can put there:
+        // `standardebooks.org` at the serif's 32 px, plus the room `EPUB . 24.9
+        // MB` wants on a feed row. It leaves 566 for the title, which holds
+        // `Don Quijote de la Mancha` in the italic serif at 41.
+        value-w: 480px;
+        opened => { root.row-opened(i); }
+        menu => { root.row-menu(i); }
+    }
+
+    // Nothing at all, which is a catalogue that answered with an empty feed or
+    // a shelf a reader has emptied. Said where the rows would have been.
+    if root.rows.length == 0 && root.empty-line != "": Text {
+        x: Theme.lib-edge;
+        y: Theme.opds-top + 60px;
+        width: Theme.page-w - 2 * Theme.lib-edge;
+        height: 200px;
+        text: root.empty-line;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+
+    // THE BAND. My Library's notice line, at My Library's own height, and it
+    // is where the download says how far it has got. Two lines of room rather
+    // than one, because a book's title and a percentage together run past the
+    // width of the page more often than a refusal does.
+    if root.note != "": Text {
+        x: Theme.lib-edge;
+        y: Theme.page-h - Theme.nav-h - 108px;
+        width: Theme.page-w - 2 * Theme.lib-edge;
+        height: 104px;
+        text: root.note;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+
+    if root.pages > 1: PagingBar {
+        page: root.page;
+        pages: root.pages;
+        list-top: Theme.opds-top;
+        list-pitch: Theme.lib-name-row;
+        list-rows: Theme.opds-rows;
+        // The Search chip's own row is what stands above these rows, so it is
+        // the floor of the head here where the chip line is on My Library.
+        head-floor: Theme.opds-chip-y + Theme.lib-chip-h;
+        foot-ceiling: Theme.opds-floor;
+        to-page(p) => { root.paged(p); }
+    }
+
+    // Last, so it lies over the rows rather than inside them, and with a paper
+    // dismiss under it: a tap anywhere else closes the menu and must not press
+    // whatever is beneath.
+    if root.menu != "": TouchArea {
+        x: 0;
+        y: 0;
+        width: Theme.page-w;
+        height: Theme.page-h;
+        clicked => { root.menu-dismissed(); }
+    }
+    if root.menu != "": LibMenu {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: root.menu-w;
+        rows: root.menu-rows;
+        notch: root.menu-notch;
+        notch-at: root.menu-notch-at;
+        chosen(i) => { root.menu-chosen(i); }
+    }
+}

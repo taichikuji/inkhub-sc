@@ -1,0 +1,25 @@
+# libra2-linux: the system's own scheduled work.
+#
+# Read by busybox crond, which /etc/init.d/S50crond starts and
+# /etc/default/crond points at this directory. Five fields then a command:
+# minute, hour, day of month, month, day of week.
+#
+# The weather, every half hour. The fetcher is cheap and quiet when there is
+# nothing to do: with no place chosen or no default route it says so and exits
+# without opening a socket, so this line costs one process and a couple of file
+# reads on a device that has never been on a network.
+#
+# Half an hour rather than more often, and the two reasons are the panel and
+# the source. Open-Meteo's current conditions carry interval=900, so asking
+# twice inside fifteen minutes gets the same numbers back; and the launcher
+# answers a NEW forecast with a whole-frame repaint, which on e-ink is a
+# visible flash. mainline/src/libra2-launcher2/src/weather.rs calls a reading
+# fresh for two hours, which is four of these, so three can be missed before
+# the cell starts saying how old its number is.
+# This is the CADENCE, not the only trigger. Round 9d added the other one:
+# /usr/share/udhcpc/default.script.d/50libra2-network-up runs ntpd and then
+# this same fetch the moment an address arrives, so a device that has just
+# joined a network gets a forecast now rather than in up to half an hour - and
+# gets it after the clock has been set, which is the only order in which a TLS
+# fetch can succeed on a device that reads 1970 (DEVIATIONS 302).
+*/30 * * * * /usr/sbin/libra2-weather fetch

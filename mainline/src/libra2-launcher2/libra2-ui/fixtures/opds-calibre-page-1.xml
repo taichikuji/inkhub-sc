@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The first page of a calibre-server OPDS listing, cut down to four entries.
+
+  WHAT IT IS FOR (round 59). The bench read this catalogue on max.local, By
+  Title, and said "the list is cut short with lots of empty space on page 4":
+  calibre serves a fixed number of entries a page with a rel="next" link to the
+  rest, and the client used to replace what was on the glass with the next
+  page rather than joining it on. This fixture and its second page are what the
+  append is tested against.
+
+  EVERYTHING HERE IS THE SHAPE calibre-server 7.16 sends, with the entry count
+  cut from thirty to four and the totalResults cut to nine so a test can hold
+  the whole set in view: the `::` in the title, dcterms:publisher on an entry,
+  the opensearch counts, and a next link with an offset.
+
+  The first title carries U+2019 - which is the bench's own example, "Alice's"
+  with a gap where its apostrophe should be - and the third carries all five of
+  the marks this round gave coverage to, short enough that the row does not
+  elide it: src/bin/preview.rs measures the ink in that row against the ink of
+  the same title with the marks taken out, and the difference IS the five
+  glyphs reaching the glass.
+-->
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:opds="http://opds-spec.org/2010/catalog" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+<id>https://max.local:8083/opds/navcatalog/4e6577657374</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<title>calibre Library :: By Title</title>
+<author><name>calibre</name><uri>https://calibre-ebook.com</uri></author>
+<opensearch:totalResults>9</opensearch:totalResults>
+<opensearch:itemsPerPage>4</opensearch:itemsPerPage>
+<opensearch:startIndex>1</opensearch:startIndex>
+<link rel="self" type="application/atom+xml;profile=opds-catalog" href="/opds/navcatalog/4e6577657374?offset=0"/>
+<link rel="start" type="application/atom+xml;profile=opds-catalog" href="/opds"/>
+<link rel="search" type="application/opensearchdescription+xml" href="/opds/search/{searchTerms}"/>
+<link rel="next" type="application/atom+xml;profile=opds-catalog" href="/opds/navcatalog/4e6577657374?offset=4"/>
+<entry>
+<title>Alice&#8217;s Adventures in Wonderland</title>
+<id>urn:uuid:1</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>Lewis Carroll</name></author>
+<dcterms:publisher>Macmillan</dcterms:publisher>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="271360" href="/get/EPUB/1/Calibre%20Library"/>
+</entry>
+<entry>
+<title>Middlemarch</title>
+<id>urn:uuid:2</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>George Eliot</name></author>
+<dcterms:publisher>Standard Ebooks</dcterms:publisher>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="1048576" href="/get/EPUB/2/Calibre%20Library"/>
+</entry>
+<entry>
+<title>&#8216;Quotes&#8217; and &#8220;Marks&#8221;&#8230;</title>
+<id>urn:uuid:3</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>A. Compositor</name></author>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="524288" href="/get/EPUB/3/Calibre%20Library"/>
+</entry>
+<entry>
+<title>The Mill on the Floss</title>
+<id>urn:uuid:4</id>
+<updated>2026-09-06T09:12:00Z</updated>
+<author><name>George Eliot</name></author>
+<dcterms:publisher>Project Gutenberg</dcterms:publisher>
+<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" length="786432" href="/get/EPUB/4/Calibre%20Library"/>
+</entry>
+</feed>

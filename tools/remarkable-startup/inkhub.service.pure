@@ -1,0 +1,22 @@
+[Unit]
+Description=InkHub shared session on Paper Pure
+Requires=home.mount
+After=home.mount dbus.socket
+ConditionPathExists=/run/inkhub-startup/inkhub
+Wants=inkhub-power.service
+
+[Service]
+Environment=INKHUB_PAPER_PURE_BRIDGE=/home/root/inkhub-dev/bin/paper-pure-bridge
+# STOCK'S AUTOSLEEP STAYS ON (23 September 2026). This unit used to switch
+# /sys/power/autosleep off before the session (paper-pure-autosleep.sh take)
+# because InkHub held no wake locks and froze mid-drive. Now the session, the
+# display bridge, the apps and powerd hold kernel wake locks while they work
+# (inkhub-platform-linux/src/wakelock.rs), and this names where they are.
+# Measured 15 minutes idle: 106 mA awake against 10 to 18 mA under autosleep.
+Environment=INKHUB_KERNEL_WAKE_LOCK=/sys/power
+ExecStartPre=/bin/sh -c '! systemctl is-active --quiet xochitl.service'
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/session.sh
+ExecStopPost=/bin/sh /home/root/inkhub-dev/startup/paper-pure-recover.sh
+TimeoutStopSec=35
+KillMode=control-group
+Restart=no

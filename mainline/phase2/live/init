@@ -1,0 +1,164 @@
+#!/bin/sh
+#
+# /init - the first thing that runs in the live image.
+#
+# The live image is the whole operating system running from RAM on a device it
+# has never been installed on: the launcher, KOReader, the terminal, the
+# display stack, the frontlight, WiFi, and the reader's own books mounted read
+# only. It is how somebody tries this system on their own Libra 2 before
+# deciding whether to install it, and the way out is a power cycle.
+#
+# The product name is NOT written down here. It is read at runtime out of
+# /usr/share/libra2-linux/os-name, which is the one place in this tree that
+# holds it (tests/36 enforces that), so a rename never leaves a stale banner
+# behind in a payload nobody thought to grep.
+#
+# NOTHING IS WRITTEN TO THE DEVICE. Not a partition, not the environment block,
+# not one sector. The rootfs is this initramfs, which is RAM; the one card
+# partition that gets mounted is the FAT one, read only, so books appear where
+# the apps look for them.
+#
+# The order below is the safety design, and it is the wifi test payload's order
+# for the same reasons:
+#
+#   1. the board revision gate, before anything else is started;
+#   2. the USB lifeline on a refusal, because a message nobody can read is not
+#      a message;
+#   3. only then, the real system.
+#
+# The gate matters MORE here than it did there. The wifi test never touched the
+# panel. This payload drives the EPD PMIC's rails, the panel and the frontlight
+# on hardware we do not own, and it programmes that panel's own VCOM out of
+# that unit's own hwconfig record (S20libra2-display, DEVIATIONS 277). A board
+# whose bytes we do not recognise gets none of it.
+#
+# POSIX sh: busybox ash is the shell.
+
+set -u
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+CONF=/etc/libra2-linux/live.conf
+
+say() { printf 'libra2-live: %s\n' "$*"; }
+
+# The product's own name, from the one file that holds it. Falls back to a
+# generic word rather than to a guess: this is a banner, not a decision.
+OS_NAME="$(head -1 /usr/share/libra2-linux/os-name 2>/dev/null)"
+[ -n "${OS_NAME}" ] || OS_NAME="libra2-linux"
+
+# --- the two mounts this script needs, and no others -------------------------
+#
+# devtmpfs because the gate needs /dev/mmcblk0 to exist to read two sectors out
+# of it, and the kernel does not mount it for us on an initramfs boot
+# (devtmpfs_mount runs from prepare_namespace, which an initramfs skips). proc
+# because everything downstream reads it. Both are kernel filesystems; neither
+# is on the card. The FAT partition waits for S00libra2-logs, which this
+# payload replaces with a read-only mount.
+/bin/mount -t proc proc /proc 2>/dev/null
+/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+if [ ! -f "${CONF}" ]; then
+	say "FATAL: ${CONF} is missing from this payload. The gate has nothing to"
+	say "compare against, so nothing starts. Power the device off."
+	while :; do sleep 3600; done
+fi
+
+# shellcheck source=/dev/null
+. "${CONF}"
+# The addresses the lifeline uses are the p1 system's own, not a second set.
+if [ -f /etc/libra2-linux/layout.conf ]; then
+	# shellcheck source=/dev/null
+	. /etc/libra2-linux/layout.conf
+fi
+
+REPORT="${LIVE_REPORT}"
+
+# --- 1. the gate -------------------------------------------------------------
+
+{
+	echo "${OS_NAME} Live"
+	echo "-------------------------------------------------------------"
+	echo ""
+	echo "The whole system, from RAM, writing nothing to this device."
+	echo ""
+	echo "board revision gate"
+	echo "-------------------"
+} >"${REPORT}"
+
+say "reading the hwconfig record before anything else starts"
+"${LIVE_HWCFG_GATE}" >>"${REPORT}" 2>&1
+gate_status=$?
+
+# To the console, and to the kernel log so it also reaches dmesg over SSH.
+while IFS= read -r line; do
+	printf '%s\n' "${line}"
+	printf '%s\n' "${line}" >/dev/kmsg 2>/dev/null
+done <"${REPORT}"
+
+# --- 2. the lifeline ---------------------------------------------------------
+#
+# Started on a refusal only. On the pass path the p1 system's own rc.d starts
+# it, along with everything else, so starting it here as well would be a second
+# route to the same service. rc.d runs the same two scripts in the same order,
+# because S05 sorts before S30.
+#
+# THE GADGET IS BUILT HERE NOW, AND THAT IS ROUND 13'S DOING. Until then the
+# kernel carried a built-in ethernet gadget (CONFIG_USB_ETH=y) that enumerated
+# before any filesystem existed, so bringing the lifeline up was S30 alone.
+# That option is off (DEVIATIONS 359): the gadget is built from configfs by
+# S05libra2-usbgadget, in userspace, and S30 configures the usb0 that appears
+# when it binds. S05 first, or there is no interface for S30 to find and no
+# ssh on the one cable this payload has.
+#
+# Both are the shipped scripts, not forks. What this payload adds is
+# /etc/libra2-linux/gadget.conf, which S05 reads: the gadget is the network
+# and no drive, because this session has the reader's card mounted READ ONLY
+# and a drive would be a way for a computer to write to it.
+
+lifeline() {
+	/bin/mkdir -p /dev/pts /dev/shm
+	/bin/mount -a 2>/dev/null
+	/bin/mkdir -p /run/lock/subsys
+	/bin/hostname -F /etc/hostname 2>/dev/null
+	say "building the USB gadget, then the network on it and dropbear"
+	/etc/init.d/S05libra2-usbgadget start
+	/etc/init.d/S30libra2-usbnet start
+	/etc/init.d/S50dropbear start
+}
+
+if [ "${gate_status}" -ne 0 ]; then
+	{
+		echo ""
+		echo "REFUSED. The gate did not pass, so this payload started the USB"
+		echo "network and ssh and nothing else. No display, no frontlight, no"
+		echo "regulator changes, no radio, and no mount of any partition."
+		echo "Nothing has been written to the eMMC."
+		echo "Power the device off; it will boot its own firmware."
+	} >>"${REPORT}"
+	say "GATE FAILED - starting the lifeline only, so the refusal can be read"
+	lifeline
+	say "refused. The report is ${REPORT}, readable over ssh at ${USB_NET_ADDR:-192.168.2.2}"
+	while :; do sleep 3600; done
+fi
+
+say "gate passed"
+
+# --- 3. the rest of the boot -------------------------------------------------
+#
+# busybox init, exactly as the installed p1 system does it, because this IS the
+# installed p1 system: the same rc.d, the same launcher, the same apps, the
+# same display bring-up. One script is replaced, S00libra2-logs, and it is
+# replaced so that the FAT partition is mounted read only instead of read
+# write. Everything else is the shipped tree, unmodified, which is the whole
+# claim this image makes.
+
+{
+	echo ""
+	echo "gate passed. Handing over to the installed system's own init: same"
+	echo "rc.d, same launcher, same apps as a device with this flashed. The FAT"
+	echo "partition is mounted READ ONLY, so books appear and nothing is saved."
+} >>"${REPORT}"
+
+exec /sbin/init

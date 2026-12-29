@@ -1,0 +1,27 @@
+#!/bin/sh
+# Kobo RAM maintenance only, after the board gate. Keep performance until
+# power-off: ondemand produced inconsistent storage readbacks on two benches.
+# This is a mitigation, not a claim that the underlying kernel fault is fixed.
+set -eu
+policy=${INKHUB_CLOCK_POLICY:-/sys/devices/system/cpu/cpu0/cpufreq}
+fail() { echo "Storage check refused: stable CPU clock unavailable ($*)." >&2; exit 1; }
+[ -r "$policy/scaling_available_governors" ] || fail "no policy"
+case " $(cat "$policy/scaling_available_governors") " in
+  *' performance '*) ;;
+  *) fail "performance governor missing" ;;
+esac
+printf 'performance\n' > "$policy/scaling_governor" || fail "governor write"
+[ "$(cat "$policy/scaling_governor")" = performance ] || fail "governor readback"
+maximum=$(cat "$policy/scaling_max_freq")
+case "$maximum" in ''|*[!0-9]*) fail "invalid maximum" ;; esac
+[ "$maximum" -gt 0 ] || fail "zero maximum"
+n=0
+while [ "$n" -lt 5 ]; do
+  if [ "$(cat "$policy/scaling_cur_freq")" = "$maximum" ]; then
+    echo "Storage clock: performance at $maximum kHz, held until power-off."
+    exit 0
+  fi
+  sleep 1
+  n=$((n + 1))
+done
+fail "frequency did not reach $maximum kHz"

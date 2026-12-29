@@ -1,0 +1,55 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0030] Keep useful stylesheet fragments under cache pressure
+
+Empty fragments still update parser state but do not occupy cache slots.
+Evict the least recently used fragment instead of clearing every entry.
+The four-entry source and selector limits remain unchanged.
+
+--- a/crengine/include/lvstsheet.h
++++ b/crengine/include/lvstsheet.h
+@@ -264,7 +264,9 @@
+     // Exact source and parser context, scoped to this document. No hash-only key.
+     typedef std::tuple<std::string, std::string, std::string, int, lUInt32,
+                        lUInt32, int, bool> ParseKey;
+-    std::map<ParseKey, std::shared_ptr<LVStyleSheet>> _parsedSheets;
++    typedef std::pair<std::shared_ptr<LVStyleSheet>, lUInt64> ParsedSheetEntry;
++    std::map<ParseKey, ParsedSheetEntry> _parsedSheets;
++    lUInt64 _parsedCacheClock = 0;
+     bool _parsedCacheEnabled = true;
+     unsigned _parsedCacheHits = 0;
+     bool _needsCompleteDOM = false;
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -4834,7 +4834,8 @@
+     auto found = _parsedSheets.find(key);
+     if (found != _parsedSheets.end()) {
+         ++_parsedCacheHits;
+-        appendParsed(*found->second);
++        found->second.second = ++_parsedCacheClock;
++        appendParsed(*found->second.first);
+         return _selectors.length() > 0;
+     }
+     std::shared_ptr<LVStyleSheet> parsed(new LVStyleSheet(_doc));
+@@ -4844,13 +4845,19 @@
+     for (int id = 0; id < parsed->_selectors.length(); ++id)
+         for (auto* rule = parsed->_selectors[id]; rule; rule = rule->getNext())
+             parsed->_needsCompleteDOM |= rule->needsCompleteDOM();
+-    bool retain = parsed->_selector_count - _selector_count <= 4096;
++    bool retain = parsed->_selectors.length() > 0
++        && parsed->_selector_count - _selector_count <= 4096;
+     appendParsed(*parsed);
+     if (retain) {
+         // Four sheets, each at most 256 KiB of source and 4096 selectors.
+         // Oversized inputs still use the complete parser without retention.
+-        if (_parsedSheets.size() >= 4) _parsedSheets.clear();
+-        _parsedSheets.emplace(std::move(key), std::move(parsed));
++        if (_parsedSheets.size() >= 4) {
++            auto oldest = _parsedSheets.begin();
++            for (auto it = _parsedSheets.begin(); it != _parsedSheets.end(); ++it)
++                if (it->second.second < oldest->second.second) oldest = it;
++            _parsedSheets.erase(oldest);
++        }
++        _parsedSheets.emplace(std::move(key), ParsedSheetEntry(std::move(parsed), ++_parsedCacheClock));
+     }
+     return _selectors.length() > 0;
+ }

@@ -1,0 +1,75 @@
+hid: i2c-hid: preserve active Elan scanning for interactive idle
+
+The Libra 2 Elan 04f3:0732 does not wake from touch after HID sleep.
+The stock elants driver keeps scanning during its non-explicit sleep path.
+Opt in per board, only with wake enabled and never for forced poweroff.
+Keep HID state and pending reports intact across this active-scan cycle.
+Normal explicit sleep still uses the existing suspend/resume sequence.
+
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -27,6 +27,7 @@
+ #include <linux/pm.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/device.h>
++#include <linux/property.h>
+ #include <linux/wait.h>
+ #include <linux/err.h>
+ #include <linux/string.h>
+@@ -115,6 +116,7 @@
+ 	struct work_struct	panel_follower_work;
+ 	bool			is_panel_follower;
+ 	bool			panel_follower_work_finished;
++	bool			active_touch_wake;
+ };
+ 
+ static const struct i2c_hid_quirks {
+@@ -978,6 +980,18 @@
+ 	struct hid_device *hid = ihid->hid;
+ 	int ret;
+ 
++	ihid->active_touch_wake = !force_poweroff &&
++		!ihid->is_panel_follower &&
++		hid->vendor == USB_VENDOR_ID_ELAN && hid->product == 0x0732 &&
++		device_may_wakeup(&client->dev) &&
++		device_property_read_bool(&client->dev,
++					  "elan,active-touch-wakeup");
++	if (ihid->active_touch_wake) {
++		/* Keep scanning; the PM wake IRQ holds the first report for resume. */
++		disable_irq(client->irq);
++		return 0;
++	}
++
+ 	ret = hid_driver_suspend(hid, PMSG_SUSPEND);
+ 	if (ret < 0)
+ 		return ret;
+@@ -1012,6 +1026,13 @@
+ 	struct hid_device *hid = ihid->hid;
+ 	int ret;
+ 
++	if (ihid->active_touch_wake) {
++		ihid->active_touch_wake = false;
++		/* No reset or power command: deliver the queued contact unchanged. */
++		enable_irq(client->irq);
++		return 0;
++	}
++
+ 	if (!(device_may_wakeup(&client->dev) ||
+ 	      ihid->ops->keep_power_in_suspend))
+ 		i2c_hid_core_power_up(ihid);
+--- a/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
++++ b/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
+@@ -44,6 +44,13 @@
+     description: HID descriptor address
+     $ref: /schemas/types.yaml#/definitions/uint32
+ 
++  elan,active-touch-wakeup:
++    type: boolean
++    description: |
++      Keep Elan 04f3:0732 scanning when enabled as a system wake source.
++      This controller does not generate touch wake after HID sleep.
++      Disabled wake policy retains the ordinary HID sleep sequence.
++
+   wakeup-disabled-on-boot:
+     type: boolean
+     description: |

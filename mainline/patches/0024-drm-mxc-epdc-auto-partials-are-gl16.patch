@@ -1,0 +1,237 @@
+drm/mxc-epdc: an AUTO partial is sixteen levels of GL16, not a full GC16 flash
+
+Display parity phase 1, the first of the three the parity report ranks
+above everything the PXP would buy (docs/display-parity/epdc-parity.md
+section 4). One arm, at the last step of the AUTO resolution.
+
+WHAT WAS HAPPENING. In external mode an update that still says AUTO by
+the time it reaches epdc_submit_update was answered with GC16, always.
+Round 6a-2's patch 0013 had already taken the two-level case away to DU
+and round 7k asks the same question again over the pixels the build
+claimed, so what is left at this point is genuinely sixteen-level
+content -- and it was getting the mode whose whole job is to drive
+every pixel to black and back.
+
+The run2 trace measures the cost on one line (DEVIATIONS 231's capture,
+docs/display-perf/page-turn-run2-20260901/trace.log): a 232x979 menu
+rect, levels mask 0xffff so AUTO resolved to GC16, 16 ms to build, and
+then 405 ms of panel drive with a visible flash. That is every KOReader
+UI tap -- its Mark 7 profile sets waveform_ui to AUTO -- and every
+launcher page change, which reaches the driver through deferred-io with
+no client opinion attached at all.
+
+WHAT STOCK DOES, which is what this reproduces. The vendor resolves
+AUTO in software from the PXP's histogram of the region, and the last
+rung of that ladder is "GL16 if the update is PARTIAL, GC16 if it is
+FULL" (mxc_epdc_v2_fb.c:3889-3935). It then goes further than this
+patch does: AUTO_NTX_MODES upgrades a client's OWN partial GC16 request
+to GLR16 (:5250-5330, the macro at :202), so stock never drives a plain
+GC16 partially at all. Ours drove one on every UI update it has ever
+made.
+
+THE ARITHMETIC. GC16 is container chunk 2 at 29 frames; GL16 is chunk 3
+at 23 (DEVIATIONS 107). At the 120 MHz pixel clock the round 7d device
+tree assigns, that is 343 ms against 273, so seventy milliseconds come
+off every AUTO partial. The flash going is the larger half and it does
+not show up in a stage table at all.
+
+FULL KEEPS GC16, and that is why the arm asks about update_mode rather
+than simply answering GL16. A FULL update is the flashing refresh and
+its job is the scrub: KOReader's every-six-pages refresh, the
+launcher's own full redraws, and any merge of two updates whose modes
+disagreed, which epdc_submit_merge turns into FULL by construction.
+Answering those with GL16 would leave the ghosting this driver's
+partials deposit with nothing to clear it.
+
+WHERE THE ARM SITS, and it is not where the parity report suggested.
+The report proposed epdc_send_update, right after the bichrome test.
+Resolving there would have taken AUTO away before the working-buffer
+build ever ran, and patch 0022's second question -- the same AUTO rule
+asked again over the pixels the build actually claimed, which is what
+lets a two-tone key rect inside a grey page pick DU -- only fires while
+the update still says AUTO. Resolving early would have silently
+switched round 7k off. So the arm goes at the end of the chain instead,
+in epdc_submit_update, where AUTO became GC16 before: 0013 asks first,
+0022 asks second, and only what neither could prove two-level arrives
+here. Recorded rather than smuggled, per the tree's rule about
+deviating from a written spec.
+
+THE GATE IS PATCH 0016'S, REUSED. mxcfb_gl16 exists because register
+mode 3 has never been photographed rendering correctly through the
+external working buffer: it was submitted to this panel exactly once,
+as leg 4 of the round 3e sweep, before the external working buffer
+existed, and every leg of that session produced a scrambled fingerprint
+(DEVIATIONS 247). That is precisely the risk this change takes, so it
+takes the same gate rather than a second one. mxcfb_gl16=0 puts client
+REAGL and GL16 requests AND these AUTO partials back on GC16 together,
+live, at 0644, with no reflash. Two gates would let mode 3 be off for
+one caller and on for another, and a photograph taken in that state
+would be evidence about neither.
+
+THE GLASS GATE THIS NEEDS. Nothing here is photographed by the builder.
+What the field session has to do, and it is the same leg patch 0016 has
+been waiting for since round 7d: the ramp, the 1-px bands and a text
+page under mode 3, then a menu over a page after ten consecutive taps
+to see the ghost budget the missing REAGL algorithm is no longer
+holding down, each compared against the section 25 GC16 set. Until that
+leg exists, mxcfb_gl16=0 is the retreat and it is one write.
+
+THE FULL ARM IS UNTESTED ON HARDWARE, and that is worth saying because
+it is the arm that keeps the scrub. Nothing on this device issues an
+AUTO update with UPDATE_MODE_FULL: the implicit damage path always
+sends AUTO with PARTIAL (mxc_epdc_send_single_update), and KOReader's
+flashing refresh names GC16 explicitly, which is why the two FULL turns
+in every probe capture read wv=2 and never reach this function. The
+only route to an AUTO FULL is epdc_submit_merge collapsing two updates
+whose update_modes disagreed, which did not happen in any capture this
+round. So the FULL branch is argued rather than observed; what IS
+observed is that every FULL update on the glass still drove GC16.
+
+NO NEW TRACE LINE. The five stage lines the 0010 instrument contract
+names are untouched, and the resolution is already visible: the submit
+line carries wv, so a UI update reads wv=3 after this and wv=2 before
+it, with no new dev_info anywhere.
+
+MEASURED ON THE DEV UNIT. The page turn cannot see this change and is
+not expected to: KOReader names REAGL for a turn, patch 0016 already
+answers GL16, and all twelve turns of a probe capture run wv=3 before
+this patch and wv=3 after it. Medians, twelve turns each, on one book:
+press to glass 702.4 ms before and 698.3 after, drive 272.9 and 272.8,
+build 154.4 both. Nothing moved and nothing was meant to.
+
+The stimulus that CAN see it is a sixteen-level band written straight
+into /dev/fb0, which is the deferred-io damage path with AUTO and
+PARTIAL and nothing else, archived with its script and its band
+generator in docs/display-perf/round7m-greyui/. The A/B is this patch's
+own gate rather than two modules, because mxcfb_gl16=0 restores the
+previous resolution exactly:
+
+    leg                updates   wv   drive median   build median
+    mxcfb_gl16=0            46    2       343.4 ms        13.8 ms
+    mxcfb_gl16=1            47    3       272.8 ms        13.9 ms
+
+70.6 ms off every AUTO partial, with the build as the control at
+0.1 ms apart. The predicted figure was 71.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -1214,6 +1214,14 @@
+ module_param(log_hist, bool, 0444);
+ MODULE_PARM_DESC(log_hist,
+ 		 "Log EPDC_STATUS histogram fields at each working-buffer completion (default off)");
++
++/*
++ * Round 7m: the register mode an AUTO update resolves to in external
++ * mode. Defined down beside the mxcfb_gl16 gate it reads, because the
++ * gate and everything known about mode 3 belong in one place; declared
++ * here because this is where the answer is needed.
++ */
++static u32 epdc_auto_register_mode(struct mxc_epdc *priv, u32 update_mode);
+ 
+ static void epdc_submit_update(struct mxc_epdc *priv,
+ 			       u32 lut_num, u32 waveform_mode, u32 update_mode,
+@@ -1256,25 +1264,22 @@
+ 	 * External mode never hands the mode choice to hardware AUTOWV:
+ 	 * the vendor resolves AUTO in software before submission (from
+ 	 * the PXP histogram, mxc_epdc_v2_fb.c:3889-3935; NXP's production
+-	 * path never sets the AUTOWV bit in standard mode). GC16 is the
+-	 * safe universal resolution, the same mode merge conflicts
+-	 * already collapse to.
++	 * path never sets the AUTOWV bit in standard mode).
+ 	 *
+ 	 * Round 6a-2 note: most AUTO updates no longer arrive here as
+ 	 * AUTO. epdc_send_update() resolves the two-level case to DU
+ 	 * from its own Y4 histogram before queueing (see
+-	 * epdc_levels_bichrome there). What still carries AUTO this far
+-	 * is what could not be proven bichrome -- the shift-path
+-	 * conversion, merged updates whose modes disagreed, anything
+-	 * with an intermediate grey in it -- and GC16 stays right for
+-	 * all of them. force_wv_mode above still takes precedence, and
+-	 * the 6a-2 resolution stands down for it.
++	 * epdc_levels_bichrome there), and round 7k asks the same
++	 * question again over the pixels the build claimed. What still
++	 * carries AUTO this far is what could not be proven bichrome --
++	 * the shift-path conversion, merged updates whose modes
++	 * disagreed, anything with an intermediate grey in it -- and
++	 * epdc_auto_register_mode below is where a sixteen-level answer
++	 * is chosen for it. force_wv_mode above still takes precedence,
++	 * and the 6a-2 resolution stands down for it.
+ 	 */
+-	if (priv->wb_external && waveform_mode == WAVEFORM_MODE_AUTO) {
+-		dev_dbg(priv->drm.dev, "wb_mode=external: AUTO -> gc16 (%d)\n",
+-			priv->wv_modes.mode_gc16);
+-		waveform_mode = priv->wv_modes.mode_gc16;
+-	}
++	if (priv->wb_external && waveform_mode == WAVEFORM_MODE_AUTO)
++		waveform_mode = epdc_auto_register_mode(priv, update_mode);
+ 
+ 	if (waveform_mode == WAVEFORM_MODE_AUTO)
+ 		reg_val |= EPDC_UPD_CTRL_AUTOWV;
+@@ -2129,6 +2134,66 @@
+ 	return 1;	/* DU: exact over the claimed pixels, half the drive */
+ }
+ 
++/*
++ * Round 7m: an AUTO update that is not two-level gets a SIXTEEN-LEVEL
++ * answer, and which one depends on whether it is partial or full. This
++ * is the last step of the AUTO resolution and the only one left that
++ * was still answering everything with GC16.
++ *
++ * THE VENDOR'S OWN RULE, which this reproduces. Stock resolves AUTO
++ * from the PXP's histogram of the region and its ladder ends
++ * "GL16 if the update is PARTIAL, GC16 if it is FULL"
++ * (mxc_epdc_v2_fb.c:3889-3935; the two-level and four-level rungs
++ * above it are patch 0013's DU arm and a GC4 we have no LUT for). On
++ * top of that the vendor's AUTO_NTX_MODES path upgrades a client's own
++ * partial GC16 request to GLR16 (:5250-5330), so stock never drives a
++ * plain GC16 partially at all. Ours did, on every one of them.
++ *
++ * WHAT IT COSTS AND WHAT IT BUYS. GC16 is container chunk 2, 29 frames;
++ * GL16 is chunk 3, 23 frames (DEVIATIONS 107), which at the 120 MHz
++ * pixel clock is 343 ms against 273: seventy milliseconds off every
++ * AUTO partial. The larger half is not the milliseconds. GC16 drives
++ * every pixel of its rect to black and back, so a KOReader menu tap or
++ * a launcher page change FLASHES the whole rect; GL16 is the light
++ * sixteen-level partial that does not. Round 7d fixed the flash on the
++ * page turn, where KOReader names REAGL and patch 0016 answers GL16;
++ * this fixes it everywhere the client says AUTO instead, which is
++ * KOReader's whole UI (waveform_ui is AUTO on the Mark 7 profile) and
++ * every update the launcher makes through deferred-io.
++ *
++ * FULL STAYS GC16, and that is the point of asking about update_mode
++ * rather than just answering GL16. A FULL update is the flashing
++ * refresh; its job is to drive every pixel through the full swing and
++ * scrub the ghosting the partials leave behind, and GL16 would leave
++ * the scrub half done. KOReader's every-six-pages refresh, the
++ * launcher's own full redraws and the merge of two updates whose modes
++ * disagreed (epdc_submit_merge turns that into FULL) all keep GC16.
++ *
++ * THE GATE IS PATCH 0016'S, deliberately reused rather than duplicated.
++ * mxcfb_gl16 exists because register mode 3 has never been photographed
++ * rendering correctly through the external working buffer, and it names
++ * exactly the risk this change takes. One knob, one photograph leg, one
++ * retreat: mxcfb_gl16=0 puts client REAGL and GL16 requests AND these
++ * AUTO partials back on GC16, live, at 0644, with no reflash. A second
++ * gate would let the tree get into a state where mode 3 is off for one
++ * caller and on for another, and the photograph would then be evidence
++ * about neither.
++ */
++static u32 epdc_auto_register_mode(struct mxc_epdc *priv, u32 update_mode)
++{
++	if (update_mode == UPDATE_MODE_PARTIAL && mxcfb_gl16) {
++		dev_dbg(priv->drm.dev,
++			"wb_mode=external: AUTO partial -> gl16 (%d)\n",
++			priv->wv_modes.mode_gl16);
++		return priv->wv_modes.mode_gl16;
++	}
++
++	dev_dbg(priv->drm.dev, "wb_mode=external: AUTO -> gc16 (%d)\n",
++		priv->wv_modes.mode_gc16);
++
++	return priv->wv_modes.mode_gc16;
++}
++
+ static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
+ 			    struct mxc_epdc *priv, u32 waveform_mode,
+ 			    u32 update_mode)

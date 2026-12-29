@@ -1,0 +1,7 @@
+phase	failed
+installed_version	0.7.0
+installed_build	200
+version	0.8.0
+build	202
+percent	70
+error	the kernel write did not verify

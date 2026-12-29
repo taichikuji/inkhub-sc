@@ -1,0 +1,60 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0034] Reuse native dimensions of immutable EPUB images
+
+--- a/crengine/include/ldomdocument.h
++++ b/crengine/include/ldomdocument.h
+@@ -117,6 +117,7 @@
+     LVStreamRef getObjectImageStream(lString32 refName);
+     /// returns object image source
+     LVImageSourceRef getObjectImageSource(lString32 refName);
++    bool getCachedImageDimensions(lString32 refName, int& width, int& height);
+ 
+     bool isDefStyleSet() {
+         return !_def_style.isNull();
+@@ -190,6 +191,7 @@
+     }
+     void setContainer(LVContainerRef cont) {
+         clearStylesheetTexts();
++        _urlImageMap.clear();
+         _container = cont;
+     }
+ 
+--- a/crengine/src/lvtinydom/ldomdocument.cpp
++++ b/crengine/src/lvtinydom/ldomdocument.cpp
+@@ -2179,6 +2179,22 @@
+ LVImageSourceRef LVCreateStreamImageSource(ldomNode* node, LVStreamRef stream);
+ 
+ /// returns object image source
++bool ldomDocument::getCachedImageDimensions(lString32 refName, int& width, int& height) {
++    // Directory-backed documents may change without replacing their container.
++    if (getProps()->getIntDef(DOC_PROP_FILE_FORMAT_ID, doc_format_none) != doc_format_epub) {
++        _urlImageMap.clear();
++        return false;
++    }
++    LVImageSourceRef cached = _urlImageMap.get(refName);
++    if (cached.isNull()) return false;
++    int dx = cached->GetWidth();
++    int dy = cached->GetHeight();
++    if (dx <= 0 || dy <= 0) return false;
++    width = dx;
++    height = dy;
++    return true;
++}
++
+ LVImageSourceRef ldomDocument::getObjectImageSource(lString32 refName) {
+     LVStreamRef stream = getObjectImageStream(refName);
+     if (stream.isNull())
+--- a/crengine/src/lvtinydom/ldomnode.cpp
++++ b/crengine/src/lvtinydom/ldomnode.cpp
+@@ -4172,6 +4172,11 @@
+     LVImageSourceRef ref;
+     if (refName.empty())
+         return ref;
++    // Recreate the node-bound proxy, never return another node's proxy.
++    // Native dimensions are reusable; CSS sizing and pixel decoding are not.
++    int width, height;
++    if (getDocument()->getCachedImageDimensions(refName, width, height))
++        return LVImageSourceRef(new NodeImageProxy(this, refName, width, height));
+     ref = getDocument()->getObjectImageSource(refName);
+     if (ref.isNull()) {
+         // try again without percent decoding (for fb3)

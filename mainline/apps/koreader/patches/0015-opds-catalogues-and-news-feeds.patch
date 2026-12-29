@@ -1,0 +1,392 @@
+Four public catalogues, and the news downloader on the card.
+
+Applied at assembly (scripts/fetch-koreader.sh) to the KOReader
+v2026.07.1 payload. Round 10, on the owner's request: "we need other popular eink apps,
+check Cobalt's for example Libby or Gutenberg so users can access
+books quickly." The survey behind every decision below is
+docs/books-and-apps-survey.md; the reader-facing write-up is
+docs/koreader-port.md section 11.
+
+Upstream files touched:
+  plugins/opds.koplugin/main.lua
+  plugins/newsdownloader.koplugin/main.lua
+  plugins/newsdownloader.koplugin/feed_config.lua
+
+ROUND 25 TOOK ONE THING OUT OF THIS PATCH. It had a fourth file and a
+third deliverable: a "Get books" icon on the SimpleUI Home Screen, a
+custom quick action wired to the OPDS plugin's own dispatcher entry. The
+plugin is gone (docs/koreader-port.md section 8) and so is the screen that
+icon sat on. Nothing else about this patch changed: the catalogues, the
+downloads folder and the news feeds are KOReader's own settings and are
+reached from KOReader's own menus, which is where they always were as
+well. Getting books from the launcher's side is My Library's question, not
+this patch's.
+
+THIS IS PATCH 0015, NOT 0014. The brief asked for 0014 and 0014 was
+taken: 0014-kobo-wifi-scripts-call-libra2-wifi.patch landed in round
+9d. DEVIATIONS 309 records the renumber.
+
+WHAT A READER GETS. Three things, none of them a new plugin: both
+plugins involved are already in the payload and already enabled, because
+KOReader enables any .koplugin in plugins/ unless the settings name it
+disabled (frontend/pluginloader.lua:212) and neither sets that flag.
+
+  1. The OPDS catalogue list, seeded with four catalogues that were
+     fetched and confirmed alive from a Mac on 2026-09-02.
+  2. Downloaded books on the card, in /mnt/onboard/books/Downloads,
+     which is inside the folder the launcher's My Library browses.
+  3. The news downloader writing to /mnt/onboard/books/News, with
+     three example feeds and a template that says where the reader's
+     own copy of the feed list lives.
+
+WHY UPSTREAM'S CATALOGUE LIST HAD TO CHANGE. Two of KOReader's six
+defaults are dead for everybody: ManyBooks 403s with any User-Agent,
+and bookserver.archive.org does not answer TCP at all, on 443 or on
+80, three attempts. A third, Project Gutenberg, carries a redirect
+and a query string that does nothing. The other three answer and are
+kept. The measurements, and eight further catalogues considered and
+rejected, are section 4 of the survey.
+
+THE FINDING THIS ROUND IS PROUDEST OF, and it went the opposite way
+from what everybody expects. Standard Ebooks' own feeds page says
+the full OPDS feed is "a benefit of membership in our Patrons
+Circle", and /feeds/opds does return 401 to a browser, to curl, to
+Plato's User-Agent and to Cobalt's, which is why Cobalt's Gutenbird
+ships the fifteen-book new-releases feed instead. It returns 200 and
+the full navigation feed to any request whose User-Agent contains
+"koreader". Measured across eight User-Agents on 2026-09-02: that is
+the "Open source projects can get access to our ebook feeds if they
+meet certain criteria" arrangement the same page offers, and
+KOReader has it. So this image ships upstream's URL unchanged and
+gets subjects, collections, authors and the complete acquisition
+feed. It is also a dependency on a request header, which is
+invisible from the URL, so it is written into the patch beside the
+entry and asserted from both sides in the test.
+
+THE ONE SUBSTANTIVE DISAGREEMENT WITH COBALT'S GUTENBIRD, which
+ships the same shape of list, is Open Library. It answers 200 with
+valid OPDS 2.0, and every publication in it is an Internet Archive
+loan needing an archive.org account and an OPDS authentication
+document KOReader does not implement, so a reader who taps it gets a
+card catalogue they cannot borrow from. It is not shipped.
+
+WHY ALL OF THIS SURVIVES A RESET, which is the tree's rule for a
+seeded default. Two different mechanisms, each already upstream's:
+
+  - The catalogue list rides in OPDS's own default_servers table and
+    is written by self.settings:readSetting("servers", default),
+    and LuaSettings:readSetting writes a default only when the key is
+    absent (frontend/luasettings.lua:89-99).
+  - The news feed list is a file the plugin copies out of its own
+    directory the first time it runs and never overwrites
+    (newsdownloader main.lua:284-290), so the shipped copy is a
+    template and the reader's copy is theirs.
+
+In both cases a reader who changes something keeps their change,
+a wiped library gets these back, and nothing is re-imposed on every
+start. A default the build re-imposes is not a default, it is a lock.
+
+WHERE THE BOOKS FOLDER COMES FROM. os.getenv("LIBRA2_BOOKS_DIR"),
+which the launcher exports when it starts an app
+(mainline/src/libra2-launcher2/src/main.rs:616), with the same path
+it passes as the fallback so a KOReader started by hand from a shell
+still lands correctly. Not a second hardcoded copy of the path: the
+wrapper takes the Wi-Fi interface from layout.conf for the same
+reason, and one file deciding where something lives is the rule.
+
+VERIFIED ON THIS BENCH: all three patched files compile under luajit;
+feed_config.lua loads and returns three feeds; every seeded URL was
+fetched with KOReader's own User-Agent and Accept header and its status
+and content type recorded (tests/78-books-and-apps.sh re-runs that check
+when there is a network); the settings keys read out of the staged
+v2026.07.1 tree. NOT VERIFIED, and it is section 6's standing limit for
+this whole app: none of it has been seen on glass. Whether the OPDS
+browser's four catalogues answer from the device's own radio, and what
+the news downloader leaves in the books folder, are field questions.
+
+--- a/plugins/opds.koplugin/main.lua	2026-09-02 04:21:55
++++ b/plugins/opds.koplugin/main.lua	2026-09-02 04:22:12
+@@ -4,6 +4,8 @@
+ local Dispatcher = require("dispatcher")
+ local LuaSettings = require("luasettings")
+ local OPDSBrowser = require("opdsbrowser")
++local lfs = require("libs/libkoreader-lfs")
++local logger = require("logger")
+ local UIManager = require("ui/uimanager")
+ local WidgetContainer = require("ui/widget/container/widgetcontainer")
+ local util = require("util")
+@@ -19,24 +21,76 @@
+     downloads = nil,
+     pending_syncs = nil,
+     updated = nil,
++    -- libra2-linux: the catalogue list this image ships, and what it dropped.
++    --
++    -- Every URL below was fetched from a Mac on 2026-09-02 with this
++    -- plugin's own Accept header and KOReader's own User-Agent, and the
++    -- measurements are in docs/books-and-apps-survey.md section 4. That was
++    -- not ceremony: four of upstream's six defaults are broken today and two
++    -- of them are broken for everybody.
++    --
++    --   ManyBooks          403 on http and https, bare curl, a browser
++    --                      User-Agent and KOReader's alike. Dropped.
++    --   Internet Archive   bookserver.archive.org resolves and then times out
++    --                      on TCP 443 and on 80. Dropped. A catalogue that
++    --                      hangs and then says nothing is worse than one that
++    --                      is not on the list.
++    --   Standard Ebooks    Upstream's URL is right, and its own feeds page
++    --                      is misleading about why. /feeds/opds answers 401
++    --                      with WWW-Authenticate: Basic realm="Enter your
++    --                      Patrons Circle email address and leave the
++    --                      password empty" to a browser, to curl, to Plato's
++    --                      User-Agent and to Cobalt's. It answers 200 with
++    --                      the full navigation feed to any request whose
++    --                      User-Agent contains "koreader", case
++    --                      insensitively: measured across eight User-Agents
++    --                      on 2026-09-02, and it is plainly the "Open source
++    --                      projects can get access to our ebook feeds if
++    --                      they meet certain criteria" arrangement their own
++    --                      page offers. KOReader builds that User-Agent
++    --                      itself (frontend/socketutil.lua:22) and nothing
++    --                      on this image overrides it, so this device gets
++    --                      subjects, collections, authors and the complete
++    --                      acquisition feed rather than the fifteen newest.
++    --
++    --                      THAT IS A DEPENDENCY ON A REQUEST HEADER and it
++    --                      is written down here because it is invisible from
++    --                      the URL. Anything that ever changes KOReader's
++    --                      User-Agent on this image takes the whole Standard
++    --                      Ebooks catalogue with it, and the failure would
++    --                      look like a catalogue asking for a password.
++    --                      tests/78-books-and-apps.sh asserts both halves,
++    --                      the 200 with that User-Agent and the 401 without,
++    --                      so the day it changes at either end the suite
++    --                      says so.
++    --   Project Gutenberg  www rather than m (m 302s to www on every request)
++    --                      and without ?format=opds, which was checked rather
++    --                      than assumed: with the query and without it the
++    --                      server returns the same 8,630 byte feed.
++    --
++    -- textos.info and Gallica are upstream's, kept because they answer 200
++    -- and they are the only non-English catalogues in the survey that do.
++    -- Gallica 403s a request with no User-Agent; KOReader sends one
++    -- (frontend/socketutil.lua:22), so that is not a problem this device has.
++    --
++    -- HOW THIS SURVIVES A RESET, which is the point of putting it here rather
++    -- than in a settings file we ship. OPDS:loadSettings below reads the list
++    -- with self.settings:readSetting("servers", self.default_servers), and
++    -- LuaSettings:readSetting writes the default only when the key is absent
++    -- (frontend/luasettings.lua:89-99). That is this image's standing
++    -- contract for a seeded default and it has the same two consequences: a
++    -- wiped library gets this list again, and a reader who adds, edits or
++    -- deletes a catalogue keeps their version for ever.
+     default_servers = {
+         {
+             title = "Project Gutenberg",
+-            url = "https://m.gutenberg.org/ebooks.opds/?format=opds",
++            url = "https://www.gutenberg.org/ebooks.opds/",
+         },
+         {
+             title = "Standard Ebooks",
+             url = "https://standardebooks.org/feeds/opds",
+         },
+         {
+-            title = "ManyBooks",
+-            url = "http://manybooks.net/opds/index.php",
+-        },
+-        {
+-            title = "Internet Archive",
+-            url = "https://bookserver.archive.org/",
+-        },
+-        {
+             title = "textos.info (Spanish)",
+             url = "https://www.textos.info/catalogo.atom",
+         },
+@@ -47,13 +101,66 @@
+     },
+ }
+ 
++-- libra2-linux: where a downloaded book lands.
++--
++-- Upstream has no default at all: getCurrentDownloadDir reads the global
++-- download_dir and falls back to lastdir (opdsbrowser.lua:1219-1224), and on
++-- a fresh library neither exists, so the first book goes wherever the file
++-- manager happened to be. On this device the answer is the card, under the
++-- reader's own books folder, because that is the folder the launcher's My
++-- Library browses and a book nobody can find is a book nobody downloaded.
++--
++-- LIBRA2_BOOKS_DIR comes from the launcher, which exports it when it starts
++-- an app (mainline/src/libra2-launcher2/src/main.rs:616). It is read from the
++-- environment rather than written out again here for the same reason the
++-- wrapper takes the Wi-Fi interface from layout.conf: a second copy of a path
++-- is a second thing to get wrong. The fallback is the same path the launcher
++-- passes, so a KOReader started by hand from a shell still lands correctly.
++local function libra2DownloadDir()
++    local books = os.getenv("LIBRA2_BOOKS_DIR") or "/mnt/onboard/books"
++    return books .. "/Downloads"
++end
++
+ function OPDS:init()
+     self:onDispatcherRegisterActions()
+     self.ui.menu:registerToMainMenu(self)
+ end
+ 
++-- libra2-linux: seed the download folder, once, the first time the catalogue
++-- browser is opened.
++--
++-- Lazily and not from init(): init() runs for every FileManager and every
++-- ReaderUI, and creating an empty Downloads folder on a device whose owner
++-- never opens a catalogue would put a folder in their library that nothing
++-- ever writes to.
++--
++-- Only when the key is absent, which is def()'s contract again: a reader who
++-- picks a different folder through the browser's own "Choose folder" button
++-- keeps it, and a wiped library gets this one back. It is a KOReader-global
++-- setting rather than an OPDS one, so this is deliberately the only place on
++-- the image that writes it.
++--
++-- A mkdir that fails is said out loud and the setting is left unset, so the
++-- reader gets upstream's behaviour rather than a download_dir pointing at a
++-- directory that is not there.
++function OPDS:libra2SeedDownloadDir()
++    if G_reader_settings:readSetting("download_dir") ~= nil then return end
++    local dir = libra2DownloadDir()
++    if lfs.attributes(dir, "mode") ~= "directory" then
++        local ok, err = lfs.mkdir(dir)
++        if not ok then
++            logger.warn("OPDS: libra2-linux: cannot create", dir, tostring(err),
++                        "- leaving download_dir unset")
++            return
++        end
++    end
++    G_reader_settings:saveSetting("download_dir", dir)
++    logger.info("OPDS: libra2-linux: downloads will be saved to", dir)
++end
++
+ function OPDS:loadSettings()
+     if self.settings then return end
++    self:libra2SeedDownloadDir()
+     self.settings = LuaSettings:open(self.settings_file)
+     if next(self.settings.data) == nil then
+         self.updated = true -- first run, force flush
+--- a/plugins/newsdownloader.koplugin/main.lua	2026-09-02 04:21:55
++++ b/plugins/newsdownloader.koplugin/main.lua	2026-09-02 04:21:56
+@@ -41,6 +41,24 @@
+ 
+ local FEED_TYPE_RSS = "rss"
+ local FEED_TYPE_ATOM = "atom"
++
++-- libra2-linux: where the EPUBs this plugin builds are written.
++--
++-- Upstream's default is KO_HOME/news, which on this device is inside our own
++-- machinery directory on the card (the wrapper's KO_HOME comment has the
++-- argument for where that lives). Nothing wrong with it except that nobody
++-- would ever look there: the launcher's My Library browses the books folder,
++-- so that is where a downloaded newspaper belongs.
++--
++-- LIBRA2_BOOKS_DIR is exported by the launcher when it starts an app
++-- (mainline/src/libra2-launcher2/src/main.rs:616); the fallback is the same
++-- path it passes, so KOReader started by hand from a shell still lands
++-- correctly. The trailing slash is not decoration: feed_config_path below is
++-- built by plain concatenation, and upstream's own format string ends in one.
++local function libra2NewsDir()
++    local books = os.getenv("LIBRA2_BOOKS_DIR") or "/mnt/onboard/books"
++    return books .. "/News/"
++end
+ 
+ -- Single-unit duration shorthand parser used for the per-feed `max_age` option.
+ -- Returns (seconds, nil) when enabled, (nil, nil) when disabled (nil/empty),
+@@ -269,16 +287,25 @@
+         if self.settings:has(self.config_key_custom_dl_dir) then
+             self.download_dir = self.settings:readSetting(self.config_key_custom_dl_dir)
+         else
+-            self.download_dir =
+-                ("%s/%s/"):format(
+-                    DataStorage:getFullDataDir(),
+-                    self.download_dir_name)
++            -- libra2-linux: the card's books folder, not KO_HOME/news. See
++            -- libra2NewsDir above. custom_dl_dir still wins, so a reader who
++            -- moves the folder from the plugin's own menu keeps their choice.
++            self.download_dir = libra2NewsDir()
+         end
+         logger.dbg("NewsDownloader: Custom directory set to:", self.download_dir)
+         -- If the directory doesn't exist we will create it.
+         if not lfs.attributes(self.download_dir, "mode") then
+             logger.dbg("NewsDownloader: Creating initial directory")
+-            lfs.mkdir(self.download_dir)
++            -- libra2-linux: say so when it fails. Upstream ignores the result
++            -- and the next thing that happens is a copyFile of the feed
++            -- template into a directory that is not there, which fails just
++            -- as quietly. One line in the log is the difference between "the
++            -- news downloader is broken" and a fixable answer.
++            local ok, err = lfs.mkdir(self.download_dir)
++            if not ok then
++                logger.warn("NewsDownloader: libra2-linux: cannot create",
++                            self.download_dir, tostring(err))
++            end
+         end
+         -- Now set the path to the feed configuration file.
+         self.feed_config_path = self.download_dir .. self.feed_config_file
+--- a/plugins/newsdownloader.koplugin/feed_config.lua	2026-09-02 04:21:55
++++ b/plugins/newsdownloader.koplugin/feed_config.lua	2026-09-02 04:21:56
+@@ -1,5 +1,27 @@
+ return {--do NOT change this line
+ 
++ -- libra2-linux: THIS FILE IS A TEMPLATE. YOUR COPY IS SOMEWHERE ELSE.
++ --
++ -- The first time the news downloader runs it copies this file to
++ --
++ --     /mnt/onboard/books/News/feed_config.lua
++ --
++ -- and never touches it again. That copy is yours: add feeds, delete the
++ -- three examples below, change anything. It is on the card, so it survives
++ -- a reflash of the system partition, and it can be edited two ways:
++ --
++ --   on the device   the News downloader menu, "Edit feed config", which
++ --                   checks the syntax before it saves;
++ --   from a computer plug the reader in, open the card, edit the file in
++ --                   any text editor. Save it as UTF-8 and keep the two
++ --                   "do NOT change this line" lines where they are.
++ --
++ -- The three feeds below are examples, chosen for shape rather than for
++ -- editorial line: one short news feed, one long-form data feed, one that
++ -- tells you when a new free ebook lands. All three were fetched and
++ -- confirmed alive on 2026-09-02 (docs/books-and-apps-survey.md). Replace
++ -- them with your own; nothing on this image cares which feeds are here.
++
+  --HELP:
+  -- use syntax: {"http://your-url.com", limit=max_number_of_items_to_be_created, download_full_article=true/false},
+ 
+@@ -7,7 +29,9 @@
+ 
+  -- you can also edit this file in external text editor. Config file is located under:
+  -- <your_download_directory>/feed_config.lua
+- -- default: <koreader_dir>/news/feed_config.lua
++ -- default: /mnt/onboard/books/News/feed_config.lua on libra2-linux
++ -- (upstream's default is <koreader_dir>/news/feed_config.lua; this image
++ --  moves it to the card's books folder so My Library can see the results)
+ 
+ 
+  -- DETAILS:
+@@ -51,7 +75,21 @@
+ 
+  -- LIST YOUR FEEDS HERE:
+ 
+- { "https://github.com/koreader/koreader/releases.atom", limit = 3, download_full_article=false, include_images=false, enable_filter=true, filter_element = "div.release-main-section", block_element = ""},
++ -- BBC News, World. The headlines and the paragraph under each, which is
++ -- what this feed carries. Reading the whole article needs
++ -- download_full_article=true together with enable_filter=true and a
++ -- filter_element naming the part of the page the article is in; without a
++ -- selector you get the navigation and the cookie banner as well.
++ { "https://feeds.bbci.co.uk/news/world/rss.xml", limit = 10, download_full_article=false, include_images=false, enable_filter=false, filter_element = "", block_element = ""},
++
++ -- Our World in Data. Long-form, chart-heavy, and upstream KOReader's own
++ -- example. Kept because it is the one that shows what this plugin can do:
++ -- the full article, with its images, as a proper EPUB.
+  { "https://ourworldindata.org/atom.xml", limit = 5 , download_full_article=true, include_images=true, enable_filter=false, filter_element = "", block_element = ""},
+ 
++ -- Standard Ebooks, new releases. The same fifteen books the OPDS catalogue
++ -- called "Standard Ebooks (new releases)" shows, as a feed, so a new free
++ -- ebook can arrive without anybody going looking for it.
++ { "https://standardebooks.org/feeds/rss/new-releases", limit = 10, download_full_article=false, include_images=false, enable_filter=false, filter_element = "", block_element = ""},
++
+ }--do NOT change this line

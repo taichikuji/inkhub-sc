@@ -1,0 +1,20 @@
+[package]
+name = "libra2-2048"
+description = "libra2-linux 2048 - sixteen squares and a swipe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libra2-ui = { path = "../libra2-ui" }
+slint.workspace = true
+libc.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+# THE BINARY KEEPS ITS NAME, because the app's manifest, its image and the
+# launcher's Add apps page all name it.
+[[bin]]
+name = "libra2-2048"
+path = "src/main.rs"

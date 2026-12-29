@@ -1,0 +1,2557 @@
+// The shared furniture every screen is built from.
+//
+// One definition each. The first mockup pass drifted because the same row was
+// drawn by hand on several screens; here a screen that wants a row asks for
+// ListRow and cannot get it subtly wrong.
+
+import { Theme } from "theme.slint";
+import {
+    IcWifi, IcBluetooth, IcBattery, IcBatteryFill, BatteryGauge, IcSync, IcSearch,
+    IcSun, IcSunRays, IcMoon, IcChevronRight, IcChevronBack,
+    IcChevronDown, IcChevronUp, IcTick,
+    IcHome, IcBooks, IcMenu, IcApps,
+} from "icons.slint";
+
+// --- status bar ------------------------------------------------------------
+
+// One slot in the top cluster: a glyph box centred on a slot centre, and the
+// touch target that drops that icon's card.
+//
+// Written once rather than six times. The target is a full bar-pitch wide and
+// the full height of the bar - larger than the 52px glyph, because a finger is
+// larger than a glyph - and it is centred on exactly the same number the glyph
+// is, so a target can never drift off the icon it belongs to.
+component BarSlot inherits Rectangle {
+    in property <length> centre;
+    // The glyph's own box, which is the cluster's for five of the six. The
+    // frontlight sun asks for its own, and the reason is under
+    // Theme.bar-icon-light. It is a property rather than a second BarSlot so
+    // that whatever the box is, the glyph is centred on the SAME slot centre
+    // the card's notch points at.
+    in property <length> icon-size: Theme.bar-icon;
+    in property <length> slot-width: Theme.bar-pitch;
+    in property <length> icon-offset: 0px;
+    callback pressed();
+
+    x: root.centre - root.slot-width / 2;
+    y: 0;
+    width: root.slot-width;
+    height: Theme.status-h;
+    background: transparent;
+
+    // The glyph box. Children land here, so an icon inside a BarSlot needs no
+    // coordinates of its own at all.
+    Rectangle {
+        x: (parent.width - root.icon-size) / 2 + root.icon-offset;
+        y: (parent.height - root.icon-size) / 2;
+        width: root.icon-size;
+        height: root.icon-size;
+        background: transparent;
+        @children
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// Nickel's top bar, and the whole of it: a clock hard against the left margin
+// and a cluster of six controls hard against the right one (IMG_2517). It
+// carries no product name and no build string, because Nickel's does not and
+// because the owner is judging this against a stock device side by side.
+//
+// EVERY GLYPH IS INK, AND EVERY GLYPH IS TAPPABLE. There was a rule here that
+// said tone means availability - ink for what works, a secondary grey for what
+// nothing drives yet, and no touch area at all on a grey glyph. That rule is
+// gone, and gone deliberately: it made the bar an inventory of what this build
+// cannot do, when a stock device's bar is six identical controls. Parity comes
+// first now and the functionality follows in a later pass, so the bar is drawn
+// exactly as Nickel draws it and each icon drops a card that says plainly what
+// it can and cannot do yet.
+//
+// The one exception is not a tone, it is a mark: A RADIO THAT IS OFF IS DRAWN
+// CROSSED OUT, at full ink weight, with the slash defined once in icons.slint
+// and shared by Wi-Fi and Bluetooth. It applies to those two icons and to no
+// others, because it says "this radio is switched off" - a state the device
+// reports - rather than "this feature is missing". Nothing else in this UI is
+// crossed out, dimmed or greyed.
+//
+// The defaults are all "we do not know yet", not plausible-looking data. A
+// default that reads as a measurement is how a clock of 9:41 came to be
+// photographed on a device whose RTC had never been set.
+//
+// ONE STRIP FOR EVERY PROCESS OF OURS, AND `live` SAYS WHICH ICONS ANSWER IN
+// THIS ONE (round 48). From the bench, 6 September 2026: "all the apps in My
+// Apps except for Terminal render a hardcoded top bar user cannot interact
+// with. It works in Terminal." Terminal is a page of the launcher, so its bar
+// is this one with every handler behind it; Files, the Calculator, Notes and
+// the games are processes of their own that hold the panel while they run, and
+// the sheets the Wi-Fi, Bluetooth, battery and sync icons drop are the
+// launcher's own pages, which cannot be drawn over another program's panel.
+// Six icons in ink and none of them answering is against the rule this file's
+// own comment states, so:
+//
+//   "all"    the launcher's pages: six controls, every one of them live.
+//   "light"  an app: the clock, the two radios and the battery as INFORMATION,
+//            drawn exactly as they are drawn here, and the frontlight live -
+//            its sheet is one sysfs write each way and needs nothing of the
+//            launcher's. The search and the sync are NOT DRAWN, because an
+//            app can neither search the library nor take an update, and the
+//            four icons that remain keep the slot centres they have on every
+//            other screen so the bar does not shuffle when a reader opens an
+//            app.
+//
+// The words are `strip::LIVE_ALL` and `strip::LIVE_LIGHT` in Rust, and
+// src/strip.rs reads this file to hold the two spellings equal.
+export component StatusBar inherits Rectangle {
+    in property <bool> has-frontlight: true;
+    in property <bool> has-bluetooth: true;
+    in property <string> clock: "";
+    // Below zero means no gauge, not a flat battery. `battery` is an int
+    // because that is what a percentage is, so the unknown state has to be a
+    // value outside the range rather than an extra flag - one property, and
+    // Rust cannot forget to set the second one.
+    in property <int> battery: -1;
+    in property <string> battery-status: "";
+    in property <bool> show-battery-percentage: false;
+    property <length> charge-space: root.show-battery-percentage ? 88px : 0px;
+    in property <bool> wifi-on: false;
+    in property <bool> wifi-connected: false;
+    in property <bool> wifi-connecting: false;
+    in property <int> wifi-bars: -1;
+    // Off in this build, and the glyph says so with the slash rather than with
+    // a tone: BT_DIS is hogged low in our own device tree and no bluetooth
+    // stack ships in the image, so nothing turns this on yet. The property is
+    // live and the card's switch drives it, so the bar is already wired the
+    // day a stack exists.
+    in property <bool> bt-on: false;
+    in property <bool> bt-connected: false;
+    /// Is there a release waiting? Drawn as a dot on the sync glyph, from the
+    /// update state file (src/update.rs) and from nothing else.
+    in property <bool> update-available: false;
+
+    // One callback for the whole cluster, taking the name of the card to drop:
+    // "light", "wifi", "bt", "batt", "sync" or "find". Six callbacks would be
+    // six chances for one of them to be wired to the wrong slot.
+    //
+    // EVERY DRAWN SLOT EMITS IT, in an app as well as in the launcher, and
+    // what a process cannot answer it ignores. The alternative - a slot with
+    // no touch area under it - is a bar that lets a press through onto the
+    // page behind it, which is worse than a press that does nothing.
+    callback icon-pressed(string);
+
+    /// "search" exposes search without the software-update control.
+    /// "all" exposes both. Other values retain only device controls.
+    in property <string> live: "all";
+
+    // THE SURFACE THIS STRIP IS DRAWN ON. A property rather than Theme's own
+    // page-w for one caller: the Calculator (round 41a) is the second app in
+    // this tree with a landscape layout, and a strip 1264 px wide on a 1680 px
+    // surface would leave the cluster stranded in the middle of the bar. Every
+    // other caller draws on the fixed portrait and passes nothing.
+    in property <length> surface-w: Theme.page-w;
+    // How far the right-hand cluster moves with it. Zero on the portrait, so
+    // every slot centre below is exactly the number it has always been.
+    property <length> shift: root.surface-w - Theme.page-w;
+
+    height: Theme.status-h;
+    width: root.surface-w;
+    // TRANSPARENT, AND THE PAPER IS THE CHILD BELOW. The bar is drawn over
+    // every page, so an opaque 160 px rectangle here is an opaque 160 px
+    // rectangle over whatever that page put in the last rows of the band -
+    // which is what cut the tops off My Library's tab labels until round 26.
+    // The fill is `Theme.status-fill-h` and its comment carries the numbers.
+    background: transparent;
+
+    // The paper the clock is erased against, declared first so every glyph
+    // and the clock are drawn over it.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.surface-w;
+        height: Theme.status-fill-h;
+        background: Theme.paper;
+    }
+
+    // One centre line for the whole bar. Every glyph box and the clock are
+    // centred on it, so the cluster and the clock share a baseline however
+    // their boxes differ in height.
+    property <length> mid: Theme.status-h / 2;
+    property <length> box: Theme.bar-icon;
+
+    // The clock, and NOTHING AT ALL when there is no time to show.
+    //
+    // It used to draw "--:--" when the string was empty, on the argument that
+    // the slot should be held without asserting a time. That argument was
+    // right while nothing on the device could ever set a clock. Round 9d put
+    // ntpd on the network-up hook and round 9a gave the reader a way to set it
+    // by hand, so an empty slot now means "this device has not been told the
+    // time yet", which is a state that ends the first time somebody joins a
+    // network - and dashes in the corner of every screen on a device that is
+    // simply new is a fault a reader would try to fix. Never 1970 and never an
+    // invented time.
+    //
+    // INK, not the status grey, and that is the two-tone zone's doing rather
+    // than a preference: this rectangle repaints every minute, so the blit
+    // quantises it to two levels (Theme.clock-x and its three neighbours, and
+    // src/twotone.rs). #6e6e6e would come out as ink anyway and #969696 would
+    // come out as paper, which in dark mode is a clock that is not on the glass
+    // at all. See DEVIATIONS 322.
+    // A VALUE, one line. The width is the two-tone zone's own, so what is
+    // bounded here and what src/twotone.rs quantises are the same rectangle,
+    // and a zone the clock could grow out of would be a clock with its last
+    // characters on the slow waveform.
+    if root.clock != "": Text {
+        x: Theme.clock-x;
+        y: root.mid - self.height / 2;
+        width: Theme.clock-w;
+        text: root.clock;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-status;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // --- frontlight --------------------------------------------------------
+    if root.has-frontlight: BarSlot {
+        centre: Theme.bar-slot-light + root.shift - root.charge-space;
+        icon-size: Theme.bar-icon-light;
+        pressed => { root.icon-pressed("light"); }
+        IcSun     { size: Theme.bar-icon-light; tone: Theme.ink; filled: false; }
+        IcSunRays { size: Theme.bar-icon-light; tone: Theme.ink; }
+    }
+
+    // --- Wi-Fi -------------------------------------------------------------
+    // Off draws the fan with a slash rather than dropping the glyph, so the
+    // slot keeps its width and the icons beside it cannot move.
+    //
+    // INBOARD OF BLUETOOTH, which is the one place this cluster departs from
+    // stock's own order: see Theme.bar-slot-wifi and DEVIATIONS 542. Both
+    // centres come from Theme, so the swap is one edit there and the cards
+    // below follow their glyphs.
+    BarSlot {
+        centre: Theme.bar-slot-wifi + root.shift - root.charge-space;
+        pressed => { root.icon-pressed("wifi"); }
+        IcWifi {
+            size: root.box;
+            tone: root.wifi-on && !root.wifi-connected ? Theme.grey-mid : Theme.ink;
+            bars: root.wifi-connected ? root.wifi-bars : 3;
+            off: !root.wifi-on;
+            connecting: root.wifi-on && root.wifi-connecting;
+        }
+    }
+
+    // --- bluetooth ---------------------------------------------------------
+    // The same mark as Wi-Fi, for the same reason and at the same angle: this
+    // radio is off, so it is crossed out in ink. Nothing about it is dimmed.
+    //
+    // OUTBOARD OF WI-FI since DEVIATIONS 542: on a board with neither this
+    // nor a frontlight, both empty slots then sit at the far left of the
+    // strip rather than one of them sitting between Wi-Fi and the battery.
+    if root.has-bluetooth: BarSlot {
+        centre: Theme.bar-slot-bt + root.shift - root.charge-space;
+        pressed => { root.icon-pressed("bt"); }
+        IcBluetooth {
+            size: root.box;
+            tone: root.bt-on && !root.bt-connected ? Theme.grey-mid : Theme.ink;
+            off: !root.bt-on;
+        }
+    }
+
+    // --- battery -----------------------------------------------------------
+    // The gauge alone is the default. The optional percentage extends its
+    // tap target to the left; the gauge and its panel keep their anchor.
+    //
+    // THE GLYPH IS ALWAYS DRAWN, and it did not used to be. The rule here was
+    // that no gauge means no icon and no touch target, on the reasoning that
+    // an empty shell reads as a flat battery. The reasoning was sound and it
+    // was answering the wrong question, because on this device the pack really
+    // does report no percentage - bd71828_bat exposes voltage, current, temp
+    // and status and nothing else - so the slot was empty on every boot and
+    // the owner reported a device with no battery icon at all.
+    //
+    // Two things changed. sysfs::ocv_capacity now derives a percentage from
+    // voltage against our own device tree's OCV curve, so there is nearly
+    // always a level to draw; and parity comes first, so the glyph and its
+    // card are here whatever the level is. What varies is what the card can
+    // SAY: with no reading at all the shell draws empty and the card says "No
+    // gauge" in words rather than showing a plausible percentage.
+    BarSlot {
+        centre: Theme.bar-slot-batt + root.shift - root.charge-space / 2;
+        slot-width: Theme.bar-pitch + root.charge-space;
+        icon-offset: root.charge-space / 2;
+        pressed => { root.icon-pressed("batt"); }
+        if root.show-battery-percentage && root.battery >= 0: Text {
+            x: -88px;
+            y: 0;
+            height: root.box;
+            vertical-alignment: center;
+            width: 80px;
+            text: min(root.battery, 100) + "%";
+            font-family: Theme.face-sans;
+            font-size: Theme.size-status;
+            horizontal-alignment: right;
+            color: Theme.ink;
+            overflow: elide;
+        }
+        BatteryGauge { size: root.box; percent: root.battery; status: root.battery-status; }
+    }
+
+    // --- software update ---------------------------------------------------
+    //
+    // Stock's sync glyph, and on this device it means software update: there
+    // is no account and no store to sync with, and this is the icon a reader
+    // already associates with "there is something new for this device". It
+    // opens the Settings page rather than dropping a card, which is what
+    // docs/apps.md section 13 says it does.
+    //
+    // THE DOT is drawn when there is a release waiting, exactly as stock marks
+    // a pending sync, and it comes from the update state file and nothing else.
+    // It is a mark rather than a tone: the glyph itself is full ink either way.
+    // NOT DRAWN IN AN APP (round 48), and nothing takes its place: the four
+    // icons left keep their own centres, so this slot is paper on an app's
+    // screen and the bar reads the same across every screen on the device.
+    if root.live == "all": BarSlot {
+        centre: Theme.bar-slot-sync + root.shift;
+        pressed => { root.icon-pressed("sync"); }
+        IcSync { size: root.box; tone: Theme.ink; }
+        if root.update-available: Rectangle {
+            // Inside the glyph's own box, at its top right corner. Outside it
+            // the dot would drift towards the magnifier beside it, and a mark
+            // that belongs to one icon must not sit between two.
+            x: parent.width - 20px;
+            y: 0;
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: Theme.ink;
+        }
+    }
+
+    // The launcher's own, for the sync glyph's reason: there is no library to
+    // search from inside an app.
+    if root.live == "all" || root.live == "search": BarSlot {
+        centre: Theme.bar-slot-find + root.shift;
+        pressed => { root.icon-pressed("find"); }
+        IcSearch { size: root.box; tone: Theme.ink; }
+    }
+}
+
+// --- bottom bar ------------------------------------------------------------
+
+// Nickel's navigation, in Nickel's idiom: a glyph over a label, items evenly
+// spaced across the FULL width rather than inside the page margins, all four
+// in ink, and the one you are on picked out by a filled glyph and a bold label
+// (IMG_2517, IMG_2518).
+//
+// FOUR items, as Nickel has four, and every one of them is a page this OS can
+// honour: Home, My Library, My Apps, Settings.
+//
+// DISCOVER, Kobo's shopfront, is the one item of Nickel's that is gone for
+// good. Replacing the OS ends Nickel and the store with it, permanently:
+// there is no account, no service and no route back to either, and a tab whose
+// only content is an apology is not parity with anything. MY APPS takes its
+// slot, which is an item Nickel has no equivalent of and this system needs.
+//
+// MY LIBRARY IS A FILE MANAGER, and it lights like any other destination.
+//
+// It was not, for one round. It launched KOReader at the books directory and
+// never lit, on the argument that KOReader already has a book library and a
+// second one here would be a worse implementation of the best-tested part of
+// the payload. That argument was right about the question it answered and the
+// question was the wrong one: "should we rebuild KOReader's LIBRARY" is not
+// "should this operating system be able to manage the files on its own card".
+// Every other Linux ink OS can. So My Library browses the card, opens a file
+// in whatever app claims it, and deletes what the reader is done with.
+//
+// MORE was a second door to Settings and carried nothing else. One door.
+//
+// The fifth item in the owner's photograph is NickelMenu, a third-party mod
+// rather than part of Nickel's design.
+component NavItem inherits Rectangle {
+    in property <int> icon;
+    in property <string> label;
+    in property <bool> active: false;
+    callback pressed();
+
+    width: Theme.nav-pitch;
+    height: Theme.nav-h;
+    background: transparent;
+
+    // EVERY ITEM IS INK. There was a tone here - ink for the item you are on
+    // and Theme.grey-mid for the other three - and it is gone. It was the last
+    // greyed thing in this UI and it is the thing the owner named first with
+    // the two devices side by side: stock's My Books, Discover, More and
+    // NickelMenu are the same black as its Home. Nothing in either bar is
+    // dimmed now; the only mark left is the slash on a radio that is off, and
+    // that says a radio is off rather than that a feature is missing.
+    //
+    // WHICH LEAVES TWO MARKS FOR THE ITEM YOU ARE ON, and they are both
+    // Nickel's: the glyph is FILLED and the label is set in the BOLD face
+    // (Theme.face-sans-bold). Weight rather than tone, so the bar reads as
+    // four live destinations with one of them current.
+    //
+    // ALL FOUR GLYPHS FILL, and for one round only the house did: `filled`
+    // was wired on IcHome alone, so My Library, My Apps and Settings each
+    // stood on a page whose glyph looked exactly like the three you were not
+    // on and only the label said otherwise. That is what the owner saw on
+    // build 294. What fill MEANS for each mark is drawn in ui/icons.slint,
+    // off the stock photographs; what this component owns is that every item
+    // asks for it on the same condition.
+
+    // Centred on Theme.nav-glyph-mid rather than hung from a box top, because
+    // the box grew in round 16c and a glyph that grows downward from a fixed
+    // top would push its own label off stock's line. The ink centre stays on
+    // stock's 44.5 whatever the box is; the label's cap starts 10px below its
+    // Text's own y, so nav-label-y's 69 puts it on stock's 79.5.
+    Rectangle {
+        x: (parent.width - Theme.bar-icon) / 2;
+        y: Theme.nav-glyph-mid - Theme.bar-icon / 2;
+        width: Theme.bar-icon;
+        height: Theme.bar-icon;
+        // These number GLYPHS, not slots. 2 is the compass, which has no item
+        // in this bar and is kept numbered so this list and icons.slint do
+        // not have to be renumbered against each other every time the set
+        // changes; 4 is My Apps, which Nickel has no glyph for at all.
+        if root.icon == 0: IcHome { size: Theme.bar-icon; tone: Theme.ink; filled: root.active; }
+        if root.icon == 1: IcBooks { size: Theme.bar-icon; tone: Theme.ink; filled: root.active; }
+        if root.icon == 3: IcMenu { size: Theme.bar-icon; tone: Theme.ink; filled: root.active; }
+        if root.icon == 4: IcApps { size: Theme.bar-icon; tone: Theme.ink; filled: root.active; }
+    }
+
+    // A LABEL. Four of these share the width of the panel, so a caption that
+    // grew would walk into its neighbour rather than off the page.
+    Text {
+        x: 0;
+        y: Theme.nav-label-y;
+        width: parent.width;
+        text: root.label;
+        font-family: root.active ? Theme.face-sans-bold : Theme.face-sans;
+        font-size: Theme.nav-label-size;
+        color: Theme.ink;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+export component NavBar inherits Rectangle {
+    // Which item is lit: "home", "library", "apps" or "settings". Every
+    // settings page counts as Settings, because a page you walked into from
+    // there is still that branch.
+    in property <string> active: "home";
+    callback go(string);
+
+    x: 0;
+    y: Theme.page-h - Theme.nav-h;
+    width: Theme.page-w;
+    height: Theme.nav-h;
+    background: Theme.paper;
+
+    // Full width, not margin to margin: this rule is the bar's own top edge,
+    // not a rule between two pieces of content.
+    Rectangle {
+        x: 0; y: 0;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    NavItem {
+        x: 0 * Theme.nav-pitch; y: 0;
+        icon: 0; label: "Home";
+        active: root.active == "home";
+        pressed => { root.go("home"); }
+    }
+    NavItem {
+        x: 1 * Theme.nav-pitch; y: 0;
+        icon: 1; label: "My Library";
+        active: root.active == "library";
+        pressed => { root.go("library"); }
+    }
+    NavItem {
+        x: 2 * Theme.nav-pitch; y: 0;
+        icon: 4; label: "My Apps";
+        active: root.active == "apps";
+        pressed => { root.go("apps"); }
+    }
+    NavItem {
+        x: 3 * Theme.nav-pitch; y: 0;
+        icon: 3; label: "Settings";
+        active: root.active == "settings";
+        pressed => { root.go("settings"); }
+    }
+}
+
+// --- page head -------------------------------------------------------------
+
+export component PageHead inherits Rectangle {
+    in property <string> title;
+    in property <bool> back: true;
+    /// The hairline under the title.
+    ///
+    /// Stock draws one on every page whose content is a list or a band, and
+    /// draws NONE on the Wi Fi network login page (IMG_2649), where what
+    /// follows the title is a sentence rather than a list. A rule under a
+    /// sentence reads as a heading for something that is not there.
+    in property <bool> rule: true;
+    callback back-pressed();
+
+    // The surface, for StatusBar's own reason above and with the same default.
+    in property <length> surface-w: Theme.page-w;
+
+    /// How much of the right-hand end of the bar something else has taken
+    /// (round 41c-2).
+    ///
+    /// The Notes app puts its Edit and Read toggle in this bar, and a title
+    /// that ran under it would elide into it rather than before it. Zero
+    /// everywhere else in this tree, so every other caller passes nothing and
+    /// the title ends on the page margin exactly as it always has.
+    in property <length> tail: 0px;
+
+    height: Theme.head-rule-y;
+    width: root.surface-w;
+
+    // Both sit below the status bar, which is 172px tall since its centre line
+    // was set from the stock photograph. See Theme.status-h.
+    if root.back: IcChevronBack {
+        x: Theme.margin + 4px;
+        y: 180px;
+        size: 46px;
+        tone: Theme.ink;
+    }
+
+    // A LABEL. About's title carries the OS name after it, so this one is
+    // composed rather than fixed, and it ends on the page margin like every
+    // other right edge in this UI.
+    Text {
+        x: root.back ? Theme.margin + 60px : Theme.margin;
+        y: 164px;
+        width: root.surface-w - Theme.margin - root.tail
+            - (root.back ? Theme.margin + 60px : Theme.margin);
+        text: root.title;
+        font-family: Theme.face-head;
+        font-size: Theme.size-head;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    if root.rule: Rectangle {
+        x: Theme.margin;
+        y: Theme.head-rule-y - 1px;
+        width: root.surface-w - 2 * Theme.margin;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    // Starts BELOW the status bar: that strip is declared later in MainWindow
+    // and wins the overlap, so the top 24px of this target used to drop the
+    // quick-settings sheet instead of going back.
+    if root.back: TouchArea {
+        x: 0; y: Theme.status-h;
+        width: 200px; height: 100px;
+        clicked => { root.back-pressed(); }
+    }
+}
+
+// --- a list page's own head ------------------------------------------------
+
+// THE HEAD MANAGE BOOKS DRAWS, as a component (round 59).
+//
+// Ruled 6 September 2026, from the bench: "Get books page header is not in
+// line with the design language, smaller font". Measured: Get books set
+// `calibre Library :: By Title` in the SANS at the status bar's size with its
+// ink on rows 157 to 210 and a hairline at 210, which is the tab strip's
+// register and not a page title's; Manage books - the reference - draws a
+// chevron and a title in the body serif at the page-title size, ink on 205 to
+// 248, with its hairline at 326.
+//
+// So Manage books' head moved out of `ManageScreen` into this file unchanged,
+// and Get books draws it. Two screens in one register with two sets of numbers
+// is two screens that drift apart the first time one of them is measured
+// again; src/bin/preview.rs compares the two renders band for band.
+//
+// IT IS NOT `PageHead`. That one is the settings pages' head - the display
+// serif at `size-head` with its rule on 264 - and this one is the LIST pages':
+// the body serif at 44 over a rule on `lib-top - 12`, with the 72 px between
+// them that My Library fills with its chip row. The two are different heads on
+// different pages and neither is a variant of the other.
+export component ListHead inherits Rectangle {
+    in property <string> title;
+    /// Where in the catalogue the rows come from, or empty. It sits after the
+    /// title on the title's own line when the line has room for it, and under
+    /// the title as a caps sub-line when it has not.
+    in property <string> crumb: "";
+    /// A count for the sub-line, or empty: `30 of 128`.
+    in property <string> count: "";
+    callback back-pressed();
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.lib-top;
+    background: transparent;
+
+    // The back control runs out to the bezel and is 104 px tall, which clears
+    // Onyx's 48 dp edge minimum with room. There is one way out of a list page
+    // and it is always the same one.
+    IcChevronBack {
+        x: Theme.margin;
+        y: Theme.lib-head-y + 8px;
+        size: 46px;
+        tone: Theme.ink;
+    }
+    TouchArea {
+        x: 0;
+        y: Theme.lib-head-y - 12px;
+        width: 180px;
+        height: 104px;
+        clicked => { root.back-pressed(); }
+    }
+
+    // THE ROOM THE TITLE HAS, and what the crumb costs beside it. A `rod` is a
+    // Text nothing draws: Slint is the only thing in this program that can
+    // measure a string in a face, and the question "does the crumb fit on this
+    // line" cannot be answered anywhere else.
+    property <length> head-x: 180px;
+    property <length> room: Theme.page-w - root.head-x - Theme.margin;
+    property <bool> inline: root.crumb != ""
+        && title-rod.preferred-width + crumb-rod.preferred-width <= root.room;
+
+    title-rod := Text {
+        visible: false;
+        text: root.title;
+        font-family: Theme.face-sans;
+        font-size: 44px;
+    }
+    crumb-rod := Text {
+        visible: false;
+        text: Theme.head-dot + root.crumb;
+        font-family: Theme.face-sans;
+        font-size: Theme.home-caps;
+    }
+
+    // A LABEL: the page's own name.
+    title := Text {
+        x: root.head-x;
+        y: Theme.lib-head-y;
+        width: root.inline ? min(self.preferred-width, root.room) : root.room;
+        height: 60px;
+        text: root.title;
+        font-family: Theme.face-sans;
+        font-size: 44px;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // A LABEL: the crumb, beside the title when it fits there.
+    //
+    // IN THE CAPS REGISTER, which is what the middle dot beside it belongs to
+    // and what every other caption on this device is set in - Home's own
+    // sub-line, a section band's label. It is typography in grey and not state
+    // in grey: the crumb says where the rows came from, and there is nothing
+    // here to press.
+    if root.inline: Text {
+        x: title.x + title.width;
+        y: Theme.lib-head-y;
+        width: root.room - title.width;
+        height: 60px;
+        text: Theme.head-dot + root.crumb;
+        font-family: Theme.face-sans;
+        font-size: Theme.home-caps;
+        color: Theme.grey-mid;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // And the sub-line under it, which carries the crumb when the title's line
+    // could not hold it, the count when the catalogue publishes one, and both
+    // joined by the same dot.
+    if !root.inline || root.count != "": Text {
+        x: root.head-x;
+        y: Theme.head-sub-y;
+        width: root.room;
+        height: 34px;
+        text: root.inline
+            ? root.count
+            : (root.count == "" ? root.crumb : root.crumb + Theme.head-dot + root.count);
+        font-family: Theme.face-sans;
+        font-size: Theme.home-caps;
+        color: Theme.grey-mid;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: 0;
+        y: Theme.lib-top - 12px;
+        width: Theme.page-w;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+}
+
+// --- section band ----------------------------------------------------------
+
+export component Band inherits Rectangle {
+    in property <string> label;
+    height: Theme.band-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+    background: Theme.paper;
+
+    // Bold Title Case on paper, without a stock-style filled section block.
+    Text {
+        x: 14px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 28px;
+        text: root.label;
+        font-family: Theme.face-sans-bold;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        overflow: elide;
+    }
+}
+
+// --- rows ------------------------------------------------------------------
+
+// A row of the settings list: a label, an optional value, an optional chevron.
+//
+// It had a `dim` property that dropped the label to the secondary grey for a
+// row the device could not back up. That is gone with the rest of the
+// availability tone (1 September): a row renders in ink and says what is true
+// in its VALUE, which is a reading rather than a mood.
+export component ListRow inherits Rectangle {
+    in property <string> label;
+    in property <length> label-inset: 0px;
+    in property <string> value;
+    /// The value's small print, under it and aligned with it.
+    ///
+    /// One caller: About's version row, which carries the commit the image was
+    /// made from. It is small print rather than a row of its own because it
+    /// identifies exactly the thing the value above it identifies, and a
+    /// second row would read as a second fact.
+    in property <string> sub: "";
+    /// The value is a CONTROL rather than a reading, so it is drawn like one:
+    /// serif, in ink, at the row's own size.
+    ///
+    /// Stock's Wi Fi connection page (IMG_2646) ends two of its rows in
+    /// "Connect" and "Edit", which are words you press rather than values the
+    /// device is reporting. Nickel sets them in italic serif; this image
+    /// carries three regular faces and no italic, and a fourth face for two
+    /// words is a trade for a later round to make on purpose, so the emphasis
+    /// here is weight and size rather than slope. What it must NOT be is the
+    /// secondary grey every other value uses: that grey means "this is a
+    /// reading", and a control wearing it is the availability tone coming back
+    /// in through the value column (DEVIATIONS 242).
+    /// Round 9e answered this: there IS an italic face now, so a value and a
+    /// control word differ in size and nothing else, and both are sloped ink.
+    /// The property survives because the two sizes are still different, and
+    /// because a caller reading `action: true` is saying something true about
+    /// the row.
+    in property <bool> action: false;
+    /// A row of a MENU rather than a row of a page: the twelve rows of stock's
+    /// Settings root (IMG_2543), which carry no chevron, no icon and no value,
+    /// and are set in the sloped face because the whole row is a link.
+    in property <bool> menu: false;
+    in property <bool> chevron: !root.menu;
+    in property <bool> rule: true;
+    callback pressed();
+
+    height: Theme.row-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+
+    // A LABEL, and it keeps whatever the value has not taken. Bound to the
+    // value's own left edge rather than to a fixed share of the row, so a
+    // short value leaves the label the whole row and a long one does not get
+    // climbed over.
+    Text {
+        x: root.label-inset;
+        y: 8px;
+        width: max(0px, value.x - Theme.row-gap - root.label-inset);
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // Sloped ink, hard against the right margin, at 36 or at the row size.
+    //
+    // It was sans 30 in the secondary grey until round 9e, on every page, and
+    // stock's is italic serif in full ink on every page. The grey stays where
+    // it belongs: captions and small print, the `sub` line below being the
+    // one caller left here.
+    // A VALUE, one line, anchored by its own width: see the idiom in
+    // theme.slint. Its right edge does not move while it fits.
+    value := Text {
+        width: min(self.preferred-width, parent.width - (root.chevron ? 46px : 0px)
+            - Theme.row-gap - Theme.row-label-min);
+        x: parent.width - self.width - (root.chevron ? 46px : 0px);
+        y: root.action ? 8px : 14px;
+        text: root.value;
+        font-family: Theme.face-sans;
+        font-size: root.action ? Theme.size-row : Theme.size-italic;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    // A VALUE too, under the one above and anchored the same way: About's
+    // version row carries the commit the image was made from.
+    if root.sub != "": Text {
+        width: min(self.preferred-width, parent.width - (root.chevron ? 46px : 0px)
+            - Theme.row-gap - Theme.row-label-min);
+        x: parent.width - self.width - (root.chevron ? 46px : 0px);
+        y: 56px;
+        text: root.sub;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.grey-soft;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    if root.chevron: IcChevronRight {
+        x: parent.width - 38px;
+        // 21, not 28: the glyph's ink runs y 5.5..18.5 of its 24 viewbox, so
+        // at size 46 it sits 10px lower than its element box suggests, and it
+        // was riding below the value text it belongs beside.
+        y: 21px;
+        size: 46px;
+        tone: Theme.grey-soft;
+    }
+
+    if root.rule: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// --- controls --------------------------------------------------------------
+
+// Nickel's settings on/off: a square box and the word. NOT a pill - the pill
+// is its drop-panel idiom (IMG_2499, IMG_2518, IMG_2524), while every settings
+// page uses this (IMG_2520, IMG_2509, IMG_2506).
+export component CheckRow inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    in property <bool> rule: false;
+    callback toggled();
+
+    height: Theme.row-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+
+    // A LABEL, bounded by the box it switches.
+    Text {
+        x: 0;
+        y: 8px;
+        width: max(0px, parent.width - 130px - Theme.row-gap);
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // 34 and 2px, off IMG_2506 and IMG_2509, where the box is a thin square
+    // about a third of the row's height rather than the heavy 42 with a 3px
+    // edge this drew before round 9e.
+    box := Rectangle {
+        x: parent.width - 130px;
+        y: 16px;
+        width: Theme.check-box;
+        height: Theme.check-box;
+        border-color: Theme.ink;
+        border-width: 2px;
+        background: Theme.paper;
+
+        if root.checked: Path {
+            width: Theme.check-box;
+            height: Theme.check-box;
+            viewbox-width: 42;
+            viewbox-height: 42;
+            stroke: Theme.ink;
+            stroke-width: 4px;
+            fill: transparent;
+            commands: "M 9 22 L 18 31 L 33 11";
+        }
+    }
+
+    // "On" whatever the box says, and that is stock rather than a slip:
+    // IMG_2509's "Dark Mode:" row carries an EMPTY box and the word "On"
+    // beside it. The word names the setting the box switches, so a box with
+    // no tick reads as "On: no" and never as a control that has gone missing.
+    // The state is in the tick, which is where a reader looks for it.
+    // A LABEL, and the one word this UI never translates away from a fixed
+    // box: it runs from its own x to the row's right edge.
+    Text {
+        x: parent.width - 70px;
+        y: 14px;
+        width: 70px;
+        text: "On";
+        font-family: Theme.face-sans;
+        font-size: Theme.size-italic;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // The hairline stock draws under this row when a paragraph follows it
+    // (IMG_2646). The property has been here since the row was written and
+    // drew nothing, which is the same class of fault as a control that takes
+    // no press: something that looks like it works and does not. It defaults
+    // to off, so no page that did not ask for it changes.
+    if root.rule: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+// The OTHER checkbox: the box on the LEFT with the name after it, and no word.
+//
+// CheckRow above is a SETTING - "Wi Fi:" on the left, the box and the word On
+// or Off hard against the right margin - and this is a CHOICE, which is a
+// different job and stock draws it differently. Its three uses are all on the
+// Wi-Fi surfaces: the Select All band and one row per remembered network on
+// Edit known networks (IMG_2647), and "Show password" on the login page
+// (IMG_2649). There is no On/Off word because a tick either is or is not
+// there, and the word would be answering a question nobody asked.
+//
+// `band` puts the row on the section band's own ground, which is what stock
+// does with Select All and nothing else.
+//
+// The tick is CheckRow's, at CheckRow's size, on the same 42px box: one tick
+// in this UI drawn one way, so the two surfaces cannot come to disagree about
+// what ticked looks like.
+export component TickRow inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    in property <bool> band: false;
+    in property <bool> rule: true;
+    callback toggled();
+
+    height: root.band ? 80px : Theme.row-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+    background: transparent;
+
+    box := Rectangle {
+        x: 14px;
+        y: (parent.height - Theme.check-box) / 2;
+        width: Theme.check-box;
+        height: Theme.check-box;
+        border-color: Theme.ink;
+        border-width: 2px;
+        background: Theme.paper;
+
+        if root.checked: Path {
+            width: Theme.check-box;
+            height: Theme.check-box;
+            viewbox-width: 42;
+            viewbox-height: 42;
+            stroke: Theme.ink;
+            stroke-width: 4px;
+            fill: transparent;
+            commands: "M 9 22 L 18 31 L 33 11";
+        }
+    }
+
+    // A LABEL. The zone list puts city names here, which are the reader's
+    // language rather than ours.
+    Text {
+        x: 84px;
+        y: 0;
+        width: max(0px, parent.width - 84px - Theme.row-gap);
+        height: parent.height;
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.rule: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+// Nickel's drop-panel switch: a pill, not the square box above (IMG_2499,
+// IMG_2518, IMG_2524). Off is an outlined pill rather than a grey one, so both
+// states hold in two levels.
+//
+// There is no unavailable state. A pill had one - drawn in the hairline grey
+// with no touch area - and it has been taken out along with the rest of the
+// availability tone: an off switch is drawn OFF, in full ink, exactly as stock
+// draws it, and it always takes the press. What the device then does with that
+// press is the device's business, and the bar reports it: ask for a radio that
+// cannot come up and the switch reports your intent while the icon above stays
+// crossed out.
+export component Pill inherits Rectangle {
+    in-out property <bool> on: false;
+    callback toggled();
+
+    width: 96px;
+    height: 50px;
+    border-radius: 25px;
+    background: root.on ? Theme.ink : Theme.paper;
+    border-color: Theme.ink;
+    border-width: 3px;
+
+    Rectangle {
+        x: root.on ? parent.width - 44px : 6px;
+        y: 6px;
+        width: 38px;
+        height: 38px;
+        border-radius: 19px;
+        background: Theme.paper;
+        border-color: root.on ? Theme.paper : Theme.ink;
+        border-width: 3px;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => {
+            root.on = !root.on;
+            root.toggled();
+        }
+    }
+}
+
+// The pager a settings page grows when it has more rows than a screen holds:
+// "Page 1 of 2" in the sloped face beside the title, and a chevron at each
+// foot corner where there is somewhere to go (IMG_2506).
+//
+// It is My Library's pager, at My Library's coordinates, because a reader who
+// has learned to page one list should not have to learn a second gesture for
+// another. The label moves up beside the page title, which is where stock
+// puts it on a settings page and where there is room for it.
+export component Pager inherits Rectangle {
+    in property <int> page: 0;
+    in property <int> pages: 1;
+    callback stepped(int);
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+
+    // A VALUE, one line, anchored by its own width.
+    if root.pages > 1: Text {
+        width: min(self.preferred-width, Theme.row-value-w);
+        x: Theme.page-w - Theme.margin - self.width;
+        y: 186px;
+        text: "Page " + (root.page + 1) + " of " + root.pages;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-italic;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    if root.page > 0: IcChevronBack {
+        x: Theme.margin;
+        y: Theme.pager-y;
+        size: Theme.pager-glyph;
+        tone: Theme.ink;
+    }
+    if root.page > 0: TouchArea {
+        x: Theme.margin - 20px;
+        y: Theme.pager-touch-y;
+        width: Theme.pager-touch-w;
+        height: Theme.pager-touch-h;
+        clicked => { root.stepped(-1); }
+    }
+    if root.page < root.pages - 1: IcChevronRight {
+        x: Theme.page-w - Theme.margin - Theme.pager-glyph;
+        y: Theme.pager-y;
+        size: Theme.pager-glyph;
+        tone: Theme.ink;
+    }
+    if root.page < root.pages - 1: TouchArea {
+        x: Theme.page-w - Theme.margin - 160px;
+        y: Theme.pager-touch-y;
+        width: Theme.pager-touch-w;
+        height: Theme.pager-touch-h;
+        clicked => { root.stepped(1); }
+    }
+}
+
+// The paging bar down the right-hand edge (screen_002, screen_003).
+//
+// A chevron at each end, a two pixel track between them and a hollow thumb
+// whose height is the track's over the number of pages. It is drawn only when
+// there is more than one page, which is why the rows either side of it are
+// laid out to `lib-content-right` whether it is there or not: a list that
+// changed width when it grew past one page would move every row on the glass.
+//
+// SHARED FURNITURE, which is why it is here and not in ui/library.slint.
+// Round 23 measured it off stock's My Books; round 24 gave My Apps the same
+// bar, because stock pages a grid of tiles exactly this way and a second copy
+// of it is how two paged screens end up with the thumb in two places.
+//
+// ROUND 36 MADE IT THE ONLY PAGER THIS DEVICE HAS, and gave it the two
+// gestures a bar is expected to answer:
+//
+//   the chevrons      one page, either way, from wherever the reader is
+//   a tap on the track  the page at that height, at once
+//   a drag on the thumb one page per thumb-height of travel
+//
+// The thumb follows the finger while it is down and the PAGE is delivered when
+// the finger lifts, which is one repaint per gesture rather than one per
+// millimetre: on this panel a page redrawn under a moving finger is a whole
+// GC16 the reader is waiting behind. `to-page` is the only callback, so a
+// chevron, a track tap, a thumb drag, a page key and a swipe are one code path
+// on every screen that draws this.
+//
+// THE GEOMETRY IS A PROPERTY and defaults to My Library's rail, which is where
+// every full page screen draws it. The reader's sheets and its dictionary
+// panel have their own column and their own height, and a second copy of this
+// component for them is exactly how two paged surfaces end up with two
+// different drags.
+export component PagingBar inherits Rectangle {
+    in property <int> page: 0;
+    in property <int> pages: 1;
+    /// The COLUMN's centre line: the two chevrons and every target below are
+    /// centred on it. The track and the thumb carry their own x because stock
+    /// centres neither on the other - `lib-rail-x` is 1187 where the track is
+    /// 1193 - and half a pixel of arithmetic here would move both.
+    in property <length> cx: Theme.lib-rail-track-x;
+    in property <length> track-x: Theme.lib-rail-track-x;
+    in property <length> thumb-x: Theme.lib-rail-x;
+
+    /// THE LIST THIS BAR IS FOR (round 60): its first row's top, its pitch,
+    /// how many rows a page holds, and the two edges the bar may not cross.
+    ///
+    /// Ruled 6 September 2026: "the rail spans the rows exactly". So a caller
+    /// hands over the LIST and the four coordinates below are worked out here,
+    /// once, rather than each screen placing a bar against its own rows by
+    /// hand - which is how Manage books ended up with a rail that reached 130
+    /// px past its last row and a bench asking whether a row had gone missing.
+    ///
+    /// The defaults are My Library's own list, which is where most of the full
+    /// page screens draw it.
+    in property <length> list-top: Theme.lib-list-top;
+    in property <length> list-pitch: Theme.lib-list-row;
+    in property <int> list-rows: Theme.lib-list-rows;
+    /// The hairline under the page's head, or under its chip line: the up
+    /// chevron is not drawn above this.
+    in property <length> head-floor: Theme.lib-chip-floor;
+    /// And where the paper under the list runs out: the navigation bar's top
+    /// on a full launcher page, or whatever a page puts under its list.
+    in property <length> foot-ceiling: Theme.list-floor;
+
+    /// The last row's hairline, which is where the rows stop.
+    out property <length> list-bottom: root.list-top + root.list-rows * root.list-pitch;
+
+    /// Where the two chevrons sit, and whether there are any: a panel with a
+    /// short column has room for a thumb and not for a glyph at each end of it.
+    in property <bool> chevrons: true;
+    // OUTSIDE THE ROWS WHERE THE PAGE HAS THE PAPER, and inside the first and
+    // the last row where it has not. See ui/theme.slint's `lib-rail-chev-in-up`
+    // for why the second case is stock's own arrangement rather than a
+    // fallback this file invented.
+    //
+    // OFF THE LIST AND NOT OFF THE TRACK since round 60b, which is the other
+    // way round from round 60 and is what lets the TRACK be placed off these
+    // two. The three callers that hand this component a track of their own -
+    // the reader's dictionary panel, its sheets and its settings pages - each
+    // set `chevrons: false` or set both rows themselves, so none of them
+    // wanted a chevron derived from a track anyway.
+    in property <length> up-y: root.list-top - Theme.lib-rail-chev-up >= root.head-floor
+        ? root.list-top - Theme.lib-rail-chev-up
+        : root.list-top + Theme.lib-rail-chev-in-up;
+    in property <length> down-y: root.list-bottom + Theme.lib-rail-chev-down
+            + Theme.lib-rail-chev-ink <= root.foot-ceiling
+        ? root.list-bottom + Theme.lib-rail-chev-down
+        : root.list-bottom - Theme.lib-rail-chev-in-down;
+
+    /// THE TRACK RUNS BETWEEN THE CHEVRONS AND NEVER THROUGH THEM (round 60b).
+    ///
+    /// Round 60 made the track the rows exactly and hung the chevrons off it;
+    /// on every list whose rows fill the page that ran the track straight
+    /// through both glyphs and put the thumb's outline over the upper one.
+    /// From the bench, 6 September 2026: "chevrons render over scroll in all
+    /// pages that have scroll bar". So the track begins stock's own 68 under
+    /// the up chevron's ink and ends stock's own 54 above the down chevron's,
+    /// and the thumb - whose travel IS the track - clears them with it.
+    ///
+    /// Hand this My Library's own list and stock's own track comes back: its
+    /// chevrons are on 371 and 1472, so the track is 439 to 1418, which is
+    /// where screen_002 has it to the pixel.
+    in property <length> track-y: root.up-y + Theme.lib-rail-chev-up;
+    in property <length> track-h: root.down-y - Theme.lib-rail-chev-down - root.track-y;
+    /// How wide the track and the thumb are drawn.
+    in property <length> track-w: Theme.lib-rail-track-w;
+    in property <length> thumb-w: Theme.lib-rail-w;
+    in property <length> glyph: Theme.lib-rail-glyph-size;
+    in property <length> glyph-up: Theme.lib-rail-glyph-up;
+    in property <length> glyph-down: Theme.lib-rail-glyph-down;
+    in property <length> touch-w: Theme.lib-rail-touch-w;
+    in property <length> touch-h: Theme.lib-rail-touch-h;
+    /// The page the reader asked for, zero based and already inside the list.
+    callback to-page(int);
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+
+    // A finger on the track: where it went down, which page it went down on,
+    // and which page it is over now. All private - the caller sees a page when
+    // the finger lifts and never before.
+    private property <bool> dragging: false;
+    private property <length> grab-y: 0px;
+    private property <int> grab-page: 0;
+    private property <int> live: 0;
+    private property <int> shown: root.dragging ? root.live : root.page;
+    private property <length> thumb-h: root.track-h / max(root.pages, 1);
+    private property <length> thumb-y: root.track-y + root.track-h * root.shown / max(root.pages, 1);
+
+    // The page whose band of the track a height falls in. The track is cut
+    // into `pages` equal bands, which is exactly the thumb's own height, so
+    // the page under the finger is the page the thumb would be showing if it
+    // were there.
+    //
+    // `my` is measured from the TOP OF THE TRACK, because that is where the
+    // area below has its own origin and `mouse-y` is an area's own coordinate.
+    pure function page-at(my: length) -> int {
+        return Math.clamp(Math.floor(my / root.thumb-h), 0, root.pages - 1);
+    }
+
+    // BOTH CHEVRONS ON EVERY PAGE (round 26). Stock draws its top chevron
+    // greyed out on page one; the house rule is that everything drawn is at
+    // full ink weight, so ours is drawn in ink wherever the reader is and a
+    // tap on it on the first page does nothing at all. The guard is on the
+    // callback rather than on the glyph, which is the difference between a
+    // control that is there and says nothing to do and a control that is
+    // missing from the bar until you have already paged once.
+    if root.chevrons: IcChevronUp {
+        x: root.cx - root.glyph / 2;
+        y: root.up-y - root.glyph-up;
+        size: root.glyph;
+        tone: Theme.ink;
+    }
+    Rectangle {
+        x: root.track-x;
+        y: root.track-y;
+        width: root.track-w;
+        height: root.track-h;
+        background: Theme.ink;
+    }
+
+    // The thumb, hollow, so the track shows through it exactly as stock's does.
+    Rectangle {
+        x: root.thumb-x;
+        y: root.thumb-y;
+        width: root.thumb-w;
+        height: root.thumb-h;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 2px;
+        border-radius: root.thumb-w / 2;
+    }
+
+    // And the same at the other end, for the same reason: the last page keeps
+    // its lower chevron and a tap on it does nothing.
+    if root.chevrons: IcChevronDown {
+        x: root.cx - root.glyph / 2;
+        y: root.down-y - root.glyph-down;
+        size: root.glyph;
+        tone: Theme.ink;
+    }
+    // THE TRACK ITSELF, and the two chevrons' targets AFTER it (round 60).
+    //
+    // The GLYPHS are outside the track again since round 60b, but the two
+    // TARGETS are 130 px tall against a chevron 15 px of ink high, so the
+    // lower one still reaches 11 rows into the foot of the track: My
+    // Library's ends on 1418 and that target begins on 1407. A later sibling
+    // takes the press in Slint, so the two chevron targets are declared after
+    // this one and those eleven rows step on one page rather than jumping.
+    // The track keeps every row the chevrons do not, which is now all but
+    // eleven of it.
+    //
+    // A press that lands ON the thumb drags it from where it is; a press that
+    // lands anywhere else on the track moves the thumb there first and then
+    // drags from THAT. Either way the arithmetic afterwards is one page per
+    // thumb-height of travel, because the thumb's height IS one page's share
+    // of the track.
+    ta := TouchArea {
+        x: root.cx - root.touch-w / 2;
+        y: root.track-y;
+        width: root.touch-w;
+        height: root.track-h;
+
+        moved => {
+            if (ta.pressed) {
+                root.live = Math.clamp(
+                    root.grab-page
+                        + Math.round((ta.mouse-y - root.grab-y) / root.thumb-h),
+                    0, root.pages - 1);
+            }
+        }
+
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                // ASKED OF `page` AND NOT OF `thumb-y`, and it is not a
+                // shorthand: `thumb-y` follows `shown`, `shown` follows
+                // `dragging`, and setting `dragging` first would test the
+                // finger against wherever the LAST gesture left the thumb.
+                // That is a real fault and it was measured: a tap above the
+                // thumb on page two landed inside the thumb's page one box and
+                // was read as the start of a drag that went nowhere.
+                if (ta.mouse-y >= root.track-h * root.page / max(root.pages, 1)
+                    && ta.mouse-y <= root.track-h * (root.page + 1) / max(root.pages, 1)) {
+                    // On the thumb: it stays under the finger it started under.
+                    root.grab-page = root.page;
+                } else {
+                    // On the track: the thumb comes to the finger at once, and
+                    // the drag carries on from there.
+                    root.grab-page = root.page-at(ta.mouse-y);
+                }
+                root.grab-y = ta.mouse-y;
+                root.live = root.grab-page;
+                root.dragging = true;
+            }
+            if (e.kind == PointerEventKind.up) {
+                root.dragging = false;
+                if (root.live != root.page) { root.to-page(root.live); }
+            }
+            // A gesture the system took away leaves the thumb on the page the
+            // reader is actually on, not where their finger last was.
+            if (e.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            }
+        }
+    }
+
+    if root.chevrons: TouchArea {
+        x: root.cx - root.touch-w / 2;
+        y: root.up-y - root.touch-h / 2;
+        width: root.touch-w;
+        height: root.touch-h;
+        clicked => { if (root.page > 0) { root.to-page(root.page - 1); } }
+    }
+
+    if root.chevrons: TouchArea {
+        x: root.cx - root.touch-w / 2;
+        y: root.down-y - root.touch-h / 2;
+        width: root.touch-w;
+        height: root.touch-h;
+        clicked => { if (root.page < root.pages - 1) { root.to-page(root.page + 1); } }
+    }
+}
+
+// --- the four rows round 9e added ------------------------------------------
+
+// A row whose right-hand end is a WORD YOU PRESS and not a value: "Join a Wi
+// Fi network: Connect", "Edit Wi Fi networks: Edit", "Bluetooth device alias:
+// Kobo Libra 2 Edit" (IMG_2646, IMG_2636).
+//
+// No chevron. Stock keeps the chevron for a row that walks to a page and uses
+// the bare word for a row that acts where it stands, and the whole row is the
+// target either way, so the difference is what it looks like rather than what
+// it takes.
+export component LinkRow inherits Rectangle {
+    in property <string> label;
+    /// The word to press. "Connect", "Edit", "Start".
+    in property <string> link;
+    /// What sits between the two, when the row is reporting something as well
+    /// as offering an action: the alias row shows the name, then "Edit".
+    in property <string> value: "";
+    in property <bool> rule: true;
+    callback pressed();
+
+    height: Theme.row-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+
+    // What the two on the right may take between them, with the label's floor
+    // left standing.
+    property <length> word-max: 300px;
+    property <length> value-max: root.width - root.word-max - 2 * Theme.row-gap
+        - Theme.row-label-min;
+
+    // A LABEL. What the tail takes is reserved rather than measured, because
+    // the reading between the label and the word sits inside an `if` and an
+    // element in one cannot be referred to from outside it. The reserve is
+    // exactly the cap that reading is clamped at, plus its gap.
+    Text {
+        x: 0;
+        y: 8px;
+        width: max(0px, word.x - Theme.row-gap
+            - (root.value == "" ? 0px : root.value-max + Theme.row-gap));
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // A LABEL, and the one you press: "Connect", "Edit", "Start". Three
+    // hundred is about fifteen characters of the row face, which is more than
+    // any verb this UI puts here.
+    word := Text {
+        width: min(self.preferred-width, root.word-max);
+        x: parent.width - self.width;
+        y: 8px;
+        text: root.link;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    // A VALUE, one line, anchored off the word's left edge.
+    if root.value != "": Text {
+        width: min(self.preferred-width, root.value-max);
+        x: word.x - self.width - Theme.row-gap;
+        y: 14px;
+        text: root.value;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-italic;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    if root.rule: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// The pill on a PAGE, with the word beside it: "Use 24-hour format ON"
+// (IMG_2544), "Bluetooth ON" (IMG_2636).
+//
+// The word is the state in caps sans and the pill is the control, which is
+// stock's arrangement and reads better than either alone on a panel with two
+// levels: the word survives a glance, the pill survives a photograph.
+export component PillRow inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> on: false;
+    in property <bool> rule: false;
+    callback toggled();
+
+    height: Theme.row-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+
+    // A LABEL, bounded by the word beside the pill.
+    Text {
+        x: 0;
+        y: 8px;
+        width: max(0px, state.x - Theme.row-gap);
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // A LABEL of one word, in a box wide enough for either of the two it can
+    // hold. Its right edge is where it always was.
+    state := Text {
+        width: 70px;
+        x: parent.width - 96px - 28px - self.width;
+        y: 30px;
+        text: root.on ? "ON" : "OFF";
+        font-family: Theme.face-sans;
+        font-size: 28px;
+        color: Theme.grey-mid;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    pill := Pill {
+        x: parent.width - 96px;
+        y: 27px;
+        on <=> root.on;
+        toggled => { root.toggled(); }
+    }
+
+    if root.rule: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+}
+
+// The chooser's closed head: "Refresh the screen every:" then the current
+// option in the sloped face, then a small chevron (IMG_2507, IMG_2510).
+//
+// Open, the value's box inverts - ink ground, paper letters, the chevron
+// turned over - which is exactly what IMG_2528 shows and is the only place in
+// this UI where paper text sits on ink outside the navigation bar's own lit
+// item. The LIST is a separate component so it can be drawn as a layer over
+// the page rather than inside the row, which is what keeps the page under it
+// from repainting when it opens.
+export component DropRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> open: false;
+    in property <bool> rule: true;
+    callback pressed();
+
+    height: Theme.row-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+
+    // A LABEL, bounded by the chooser's own box.
+    Text {
+        x: 0;
+        y: 8px;
+        width: max(0px, box.x - Theme.row-gap);
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // The inverted ground, drawn under the word and the chevron together so
+    // the two invert as one control.
+    box := Rectangle {
+        x: parent.width - self.width;
+        width: word.width + 28px + 20px;
+        y: 6px;
+        height: 62px;
+        background: root.open ? Theme.ink : transparent;
+    }
+
+    // A VALUE, one line. The box above is drawn round whatever width this
+    // comes out at, so clamping it here is what keeps the control from
+    // growing across the label.
+    word := Text {
+        width: min(self.preferred-width,
+            parent.width - 48px - Theme.row-gap - Theme.row-label-min);
+        x: box.x + 10px;
+        y: 14px;
+        text: root.value;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-italic;
+        color: root.open ? Theme.paper : Theme.ink;
+        overflow: elide;
+    }
+
+    if !root.open: IcChevronDown {
+        x: box.x + box.width - 28px;
+        y: 22px;
+        size: 28px;
+        tone: Theme.ink;
+    }
+    if root.open: IcChevronUp {
+        x: box.x + box.width - 28px;
+        y: 22px;
+        size: 28px;
+        tone: Theme.paper;
+    }
+
+    if root.rule: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// The same chooser, as a compact control rather than a row: "Filter: All" and
+// "Sort: Recent" with a chevron after each, side by side (IMG_2527).
+//
+// It is its own component rather than a narrow DropRow because a DropRow runs
+// margin to margin by definition - that is what makes a settings page look
+// like one - and these two share a line.
+export component DropChip inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> open: false;
+    callback pressed();
+
+    width: 10px + label-width.width + 10px + word.width + 8px + 28px + 10px;
+    height: 62px;
+    background: root.open ? Theme.ink : transparent;
+
+    // A LABEL, in the box the measure below reports. The two are the same
+    // string at the same size, so the chip's ground and its letters are cut
+    // at the same place.
+    Text {
+        x: 10px;
+        y: 0;
+        width: label-width.width;
+        height: parent.height;
+        text: root.label + ":";
+        font-family: Theme.face-sans;
+        font-size: 30px;
+        color: root.open ? Theme.paper : Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // A VALUE, one line. Capped so an option nobody expected cannot grow the
+    // chip across the page: the chip's own width is built out of this.
+    word := Text {
+        width: min(self.preferred-width, 300px);
+        x: 10px + label-width.width + 10px;
+        y: 0;
+        height: parent.height;
+        text: root.value;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-italic;
+        color: root.open ? Theme.paper : Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // The label's own width, measured once. A Text cannot report its width to
+    // a sibling that is laid out before it, so this is the same string drawn
+    // nowhere, purely to be measured.
+    //
+    // NOT one of the three kinds, and the one Text in this file that is on
+    // tests/41's allow-list: it is never drawn, and a wrap or an ellipsis in
+    // it would be a measurement of something other than the string. It is
+    // capped, though, because the chip is built out of what it reports.
+    label-width := Text {
+        x: 0;
+        y: 0;
+        width: min(self.preferred-width, 240px);
+        visible: false;
+        text: root.label + ":";
+        font-family: Theme.face-sans;
+        font-size: 30px;
+    }
+
+    if !root.open: IcChevronDown {
+        x: word.x + word.width + 8px;
+        y: (parent.height - 28px) / 2;
+        size: 28px;
+        tone: Theme.ink;
+    }
+    if root.open: IcChevronUp {
+        x: word.x + word.width + 8px;
+        y: (parent.height - 28px) / 2;
+        size: 28px;
+        tone: Theme.paper;
+    }
+
+    TouchArea {
+        x: 0; y: -20px; width: parent.width; height: parent.height + 40px;
+        clicked => { root.pressed(); }
+    }
+}
+
+// The options, as a LAYER over the whole page.
+//
+// It is built the way ConfirmDelete is and for the same panel reason: a box
+// that opens inside its row makes the rows under it move, and moving rows on
+// this glass is a full repaint of the page for a control that is about to
+// close again. Declared last in a screen so it sits over everything, it damages
+// its own rectangle and nothing else.
+//
+// Anything outside it closes it, which is stock's behaviour and is also the
+// forgiving one: the finger that opened this is somewhere near the row, and a
+// stray tap should put the chooser away rather than pick an option nobody
+// wanted.
+export component DropList inherits Rectangle {
+    in property <[string]> options;
+    /// Which option is the current one, by index. Below zero for none.
+    in property <int> current: -1;
+    /// The top-left of the box, in page coordinates: the row's own value box.
+    in property <length> box-x;
+    in property <length> box-y;
+    in property <length> box-w: 390px;
+    callback picked(int);
+    callback dismissed();
+
+    x: 0;
+    y: 0;
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.dismissed(); }
+    }
+
+    Rectangle {
+        x: root.box-x;
+        y: root.box-y;
+        width: root.box-w;
+        height: root.options.length * 94px;
+        background: Theme.paper;
+        border-color: Theme.ink;
+        border-width: 2px;
+
+        for option[i] in root.options: Rectangle {
+            x: 0;
+            y: i * 94px;
+            width: parent.width;
+            height: 94px;
+            background: transparent;
+
+            if i == root.current: IcTick {
+                x: 16px;
+                y: (94px - 30px) / 2;
+                size: 30px;
+                tone: Theme.ink;
+            }
+
+            Text {
+                x: 62px;
+                y: 0;
+                width: parent.width - 62px - 16px;
+                height: 94px;
+                text: option;
+                font-family: Theme.face-sans;
+                font-size: Theme.size-italic;
+                color: Theme.ink;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if i > 0: Rectangle {
+                y: 0;
+                width: parent.width;
+                height: Theme.hairline;
+                background: Theme.grey-rule;
+            }
+
+            TouchArea {
+                x: 0; y: 0; width: parent.width; height: parent.height;
+                clicked => { root.picked(i); }
+            }
+        }
+    }
+}
+
+// Brightness uses outline/filled suns; warmth uses outline/filled moons.
+// `none` is a track with no button at that end.
+export enum SliderEnd { none, sun-small, sun-large, moon-empty, moon-filled }
+
+// One end of a slider: the glyph, centred in a target big enough to hit.
+//
+// Private to this file. The button and the track have to agree about the
+// gutter, and a second definition of that agreement is how the two would drift
+// apart.
+component SliderButton inherits Rectangle {
+    in property <SliderEnd> kind: SliderEnd.none;
+    callback pressed();
+
+    width: Theme.tap-edge-min;
+    height: Theme.tap-edge-min;
+
+    // Sizes carried over from the two surfaces this replaces, so the page and
+    // the quick-settings card now draw one set rather than two.
+    if root.kind == SliderEnd.sun-small: IcSun {
+        x: (parent.width - 54px) / 2; y: (parent.height - 54px) / 2;
+        size: 54px; filled: false;
+    }
+    if root.kind == SliderEnd.sun-small: IcSunRays {
+        x: (parent.width - 54px) / 2; y: (parent.height - 54px) / 2;
+        size: 54px;
+    }
+    if root.kind == SliderEnd.sun-large: IcSun {
+        x: (parent.width - 62px) / 2; y: (parent.height - 62px) / 2;
+        size: 62px; filled: true;
+    }
+    if root.kind == SliderEnd.sun-large: IcSunRays {
+        x: (parent.width - 62px) / 2; y: (parent.height - 62px) / 2;
+        size: 62px;
+    }
+    if root.kind == SliderEnd.moon-empty || root.kind == SliderEnd.moon-filled: IcMoon {
+        x: (parent.width - 52px) / 2; y: (parent.height - 52px) / 2;
+        size: 52px; filled: root.kind == SliderEnd.moon-filled;
+    }
+
+    if root.kind != SliderEnd.none: TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// Nickel's frontlight slider (IMG_2499): a filled track, a round knob, and a
+// button at each end. Deliberately not the -/+ pair from the Aa panel, which is
+// its idiom for stepped TEXT settings.
+//
+// ONE implementation, four tracks: brightness and warmth on the Frontlight page
+// and the same two on the quick-settings card. The end glyphs and the step size
+// are properties, so a surface chooses what its buttons do and cannot choose
+// how big they are or how they behave.
+//
+// THREE WAYS TO SET A VALUE, and they are not the same event:
+//
+//   - tap the track      jump to that position, committed at once
+//   - drag the knob      the knob follows the finger and `dragged` fires per
+//                        move; `moved` commits on release
+//   - tap an end button  step by `step-percent`, clamped, committed at once
+//
+// `moved` is the reader's decision and the caller writes it back into the
+// property it came from. `dragged` is the finger passing through: the caller
+// applies it to the hardware and does NOT write it back, which is what keeps a
+// drag's repaint inside this component's own rectangle instead of dragging the
+// percentage label above it into the damage rect.
+export component Slider inherits Rectangle {
+    in property <float> value: 0.0;
+    // The gutter each end keeps. Theme.slider-gutter where there is a button.
+    in property <length> track-left: 0px;
+    in property <length> track-right: 0px;
+    // What one press of an end button does, in whole percent. Brightness steps
+    // by 1 and warmth by 10, which is stock's own pair.
+    in property <int> step-percent: 1;
+    in property <SliderEnd> end-left: SliderEnd.none;
+    in property <SliderEnd> end-right: SliderEnd.none;
+    callback moved(float);
+    callback dragged(float);
+
+    // Whether a finger is currently down on the track, and where it is. Both
+    // private: the caller sees committed values through `moved` and live ones
+    // through `dragged`, and never this.
+    private property <bool> dragging: false;
+    private property <float> live: 0.0;
+    // What the fill and the knob draw. During a drag that is the finger, which
+    // the caller has not written back into `value` yet.
+    private property <float> shown: root.dragging ? root.live : root.value;
+
+    height: Theme.slider-h;
+
+    // A position along the track, in the track's own coordinates, as a value.
+    function value-at(mx: length) -> float {
+        return Math.clamp(mx / track.width, 0.0, 1.0);
+    }
+
+    // One step, in WHOLE PERCENT, so the button lands on the number the label
+    // beside it shows. Stepping a 0..1 float by 0.01 would drift off the whole
+    // percents the frontlight table is indexed by within a few presses.
+    function stepped(direction: int) -> float {
+        return Math.clamp(
+            (Math.round(root.value * 100) + direction * root.step-percent) / 100,
+            0.0, 1.0);
+    }
+
+    track := Rectangle {
+        x: root.track-left;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - root.track-left - root.track-right;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.grey-rule;
+    }
+
+    Rectangle {
+        x: track.x;
+        y: track.y;
+        width: track.width * root.shown;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.ink;
+    }
+
+    Rectangle {
+        x: track.x + track.width * root.shown - 26px;
+        y: (parent.height - 52px) / 2;
+        width: 52px;
+        height: 52px;
+        border-radius: 26px;
+        background: Theme.paper;
+        border-color: Theme.ink;
+        border-width: 4px;
+    }
+
+    ta := TouchArea {
+        x: track.x;
+        y: 0;
+        width: track.width;
+        height: parent.height;
+
+        // The knob follows the finger, and the light follows the knob.
+        //
+        // It used to commit only on release, for the stated reason that a
+        // repaint per move would cost a full GC16 per frame. That reason has
+        // been measured rather than assumed since (DEVIATIONS 234): the rect
+        // is not two-level, so it does resolve to GC16 - but the launcher does
+        // not WAIT for the panel, the loop coalesces every touch sample that
+        // arrived into one repaint, and the value the finger is on reaches the
+        // hardware whether or not the knob has caught up. A dragged frontlight
+        // that changes the light is worth more than a knob that does not move.
+        moved => {
+            if (ta.pressed) {
+                root.live = root.value-at(ta.mouse-x);
+                root.dragging = true;
+                root.dragged(root.live);
+            }
+        }
+
+        pointer-event(e) => {
+            // Down puts the knob under the finger at once, so a press that
+            // becomes a drag does not start with the knob somewhere else.
+            if (e.kind == PointerEventKind.down) {
+                root.live = root.value-at(ta.mouse-x);
+                root.dragging = true;
+                root.dragged(root.live);
+            }
+            if (e.kind == PointerEventKind.up) {
+                root.dragging = false;
+                root.moved(root.value-at(ta.mouse-x));
+            }
+            // A cancelled gesture leaves the knob where the value is, not
+            // where the finger was when the system took the touch away - and
+            // puts the light back there too, since the drag has already been
+            // applying itself to the hardware.
+            if (e.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+                root.dragged(root.value);
+            }
+        }
+    }
+
+    // AFTER the track's touch area, so that where the gutter and the track
+    // meet the button wins. With Theme.slider-gutter they do not overlap at
+    // all; declaring them in this order means a surface that sets a smaller
+    // gutter gets a button that still works rather than one a fingertip can
+    // fall through.
+    SliderButton {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        kind: root.end-left;
+        pressed => { root.moved(root.stepped(-1)); }
+    }
+
+    SliderButton {
+        x: parent.width - self.width;
+        y: (parent.height - self.height) / 2;
+        kind: root.end-right;
+        pressed => { root.moved(root.stepped(1)); }
+    }
+}
+
+// Nickel explains its settings in running serif under the control
+// (IMG_2520, IMG_2506).
+export component Para inherits Rectangle {
+    in property <[string]> lines;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+    height: stack.preferred-height;
+
+    // RUNNING LINES, and round 16b changed how they advance.
+    //
+    // They were PLACED, at i * 42px, with the note that a VerticalLayout with
+    // no height of its own did not stack them - the first line landed and the
+    // rest piled up elsewhere on the page. That is still true of a layout with
+    // no geometry, and the fix is to give it some: it is bound to the width
+    // this component already has and to its own preferred height, and this
+    // component's height follows it.
+    //
+    // THE 42px PITCH SURVIVES, as spacing rather than as an offset. The gap is
+    // 42 minus what one line of this face at this size actually measures, so a
+    // paragraph whose lines all fit is drawn on exactly the pitch it was drawn
+    // on before and not one pixel elsewhere. A line that WRAPS is now two line
+    // boxes tall, and everything under it moves down by the difference instead
+    // of being printed over.
+    //
+    // A negative gap is impossible: max() holds it at zero, which is what a
+    // face too tall for the pitch would deserve.
+    stack := VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: self.preferred-height;
+        alignment: start;
+        spacing: max(0px, 42px - one-line.preferred-height);
+
+        for line in root.lines: Text {
+            text: line;
+            font-family: Theme.face-sans;
+            font-size: 30px;
+            color: Theme.grey-mid;
+            wrap: word-wrap;
+        }
+    }
+
+    // One line of the face, at the size the lines above are set in, drawn
+    // nowhere. The pitch is the only thing this UI knows about a paragraph
+    // that the font does not, and the two have to be subtracted from each
+    // other somewhere. On tests/41's allow-list with the chip's measure, for
+    // the same reason: it is never on the glass.
+    one-line := Text {
+        x: 0;
+        y: 0;
+        visible: false;
+        text: "Ag";
+        font-family: Theme.face-sans;
+        font-size: 30px;
+    }
+}
+
+// A button on a page. One state, full ink, always tappable.
+//
+// It had an `available` property that drew a hairline border and a grey label
+// and hung no touch area at all. That is gone with the rest of the
+// availability tone: the owner's rule has no exception for buttons. A button
+// the device cannot yet act on is drawn exactly like one it can, takes the
+// press, and does nothing. The safety of the one case that raised the question
+// - a suspend that does not wake needs the case opened - lives in what the
+// press DOES, which is nothing, not in how the button looks.
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    callback pressed();
+
+    height: 96px;
+    border-color: Theme.ink;
+    border-width: 3px;
+    border-radius: 12px;
+    background: Theme.paper;
+
+    // A LABEL, in the button's own box.
+    Text {
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width;
+        height: parent.height;
+        overflow: elide;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// A row whose value is stepped rather than typed: a label, a minus, the value,
+// a plus.
+//
+// Stock's idiom for a stepped setting is exactly this pair of buttons - the Aa
+// panel's font size and line spacing are drawn that way (IMG_2503) - and it is
+// the right one here for a reason of this panel's: a stepper commits on each
+// press, so the reader sees one 260 ms update per tap instead of dragging a
+// value under a finger on a screen that cannot keep up.
+//
+// THE TARGETS ARE ONYX'S EDGE MINIMUM, 101px, and the plus is against the page
+// margin, which is where the rule about edge controls being BIGGER applies.
+// The value sits between them in a box of its own so a long value cannot push
+// either button off its target.
+export component StepRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    callback stepped(int);
+
+    height: Theme.row-h;
+    x: Theme.margin;
+    width: Theme.page-w - 2 * Theme.margin;
+
+    // A LABEL, bounded by the minus button's own box.
+    Text {
+        x: 0;
+        y: 0;
+        width: max(0px, parent.width - 562px - Theme.row-gap);
+        height: parent.height;
+        text: root.label;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // The value, centred in its own box between the two buttons. 360 wide
+    // rather than the 160 a pair of digits needs, because one of the three
+    // callers steps a DATE: "1 September 2026" set in the row's own serif is
+    // about 300px, and a box that fitted the hours would have drawn it over
+    // both buttons.
+    // A VALUE, one line, in the box between the two buttons. The box is
+    // already 360 wide for the date; the ellipsis is what stops a longer one
+    // from being drawn over both of them.
+    Text {
+        x: parent.width - 461px;
+        y: 0;
+        width: 360px;
+        height: parent.height;
+        text: root.value;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-row;
+        color: Theme.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Two bars and a cross rather than a font's own characters: a hyphen and a
+    // plus set at this size are thin and sit off the optical centre, and these
+    // are pure ink on pure paper, which is what a rectangle that repaints under
+    // a finger has to be.
+    Rectangle {
+        x: parent.width - 562px + 30px;
+        y: (parent.height - 6px) / 2;
+        width: 40px;
+        height: 6px;
+        background: Theme.ink;
+    }
+
+    Rectangle {
+        x: parent.width - 101px + 30px;
+        y: (parent.height - 6px) / 2;
+        width: 40px;
+        height: 6px;
+        background: Theme.ink;
+    }
+    Rectangle {
+        x: parent.width - 101px + 47px;
+        y: (parent.height - 40px) / 2;
+        width: 6px;
+        height: 40px;
+        background: Theme.ink;
+    }
+
+    TouchArea {
+        x: parent.width - 562px;
+        y: 0;
+        width: Theme.tap-edge-min;
+        height: parent.height;
+        clicked => { root.stepped(-1); }
+    }
+
+    TouchArea {
+        x: parent.width - 101px;
+        y: 0;
+        width: Theme.tap-edge-min;
+        height: parent.height;
+        clicked => { root.stepped(1); }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+}
+
+// How far a download has got: an outlined track with an ink fill.
+//
+// Two levels, no grey, for the reason the text field's border is ink: this
+// rectangle repaints every couple of seconds while a release comes down, and a
+// grey track would put every one of those updates on the 402 ms waveform.
+//
+// The number beside it is composed in Rust, because .slint cannot put a number
+// in a string and because the percentage on the glass has to be the one the
+// helper wrote into the state file rather than one worked out again here.
+export component ProgressBar inherits Rectangle {
+    /// 0.0 to 1.0. Clamped here as well as in Rust: a bar longer than its own
+    /// track is the one thing this component must never draw.
+    in property <float> fraction: 0.0;
+
+    height: 40px;
+    border-color: Theme.ink;
+    border-width: 3px;
+    background: Theme.paper;
+
+    Rectangle {
+        x: 6px;
+        y: 6px;
+        width: (parent.width - 12px) * Math.clamp(root.fraction, 0.0, 1.0);
+        height: parent.height - 12px;
+        background: Theme.ink;
+    }
+}
+
+// --- the sheet the sun drops ------------------------------------------------
+//
+// ROUND 48 MOVED THESE THREE HERE FROM ui/app.slint, and the reason is the
+// bench's own: an app is a process of ours with our status bar over it, and the
+// frontlight is the one control on that bar an app can honour by itself. Its
+// sheet therefore has to be a thing every root in this tree can draw, and this
+// file is the one they all import.
+//
+// Nothing about the launcher's own card changed in the move. `QuickCard` is
+// round 6e's, to the pixel, with one property added for the two apps that run
+// on a landscape surface; `LightControls` is the block ui/app.slint's
+// FrontlightCard drew between its heading and its bedtime row, lifted whole and
+// on the same coordinates, and that card now places this component instead of
+// drawing the block a second time.
+
+// The card. Give it the centre of its icon and a height; put the content in as
+// children.
+//
+// GEOMETRY, and it is the same three rules for all six:
+//
+//   1. The right edge sits on the page margin, like every other right edge in
+//      this UI. The card does not move when the anchor does; only the notch
+//      does. That is what stock does too - its sync card and its Wi-Fi card
+//      have different widths and the same right edge.
+//   2. The notch points at the true centre of its own icon, always, and it is
+//      bound to the same Theme.bar-slot-* number the bar lays that icon out
+//      on. Never a copy of it.
+//   3. Neither of those may push the notch off the end of the card. On the
+//      RIGHT that is free: search sits at Theme.bar-slot0, whose definition
+//      puts the icon's right edge exactly on the page margin, and the notch is
+//      44 wide against the icon's 52, so its right slope lands 4px inside the
+//      card's border. On the LEFT it is not free, because the frontlight
+//      anchor is five pitches further in: a card narrower than 540px there
+//      would hang its notch past the card's own left edge. `w` below is the
+//      guard - a card is grown leftwards rather than allowed to do that. With
+//      Theme.card-w at 880 it never fires, and it is live arithmetic rather
+//      than a comment so that it still catches the next person to narrow one.
+export component QuickCard inherits Rectangle {
+    // The centre of the icon this card belongs to.
+    in property <length> anchor;
+    in property <length> card-h: 600px;
+    // THE SURFACE THIS CARD IS DROPPED ON, for StatusBar's own reason and with
+    // the same default: the Calculator and the games run landscape, and a card
+    // pinned to the portrait margin would sit in the middle of a 1680 px bar.
+    // Every other caller passes nothing and gets round 6e's own geometry.
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+    callback dismissed();
+
+    width: root.surface-w;
+    height: root.surface-h;
+    // Transparent: the bar underneath stays visible while a card is down, so
+    // the icon you tapped to open it is still on the glass, the way Nickel's
+    // is.
+    background: transparent;
+
+    // Anything outside the card closes it. The bars are under this, so a tap
+    // on the navigation while a card is down closes the card and does not also
+    // navigate, which is what Nickel does and the safer of the two.
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.dismissed(); }
+    }
+
+    property <length> notch-half: Theme.card-notch-w / 2;
+    property <length> notch-min-w:
+        root.surface-w - Theme.margin - root.anchor + root.notch-half + Theme.card-notch-clear;
+    property <length> w: max(Theme.card-w, root.notch-min-w);
+    property <length> card-x: root.surface-w - Theme.margin - root.w;
+    in property <length> card-y: Theme.card-top;
+
+    Rectangle {
+        x: root.card-x;
+        y: root.card-y;
+        width: root.w;
+        height: root.card-h;
+        background: Theme.paper;
+        border-color: Theme.ink;
+        border-width: Theme.card-border;
+
+        // The card SWALLOWS anything not claimed by a control above it.
+        // Without this the dismiss area behind it catches every tap that is
+        // not exactly on a widget, and the card shuts on almost any touch. A
+        // card has to be opaque to pointers as well as to light. It is
+        // declared before @children so that the content sits over it.
+        TouchArea { x: 0; y: 0; width: parent.width; height: parent.height; }
+
+        // Content lands here, so a card's content is written in the card's own
+        // coordinates: x from 0 to Theme.card-w, y from 0 to card-h.
+        @children
+    }
+
+    // The notch, drawn last so it sits over the card's own top border: a paper
+    // triangle to punch the hole, then the two ink sides.
+    //
+    // The viewbox is the notch's own size in device pixels rather than some
+    // other grid, for one reason worth stating: Slint reads stroke-width in
+    // VIEWBOX units and scales it with the element, so a notch drawn on a
+    // 44-unit grid and then shown at 28px came out with a 1.9px outline
+    // against the card's 3px border. One to one, and the two weights agree.
+    Path {
+        x: root.anchor - root.notch-half;
+        y: root.card-y - Theme.card-notch-h + 4px;
+        width: Theme.card-notch-w;
+        height: Theme.card-notch-h;
+        viewbox-width: 28;
+        viewbox-height: 16;
+        fill: Theme.paper;
+        commands: "M 0 16 L 14 1 L 28 16 Z";
+    }
+    Path {
+        x: root.anchor - root.notch-half;
+        y: root.card-y - Theme.card-notch-h + 4px;
+        width: Theme.card-notch-w;
+        height: Theme.card-notch-h;
+        viewbox-width: 28;
+        viewbox-height: 16;
+        stroke: Theme.ink;
+        stroke-width: 3px;
+        fill: transparent;
+        commands: "M 1.5 16 L 14 1.5 L 26.5 16";
+    }
+}
+
+// The frontlight's own controls, in the card's coordinates: Brightness, the
+// value on its own line, a slider with a small sun and a large sun at its ends,
+// a hairline, Natural light with the word AUTO and a pill to its right, and a
+// warmth slider from outline moon to filled moon where there are two lamps.
+//
+// Contents and order are Nickel's (IMG_2499). What is NOT here is the bedtime
+// row and Learn more: both are rows of the launcher's card that open launcher
+// pages, and an app has neither.
+export component LightControls inherits Rectangle {
+    in-out property <bool> frontlight-on;
+    in-out property <float> brightness;
+    in-out property <float> warmth;
+    in property <bool> warmth-available: false;
+    // The AUTO switch. Nothing schedules warmth against sunset yet, because
+    // that needs a scheduler this device does not have. The switch is still
+    // drawn and wired exactly as stock draws it and it takes the press; what it
+    // will drive arrives with the scheduler.
+    in-out property <bool> natural-light-auto: false;
+    in property <bool> show-natural-auto: true;
+
+    callback light-changed();
+    /// The AUTO switch moved (round 53). Rust saves it and starts the schedule.
+    callback natural-light-changed();
+    // The pair the knob is on mid-drag. Not written back into the properties
+    // above: see FrontlightScreen.dragging-light for why that matters to the
+    // size of the repaint.
+    callback dragging-light(float, float);
+
+    width: Theme.card-w;
+    height: 410px;
+    background: transparent;
+
+    // --- brightness --------------------------------------------------------
+    // A LABEL.
+    Text {
+        x: Theme.card-pad;
+        y: 30px;
+        width: Theme.card-inner;
+        text: "Brightness";
+        font-family: Theme.face-sans;
+        font-size: 42px;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // On its own line under the heading and aligned WITH it. Nickel indents
+    // this by about a character; the left edges lining up matters more here
+    // than the indent does.
+    // A VALUE, one line.
+    Text {
+        x: Theme.card-pad;
+        y: 88px;
+        width: Theme.card-inner;
+        text: round(root.brightness * 100) + "%";
+        font-family: Theme.face-sans;
+        font-size: 32px;
+        color: Theme.grey-soft;
+        overflow: elide;
+    }
+
+    // Dragging this turns the light on: brightness IS the switch on Nickel's
+    // card, and a slider that moves while the light stays dark would be a
+    // control that does nothing. The Frontlight page's own switch reads the
+    // same property, so the two agree.
+    //
+    // The two suns are the Slider's own end buttons, so they step the value
+    // instead of decorating the ends, and the card and the page draw one
+    // control rather than two that look alike. Both tracks span the card's full
+    // inner width and keep the same gutters, so the brightness knob and the
+    // warmth knob still sit on one vertical line at the same value. 170 is the
+    // vertical centre the icons were already on.
+    Slider {
+        x: Theme.card-pad;
+        y: 170px - Theme.slider-h / 2;
+        width: Theme.card-inner;
+        track-left: Theme.slider-gutter;
+        track-right: Theme.slider-gutter;
+        step-percent: 1;
+        end-left: SliderEnd.sun-small;
+        end-right: SliderEnd.sun-large;
+        value: root.brightness;
+        moved(v) => {
+            root.brightness = v;
+            root.frontlight-on = v > 0;
+            root.light-changed();
+        }
+        dragged(v) => { root.dragging-light(v, root.warmth); }
+    }
+
+    Rectangle {
+        x: 0; y: 232px;
+        width: Theme.card-w;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    // --- natural light -----------------------------------------------------
+    // A LABEL, bounded by the word and the switch at the other end of the line.
+    Text {
+        x: Theme.card-pad;
+        y: 264px;
+        width: auto-word.x - Theme.card-pad - Theme.row-gap;
+        text: "Natural light";
+        font-family: Theme.face-sans;
+        font-size: 42px;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // AUTO is stock's own small grey label beside the switch (IMG_2499), which
+    // is typography rather than a state: the switch next to it is full ink in
+    // both positions.
+    // A LABEL of one word, anchored by its own width beside the switch.
+    auto-word := Text {
+        visible: root.show-natural-auto;
+        width: min(self.preferred-width, 240px);
+        x: Theme.card-w - Theme.card-pad - 120px - self.width;
+        y: 278px;
+        text: "AUTO";
+        font-family: Theme.face-sans;
+        font-size: 28px;
+        color: Theme.grey-soft;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    Pill {
+        visible: root.show-natural-auto;
+        x: Theme.card-w - Theme.card-pad - 96px;
+        y: 270px;
+        on <=> root.natural-light-auto;
+        toggled => { root.natural-light-changed(); }
+    }
+
+    // No track when there is nothing to mix: warmth is one AW99703 channel
+    // balanced against the other, so with fewer than two under
+    // /sys/class/backlight there is nothing a drag could change. This is not an
+    // availability state, it is an absent second light: the Frontlight page
+    // carries the explanation, because a card is a shortcut and not a place to
+    // read.
+    //
+    // The two moons go with it now that they are the track's own buttons.
+    // Two glyphs either side of nothing would be a control drawn around a hole;
+    // the sentence below says what is actually true.
+    if root.warmth-available: Slider {
+        x: Theme.card-pad;
+        y: 374px - Theme.slider-h / 2;
+        width: Theme.card-inner;
+        track-left: Theme.slider-gutter;
+        track-right: Theme.slider-gutter;
+        step-percent: 10;
+        end-left: SliderEnd.moon-empty;
+        end-right: SliderEnd.moon-filled;
+        value: root.warmth;
+        moved(v) => { root.warmth = v; root.light-changed(); }
+        dragged(v) => { root.dragging-light(root.brightness, v); }
+    }
+
+    // A RUNNING LINE, in the room the absent track leaves.
+    if !root.warmth-available: Text {
+        x: Theme.card-pad + 72px;
+        y: 358px;
+        width: Theme.card-w - (Theme.card-pad + 72px) - Theme.card-pad;
+        text: "One reading light here, so there is no warmth.";
+        font-family: Theme.face-sans;
+        font-size: 30px;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+}
+
+// The whole sheet, for an app: the card, hung under the sun in the app's own
+// status strip, with the controls in it.
+//
+// The launcher does not draw this one - its own FrontlightCard is this card
+// with two more rows in it - and that is the only difference between the two
+// surfaces. The controls are the same component and the sysfs write behind
+// them is the same pair of channels.
+export component LightSheet inherits Rectangle {
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+    in property <length> anchor: Theme.bar-slot-light + (root.surface-w - Theme.page-w);
+    in property <bool> show-natural-auto: true;
+    in property <length> card-y: Theme.card-top;
+    in-out property <bool> frontlight-on;
+    in-out property <float> brightness;
+    in-out property <float> warmth;
+    in property <bool> warmth-available: false;
+    in-out property <bool> natural-light-auto: false;
+
+    callback dismissed();
+    callback light-changed();
+    callback dragging-light(float, float);
+
+    width: root.surface-w;
+    height: root.surface-h;
+    background: transparent;
+
+    QuickCard {
+        // The sun's own slot centre, moved with the cluster exactly as
+        // StatusBar moves it on a wider surface.
+        anchor: root.anchor;
+        card-y: root.card-y;
+        card-h: 440px;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        dismissed => { root.dismissed(); }
+
+        LightControls {
+            x: 0;
+            y: 0;
+            frontlight-on <=> root.frontlight-on;
+            brightness <=> root.brightness;
+            warmth <=> root.warmth;
+            warmth-available: root.warmth-available;
+            natural-light-auto <=> root.natural-light-auto;
+            show-natural-auto: root.show-natural-auto;
+            light-changed => { root.light-changed(); }
+            dragging-light(b, w) => { root.dragging-light(b, w); }
+        }
+    }
+}

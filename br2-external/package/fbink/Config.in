@@ -1,0 +1,15 @@
+config BR2_PACKAGE_FBINK
+	bool "fbink"
+	depends on BR2_arm
+	help
+	  FBInk draws text and images on the e-ink framebuffer of Kobo,
+	  Kindle, reMarkable, PocketBook and Cervantes devices, driving
+	  the vendor EPDC refresh ioctls directly.
+
+	  libra2-linux uses it for the boot splash, which is the only
+	  proof-of-boot the device can give before SSH comes up.
+
+	  https://github.com/NiLuJe/FBInk
+
+comment "fbink needs an ARM toolchain"
+	depends on !BR2_arm

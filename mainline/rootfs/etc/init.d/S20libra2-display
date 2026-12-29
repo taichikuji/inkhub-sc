@@ -1,0 +1,609 @@
+#!/bin/sh
+#
+# Bring up the E Ink display stack and the frontlight, mainline kernel only.
+#
+# This script exists because on the mainline kernel the display drivers are
+# modules ON PURPOSE (modprobe-order control over an irreplaceable panel, see
+# mainline/config/libra2.fragment), so something has to load them at boot.
+# This is that something, and it is the only something: a module nothing
+# loads is hardware that is not there.
+#
+# The header used to say it existed so /dev/fb0 would be ready in time for
+# S99libra2-splash to draw the a' acceptance banner. That splash was deleted
+# in round 6c - fbink draws in the framebuffer's native landscape while the
+# launcher renders portrait, so the banner flashed sideways on every boot -
+# and the underlying reason outlived it. What needs /dev/fb0 now is the
+# launcher, which inittab respawns as the whole of the UI, and what the
+# launcher needs on top of that is a lit panel to be seen on.
+#
+# The load line is the field-proven one, not a guess:
+#   - fp9931 first, then the EPDC (docs/kernel-boot-experiments.md
+#     section 17: the EPDC probe hard-fails unless the fp9931's thermal
+#     zone already resolves);
+#   - between them, THIS PANEL'S OWN VCOM, read off this unit's NTX
+#     hwconfig record. See "THE VCOM" below;
+#   - and with it THIS PANEL'S OWN WAVEFORM, read off this unit's raw
+#     waveform slot. See "THE WAVEFORM" below;
+#   - wb_mode=external: the round-4 external working buffer, the
+#     architecture that ended the scrambled grayscale (sections 22-25);
+#   - then the frontlight, last, which is a decision and not a leftover.
+#     See "THE FRONTLIGHT" below for what it depends on and why last.
+#
+# The waveform mode is NO LONGER PINNED. It was, at force_wv_mode=2
+# (GC16), and the reason given was that AUTOWV is unproven on this panel
+# (section 19). That reason does not survive round 4: in external mode the
+# driver never hands the choice to hardware AUTOWV at all - it resolves
+# AUTO in software before submission, exactly as the vendor stack does -
+# so the AUTOWV classifier has been out of the loop since the external
+# working buffer landed, pin or no pin. The pin was guarding a door that
+# round 4 had already bricked up.
+#
+# What the pin DID still do was override round 6a-2's content-derived
+# resolution, which picks DU for a two-level region and GC16 otherwise.
+# Unpinned, every mode this driver can now select is section-proven on
+# this glass: DU only where the region is pure level 0/15, which section
+# 25's photographed (from,to) matrix shows DU renders EXACTLY (to=0
+# black, to=15 white, to=1..14 hold), and GC16 - the section 25
+# sixteen-step ramp mode - for everything else. No unproven mode is
+# reachable: the driver sanitises to {DU, GC16, AUTO} and AUTO resolves
+# to one of those two.
+#
+# This is what lets the launcher and fbink benefit from the round 6a-2
+# work at all. They issue no mxcfb ioctl, so the content-derived AUTO is
+# the only thing that can shorten their drive; a pin makes them pay full
+# GC16 forever. KOReader is unaffected either way - it names its own
+# waveform through the ioctl surface.
+#
+# ---------------------------------------------------------------------------
+# THE VCOM
+#
+# VCOM is the panel's common-plane bias, and it is calibrated per INDIVIDUAL
+# PANEL at the factory, not per board. It is written into this unit's NTX
+# hwconfig record, two bytes at offsets 55 and 56, signed big endian, in units
+# of 10 mV. Our dev unit says -1420000 uV and the working unit says -1310000,
+# on identical boards; until round 8a our device tree pinned 1235241 uV for
+# both, a number copied from the vendor driver's own starting placeholder
+# rather than from either panel (DEVIATIONS 277).
+#
+# So the value is read here, at boot, from the device itself, and passed to
+# the EPDC module as vcom_uv=. libra2-vcom does the reading and prints the
+# microvolts; this script does nothing but hand them on.
+#
+# AND IF IT CANNOT BE READ, THE DISPLAY DOES NOT COME UP. Not a default, not
+# the last known value, not the device tree's: nothing. That is the whole
+# point, and it is worth saying why, because it is the one place in this file
+# where a failure costs the reader the screen.
+#
+# A wrong VCOM does not look like anything. The panel draws, the text is
+# legible, and the fault is DC imbalance on glass that cannot be replaced:
+# ghost retention that arrives weeks later and does not go away. There is no
+# sensible number to guess with, because the right number is a property of the
+# panel in front of us and nothing else in the system knows it. A device that
+# boots with SSH up and no display can be diagnosed and fixed; a panel that
+# has been biased wrong for a fortnight cannot.
+#
+# The house rule still holds: this does not fail the BOOT. The frontlight, the
+# network, ssh and the logs all come up either way, and the refusal is
+# logged with the reason.
+#
+# ---------------------------------------------------------------------------
+# THE WAVEFORM
+#
+# The waveform is E Ink's per-panel-batch drive table, and the mainline DRM
+# driver will not probe without it: it asks for /lib/firmware/imx/epdc/epdc.fw
+# and gives up if the request fails (docs/mainline.md, "Where the waveform
+# comes from"). Until round 11a the p1 image carried one baked copy, taken off
+# the development unit. That was two faults in one file. It is E Ink's blob
+# and this project may not hand it out, which blocked every public release
+# (DEVIATIONS 316), and it gave every reader the dev unit's panel data rather
+# than their own.
+#
+# So it is read here, at boot, from the device itself, by libra2-waveform, out
+# of the raw slot the vendor wrote at the factory and nothing since has
+# touched. The helper does the reading and the checking; this script does
+# nothing but call it and act on the answer.
+#
+# AND IF IT CANNOT BE READ, THE DISPLAY DOES NOT COME UP, for the same reason
+# the VCOM section gives and with more force. A waveform belonging to another
+# panel batch drives this glass with voltages it was not calibrated for, and
+# marked glass cannot be replaced. There is no default blob in this system to
+# fall back to and there will not be one.
+#
+# The cost when it is already in place is one sector read plus one md5 of the
+# blob, and the helper measures itself and says so in the line below. Nothing
+# is written on that path.
+#
+# ---------------------------------------------------------------------------
+# THE FRONTLIGHT
+#
+# Round 77: the historical default below now applies only without saved state
+# or with an explicit development override. The shared light-state helper
+# restores the saved active pair, zeroing both channels before raising either.
+#
+# Round 6c fixed the frontlight in the device tree and left it dead on every
+# boot. 70b04a2 put back the five properties that stopped the panel lighting
+# (DEVIATIONS 223), and a hand-run module load on the bench then bound both
+# channels, read all five properties correctly and lit the glass with clean
+# FLAGS. But nothing in rc.d ran that load, so /sys/class/backlight was empty
+# on every real boot, the launcher adopted a frontlight that was not there,
+# and the panel stayed exactly as dark as before the fix. That is the worst
+# shape a bug can have: it looks done.
+#
+# WHY IT LIVES IN THIS SCRIPT AND NOT ITS OWN. The frontlight is the other
+# half of the display stack, and it is a module for the same reason the other
+# two are. This file is the one place where module load order over the panel
+# is decided, and it already carries the reasoning for that order. A separate
+# script would put two files in charge of one stack and demote the order
+# between them to an accident of rc.d numbering.
+#
+# WHY LAST, AND WHAT IT ACTUALLY NEEDS FIRST. Nothing, is the honest answer,
+# and that was checked rather than assumed:
+#
+#   - aw99703.ko has an EMPTY dependency list in modules.dep, so no other
+#     module has to be loaded before it;
+#   - the I2C core and the i.MX controller are BUILT IN, not modules
+#     (out/mainline/kernel.config: CONFIG_I2C=y, CONFIG_I2C_IMX=y,
+#     CONFIG_REGMAP_I2C=y). That is why the bench found the i2c clients
+#     0-0036 and 1-0036 already instantiated and waiting on a boot whose
+#     whole module list was drm_ttm_helper, fp9931, mxc_epdc_drm and ttm,
+#     not one of them i2c. The clients exist before this script runs;
+#   - the backlight class is builtin too (CONFIG_BACKLIGHT_CLASS_DEVICE=y),
+#     so /sys/class/backlight is there to register into;
+#   - reg_bl, the chips' power rail, is a regulator-fixed on gpio5 13, and
+#     both halves of that are builtin (CONFIG_REGULATOR_FIXED_VOLTAGE=y).
+#
+# So the load could go anywhere, and last is the deliberate choice: the two
+# lines above it are a sequence proven on the glass, and nothing new gets to
+# run before them. Going first would put fresh traffic on both i2c buses and
+# raise a boost rail before the EPD PMIC - itself an i2c device on i2c2 -
+# had probed, for no gain at all, because there is nothing on the panel to
+# light yet. The cost of going last is that on a boot where the EPDC never
+# produces /dev/fb0 the light arrives FB_WAIT_SECONDS late; on that boot
+# there is nothing to look at anyway.
+#
+# WHAT LEVEL THE PANEL COMES UP AT, AND WHY THAT IS SET HERE.
+#
+# BOTH CHANNELS ARE WRITTEN HERE, AND THAT IS THE ROUND 6c-3 FIX.
+#
+# Round 6c-2 wrote the cool channel only, on the stated ground that "the
+# driver registers both channels at brightness 0". That claim is false on
+# this hardware, and the panel disproved it. On a fresh 0.6.1-round6c boot
+# the dev unit read:
+#
+#   /sys/class/backlight/0-0036 (FL1, warm)   brightness 2047, max 2047
+#   /sys/class/backlight/1-0036 (FL2, cool)   brightness 200,  max 2047
+#
+# Nothing in this tree put the warm channel at full scale. It powered on
+# there, and a script that never wrote it never found out. Two costs, both
+# real. The panel came up far brighter and far more orange than the
+# 200-on-cool state this file describes. And it put the launcher out of
+# range: sysfs.rs reads the pair back as total = (warm + cool) / max and
+# warmth = warm / (warm + cool), so 2247 of 2047 opened the brightness
+# slider past 100% at 91% warmth, and the reader's first drag made the light
+# jump.
+#
+# So the rule, said once and general: A CHANNEL THIS SCRIPT DOES NOT WRITE IS
+# A CHANNEL WHOSE VALUE IT DOES NOT KNOW. Power-on state belongs to the
+# driver, and a driver is free to change it between revisions without telling
+# us. Putting the stack in a known boot state means writing every channel we
+# make a claim about, including the one we want at 0, because a 0 written is
+# a fact and a 0 assumed is a guess that has already been wrong once.
+#
+# WARM FIRST, THEN COOL. The order is the one
+# mainline/src/libra2-launcher2/src/sysfs.rs already holds itself to: write
+# the channel that is going DOWN first. Two writes are not simultaneous, so
+# raising one before lowering the other leaves the old value and the new
+# value together on the shared reg_bl rail for as long as the second write
+# takes, which can carry the pair past the combined budget the launcher's cap
+# exists to hold. Lowering first can only undershoot, and an undershoot is a
+# flicker.
+#
+# Coming from an unknown warm value, that choice makes itself. Warm's target
+# is 0, the floor, so warm is the one channel that provably cannot be going
+# up, whatever it powered on at. Cool's target is 200, which may be above or
+# below whatever cool holds, so cool is the one that might. Zeroing warm
+# first can only lower the rail. Going the other way round is exactly the
+# measurement above: cool driven to 200 while warm still sits at 2047.
+#
+# Left unwritten, the reader gets whatever the hardware chose, and the
+# launcher agrees with it: adopt_frontlight in
+# mainline/src/libra2-launcher2/src/main.rs reads the live channel state back
+# as the inverse of the warm/cool mix, so the power-on values become the
+# sliders and the .slint defaults are never consulted. Nothing else in the
+# tree writes brightness before the launcher draws.
+#
+# There is no persisted level to restore, either. No init script, no launcher
+# path and no config file in this tree has ever saved one, and building that
+# would mean a save-on-change path in the launcher and a restore path here:
+# a round of its own, not this fix. So a default, written here, adopted by
+# the launcher through the mechanism that already exists.
+#
+# The value is 200 raw on the cool channel, and both halves of that are
+# evidence rather than taste:
+#
+#   - 200 is the ONE level anyone has watched this panel hold. It is the
+#     level of the OVP sweep in DEVIATIONS 223 and of the "both chips at
+#     Kobo's exact steady state, FLAGS clean on both" verification written
+#     into the FL1 node in mainline/dts/imx6sll-kobo-libra2.dts. It is kept
+#     RAW rather than as a percentage of max_brightness because 200 is a
+#     measured number, and rescaling a measurement onto a maximum nobody
+#     has re-measured would quietly turn it into a different number. It is
+#     clamped to max_brightness all the same, and says so when it clamps,
+#     so a driver revision reporting a smaller range cannot make us write
+#     off the end of it.
+#
+#   - the COOL channel CARRIES ALL OF IT, and the warm channel is written to
+#     0 rather than left at whatever it holds, because warmth is a colour
+#     choice and 0.0 is the only one this project can defend. FL2 (1-0036)
+#     is the cool half, settled by eye with the device owner in the room
+#     (DEVIATIONS 223). The launcher reads warmth back as warm/(warm+cool),
+#     so a written 0 on warm returns exactly 0.0 warm, which is also what
+#     app.slint declares. A 50/50 mix would look like a considered colour
+#     and be an invented one, and frontlight_mix is explicit that two
+#     channels at half command are not half the light.
+#
+# FL1 is written to 0, not left at 0, and it is still doing work while it
+# sits there: it holds the single physical hwen line (gpio2 10) that powers
+# BOTH chips, which is why enable-gpios is declared on its node alone.
+# Brightness 0 on FL1 is a dark lamp, not a dead rail.
+#
+# 200 of 2047 is deliberately modest - a reading light, not a torch. A field
+# session that wants another level sets FRONTLIGHT_BOOT_LEVEL in
+# /etc/libra2-linux/display.conf, the same file the waveform A/B handle uses
+# and a file that does not exist by default. 0 is legal there and means come
+# up dark on purpose.
+#
+# House rule, same as every other init script here: nothing may block or
+# fail the boot. Every wait is bounded, every failure is logged and stepped
+# over, and start() always returns success - a device that boots blind with
+# SSH up beats a device stuck in an init script with no console. A frontlight
+# that will not load costs the reader a light; it may never cost them a boot.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+FB_WAIT_SECONDS=15
+
+# The A/B handle, kept from round 6a-1 and re-defaulted by round 6a-2.
+#
+# Empty (the default) means DO NOT PASS force_wv_mode at all, leaving the
+# driver's own content-derived resolution in charge. A field session can
+# still nail every AUTO update to one mode by setting FORCE_WV_MODE in
+# /etc/libra2-linux/display.conf - a file that does not exist by default -
+# which is exactly what the round 3e pin exists for and why the driver
+# stands its AUTO resolution down whenever the pin is set.
+#
+# Only 1 (DU, sections 20/25) and 2 (GC16, section 25) are accepted, both
+# section-proven on this panel; anything else logs and falls back to the
+# unpinned default rather than reaching the module. tools/latency-probe.sh
+# documents the A/B procedure.
+FORCE_WV_MODE=""
+
+# The boot brightness, on the same A/B handle and for the same reason: it is
+# a preference, so a field session may set it. The default is separate from
+# the live value so an invalid override has something to fall back TO, and
+# so the number the header defends stays visible in one place.
+FRONTLIGHT_BOOT_DEFAULT=200
+FRONTLIGHT_BOOT_LEVEL=""
+
+if [ -r /etc/libra2-linux/display.conf ]; then
+	# shellcheck source=/dev/null
+	. /etc/libra2-linux/display.conf
+fi
+
+# An explicit development override takes precedence over the saved channels.
+FRONTLIGHT_BOOT_OVERRIDE=no
+[ -z "${FRONTLIGHT_BOOT_LEVEL}" ] || FRONTLIGHT_BOOT_OVERRIDE=yes
+FRONTLIGHT_BOOT_LEVEL="${FRONTLIGHT_BOOT_LEVEL:-${FRONTLIGHT_BOOT_DEFAULT}}"
+
+# Set AFTER display.conf, and not before it, on purpose: which sysfs node is
+# the cool channel is a fact about the hardware, not a preference, and an
+# override that silently pointed the boot level at the warm channel would
+# come up the wrong colour with nothing to say so. Named, never taken by
+# enumeration order - the same rule sysfs.rs holds itself to, and for the
+# same reason: a sorted listing hands the warm channel to the cool slider
+# the first time a probe order changes.
+FRONTLIGHT_COOL=1-0036
+FRONTLIGHT_WARM=0-0036
+# Bounded, like every wait in this file. The i2c clients exist before this
+# script runs, so the chips probe during module init and both class entries
+# are there the moment the load returns; this bound is for the deferred-probe
+# case, not the normal one, which is why it is short.
+FRONTLIGHT_WAIT_SECONDS=5
+
+# Where libra2-vcom's reasoning is caught on its way to the log. In /tmp,
+# which is a tmpfs on this system: the display bring-up writes nothing to
+# storage, exactly as it did before round 8a.
+vcom_log=/tmp/libra2-vcom.$$
+
+# And the same for libra2-waveform. Round 11a is the one place the display
+# bring-up may now write to storage, and it writes exactly one file: the
+# waveform, into /lib/firmware, and only when what is there is not this
+# panel's. The reasoning still goes to a tmpfs on its way to the log.
+waveform_log=/tmp/libra2-waveform.$$
+
+say() {
+	printf 'libra2-display: %s\n' "$*"
+	logger -t libra2-display "$*" 2>/dev/null || true
+	# S00 mounted the FAT partition before us; leave the evidence where a
+	# computer with no working device can read it.
+	d="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log"
+	if [ -d "${d}" ]; then
+		printf '%s libra2-display: %s\n' \
+			"$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null)" "$*" \
+			>>"${d}/display.log" 2>/dev/null || true
+	fi
+	return 0
+}
+
+start_display() {
+	if [ -e /dev/fb0 ]; then
+		say "/dev/fb0 already exists - the display stack is already up"
+		return 0
+	fi
+
+	if ! command -v modprobe >/dev/null 2>&1; then
+		say "no modprobe - booting without a display"
+		return 0
+	fi
+
+	if modprobe fp9931 2>/dev/null; then
+		say "fp9931 loaded"
+	else
+		say "fp9931 would not load - the EPDC will refuse to probe without its thermal zone"
+	fi
+
+	# This panel's own VCOM, off this unit's hwconfig record. See "THE
+	# VCOM" in the header for why there is no fallback here. libra2-vcom
+	# prints the microvolts on stdout and its reasoning on stderr, so the
+	# reasoning reaches the log whichever way it goes.
+	if ! command -v libra2-vcom >/dev/null 2>&1; then
+		say "libra2-vcom is not installed - this panel's VCOM cannot be read, so the display stays down; the rest of the system is unaffected"
+		return 0
+	fi
+	vcom_uv="$(libra2-vcom 2>"${vcom_log}")"
+	vcom_status=$?
+	if [ -f "${vcom_log}" ]; then
+		while IFS= read -r vcom_line; do
+			say "${vcom_line}"
+		done <"${vcom_log}"
+		rm -f "${vcom_log}"
+	fi
+	if [ "${vcom_status}" -ne 0 ] || [ -z "${vcom_uv}" ]; then
+		say "this panel's VCOM could not be read (libra2-vcom exit ${vcom_status}) - the display stays down rather than bias the glass with a number that belongs to another device; ssh, the frontlight and the logs are unaffected"
+		return 0
+	fi
+	say "this panel's VCOM: ${vcom_uv} uV, from its own hwconfig record"
+
+	# This panel's own WAVEFORM, off this unit's raw slot, before the module
+	# that asks for it is loaded. See "THE WAVEFORM" in the header for why
+	# there is no fallback here either. libra2-waveform prints its reasoning
+	# on stderr, so it reaches the log whichever way it goes, and writes
+	# only when what is on disk is not what the slot holds.
+	if ! command -v libra2-waveform >/dev/null 2>&1; then
+		say "libra2-waveform is not installed - this panel's waveform cannot be read, so the display stays down; the rest of the system is unaffected"
+		return 0
+	fi
+	libra2-waveform 2>"${waveform_log}"
+	waveform_status=$?
+	if [ -f "${waveform_log}" ]; then
+		while IFS= read -r waveform_line; do
+			say "${waveform_line}"
+		done <"${waveform_log}"
+		rm -f "${waveform_log}"
+	fi
+	if [ "${waveform_status}" -ne 0 ]; then
+		say "this panel's waveform could not be read (libra2-waveform exit ${waveform_status}) - the display stays down rather than drive the glass with another panel's waveform; ssh, the frontlight and the logs are unaffected"
+		return 0
+	fi
+
+	# The A/B guard: only the two section-proven modes may be pinned.
+	# Anything else falls back to unpinned rather than reaching the module.
+	case "${FORCE_WV_MODE}" in
+	"") ;;
+	1 | 2)
+		say "display.conf override: force_wv_mode=${FORCE_WV_MODE} (A/B leg; content-derived AUTO stands down)"
+		;;
+	*)
+		say "display.conf FORCE_WV_MODE=${FORCE_WV_MODE} is not 1 or 2 - ignoring it, leaving the mode unpinned"
+		FORCE_WV_MODE=""
+		;;
+	esac
+
+	# The two PXP gates, rounds 19a to 19d. Both patches ship them off
+	# (0034 pxp_convert, 0036 pxp_wfe) and the product turns them on here,
+	# the same way it sets pwrdown_delay_ms below. Justin's ruling of
+	# 2026-09-03, on the bench of build 335: the engine's working buffer
+	# matched the CPU's bit for bit over a whole page (DEVIATIONS 402) and
+	# the conversion's worst pixel is 14 levels off on 0.15 percent of a
+	# frame (393), and with one person testing, every page turn should
+	# exercise both. display.conf can set PXP_CONVERT or PXP_WFE to 0 for
+	# an A/B leg; the parameters are 0644, so a running device can be
+	# flipped through /sys/module/mxc_epdc_drm/parameters as well.
+	PXP_CONVERT="${PXP_CONVERT:-1}"
+	PXP_WFE="${PXP_WFE:-1}"
+	case "${PXP_CONVERT}${PXP_WFE}" in
+	00 | 01 | 10 | 11) : ;;
+	*)
+		say "display.conf PXP_CONVERT/PXP_WFE must be 0 or 1 - ignoring both, using 1 and 1"
+		PXP_CONVERT=1
+		PXP_WFE=1
+		;;
+	esac
+
+	# Round 7m measured a panel power-up at 31 ms of queue gap (DEVIATIONS
+	# 327): the vendor's 20 ms hold never reaches a second update because
+	# deferred-io's own window is 50 ms, while 300 ms carries a burst of
+	# taps or keystrokes on the rails already up. The owner's ruling is
+	# 300 (DEVIATIONS 331); it is a module parameter, so the patch keeps
+	# the vendor default and the product sets it here.
+	if [ -n "${FORCE_WV_MODE}" ]; then
+		set -- wb_mode=external "vcom_uv=${vcom_uv}" pwrdown_delay_ms=300 "force_wv_mode=${FORCE_WV_MODE}" "pxp_convert=${PXP_CONVERT}" "pxp_wfe=${PXP_WFE}"
+	else
+		set -- wb_mode=external "vcom_uv=${vcom_uv}" pwrdown_delay_ms=300 "pxp_convert=${PXP_CONVERT}" "pxp_wfe=${PXP_WFE}"
+	fi
+
+	if modprobe mxc_epdc_drm "$@" 2>/dev/null; then
+		say "mxc_epdc_drm loaded ($*)"
+		# Round 6a-1's conviction (section 34): the fbcon cursor blink
+		# dirtied one 8x16 character cell ~2.4x/second forever, each
+		# blink driving a ~400 ms GC16 - every real UI update queued
+		# behind the parade (the measured 2-5 s). One write ends it:
+		# 24 damage events per 5 s blinking, 0 with it stopped.
+		if echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null; then
+			say "fbcon cursor blink disabled (the 6a-1 latency villain)"
+		else
+			say "no fbcon cursor_blink knob - check kernel config"
+		fi
+	else
+		say "mxc_epdc_drm would not load - booting without a display"
+		say "check /lib/modules for this kernel, and /lib/firmware/imx/epdc/epdc.fw, which the line above says libra2-waveform put there from this device's own slot"
+		say "and check dmesg for the VCOM line: since round 8a this driver refuses to probe without a vcom_uv it can programme"
+		return 0
+	fi
+
+	i=0
+	while [ ! -e /dev/fb0 ] && [ "${i}" -lt "${FB_WAIT_SECONDS}" ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ -e /dev/fb0 ]; then
+		say "/dev/fb0 is up after ${i}s"
+	else
+		say "no /dev/fb0 after ${FB_WAIT_SECONDS}s - the launcher will have nothing to render into; see dmesg"
+	fi
+	return 0
+}
+
+# Load the frontlight driver and give it a level. Every exit here is a
+# success exit: see the house rule in the header.
+#
+# The saved active channels take precedence over the first-boot default.
+# An explicit display.conf override remains available for development. Restart
+# saves the live pair before starting, just as normal shutdown does.
+start_frontlight() {
+	if ! command -v modprobe >/dev/null 2>&1; then
+		say "no modprobe - booting with the frontlight dark"
+		return 0
+	fi
+
+	# Same shape as the FORCE_WV_MODE guard, and for the same reason: a
+	# bad override logs and falls back rather than reaching the hardware.
+	# Anything that is not a run of digits is rejected, which also catches
+	# the negative that would otherwise become a huge value on the way in.
+	case "${FRONTLIGHT_BOOT_LEVEL}" in
+	'' | *[!0-9]*)
+		say "display.conf FRONTLIGHT_BOOT_LEVEL=${FRONTLIGHT_BOOT_LEVEL} is not a whole number - ignoring it, using ${FRONTLIGHT_BOOT_DEFAULT}"
+		FRONTLIGHT_BOOT_LEVEL="${FRONTLIGHT_BOOT_DEFAULT}"
+		;;
+	esac
+
+	if modprobe aw99703 2>/dev/null; then
+		say "aw99703 loaded"
+	else
+		say "aw99703 would not load - booting with the frontlight dark, everything else is unaffected"
+		say "check /lib/modules for this kernel: kernel/drivers/video/backlight/aw99703.ko"
+		return 0
+	fi
+
+	# Named "bl" and not "d": say() writes to a variable called d.
+	bl="/sys/class/backlight/${FRONTLIGHT_COOL}"
+	fl_i=0
+	while [ ! -r "${bl}/max_brightness" ] && [ "${fl_i}" -lt "${FRONTLIGHT_WAIT_SECONDS}" ]; do
+		sleep 1
+		fl_i=$((fl_i + 1))
+	done
+	if [ ! -r "${bl}/max_brightness" ]; then
+		say "aw99703 loaded but ${FRONTLIGHT_COOL} did not register after ${FRONTLIGHT_WAIT_SECONDS}s - neither channel gets a level, so the panel comes up at whatever the driver chose; see dmesg"
+		# Say what DID register. The channel is addressed by name, so a
+		# driver that renamed its devices would otherwise look exactly
+		# like a driver that bound nothing.
+		for stray in /sys/class/backlight/*; do
+			[ -r "${stray}/max_brightness" ] || continue
+			say "  ${stray##*/} IS registered, and is not driven: the frontlight is addressed by name, never by enumeration order"
+		done
+		return 0
+	fi
+
+	fl_max="$(cat "${bl}/max_brightness" 2>/dev/null)"
+	case "${fl_max}" in
+	'' | *[!0-9]* | 0)
+		say "${FRONTLIGHT_COOL}/max_brightness reads '${fl_max}' - not a usable range, leaving the level alone"
+		return 0
+		;;
+	esac
+
+	if [ "${FRONTLIGHT_BOOT_OVERRIDE}" = no ] &&
+		/usr/sbin/libra2-light-state restore 2>/dev/null; then
+		say "restored saved frontlight channels"
+		return 0
+	fi
+
+	fl_level="${FRONTLIGHT_BOOT_LEVEL}"
+	if [ "${fl_level}" -gt "${fl_max}" ]; then
+		say "boot level ${fl_level} is past ${FRONTLIGHT_COOL}'s max_brightness ${fl_max} - clamping to ${fl_max}"
+		fl_level="${fl_max}"
+	fi
+
+	# Both channels, explicitly, warm before cool. See "BOTH CHANNELS ARE
+	# WRITTEN HERE" in the header for the measurement that made this
+	# necessary and for why the order is not arbitrary: the channel going
+	# DOWN goes first, and warm's target of 0 is the only one of the two
+	# this script can prove is not a rise.
+	#
+	# There is no separate wait for the warm node. It registers from the
+	# same driver init as the cool one, on i2c clients that both existed
+	# before this script ran, so the wait above covers it; and if it is
+	# absent anyway the redirect fails and says so rather than passing.
+	bl_warm="/sys/class/backlight/${FRONTLIGHT_WARM}"
+	if printf '%s\n' 0 > "${bl_warm}/brightness" 2>/dev/null; then
+		say "${FRONTLIGHT_WARM} (warm) written to 0, before the cool channel goes up"
+	else
+		say "could not write ${bl_warm}/brightness - the warm channel keeps whatever the driver left there, which on the dev unit was full scale; expect a bright orange panel and a launcher opening past 100%; see dmesg"
+	fi
+
+	if printf '%s\n' "${fl_level}" > "${bl}/brightness" 2>/dev/null; then
+		say "frontlight up: ${FRONTLIGHT_COOL} (cool) at ${fl_level} of ${fl_max}, ${FRONTLIGHT_WARM} (warm) at 0"
+	else
+		say "could not write ${bl}/brightness - the cool channel stays dark; see dmesg"
+	fi
+	return 0
+}
+
+start() {
+	start_display
+	# Unconditional, and deliberately NOT folded into start_display: that
+	# function returns early both when /dev/fb0 is already up and when the
+	# EPDC refuses to load, and neither of those says anything about
+	# whether the frontlight driver is loaded. Chaining them would mean a
+	# restart with the display already up, or a boot where the EPDC failed,
+	# silently leaving the panel dark - which is the failure this change
+	# exists to end, reintroduced by structure.
+	start_frontlight
+	return 0
+}
+
+stop() {
+	# rcK runs before the card is unmounted. A parked sleep pair wins over zeros.
+	/usr/sbin/libra2-light-state save 2>/dev/null || true
+	# The modules stay loaded: unloading the display stack buys nothing at
+	# shutdown and the section 24 history says the EPDC's teardown paths
+	# are where hangs live. The frontlight goes with them - a reader who
+	# holds the power key wants the machine off, and a light that switches
+	# off a moment before the rail does is not worth a new teardown path
+	# on the way to it.
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

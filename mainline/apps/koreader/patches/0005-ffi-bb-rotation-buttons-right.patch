@@ -1,0 +1,35 @@
+Render the buttons-right portrait: the initial BB rotation flips sign.
+
+The platform ruling (2026-08-31, recorded in project memory and the
+round 5c-2b review): libra2-linux's canonical orientation is portrait
+with the page buttons on the RIGHT — stock Kobo's grip. The field
+measured the isAlwaysPortrait path's bb:rotate(-90) landing portrait
+UPSIDE-DOWN on our landscape framebuffer (IMG_2609): buttons left.
+rotate(90) is the other portrait. Touch pairs with this via the 0003
+patch's variant-B flags (switch_xy + mirrored_y); the one-tap
+discriminator in DEVIATIONS verifies the pair on glass.
+
+Touch note (the 5c-2b saga's final word, field-verified on
+X-asymmetric targets 2026-08-31): with this +90 render, stock KoboIo's
+own touch flags — switch_xy=true from the base, mirrored_x=false from
+the Io entry, no y mirror — are EXACTLY right for mainline
+hid-multitouch's native frame (x_p = y_raw, y_p = x_raw). The 0003
+patch that toured every other pairing is deleted; its journey lives in
+DEVIATIONS. The X-mirror variant survived one acceptance pass because
+every early target (full-width rows, centered zones) was horizontally
+symmetric — transforms are henceforth verified on asymmetric targets
+only.
+
+--- a/ffi/framebuffer.lua
++++ b/ffi/framebuffer.lua
+@@ -152,7 +152,8 @@
+         self.screen_size.w, self.screen_size.h = self.screen_size.h, self.screen_size.w
+         -- some framebuffers need to be rotated counter-clockwise (they start in landscape mode)
+         io.write("FB: Enforcing portrait mode by doing an initial BB rotation\n")
+         self.debug("FB: This prevents the use of blitting optimizations. This should instead be fixed on the device's side on startup.")
+-        self.bb:rotate(-90)
++        -- libra2-linux: +90, the buttons-right portrait (patch header).
++        self.bb:rotate(90)
+         self.blitbuffer_rotation_mode = self.bb:getRotation()
+         assert(not self.forced_rotation, "If forced HW rotation is used, isAlwaysPortrait should not be set.")
+     end

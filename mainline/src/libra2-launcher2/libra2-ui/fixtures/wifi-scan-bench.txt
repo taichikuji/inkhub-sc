@@ -1,0 +1,4 @@
+heero	-33	wpa2	known
+guest	-38	wpa2	new
+c2f37b	-53	open	new
+Ironside	-83	wpa2	new

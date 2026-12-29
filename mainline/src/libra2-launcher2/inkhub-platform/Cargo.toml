@@ -1,0 +1,8 @@
+[package]
+name = "inkhub-platform"
+description = "InkHub device contracts and verified hardware profiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

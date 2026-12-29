@@ -1,0 +1,1500 @@
+drm/mxc-epdc: claim the PXP, clock it, reset it and read its version
+
+Phase 0 of docs/display-parity/pxp-survey.md section 4, which is the phase
+with no pixels in it. NOTHING ON THE GLASS CHANGES: no update path calls
+anything this patch adds, the EPDC's own registers are untouched, and the
+one visible difference on a normal boot is a single dev_info line naming
+the PXP's version and its two interrupt numbers.
+
+WHY THE ROUND EXISTS. docs/reader-survey/speed-budget.md section 6 puts
+476 ms of a 696 ms page turn inside the kernel and the panel, and 200 ms
+of that is the CPU walking 2.1 million pixels twice: the RGB-to-Y4
+conversion at 45.5 ms and the working-buffer build at 154.4 ms. Stock
+hands both to this block and spends tens of milliseconds with the CPU
+idle. DEVIATIONS 336 took the other reading of "phase A" last round and
+said, in as many words, that the survey's phase 0 and phase A were a round
+of their own. This is the first half of that round.
+
+WHAT IT DOES, IN FULL. At the end of EPDC probe: find pxp@20f0000 by the
+"fsl,pxp" phandle if the board device tree has one and by compatible
+"fsl,imx6sll-pxp" otherwise, of_iomap it, take its "axi" clock and enable
+it, read both interrupts and request the first, soft reset the block
+exactly as mainline's imx-pxp probe does, read HW_PXP_VERSION, print it,
+and add a pxp_regs file to the DRM device's debugfs directory that dumps
+every register the next patch will programme. On remove, the reverse.
+
+NO DEVICE TREE CHANGE IS NEEDED and none is made. imx6sll.dtsi:650 already
+declares the node with compatible "fsl,imx6sll-pxp", "fsl,imx6ull-pxp",
+reg 0x20f0000 length 0x4000, interrupts 98 and 102, clock IMX6SLL_CLK_PXP
+named "axi", and no status property, so it is enabled. The compatible
+lookup finds it as the tree stands; the phandle is supported first so that
+a later DTS can name it explicitly without this file changing.
+
+NOBODY ELSE CAN OWN THESE REGISTERS. mainline's
+drivers/media/platform/nxp/imx-pxp.c would bind that node through its
+"fsl,imx6ull-pxp" fallback the moment it were built, and it is not built:
+CONFIG_MEDIA_SUPPORT is not set in mainline/config/libra2.fragment, and
+VIDEO_IMX_PXP sits under V4L_MEM2MEM_DRIVERS and VIDEO_DEV inside it.
+That is the survey's section 2.2 finding and it is the whole safety case
+for an of_iomap of somebody else's node: there is no second driver, no
+/dev/videoN and no way for userspace to become one. It is also why this
+is not a second platform driver: a driver would have to fight for a node
+that a future kernel might hand to imx-pxp, while a mapping cannot.
+
+A MISSING PXP MUST NEVER COST THE PANEL, and every error path obeys that
+rule rather than being told to. Nothing in epdc_pxp.c returns a failure to
+mxc_epdc_probe. A missing node, a disabled node, a mapping that fails, a
+clock that is not there, an interrupt that cannot be taken and a soft
+reset that times out are each one dev_info line, an unwind of whatever
+was already done, and priv->pxp left NULL. NULL is the condition every
+future caller tests, so a kernel whose PXP does not come up behaves
+exactly as the kernel before this patch did.
+
+THE BRING-UP RUNS LAST IN PROBE, and the position is load bearing rather
+than incidental. The clock, the mapping and the interrupt belong to a
+device node that is not this platform device, so none of the three can be
+devm-managed against it, and a probe failure after the call would leak all
+three. Running after drm_client_setup means nothing in mxc_epdc_probe can
+fail after it, so there is no such failure to have. What it costs is that
+the pipe's first full-screen update, which drm_client_setup triggers a few
+lines earlier, is converted by the CPU. That is one update, at boot, and
+it is the update least worth experimenting on.
+
+THE SECOND INTERRUPT IS READ AND LOGGED AND NOT REQUESTED. Line 102 is
+where the WFE and dither stores complete, and the vendor requests both
+(pxp_dma_v3.c:1625-1650). Nothing in this round or the next can raise it,
+and a handler on a level-triggered line with no source is a storm waiting
+for the round that adds one. Its number is printed because the field leg
+for this patch is a dmesg line and /proc/interrupts beside it.
+
+THE REGISTER HEADER IS A COPY AND SAYS SO. epdc_pxp.h carries the
+legacy-path subset of drivers/media/platform/nxp/imx-pxp.h with that
+file's SPDX line, its provenance line and the Freescale copyright kept
+above it, because the text is that file's. It is copied rather than
+included because imx-pxp.h is in another subsystem whose driver this
+kernel does not build, and because no Makefile in drivers/gpu/drm grants
+an include path into drivers/media. Nothing about the WFE engines, the
+histogram blocks, the ALU or the dither engine is in it: none of that is
+publicly documented and none of it is this round's.
+
+THE DEBUGFS DUMP IS SAFE BECAUSE THE CLOCK IS ON. DEVIATIONS 328 is the
+standing warning: the EPDC's slice of the i.MX6SLL QoS controller hung
+this device hard enough for the 60 s watchdog to reboot it, from
+userspace, because it was read with the EPDC's clocks gated. The axi
+clock here is enabled at probe and stays enabled for the life of the
+driver, and the file is not created at all unless the block came up.
+
+WHAT TO CHECK ON THE BENCH, and it is one boot. dmesg carries
+"pxp: version M.m.s at /soc/.../pxp@20f0000, legacy irq N, wfe irq M", the
+two numbers match /proc/interrupts, and cat of
+/sys/kernel/debug/dri/0/pxp_regs returns a table rather than hanging. A
+version of 0 or 0xffffffff would mean the clock is not really on and the
+mapping is reading air; that is what the line is for.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -89,6 +89,13 @@
+ 
+ struct clk;
+ struct regulator;
++/*
++ * libra2 round 19a: the i.MX6SLL Pixel Pipeline, opaque to everything but
++ * epdc_pxp.c, which owns the mapping, the clock and the interrupt. NULL
++ * whenever the block did not come up, which is the whole of the "behave
++ * exactly as before" contract: every caller tests the pointer.
++ */
++struct epdc_pxp;
+ struct mxc_epdc {
+ 	struct drm_device drm;
+ 	struct drm_simple_display_pipe pipe;
+@@ -104,6 +111,14 @@
+ 	struct regulator *v3p3_regulator;
+ 	struct thermal_zone_device *thermal;
+ 	int rev;
++	/*
++	 * libra2 round 19a. NULL unless mxc_epdc_pxp_probe() found the PXP,
++	 * mapped it, clocked it, reset it and took its legacy interrupt.
++	 * A missing PXP must never cost the panel, so nothing here is ever
++	 * a probe failure: the pointer stays NULL and the CPU does the work
++	 * it has always done.
++	 */
++	struct epdc_pxp *pxp;
+ 
+ 	dma_addr_t epdc_mem_phys;
+ 	void *epdc_mem_virt;
+--- a/drivers/gpu/drm/mxc-epdc/Makefile
++++ b/drivers/gpu/drm/mxc-epdc/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ mxc_epdc_drm-y := mxc_epdc_drv.o epdc_hw.o epdc_update.o epdc_waveform.o \
+-		  epdc_ioctl.o
++		  epdc_ioctl.o epdc_pxp.o
+ 
+ obj-$(CONFIG_DRM_MXC_EPDC) += mxc_epdc_drm.o
+ 
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.h
+@@ -0,0 +1,924 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Freescale PXP Register Definitions
++ *
++ * based on pxp_dma_v3.h, Xml Revision: 1.77, Template Revision: 1.3
++ *
++ * Copyright 2014-2015 Freescale Semiconductor, Inc. All Rights Reserved.
++ */
++/*
++ * libra2 round 19a: this header is two things, and it says so rather than
++ * blending them.
++ *
++ * THE FIRST HALF IS NOT OURS. Everything between the EPDC-PXP-REGS markers
++ * below is copied verbatim, block by block, out of
++ * drivers/media/platform/nxp/imx-pxp.h in this same tree: the SPDX line, the
++ * Freescale copyright and the provenance line above it are that file's and
++ * are reproduced here because the text is. It is the LEGACY-PATH subset,
++ * which is the part of the PXP that is publicly documented: CTRL, STAT, the
++ * PS (processed surface) fetch, the OUT store, CSC2, the LUT bypass, the two
++ * data-path muxes, the interrupt registers and VERSION. Nothing about the
++ * WFE engines, the histogram blocks, the ALU or the dither engine is here,
++ * because none of that is documented and none of it is this round's.
++ *
++ * WHY COPY RATHER THAN INCLUDE. imx-pxp.h lives under drivers/media and
++ * belongs to a V4L2 mem2mem driver that this kernel does not build at all:
++ * CONFIG_MEDIA_SUPPORT is not set in mainline/config/libra2.fragment, so
++ * VIDEO_IMX_PXP cannot be selected and nothing else will ever bind
++ * pxp@20f0000. Reaching across the subsystem boundary for a header would be
++ * a build-time dependency on a driver that is not there, and an include path
++ * out of drivers/gpu/drm into drivers/media that no Makefile in this tree
++ * grants. The registers are a hardware fact and the copy is a copy; where
++ * the two files disagree in future, imx-pxp.h is the original.
++ *
++ * THE SECOND HALF IS OURS: the small interface the EPDC driver uses to claim
++ * the block, at the bottom of the file, below the marker.
++ */
++#ifndef __EPDC_PXP_H__
++#define __EPDC_PXP_H__
++
++/* EPDC-PXP-REGS-BEGIN (verbatim from drivers/media/platform/nxp/imx-pxp.h) */
++#define HW_PXP_CTRL	(0x00000000)
++#define HW_PXP_CTRL_SET	(0x00000004)
++#define HW_PXP_CTRL_CLR	(0x00000008)
++#define HW_PXP_CTRL_TOG	(0x0000000c)
++
++#define BM_PXP_CTRL_SFTRST 0x80000000
++#define BF_PXP_CTRL_SFTRST(v) \
++	(((v) << 31) & BM_PXP_CTRL_SFTRST)
++#define BM_PXP_CTRL_CLKGATE 0x40000000
++#define BF_PXP_CTRL_CLKGATE(v)  \
++	(((v) << 30) & BM_PXP_CTRL_CLKGATE)
++#define BM_PXP_CTRL_RSVD4 0x20000000
++#define BF_PXP_CTRL_RSVD4(v)  \
++	(((v) << 29) & BM_PXP_CTRL_RSVD4)
++#define BM_PXP_CTRL_EN_REPEAT 0x10000000
++#define BF_PXP_CTRL_EN_REPEAT(v)  \
++	(((v) << 28) & BM_PXP_CTRL_EN_REPEAT)
++#define BM_PXP_CTRL_ENABLE_ROTATE1 0x08000000
++#define BF_PXP_CTRL_ENABLE_ROTATE1(v)  \
++	(((v) << 27) & BM_PXP_CTRL_ENABLE_ROTATE1)
++#define BM_PXP_CTRL_ENABLE_ROTATE0 0x04000000
++#define BF_PXP_CTRL_ENABLE_ROTATE0(v)  \
++	(((v) << 26) & BM_PXP_CTRL_ENABLE_ROTATE0)
++#define BM_PXP_CTRL_ENABLE_LUT 0x02000000
++#define BF_PXP_CTRL_ENABLE_LUT(v)  \
++	(((v) << 25) & BM_PXP_CTRL_ENABLE_LUT)
++#define BM_PXP_CTRL_ENABLE_CSC2 0x01000000
++#define BF_PXP_CTRL_ENABLE_CSC2(v)  \
++	(((v) << 24) & BM_PXP_CTRL_ENABLE_CSC2)
++#define BM_PXP_CTRL_BLOCK_SIZE 0x00800000
++#define BF_PXP_CTRL_BLOCK_SIZE(v)  \
++	(((v) << 23) & BM_PXP_CTRL_BLOCK_SIZE)
++#define BV_PXP_CTRL_BLOCK_SIZE__8X8   0x0
++#define BV_PXP_CTRL_BLOCK_SIZE__16X16 0x1
++#define BM_PXP_CTRL_RSVD1 0x00400000
++#define BF_PXP_CTRL_RSVD1(v)  \
++	(((v) << 22) & BM_PXP_CTRL_RSVD1)
++#define BM_PXP_CTRL_ENABLE_ALPHA_B 0x00200000
++#define BF_PXP_CTRL_ENABLE_ALPHA_B(v)  \
++	(((v) << 21) & BM_PXP_CTRL_ENABLE_ALPHA_B)
++#define BM_PXP_CTRL_ENABLE_INPUT_FETCH_STORE 0x00100000
++#define BF_PXP_CTRL_ENABLE_INPUT_FETCH_STORE(v)  \
++	(((v) << 20) & BM_PXP_CTRL_ENABLE_INPUT_FETCH_STORE)
++#define BM_PXP_CTRL_ENABLE_WFE_B 0x00080000
++#define BF_PXP_CTRL_ENABLE_WFE_B(v)  \
++	(((v) << 19) & BM_PXP_CTRL_ENABLE_WFE_B)
++#define BM_PXP_CTRL_ENABLE_WFE_A 0x00040000
++#define BF_PXP_CTRL_ENABLE_WFE_A(v)  \
++	(((v) << 18) & BM_PXP_CTRL_ENABLE_WFE_A)
++#define BM_PXP_CTRL_ENABLE_DITHER 0x00020000
++#define BF_PXP_CTRL_ENABLE_DITHER(v)  \
++	(((v) << 17) & BM_PXP_CTRL_ENABLE_DITHER)
++#define BM_PXP_CTRL_ENABLE_PS_AS_OUT 0x00010000
++#define BF_PXP_CTRL_ENABLE_PS_AS_OUT(v)  \
++	(((v) << 16) & BM_PXP_CTRL_ENABLE_PS_AS_OUT)
++#define BM_PXP_CTRL_VFLIP1 0x00008000
++#define BF_PXP_CTRL_VFLIP1(v)  \
++	(((v) << 15) & BM_PXP_CTRL_VFLIP1)
++#define BM_PXP_CTRL_HFLIP1 0x00004000
++#define BF_PXP_CTRL_HFLIP1(v)  \
++	(((v) << 14) & BM_PXP_CTRL_HFLIP1)
++#define BP_PXP_CTRL_ROTATE1      12
++#define BM_PXP_CTRL_ROTATE1 0x00003000
++#define BF_PXP_CTRL_ROTATE1(v)  \
++	(((v) << 12) & BM_PXP_CTRL_ROTATE1)
++#define BV_PXP_CTRL_ROTATE1__ROT_0   0x0
++#define BV_PXP_CTRL_ROTATE1__ROT_90  0x1
++#define BV_PXP_CTRL_ROTATE1__ROT_180 0x2
++#define BV_PXP_CTRL_ROTATE1__ROT_270 0x3
++#define BM_PXP_CTRL_VFLIP0 0x00000800
++#define BF_PXP_CTRL_VFLIP0(v)  \
++	(((v) << 11) & BM_PXP_CTRL_VFLIP0)
++#define BM_PXP_CTRL_HFLIP0 0x00000400
++#define BF_PXP_CTRL_HFLIP0(v)  \
++	(((v) << 10) & BM_PXP_CTRL_HFLIP0)
++#define BP_PXP_CTRL_ROTATE0      8
++#define BM_PXP_CTRL_ROTATE0 0x00000300
++#define BF_PXP_CTRL_ROTATE0(v)  \
++	(((v) << 8) & BM_PXP_CTRL_ROTATE0)
++#define BV_PXP_CTRL_ROTATE0__ROT_0   0x0
++#define BV_PXP_CTRL_ROTATE0__ROT_90  0x1
++#define BV_PXP_CTRL_ROTATE0__ROT_180 0x2
++#define BV_PXP_CTRL_ROTATE0__ROT_270 0x3
++#define BP_PXP_CTRL_RSVD0      6
++#define BM_PXP_CTRL_RSVD0 0x000000C0
++#define BF_PXP_CTRL_RSVD0(v)  \
++	(((v) << 6) & BM_PXP_CTRL_RSVD0)
++#define BM_PXP_CTRL_HANDSHAKE_ABORT_SKIP 0x00000020
++#define BF_PXP_CTRL_HANDSHAKE_ABORT_SKIP(v)  \
++	(((v) << 5) & BM_PXP_CTRL_HANDSHAKE_ABORT_SKIP)
++#define BM_PXP_CTRL_ENABLE_LCD0_HANDSHAKE 0x00000010
++#define BF_PXP_CTRL_ENABLE_LCD0_HANDSHAKE(v)  \
++	(((v) << 4) & BM_PXP_CTRL_ENABLE_LCD0_HANDSHAKE)
++#define BM_PXP_CTRL_LUT_DMA_IRQ_ENABLE 0x00000008
++#define BF_PXP_CTRL_LUT_DMA_IRQ_ENABLE(v)  \
++	(((v) << 3) & BM_PXP_CTRL_LUT_DMA_IRQ_ENABLE)
++#define BM_PXP_CTRL_NEXT_IRQ_ENABLE 0x00000004
++#define BF_PXP_CTRL_NEXT_IRQ_ENABLE(v)  \
++	(((v) << 2) & BM_PXP_CTRL_NEXT_IRQ_ENABLE)
++#define BM_PXP_CTRL_IRQ_ENABLE 0x00000002
++#define BF_PXP_CTRL_IRQ_ENABLE(v)  \
++	(((v) << 1) & BM_PXP_CTRL_IRQ_ENABLE)
++#define BM_PXP_CTRL_ENABLE 0x00000001
++#define BF_PXP_CTRL_ENABLE(v)  \
++	(((v) << 0) & BM_PXP_CTRL_ENABLE)
++
++#define HW_PXP_STAT	(0x00000010)
++#define HW_PXP_STAT_SET	(0x00000014)
++#define HW_PXP_STAT_CLR	(0x00000018)
++#define HW_PXP_STAT_TOG	(0x0000001c)
++
++#define BP_PXP_STAT_BLOCKX      24
++#define BM_PXP_STAT_BLOCKX 0xFF000000
++#define BF_PXP_STAT_BLOCKX(v) \
++	(((v) << 24) & BM_PXP_STAT_BLOCKX)
++#define BP_PXP_STAT_BLOCKY      16
++#define BM_PXP_STAT_BLOCKY 0x00FF0000
++#define BF_PXP_STAT_BLOCKY(v)  \
++	(((v) << 16) & BM_PXP_STAT_BLOCKY)
++#define BP_PXP_STAT_AXI_ERROR_ID_1      12
++#define BM_PXP_STAT_AXI_ERROR_ID_1 0x0000F000
++#define BF_PXP_STAT_AXI_ERROR_ID_1(v)  \
++	(((v) << 12) & BM_PXP_STAT_AXI_ERROR_ID_1)
++#define BM_PXP_STAT_RSVD2 0x00000800
++#define BF_PXP_STAT_RSVD2(v)  \
++	(((v) << 11) & BM_PXP_STAT_RSVD2)
++#define BM_PXP_STAT_AXI_READ_ERROR_1 0x00000400
++#define BF_PXP_STAT_AXI_READ_ERROR_1(v)  \
++	(((v) << 10) & BM_PXP_STAT_AXI_READ_ERROR_1)
++#define BM_PXP_STAT_AXI_WRITE_ERROR_1 0x00000200
++#define BF_PXP_STAT_AXI_WRITE_ERROR_1(v)  \
++	(((v) << 9) & BM_PXP_STAT_AXI_WRITE_ERROR_1)
++#define BM_PXP_STAT_LUT_DMA_LOAD_DONE_IRQ 0x00000100
++#define BF_PXP_STAT_LUT_DMA_LOAD_DONE_IRQ(v)  \
++	(((v) << 8) & BM_PXP_STAT_LUT_DMA_LOAD_DONE_IRQ)
++#define BP_PXP_STAT_AXI_ERROR_ID_0      4
++#define BM_PXP_STAT_AXI_ERROR_ID_0 0x000000F0
++#define BF_PXP_STAT_AXI_ERROR_ID_0(v)  \
++	(((v) << 4) & BM_PXP_STAT_AXI_ERROR_ID_0)
++#define BM_PXP_STAT_NEXT_IRQ 0x00000008
++#define BF_PXP_STAT_NEXT_IRQ(v)  \
++	(((v) << 3) & BM_PXP_STAT_NEXT_IRQ)
++#define BM_PXP_STAT_AXI_READ_ERROR_0 0x00000004
++#define BF_PXP_STAT_AXI_READ_ERROR_0(v)  \
++	(((v) << 2) & BM_PXP_STAT_AXI_READ_ERROR_0)
++#define BM_PXP_STAT_AXI_WRITE_ERROR_0 0x00000002
++#define BF_PXP_STAT_AXI_WRITE_ERROR_0(v)  \
++	(((v) << 1) & BM_PXP_STAT_AXI_WRITE_ERROR_0)
++#define BM_PXP_STAT_IRQ0 0x00000001
++#define BF_PXP_STAT_IRQ0(v)  \
++	(((v) << 0) & BM_PXP_STAT_IRQ0)
++
++#define HW_PXP_OUT_CTRL	(0x00000020)
++#define HW_PXP_OUT_CTRL_SET	(0x00000024)
++#define HW_PXP_OUT_CTRL_CLR	(0x00000028)
++#define HW_PXP_OUT_CTRL_TOG	(0x0000002c)
++
++#define BP_PXP_OUT_CTRL_ALPHA      24
++#define BM_PXP_OUT_CTRL_ALPHA 0xFF000000
++#define BF_PXP_OUT_CTRL_ALPHA(v) \
++	(((v) << 24) & BM_PXP_OUT_CTRL_ALPHA)
++#define BM_PXP_OUT_CTRL_ALPHA_OUTPUT 0x00800000
++#define BF_PXP_OUT_CTRL_ALPHA_OUTPUT(v)  \
++	(((v) << 23) & BM_PXP_OUT_CTRL_ALPHA_OUTPUT)
++#define BP_PXP_OUT_CTRL_RSVD1      10
++#define BM_PXP_OUT_CTRL_RSVD1 0x007FFC00
++#define BF_PXP_OUT_CTRL_RSVD1(v)  \
++	(((v) << 10) & BM_PXP_OUT_CTRL_RSVD1)
++#define BP_PXP_OUT_CTRL_INTERLACED_OUTPUT      8
++#define BM_PXP_OUT_CTRL_INTERLACED_OUTPUT 0x00000300
++#define BF_PXP_OUT_CTRL_INTERLACED_OUTPUT(v)  \
++	(((v) << 8) & BM_PXP_OUT_CTRL_INTERLACED_OUTPUT)
++#define BV_PXP_OUT_CTRL_INTERLACED_OUTPUT__PROGRESSIVE 0x0
++#define BV_PXP_OUT_CTRL_INTERLACED_OUTPUT__FIELD0      0x1
++#define BV_PXP_OUT_CTRL_INTERLACED_OUTPUT__FIELD1      0x2
++#define BV_PXP_OUT_CTRL_INTERLACED_OUTPUT__INTERLACED  0x3
++#define BP_PXP_OUT_CTRL_RSVD0      5
++#define BM_PXP_OUT_CTRL_RSVD0 0x000000E0
++#define BF_PXP_OUT_CTRL_RSVD0(v)  \
++	(((v) << 5) & BM_PXP_OUT_CTRL_RSVD0)
++#define BP_PXP_OUT_CTRL_FORMAT      0
++#define BM_PXP_OUT_CTRL_FORMAT 0x0000001F
++#define BF_PXP_OUT_CTRL_FORMAT(v)  \
++	(((v) << 0) & BM_PXP_OUT_CTRL_FORMAT)
++#define BV_PXP_OUT_CTRL_FORMAT__ARGB8888  0x0
++#define BV_PXP_OUT_CTRL_FORMAT__RGB888    0x4
++#define BV_PXP_OUT_CTRL_FORMAT__RGB888P   0x5
++#define BV_PXP_OUT_CTRL_FORMAT__ARGB1555  0x8
++#define BV_PXP_OUT_CTRL_FORMAT__ARGB4444  0x9
++#define BV_PXP_OUT_CTRL_FORMAT__RGB555    0xC
++#define BV_PXP_OUT_CTRL_FORMAT__RGB444    0xD
++#define BV_PXP_OUT_CTRL_FORMAT__RGB565    0xE
++#define BV_PXP_OUT_CTRL_FORMAT__YUV1P444  0x10
++#define BV_PXP_OUT_CTRL_FORMAT__UYVY1P422 0x12
++#define BV_PXP_OUT_CTRL_FORMAT__VYUY1P422 0x13
++#define BV_PXP_OUT_CTRL_FORMAT__Y8	0x14
++#define BV_PXP_OUT_CTRL_FORMAT__Y4	0x15
++#define BV_PXP_OUT_CTRL_FORMAT__YUV2P422  0x18
++#define BV_PXP_OUT_CTRL_FORMAT__YUV2P420  0x19
++#define BV_PXP_OUT_CTRL_FORMAT__YVU2P422  0x1A
++#define BV_PXP_OUT_CTRL_FORMAT__YVU2P420  0x1B
++
++#define HW_PXP_OUT_BUF	(0x00000030)
++
++#define BP_PXP_OUT_BUF_ADDR      0
++#define BM_PXP_OUT_BUF_ADDR 0xFFFFFFFF
++#define BF_PXP_OUT_BUF_ADDR(v)   (v)
++
++#define HW_PXP_OUT_BUF2	(0x00000040)
++
++#define BP_PXP_OUT_BUF2_ADDR      0
++#define BM_PXP_OUT_BUF2_ADDR 0xFFFFFFFF
++#define BF_PXP_OUT_BUF2_ADDR(v)   (v)
++
++#define HW_PXP_OUT_PITCH	(0x00000050)
++
++#define BP_PXP_OUT_PITCH_RSVD      16
++#define BM_PXP_OUT_PITCH_RSVD 0xFFFF0000
++#define BF_PXP_OUT_PITCH_RSVD(v) \
++	(((v) << 16) & BM_PXP_OUT_PITCH_RSVD)
++#define BP_PXP_OUT_PITCH_PITCH      0
++#define BM_PXP_OUT_PITCH_PITCH 0x0000FFFF
++#define BF_PXP_OUT_PITCH_PITCH(v)  \
++	(((v) << 0) & BM_PXP_OUT_PITCH_PITCH)
++
++#define HW_PXP_OUT_LRC	(0x00000060)
++
++#define BP_PXP_OUT_LRC_RSVD1      30
++#define BM_PXP_OUT_LRC_RSVD1 0xC0000000
++#define BF_PXP_OUT_LRC_RSVD1(v) \
++	(((v) << 30) & BM_PXP_OUT_LRC_RSVD1)
++#define BP_PXP_OUT_LRC_X      16
++#define BM_PXP_OUT_LRC_X 0x3FFF0000
++#define BF_PXP_OUT_LRC_X(v)  \
++	(((v) << 16) & BM_PXP_OUT_LRC_X)
++#define BP_PXP_OUT_LRC_RSVD0      14
++#define BM_PXP_OUT_LRC_RSVD0 0x0000C000
++#define BF_PXP_OUT_LRC_RSVD0(v)  \
++	(((v) << 14) & BM_PXP_OUT_LRC_RSVD0)
++#define BP_PXP_OUT_LRC_Y      0
++#define BM_PXP_OUT_LRC_Y 0x00003FFF
++#define BF_PXP_OUT_LRC_Y(v)  \
++	(((v) << 0) & BM_PXP_OUT_LRC_Y)
++
++#define HW_PXP_OUT_PS_ULC	(0x00000070)
++
++#define BP_PXP_OUT_PS_ULC_RSVD1      30
++#define BM_PXP_OUT_PS_ULC_RSVD1 0xC0000000
++#define BF_PXP_OUT_PS_ULC_RSVD1(v) \
++	(((v) << 30) & BM_PXP_OUT_PS_ULC_RSVD1)
++#define BP_PXP_OUT_PS_ULC_X      16
++#define BM_PXP_OUT_PS_ULC_X 0x3FFF0000
++#define BF_PXP_OUT_PS_ULC_X(v)  \
++	(((v) << 16) & BM_PXP_OUT_PS_ULC_X)
++#define BP_PXP_OUT_PS_ULC_RSVD0      14
++#define BM_PXP_OUT_PS_ULC_RSVD0 0x0000C000
++#define BF_PXP_OUT_PS_ULC_RSVD0(v)  \
++	(((v) << 14) & BM_PXP_OUT_PS_ULC_RSVD0)
++#define BP_PXP_OUT_PS_ULC_Y      0
++#define BM_PXP_OUT_PS_ULC_Y 0x00003FFF
++#define BF_PXP_OUT_PS_ULC_Y(v)  \
++	(((v) << 0) & BM_PXP_OUT_PS_ULC_Y)
++
++#define HW_PXP_OUT_PS_LRC	(0x00000080)
++
++#define BP_PXP_OUT_PS_LRC_RSVD1      30
++#define BM_PXP_OUT_PS_LRC_RSVD1 0xC0000000
++#define BF_PXP_OUT_PS_LRC_RSVD1(v) \
++	(((v) << 30) & BM_PXP_OUT_PS_LRC_RSVD1)
++#define BP_PXP_OUT_PS_LRC_X      16
++#define BM_PXP_OUT_PS_LRC_X 0x3FFF0000
++#define BF_PXP_OUT_PS_LRC_X(v)  \
++	(((v) << 16) & BM_PXP_OUT_PS_LRC_X)
++#define BP_PXP_OUT_PS_LRC_RSVD0      14
++#define BM_PXP_OUT_PS_LRC_RSVD0 0x0000C000
++#define BF_PXP_OUT_PS_LRC_RSVD0(v)  \
++	(((v) << 14) & BM_PXP_OUT_PS_LRC_RSVD0)
++#define BP_PXP_OUT_PS_LRC_Y      0
++#define BM_PXP_OUT_PS_LRC_Y 0x00003FFF
++#define BF_PXP_OUT_PS_LRC_Y(v)  \
++	(((v) << 0) & BM_PXP_OUT_PS_LRC_Y)
++
++#define HW_PXP_OUT_AS_ULC	(0x00000090)
++
++#define BP_PXP_OUT_AS_ULC_RSVD1      30
++#define BM_PXP_OUT_AS_ULC_RSVD1 0xC0000000
++#define BF_PXP_OUT_AS_ULC_RSVD1(v) \
++	(((v) << 30) & BM_PXP_OUT_AS_ULC_RSVD1)
++#define BP_PXP_OUT_AS_ULC_X      16
++#define BM_PXP_OUT_AS_ULC_X 0x3FFF0000
++#define BF_PXP_OUT_AS_ULC_X(v)  \
++	(((v) << 16) & BM_PXP_OUT_AS_ULC_X)
++#define BP_PXP_OUT_AS_ULC_RSVD0      14
++#define BM_PXP_OUT_AS_ULC_RSVD0 0x0000C000
++#define BF_PXP_OUT_AS_ULC_RSVD0(v)  \
++	(((v) << 14) & BM_PXP_OUT_AS_ULC_RSVD0)
++#define BP_PXP_OUT_AS_ULC_Y      0
++#define BM_PXP_OUT_AS_ULC_Y 0x00003FFF
++#define BF_PXP_OUT_AS_ULC_Y(v)  \
++	(((v) << 0) & BM_PXP_OUT_AS_ULC_Y)
++
++#define HW_PXP_OUT_AS_LRC	(0x000000a0)
++
++#define BP_PXP_OUT_AS_LRC_RSVD1      30
++#define BM_PXP_OUT_AS_LRC_RSVD1 0xC0000000
++#define BF_PXP_OUT_AS_LRC_RSVD1(v) \
++	(((v) << 30) & BM_PXP_OUT_AS_LRC_RSVD1)
++#define BP_PXP_OUT_AS_LRC_X      16
++#define BM_PXP_OUT_AS_LRC_X 0x3FFF0000
++#define BF_PXP_OUT_AS_LRC_X(v)  \
++	(((v) << 16) & BM_PXP_OUT_AS_LRC_X)
++#define BP_PXP_OUT_AS_LRC_RSVD0      14
++#define BM_PXP_OUT_AS_LRC_RSVD0 0x0000C000
++#define BF_PXP_OUT_AS_LRC_RSVD0(v)  \
++	(((v) << 14) & BM_PXP_OUT_AS_LRC_RSVD0)
++#define BP_PXP_OUT_AS_LRC_Y      0
++#define BM_PXP_OUT_AS_LRC_Y 0x00003FFF
++#define BF_PXP_OUT_AS_LRC_Y(v)  \
++	(((v) << 0) & BM_PXP_OUT_AS_LRC_Y)
++
++#define HW_PXP_PS_CTRL	(0x000000b0)
++#define HW_PXP_PS_CTRL_SET	(0x000000b4)
++#define HW_PXP_PS_CTRL_CLR	(0x000000b8)
++#define HW_PXP_PS_CTRL_TOG	(0x000000bc)
++
++#define BP_PXP_PS_CTRL_RSVD1      12
++#define BM_PXP_PS_CTRL_RSVD1 0xFFFFF000
++#define BF_PXP_PS_CTRL_RSVD1(v) \
++	(((v) << 12) & BM_PXP_PS_CTRL_RSVD1)
++#define BP_PXP_PS_CTRL_DECX      10
++#define BM_PXP_PS_CTRL_DECX 0x00000C00
++#define BF_PXP_PS_CTRL_DECX(v)  \
++	(((v) << 10) & BM_PXP_PS_CTRL_DECX)
++#define BV_PXP_PS_CTRL_DECX__DISABLE 0x0
++#define BV_PXP_PS_CTRL_DECX__DECX2   0x1
++#define BV_PXP_PS_CTRL_DECX__DECX4   0x2
++#define BV_PXP_PS_CTRL_DECX__DECX8   0x3
++#define BP_PXP_PS_CTRL_DECY      8
++#define BM_PXP_PS_CTRL_DECY 0x00000300
++#define BF_PXP_PS_CTRL_DECY(v)  \
++	(((v) << 8) & BM_PXP_PS_CTRL_DECY)
++#define BV_PXP_PS_CTRL_DECY__DISABLE 0x0
++#define BV_PXP_PS_CTRL_DECY__DECY2   0x1
++#define BV_PXP_PS_CTRL_DECY__DECY4   0x2
++#define BV_PXP_PS_CTRL_DECY__DECY8   0x3
++#define BM_PXP_PS_CTRL_RSVD0 0x00000080
++#define BF_PXP_PS_CTRL_RSVD0(v)  \
++	(((v) << 7) & BM_PXP_PS_CTRL_RSVD0)
++#define BM_PXP_PS_CTRL_WB_SWAP 0x00000040
++#define BF_PXP_PS_CTRL_WB_SWAP(v)  \
++	(((v) << 6) & BM_PXP_PS_CTRL_WB_SWAP)
++#define BP_PXP_PS_CTRL_FORMAT      0
++#define BM_PXP_PS_CTRL_FORMAT 0x0000003F
++#define BF_PXP_PS_CTRL_FORMAT(v)  \
++	(((v) << 0) & BM_PXP_PS_CTRL_FORMAT)
++#define BV_PXP_PS_CTRL_FORMAT__RGB888    0x4
++#define BV_PXP_PS_CTRL_FORMAT__RGB555    0xC
++#define BV_PXP_PS_CTRL_FORMAT__RGB444    0xD
++#define BV_PXP_PS_CTRL_FORMAT__RGB565    0xE
++#define BV_PXP_PS_CTRL_FORMAT__YUV1P444  0x10
++#define BV_PXP_PS_CTRL_FORMAT__UYVY1P422 0x12
++#define BV_PXP_PS_CTRL_FORMAT__VYUY1P422 0x13
++#define BV_PXP_PS_CTRL_FORMAT__Y8	0x14
++#define BV_PXP_PS_CTRL_FORMAT__Y4	0x15
++#define BV_PXP_PS_CTRL_FORMAT__YUV2P422  0x18
++#define BV_PXP_PS_CTRL_FORMAT__YUV2P420  0x19
++#define BV_PXP_PS_CTRL_FORMAT__YVU2P422  0x1A
++#define BV_PXP_PS_CTRL_FORMAT__YVU2P420  0x1B
++#define BV_PXP_PS_CTRL_FORMAT__YUV422    0x1E
++#define BV_PXP_PS_CTRL_FORMAT__YUV420    0x1F
++
++#define HW_PXP_PS_BUF	(0x000000c0)
++
++#define BP_PXP_PS_BUF_ADDR      0
++#define BM_PXP_PS_BUF_ADDR 0xFFFFFFFF
++#define BF_PXP_PS_BUF_ADDR(v)   (v)
++
++#define HW_PXP_PS_UBUF	(0x000000d0)
++
++#define BP_PXP_PS_UBUF_ADDR      0
++#define BM_PXP_PS_UBUF_ADDR 0xFFFFFFFF
++#define BF_PXP_PS_UBUF_ADDR(v)   (v)
++
++#define HW_PXP_PS_VBUF	(0x000000e0)
++
++#define BP_PXP_PS_VBUF_ADDR      0
++#define BM_PXP_PS_VBUF_ADDR 0xFFFFFFFF
++#define BF_PXP_PS_VBUF_ADDR(v)   (v)
++
++#define HW_PXP_PS_PITCH	(0x000000f0)
++
++#define BP_PXP_PS_PITCH_RSVD      16
++#define BM_PXP_PS_PITCH_RSVD 0xFFFF0000
++#define BF_PXP_PS_PITCH_RSVD(v) \
++	(((v) << 16) & BM_PXP_PS_PITCH_RSVD)
++#define BP_PXP_PS_PITCH_PITCH      0
++#define BM_PXP_PS_PITCH_PITCH 0x0000FFFF
++#define BF_PXP_PS_PITCH_PITCH(v)  \
++	(((v) << 0) & BM_PXP_PS_PITCH_PITCH)
++
++#define HW_PXP_PS_BACKGROUND_0	(0x00000100)
++
++#define BP_PXP_PS_BACKGROUND_0_RSVD      24
++#define BM_PXP_PS_BACKGROUND_0_RSVD 0xFF000000
++#define BF_PXP_PS_BACKGROUND_0_RSVD(v) \
++	(((v) << 24) & BM_PXP_PS_BACKGROUND_0_RSVD)
++#define BP_PXP_PS_BACKGROUND_0_COLOR      0
++#define BM_PXP_PS_BACKGROUND_0_COLOR 0x00FFFFFF
++#define BF_PXP_PS_BACKGROUND_0_COLOR(v)  \
++	(((v) << 0) & BM_PXP_PS_BACKGROUND_0_COLOR)
++
++#define HW_PXP_PS_SCALE	(0x00000110)
++
++#define BM_PXP_PS_SCALE_RSVD2 0x80000000
++#define BF_PXP_PS_SCALE_RSVD2(v) \
++	(((v) << 31) & BM_PXP_PS_SCALE_RSVD2)
++#define BP_PXP_PS_SCALE_YSCALE      16
++#define BM_PXP_PS_SCALE_YSCALE 0x7FFF0000
++#define BF_PXP_PS_SCALE_YSCALE(v)  \
++	(((v) << 16) & BM_PXP_PS_SCALE_YSCALE)
++#define BM_PXP_PS_SCALE_RSVD1 0x00008000
++#define BF_PXP_PS_SCALE_RSVD1(v)  \
++	(((v) << 15) & BM_PXP_PS_SCALE_RSVD1)
++#define BP_PXP_PS_SCALE_XSCALE      0
++#define BM_PXP_PS_SCALE_XSCALE 0x00007FFF
++#define BF_PXP_PS_SCALE_XSCALE(v)  \
++	(((v) << 0) & BM_PXP_PS_SCALE_XSCALE)
++
++#define HW_PXP_PS_OFFSET	(0x00000120)
++
++#define BP_PXP_PS_OFFSET_RSVD2      28
++#define BM_PXP_PS_OFFSET_RSVD2 0xF0000000
++#define BF_PXP_PS_OFFSET_RSVD2(v) \
++	(((v) << 28) & BM_PXP_PS_OFFSET_RSVD2)
++#define BP_PXP_PS_OFFSET_YOFFSET      16
++#define BM_PXP_PS_OFFSET_YOFFSET 0x0FFF0000
++#define BF_PXP_PS_OFFSET_YOFFSET(v)  \
++	(((v) << 16) & BM_PXP_PS_OFFSET_YOFFSET)
++#define BP_PXP_PS_OFFSET_RSVD1      12
++#define BM_PXP_PS_OFFSET_RSVD1 0x0000F000
++#define BF_PXP_PS_OFFSET_RSVD1(v)  \
++	(((v) << 12) & BM_PXP_PS_OFFSET_RSVD1)
++#define BP_PXP_PS_OFFSET_XOFFSET      0
++#define BM_PXP_PS_OFFSET_XOFFSET 0x00000FFF
++#define BF_PXP_PS_OFFSET_XOFFSET(v)  \
++	(((v) << 0) & BM_PXP_PS_OFFSET_XOFFSET)
++
++#define HW_PXP_PS_CLRKEYLOW_0	(0x00000130)
++
++#define BP_PXP_PS_CLRKEYLOW_0_RSVD1      24
++#define BM_PXP_PS_CLRKEYLOW_0_RSVD1 0xFF000000
++#define BF_PXP_PS_CLRKEYLOW_0_RSVD1(v) \
++	(((v) << 24) & BM_PXP_PS_CLRKEYLOW_0_RSVD1)
++#define BP_PXP_PS_CLRKEYLOW_0_PIXEL      0
++#define BM_PXP_PS_CLRKEYLOW_0_PIXEL 0x00FFFFFF
++#define BF_PXP_PS_CLRKEYLOW_0_PIXEL(v)  \
++	(((v) << 0) & BM_PXP_PS_CLRKEYLOW_0_PIXEL)
++
++#define HW_PXP_PS_CLRKEYHIGH_0	(0x00000140)
++
++#define BP_PXP_PS_CLRKEYHIGH_0_RSVD1      24
++#define BM_PXP_PS_CLRKEYHIGH_0_RSVD1 0xFF000000
++#define BF_PXP_PS_CLRKEYHIGH_0_RSVD1(v) \
++	(((v) << 24) & BM_PXP_PS_CLRKEYHIGH_0_RSVD1)
++#define BP_PXP_PS_CLRKEYHIGH_0_PIXEL      0
++#define BM_PXP_PS_CLRKEYHIGH_0_PIXEL 0x00FFFFFF
++#define BF_PXP_PS_CLRKEYHIGH_0_PIXEL(v)  \
++	(((v) << 0) & BM_PXP_PS_CLRKEYHIGH_0_PIXEL)
++
++#define HW_PXP_AS_CLRKEYLOW_0	(0x00000180)
++
++#define BP_PXP_AS_CLRKEYLOW_0_RSVD1      24
++#define BM_PXP_AS_CLRKEYLOW_0_RSVD1 0xFF000000
++#define BF_PXP_AS_CLRKEYLOW_0_RSVD1(v) \
++	(((v) << 24) & BM_PXP_AS_CLRKEYLOW_0_RSVD1)
++#define BP_PXP_AS_CLRKEYLOW_0_PIXEL      0
++#define BM_PXP_AS_CLRKEYLOW_0_PIXEL 0x00FFFFFF
++#define BF_PXP_AS_CLRKEYLOW_0_PIXEL(v)  \
++	(((v) << 0) & BM_PXP_AS_CLRKEYLOW_0_PIXEL)
++
++#define HW_PXP_AS_CLRKEYHIGH_0	(0x00000190)
++
++#define BP_PXP_AS_CLRKEYHIGH_0_RSVD1      24
++#define BM_PXP_AS_CLRKEYHIGH_0_RSVD1 0xFF000000
++#define BF_PXP_AS_CLRKEYHIGH_0_RSVD1(v) \
++	(((v) << 24) & BM_PXP_AS_CLRKEYHIGH_0_RSVD1)
++#define BP_PXP_AS_CLRKEYHIGH_0_PIXEL      0
++#define BM_PXP_AS_CLRKEYHIGH_0_PIXEL 0x00FFFFFF
++#define BF_PXP_AS_CLRKEYHIGH_0_PIXEL(v)  \
++	(((v) << 0) & BM_PXP_AS_CLRKEYHIGH_0_PIXEL)
++
++#define HW_PXP_CSC2_CTRL	(0x000001d0)
++
++#define BP_PXP_CSC2_CTRL_RSVD      3
++#define BM_PXP_CSC2_CTRL_RSVD 0xFFFFFFF8
++#define BF_PXP_CSC2_CTRL_RSVD(v) \
++	(((v) << 3) & BM_PXP_CSC2_CTRL_RSVD)
++#define BP_PXP_CSC2_CTRL_CSC_MODE      1
++#define BM_PXP_CSC2_CTRL_CSC_MODE 0x00000006
++#define BF_PXP_CSC2_CTRL_CSC_MODE(v)  \
++	(((v) << 1) & BM_PXP_CSC2_CTRL_CSC_MODE)
++#define BV_PXP_CSC2_CTRL_CSC_MODE__YUV2RGB   0x0
++#define BV_PXP_CSC2_CTRL_CSC_MODE__YCbCr2RGB 0x1
++#define BV_PXP_CSC2_CTRL_CSC_MODE__RGB2YUV   0x2
++#define BV_PXP_CSC2_CTRL_CSC_MODE__RGB2YCbCr 0x3
++#define BM_PXP_CSC2_CTRL_BYPASS 0x00000001
++#define BF_PXP_CSC2_CTRL_BYPASS(v)  \
++	(((v) << 0) & BM_PXP_CSC2_CTRL_BYPASS)
++
++#define HW_PXP_CSC2_COEF0	(0x000001e0)
++
++#define BP_PXP_CSC2_COEF0_RSVD1      27
++#define BM_PXP_CSC2_COEF0_RSVD1 0xF8000000
++#define BF_PXP_CSC2_COEF0_RSVD1(v) \
++	(((v) << 27) & BM_PXP_CSC2_COEF0_RSVD1)
++#define BP_PXP_CSC2_COEF0_A2      16
++#define BM_PXP_CSC2_COEF0_A2 0x07FF0000
++#define BF_PXP_CSC2_COEF0_A2(v)  \
++	(((v) << 16) & BM_PXP_CSC2_COEF0_A2)
++#define BP_PXP_CSC2_COEF0_RSVD0      11
++#define BM_PXP_CSC2_COEF0_RSVD0 0x0000F800
++#define BF_PXP_CSC2_COEF0_RSVD0(v)  \
++	(((v) << 11) & BM_PXP_CSC2_COEF0_RSVD0)
++#define BP_PXP_CSC2_COEF0_A1      0
++#define BM_PXP_CSC2_COEF0_A1 0x000007FF
++#define BF_PXP_CSC2_COEF0_A1(v)  \
++	(((v) << 0) & BM_PXP_CSC2_COEF0_A1)
++
++#define HW_PXP_CSC2_COEF1	(0x000001f0)
++
++#define BP_PXP_CSC2_COEF1_RSVD1      27
++#define BM_PXP_CSC2_COEF1_RSVD1 0xF8000000
++#define BF_PXP_CSC2_COEF1_RSVD1(v) \
++	(((v) << 27) & BM_PXP_CSC2_COEF1_RSVD1)
++#define BP_PXP_CSC2_COEF1_B1      16
++#define BM_PXP_CSC2_COEF1_B1 0x07FF0000
++#define BF_PXP_CSC2_COEF1_B1(v)  \
++	(((v) << 16) & BM_PXP_CSC2_COEF1_B1)
++#define BP_PXP_CSC2_COEF1_RSVD0      11
++#define BM_PXP_CSC2_COEF1_RSVD0 0x0000F800
++#define BF_PXP_CSC2_COEF1_RSVD0(v)  \
++	(((v) << 11) & BM_PXP_CSC2_COEF1_RSVD0)
++#define BP_PXP_CSC2_COEF1_A3      0
++#define BM_PXP_CSC2_COEF1_A3 0x000007FF
++#define BF_PXP_CSC2_COEF1_A3(v)  \
++	(((v) << 0) & BM_PXP_CSC2_COEF1_A3)
++
++#define HW_PXP_CSC2_COEF2	(0x00000200)
++
++#define BP_PXP_CSC2_COEF2_RSVD1      27
++#define BM_PXP_CSC2_COEF2_RSVD1 0xF8000000
++#define BF_PXP_CSC2_COEF2_RSVD1(v) \
++	(((v) << 27) & BM_PXP_CSC2_COEF2_RSVD1)
++#define BP_PXP_CSC2_COEF2_B3      16
++#define BM_PXP_CSC2_COEF2_B3 0x07FF0000
++#define BF_PXP_CSC2_COEF2_B3(v)  \
++	(((v) << 16) & BM_PXP_CSC2_COEF2_B3)
++#define BP_PXP_CSC2_COEF2_RSVD0      11
++#define BM_PXP_CSC2_COEF2_RSVD0 0x0000F800
++#define BF_PXP_CSC2_COEF2_RSVD0(v)  \
++	(((v) << 11) & BM_PXP_CSC2_COEF2_RSVD0)
++#define BP_PXP_CSC2_COEF2_B2      0
++#define BM_PXP_CSC2_COEF2_B2 0x000007FF
++#define BF_PXP_CSC2_COEF2_B2(v)  \
++	(((v) << 0) & BM_PXP_CSC2_COEF2_B2)
++
++#define HW_PXP_CSC2_COEF3	(0x00000210)
++
++#define BP_PXP_CSC2_COEF3_RSVD1      27
++#define BM_PXP_CSC2_COEF3_RSVD1 0xF8000000
++#define BF_PXP_CSC2_COEF3_RSVD1(v) \
++	(((v) << 27) & BM_PXP_CSC2_COEF3_RSVD1)
++#define BP_PXP_CSC2_COEF3_C2      16
++#define BM_PXP_CSC2_COEF3_C2 0x07FF0000
++#define BF_PXP_CSC2_COEF3_C2(v)  \
++	(((v) << 16) & BM_PXP_CSC2_COEF3_C2)
++#define BP_PXP_CSC2_COEF3_RSVD0      11
++#define BM_PXP_CSC2_COEF3_RSVD0 0x0000F800
++#define BF_PXP_CSC2_COEF3_RSVD0(v)  \
++	(((v) << 11) & BM_PXP_CSC2_COEF3_RSVD0)
++#define BP_PXP_CSC2_COEF3_C1      0
++#define BM_PXP_CSC2_COEF3_C1 0x000007FF
++#define BF_PXP_CSC2_COEF3_C1(v)  \
++	(((v) << 0) & BM_PXP_CSC2_COEF3_C1)
++
++#define HW_PXP_CSC2_COEF4	(0x00000220)
++
++#define BP_PXP_CSC2_COEF4_RSVD1      25
++#define BM_PXP_CSC2_COEF4_RSVD1 0xFE000000
++#define BF_PXP_CSC2_COEF4_RSVD1(v) \
++	(((v) << 25) & BM_PXP_CSC2_COEF4_RSVD1)
++#define BP_PXP_CSC2_COEF4_D1      16
++#define BM_PXP_CSC2_COEF4_D1 0x01FF0000
++#define BF_PXP_CSC2_COEF4_D1(v)  \
++	(((v) << 16) & BM_PXP_CSC2_COEF4_D1)
++#define BP_PXP_CSC2_COEF4_RSVD0      11
++#define BM_PXP_CSC2_COEF4_RSVD0 0x0000F800
++#define BF_PXP_CSC2_COEF4_RSVD0(v)  \
++	(((v) << 11) & BM_PXP_CSC2_COEF4_RSVD0)
++#define BP_PXP_CSC2_COEF4_C3      0
++#define BM_PXP_CSC2_COEF4_C3 0x000007FF
++#define BF_PXP_CSC2_COEF4_C3(v)  \
++	(((v) << 0) & BM_PXP_CSC2_COEF4_C3)
++
++#define HW_PXP_CSC2_COEF5	(0x00000230)
++
++#define BP_PXP_CSC2_COEF5_RSVD1      25
++#define BM_PXP_CSC2_COEF5_RSVD1 0xFE000000
++#define BF_PXP_CSC2_COEF5_RSVD1(v) \
++	(((v) << 25) & BM_PXP_CSC2_COEF5_RSVD1)
++#define BP_PXP_CSC2_COEF5_D3      16
++#define BM_PXP_CSC2_COEF5_D3 0x01FF0000
++#define BF_PXP_CSC2_COEF5_D3(v)  \
++	(((v) << 16) & BM_PXP_CSC2_COEF5_D3)
++#define BP_PXP_CSC2_COEF5_RSVD0      9
++#define BM_PXP_CSC2_COEF5_RSVD0 0x0000FE00
++#define BF_PXP_CSC2_COEF5_RSVD0(v)  \
++	(((v) << 9) & BM_PXP_CSC2_COEF5_RSVD0)
++#define BP_PXP_CSC2_COEF5_D2      0
++#define BM_PXP_CSC2_COEF5_D2 0x000001FF
++#define BF_PXP_CSC2_COEF5_D2(v)  \
++	(((v) << 0) & BM_PXP_CSC2_COEF5_D2)
++
++#define HW_PXP_LUT_CTRL	(0x00000240)
++
++#define BM_PXP_LUT_CTRL_BYPASS 0x80000000
++#define BF_PXP_LUT_CTRL_BYPASS(v) \
++	(((v) << 31) & BM_PXP_LUT_CTRL_BYPASS)
++#define HW_PXP_DATA_PATH_CTRL0	(0x00000340)
++#define HW_PXP_DATA_PATH_CTRL0_SET	(0x00000344)
++#define HW_PXP_DATA_PATH_CTRL0_CLR	(0x00000348)
++#define HW_PXP_DATA_PATH_CTRL0_TOG	(0x0000034c)
++
++#define BP_PXP_DATA_PATH_CTRL0_MUX15_SEL      30
++#define BM_PXP_DATA_PATH_CTRL0_MUX15_SEL 0xC0000000
++#define BF_PXP_DATA_PATH_CTRL0_MUX15_SEL(v) \
++	(((v) << 30) & BM_PXP_DATA_PATH_CTRL0_MUX15_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX15_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX15_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX15_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX15_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX14_SEL      28
++#define BM_PXP_DATA_PATH_CTRL0_MUX14_SEL 0x30000000
++#define BF_PXP_DATA_PATH_CTRL0_MUX14_SEL(v)  \
++	(((v) << 28) & BM_PXP_DATA_PATH_CTRL0_MUX14_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX14_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX14_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX14_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX14_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX13_SEL      26
++#define BM_PXP_DATA_PATH_CTRL0_MUX13_SEL 0x0C000000
++#define BF_PXP_DATA_PATH_CTRL0_MUX13_SEL(v)  \
++	(((v) << 26) & BM_PXP_DATA_PATH_CTRL0_MUX13_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX13_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX13_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX13_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX13_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX12_SEL      24
++#define BM_PXP_DATA_PATH_CTRL0_MUX12_SEL 0x03000000
++#define BF_PXP_DATA_PATH_CTRL0_MUX12_SEL(v)  \
++	(((v) << 24) & BM_PXP_DATA_PATH_CTRL0_MUX12_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX12_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX12_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX12_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX12_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX11_SEL      22
++#define BM_PXP_DATA_PATH_CTRL0_MUX11_SEL 0x00C00000
++#define BF_PXP_DATA_PATH_CTRL0_MUX11_SEL(v)  \
++	(((v) << 22) & BM_PXP_DATA_PATH_CTRL0_MUX11_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX11_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX11_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX11_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX11_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX10_SEL      20
++#define BM_PXP_DATA_PATH_CTRL0_MUX10_SEL 0x00300000
++#define BF_PXP_DATA_PATH_CTRL0_MUX10_SEL(v)  \
++	(((v) << 20) & BM_PXP_DATA_PATH_CTRL0_MUX10_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX10_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX10_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX10_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX10_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX9_SEL      18
++#define BM_PXP_DATA_PATH_CTRL0_MUX9_SEL 0x000C0000
++#define BF_PXP_DATA_PATH_CTRL0_MUX9_SEL(v)  \
++	(((v) << 18) & BM_PXP_DATA_PATH_CTRL0_MUX9_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX9_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX9_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX9_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX9_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX8_SEL      16
++#define BM_PXP_DATA_PATH_CTRL0_MUX8_SEL 0x00030000
++#define BF_PXP_DATA_PATH_CTRL0_MUX8_SEL(v)  \
++	(((v) << 16) & BM_PXP_DATA_PATH_CTRL0_MUX8_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX8_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX8_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX8_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX8_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX7_SEL      14
++#define BM_PXP_DATA_PATH_CTRL0_MUX7_SEL 0x0000C000
++#define BF_PXP_DATA_PATH_CTRL0_MUX7_SEL(v)  \
++	(((v) << 14) & BM_PXP_DATA_PATH_CTRL0_MUX7_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX7_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX7_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX7_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX7_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX6_SEL      12
++#define BM_PXP_DATA_PATH_CTRL0_MUX6_SEL 0x00003000
++#define BF_PXP_DATA_PATH_CTRL0_MUX6_SEL(v)  \
++	(((v) << 12) & BM_PXP_DATA_PATH_CTRL0_MUX6_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX6_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX6_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX6_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX6_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX5_SEL      10
++#define BM_PXP_DATA_PATH_CTRL0_MUX5_SEL 0x00000C00
++#define BF_PXP_DATA_PATH_CTRL0_MUX5_SEL(v)  \
++	(((v) << 10) & BM_PXP_DATA_PATH_CTRL0_MUX5_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX5_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX5_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX5_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX5_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX4_SEL      8
++#define BM_PXP_DATA_PATH_CTRL0_MUX4_SEL 0x00000300
++#define BF_PXP_DATA_PATH_CTRL0_MUX4_SEL(v)  \
++	(((v) << 8) & BM_PXP_DATA_PATH_CTRL0_MUX4_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX4_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX4_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX4_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX4_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX3_SEL      6
++#define BM_PXP_DATA_PATH_CTRL0_MUX3_SEL 0x000000C0
++#define BF_PXP_DATA_PATH_CTRL0_MUX3_SEL(v)  \
++	(((v) << 6) & BM_PXP_DATA_PATH_CTRL0_MUX3_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX3_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX3_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX3_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX3_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX2_SEL      4
++#define BM_PXP_DATA_PATH_CTRL0_MUX2_SEL 0x00000030
++#define BF_PXP_DATA_PATH_CTRL0_MUX2_SEL(v)  \
++	(((v) << 4) & BM_PXP_DATA_PATH_CTRL0_MUX2_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX2_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX2_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX2_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX2_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX1_SEL      2
++#define BM_PXP_DATA_PATH_CTRL0_MUX1_SEL 0x0000000C
++#define BF_PXP_DATA_PATH_CTRL0_MUX1_SEL(v)  \
++	(((v) << 2) & BM_PXP_DATA_PATH_CTRL0_MUX1_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX1_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX1_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX1_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX1_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL0_MUX0_SEL      0
++#define BM_PXP_DATA_PATH_CTRL0_MUX0_SEL 0x00000003
++#define BF_PXP_DATA_PATH_CTRL0_MUX0_SEL(v)  \
++	(((v) << 0) & BM_PXP_DATA_PATH_CTRL0_MUX0_SEL)
++#define BV_PXP_DATA_PATH_CTRL0_MUX0_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL0_MUX0_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL0_MUX0_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL0_MUX0_SEL__3 0x3
++
++#define HW_PXP_DATA_PATH_CTRL1	(0x00000350)
++#define HW_PXP_DATA_PATH_CTRL1_SET	(0x00000354)
++#define HW_PXP_DATA_PATH_CTRL1_CLR	(0x00000358)
++#define HW_PXP_DATA_PATH_CTRL1_TOG	(0x0000035c)
++
++#define BP_PXP_DATA_PATH_CTRL1_RSVD0      4
++#define BM_PXP_DATA_PATH_CTRL1_RSVD0 0xFFFFFFF0
++#define BF_PXP_DATA_PATH_CTRL1_RSVD0(v) \
++	(((v) << 4) & BM_PXP_DATA_PATH_CTRL1_RSVD0)
++#define BP_PXP_DATA_PATH_CTRL1_MUX17_SEL      2
++#define BM_PXP_DATA_PATH_CTRL1_MUX17_SEL 0x0000000C
++#define BF_PXP_DATA_PATH_CTRL1_MUX17_SEL(v)  \
++	(((v) << 2) & BM_PXP_DATA_PATH_CTRL1_MUX17_SEL)
++#define BV_PXP_DATA_PATH_CTRL1_MUX17_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL1_MUX17_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL1_MUX17_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL1_MUX17_SEL__3 0x3
++#define BP_PXP_DATA_PATH_CTRL1_MUX16_SEL      0
++#define BM_PXP_DATA_PATH_CTRL1_MUX16_SEL 0x00000003
++#define BF_PXP_DATA_PATH_CTRL1_MUX16_SEL(v)  \
++	(((v) << 0) & BM_PXP_DATA_PATH_CTRL1_MUX16_SEL)
++#define BV_PXP_DATA_PATH_CTRL1_MUX16_SEL__0 0x0
++#define BV_PXP_DATA_PATH_CTRL1_MUX16_SEL__1 0x1
++#define BV_PXP_DATA_PATH_CTRL1_MUX16_SEL__2 0x2
++#define BV_PXP_DATA_PATH_CTRL1_MUX16_SEL__3 0x3
++
++#define HW_PXP_INIT_MEM_CTRL	(0x00000360)
++#define HW_PXP_INIT_MEM_CTRL_SET	(0x00000364)
++#define HW_PXP_INIT_MEM_CTRL_CLR	(0x00000368)
++#define HW_PXP_INIT_MEM_CTRL_TOG	(0x0000036c)
++
++#define BM_PXP_INIT_MEM_CTRL_START 0x80000000
++#define BF_PXP_INIT_MEM_CTRL_START(v) \
++	(((v) << 31) & BM_PXP_INIT_MEM_CTRL_START)
++#define BP_PXP_INIT_MEM_CTRL_SELECT      27
++#define BM_PXP_INIT_MEM_CTRL_SELECT 0x78000000
++#define BF_PXP_INIT_MEM_CTRL_SELECT(v)  \
++	(((v) << 27) & BM_PXP_INIT_MEM_CTRL_SELECT)
++#define BV_PXP_INIT_MEM_CTRL_SELECT__DITHER0_LUT  0x0
++#define BV_PXP_INIT_MEM_CTRL_SELECT__DITHER0_ERR0 0x1
++#define BV_PXP_INIT_MEM_CTRL_SELECT__DITHER0_ERR1 0x2
++#define BV_PXP_INIT_MEM_CTRL_SELECT__DITHER1_LUT  0x3
++#define BV_PXP_INIT_MEM_CTRL_SELECT__DITHER2_LUT  0x4
++#define BV_PXP_INIT_MEM_CTRL_SELECT__ALU_A	0x5
++#define BV_PXP_INIT_MEM_CTRL_SELECT__ALU_B	0x6
++#define BV_PXP_INIT_MEM_CTRL_SELECT__WFE_A_FETCH  0x7
++#define BV_PXP_INIT_MEM_CTRL_SELECT__WFE_B_FETCH  0x8
++#define BV_PXP_INIT_MEM_CTRL_SELECT__RESERVED     0x15
++#define BP_PXP_INIT_MEM_CTRL_RSVD0      16
++#define BM_PXP_INIT_MEM_CTRL_RSVD0 0x07FF0000
++#define BF_PXP_INIT_MEM_CTRL_RSVD0(v)  \
++	(((v) << 16) & BM_PXP_INIT_MEM_CTRL_RSVD0)
++#define BP_PXP_INIT_MEM_CTRL_ADDR      0
++#define BM_PXP_INIT_MEM_CTRL_ADDR 0x0000FFFF
++#define BF_PXP_INIT_MEM_CTRL_ADDR(v)  \
++	(((v) << 0) & BM_PXP_INIT_MEM_CTRL_ADDR)
++
++#define HW_PXP_INIT_MEM_DATA	(0x00000370)
++
++#define BP_PXP_INIT_MEM_DATA_DATA      0
++#define BM_PXP_INIT_MEM_DATA_DATA 0xFFFFFFFF
++#define BF_PXP_INIT_MEM_DATA_DATA(v)   (v)
++
++#define HW_PXP_INIT_MEM_DATA_HIGH	(0x00000380)
++
++#define BP_PXP_INIT_MEM_DATA_HIGH_DATA      0
++#define BM_PXP_INIT_MEM_DATA_HIGH_DATA 0xFFFFFFFF
++#define BF_PXP_INIT_MEM_DATA_HIGH_DATA(v)   (v)
++
++#define HW_PXP_IRQ_MASK	(0x00000390)
++#define HW_PXP_IRQ_MASK_SET	(0x00000394)
++#define HW_PXP_IRQ_MASK_CLR	(0x00000398)
++#define HW_PXP_IRQ_MASK_TOG	(0x0000039c)
++
++#define HW_PXP_IRQ	(0x000003a0)
++#define HW_PXP_IRQ_SET	(0x000003a4)
++#define HW_PXP_IRQ_CLR	(0x000003a8)
++#define HW_PXP_IRQ_TOG	(0x000003ac)
++
++#define HW_PXP_VERSION	(0x00000430)
++
++#define BP_PXP_VERSION_MAJOR      24
++#define BM_PXP_VERSION_MAJOR 0xFF000000
++#define BF_PXP_VERSION_MAJOR(v) \
++	(((v) << 24) & BM_PXP_VERSION_MAJOR)
++#define BP_PXP_VERSION_MINOR      16
++#define BM_PXP_VERSION_MINOR 0x00FF0000
++#define BF_PXP_VERSION_MINOR(v)  \
++	(((v) << 16) & BM_PXP_VERSION_MINOR)
++#define BP_PXP_VERSION_STEP      0
++#define BM_PXP_VERSION_STEP 0x0000FFFF
++#define BF_PXP_VERSION_STEP(v)  \
++	(((v) << 0) & BM_PXP_VERSION_STEP)
++
++/* EPDC-PXP-REGS-END */
++
++/*
++ * ---- The EPDC driver's side of the PXP (libra2 round 19a) ----
++ *
++ * The EPDC driver claims pxp@20f0000 itself. It is a plain of_iomap of a
++ * node no driver binds, not a second platform driver, and every entry point
++ * here is a no-op when the block did not come up: mxc_epdc_pxp_probe leaves
++ * priv->pxp NULL and says why, and a NULL priv->pxp is the whole of the
++ * "behave exactly as at HEAD" contract.
++ */
++struct mxc_epdc;
++
++/*
++ * Bring the PXP up: find the node, map it, enable its axi clock, soft reset
++ * it, read HW_PXP_VERSION and print it with both interrupt numbers, and add
++ * the register dump to the DRM device's debugfs directory. Never fails: a
++ * missing or broken PXP is logged and priv->pxp stays NULL.
++ */
++void mxc_epdc_pxp_probe(struct mxc_epdc *priv);
++
++/*
++ * Put it back: remove the debugfs files, free the interrupt, disable the
++ * clock, unmap. Idempotent, and a no-op when priv->pxp is NULL.
++ */
++void mxc_epdc_pxp_remove(struct mxc_epdc *priv);
++
++#endif /* __EPDC_PXP_H__ */
+--- /dev/null
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.c
+@@ -0,0 +1,391 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * The i.MX6SLL Pixel Pipeline, claimed by the EPDC driver (libra2 round 19a,
++ * phase 0 of docs/display-parity/pxp-survey.md section 4).
++ *
++ * WHAT THIS IS FOR. Every pixel this panel shows is walked twice by the CPU
++ * before the EPDC ever sees it: once to turn XRGB8888 into the update
++ * buffer's one byte per pixel of Y4, and once again to promote those bytes
++ * into the external working buffer's 16-bit entries.
++ * docs/reader-survey/speed-budget.md section 6 prices the pair at 200 ms of
++ * a 696 ms page turn. Stock does neither on the CPU: it hands the first to
++ * the PXP's documented legacy path and the second to the PXP's WFE engine,
++ * and the CPU is idle for both. This file is the beginning of taking that
++ * offer, and phase 0 is deliberately the part with no pixels in it.
++ *
++ * WHAT PHASE 0 DOES, IN FULL. Find pxp@20f0000, map it, enable its axi
++ * clock, soft reset it exactly as the mainline imx-pxp driver's probe does,
++ * read HW_PXP_VERSION, print it with both interrupt numbers, request the
++ * legacy interrupt, and expose a register dump in debugfs. No update path
++ * calls anything here yet; the conversion arrives in the next patch.
++ *
++ * WHY THE EPDC DRIVER CLAIMS IT RATHER THAN imx-pxp. The SoC device tree
++ * already declares the node with compatible "fsl,imx6sll-pxp",
++ * "fsl,imx6ull-pxp" and it is enabled (imx6sll.dtsi:650), so mainline's
++ * drivers/media/platform/nxp/imx-pxp.c would bind it through the 6ULL
++ * fallback the moment it were built. It is not built and will not be:
++ * CONFIG_MEDIA_SUPPORT is not set in mainline/config/libra2.fragment, and
++ * VIDEO_IMX_PXP needs V4L_MEM2MEM_DRIVERS and VIDEO_DEV under it. That is
++ * the survey's section 2.2 finding and it is what makes this safe: there is
++ * no second owner of these registers on this device, and no /dev/videoN
++ * through which anything could become one. A V4L2 mem2mem device is also
++ * the wrong shape for what the EPDC needs, which is a synchronous in-kernel
++ * call inside an ioctl that must not return before the source buffer has
++ * been read (DEVIATIONS 251).
++ *
++ * A MISSING PXP MUST NEVER COST THE PANEL, and that is the rule every error
++ * path here obeys. Nothing in this file returns a failure to the EPDC's
++ * probe. Every step that can fail is logged with dev_info, the mapping is
++ * unwound, and priv->pxp stays NULL, which is the one condition every
++ * caller tests. A kernel whose PXP node is missing, whose clock will not
++ * enable or whose soft reset times out behaves exactly as the kernel before
++ * this patch did, byte for byte on the glass.
++ *
++ * WHERE IT IS BROUGHT UP, and it is the end of probe rather than the middle.
++ * The clock, the mapping and the interrupt are not devm-managed, because
++ * they belong to a device node that is not this platform device, so a probe
++ * failure AFTER this point would leak all three. Running last removes that
++ * class of bug rather than managing it: nothing in mxc_epdc_probe can fail
++ * after mxc_epdc_pxp_probe returns. The one thing it costs is that the
++ * pipe's first full-screen update, which drm_client_setup triggers a few
++ * lines earlier, is converted by the CPU. That is one update at boot, and
++ * it is the update that is least worth experimenting on.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/debugfs.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++
++#include <drm/drm_device.h>
++
++#include "mxc_epdc.h"
++#include "epdc_pxp.h"
++
++/*
++ * The compatible the SoC dtsi gives this block. The board dts may name the
++ * node with a "fsl,pxp" phandle instead, which is tried first, and neither
++ * is required: with no node at all the driver behaves as it did.
++ */
++#define EPDC_PXP_COMPATIBLE	"fsl,imx6sll-pxp"
++
++/*
++ * The soft reset's poll budget, in microseconds. imx-pxp's probe polls
++ * HW_PXP_CTRL for CLKGATE with a 100 us timeout and no delay between reads
++ * (imx-pxp.c:1760-1762); this is the same number, spelled once.
++ */
++#define EPDC_PXP_RESET_TIMEOUT_US	100
++
++struct epdc_pxp {
++	void __iomem *base;
++	struct clk *clk;
++	/*
++	 * Interrupt 98 on this SoC, the line the legacy PS-to-OUT pass
++	 * completes on. Requested.
++	 */
++	int irq_legacy;
++	/*
++	 * Interrupt 102, the line the WFE and dither stores complete on
++	 * (the vendor requests both, pxp_dma_v3.c:1625-1650). READ AND
++	 * LOGGED AND NOT REQUESTED, because nothing in this round can
++	 * raise it and an unused handler on a level-triggered line is a
++	 * storm waiting for the round that does.
++	 */
++	int irq_wfe;
++	u32 version;
++	/*
++	 * Completed by the legacy interrupt. Nothing waits on it in this
++	 * patch: the engine is never started here, so the handler exists
++	 * because request_irq needs one, and the waiter arrives with the
++	 * conversion.
++	 */
++	struct completion done;
++	/* HW_PXP_STAT as the last interrupt found it, for the dump */
++	u32 last_stat;
++	struct dentry *dbg_regs;
++};
++
++static inline u32 epdc_pxp_read(struct epdc_pxp *pxp, u32 reg)
++{
++	return readl(pxp->base + reg);
++}
++
++static inline void epdc_pxp_write(struct epdc_pxp *pxp, u32 reg, u32 val)
++{
++	writel(val, pxp->base + reg);
++}
++
++/*
++ * The legacy line. IRQ0 in HW_PXP_STAT is the completion of a PS-to-OUT
++ * pass; the bit is cleared through STAT_CLR before the waiter is woken, so
++ * the next pass starts from a clean status.
++ *
++ * Anything else on this line is IRQ_NONE rather than IRQ_HANDLED, and that
++ * is deliberate: the line is not shared, so an interrupt with IRQ0 clear is
++ * a hardware surprise, and letting the core's spurious-interrupt machinery
++ * see it and eventually disable the line is a great deal better than
++ * silently acknowledging a condition this driver does not understand.
++ */
++static irqreturn_t epdc_pxp_irq(int irq, void *data)
++{
++	struct epdc_pxp *pxp = data;
++	u32 stat = epdc_pxp_read(pxp, HW_PXP_STAT);
++
++	if (!(stat & BM_PXP_STAT_IRQ0))
++		return IRQ_NONE;
++
++	pxp->last_stat = stat;
++	epdc_pxp_write(pxp, HW_PXP_STAT_CLR, BM_PXP_STAT_IRQ0);
++	complete(&pxp->done);
++
++	return IRQ_HANDLED;
++}
++
++/*
++ * imx-pxp's probe-time reset, register for register (imx-pxp.c:1750-1768):
++ * drop SFTRST and CLKGATE, raise SFTRST, wait for the block to gate its own
++ * clock, then drop both again. The only difference is the poll: this driver
++ * has no regmap, so it is readl_poll_timeout over the same field with the
++ * same 100 us budget.
++ */
++static int epdc_pxp_soft_reset(struct epdc_pxp *pxp)
++{
++	u32 val;
++
++	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR, BM_PXP_CTRL_SFTRST);
++	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR, BM_PXP_CTRL_CLKGATE);
++
++	epdc_pxp_write(pxp, HW_PXP_CTRL_SET, BM_PXP_CTRL_SFTRST);
++
++	if (readl_poll_timeout(pxp->base + HW_PXP_CTRL, val,
++			       val & BM_PXP_CTRL_CLKGATE, 0,
++			       EPDC_PXP_RESET_TIMEOUT_US))
++		return -ETIMEDOUT;
++
++	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR, BM_PXP_CTRL_SFTRST);
++	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR, BM_PXP_CTRL_CLKGATE);
++
++	return 0;
++}
++
++/*
++ * The register dump. Every register this driver programmes or reads, one per
++ * line, as "name offset value", so a bench session can diff the state this
++ * driver leaves the block in against the state the stock kernel leaves it
++ * in (the vendor dumps the same block from dump_pxp_reg, pxp_dma_v3.c:283).
++ *
++ * READING THESE IS ONLY SAFE WITH THE CLOCK ON, which it is: the axi clock
++ * is enabled at probe and stays enabled for the life of the driver.
++ * DEVIATIONS 328 is the standing warning about what the other kind of read
++ * costs on this SoC, where the EPDC's slice of the QoS controller hung the
++ * unit hard enough for the watchdog to reboot it because it was read with
++ * the EPDC's clocks gated. The file does not exist at all unless the block
++ * came up, because it is only created when priv->pxp is set.
++ */
++#define EPDC_PXP_REG(r)	{ #r, (r) }
++
++static const struct {
++	const char *name;
++	u32 offset;
++} epdc_pxp_dump_regs[] = {
++	EPDC_PXP_REG(HW_PXP_CTRL),
++	EPDC_PXP_REG(HW_PXP_STAT),
++	EPDC_PXP_REG(HW_PXP_VERSION),
++	EPDC_PXP_REG(HW_PXP_PS_CTRL),
++	EPDC_PXP_REG(HW_PXP_PS_BUF),
++	EPDC_PXP_REG(HW_PXP_PS_UBUF),
++	EPDC_PXP_REG(HW_PXP_PS_VBUF),
++	EPDC_PXP_REG(HW_PXP_PS_PITCH),
++	EPDC_PXP_REG(HW_PXP_PS_BACKGROUND_0),
++	EPDC_PXP_REG(HW_PXP_PS_SCALE),
++	EPDC_PXP_REG(HW_PXP_PS_OFFSET),
++	EPDC_PXP_REG(HW_PXP_PS_CLRKEYLOW_0),
++	EPDC_PXP_REG(HW_PXP_PS_CLRKEYHIGH_0),
++	EPDC_PXP_REG(HW_PXP_OUT_CTRL),
++	EPDC_PXP_REG(HW_PXP_OUT_BUF),
++	EPDC_PXP_REG(HW_PXP_OUT_BUF2),
++	EPDC_PXP_REG(HW_PXP_OUT_PITCH),
++	EPDC_PXP_REG(HW_PXP_OUT_LRC),
++	EPDC_PXP_REG(HW_PXP_OUT_PS_ULC),
++	EPDC_PXP_REG(HW_PXP_OUT_PS_LRC),
++	EPDC_PXP_REG(HW_PXP_OUT_AS_ULC),
++	EPDC_PXP_REG(HW_PXP_OUT_AS_LRC),
++	EPDC_PXP_REG(HW_PXP_AS_CLRKEYLOW_0),
++	EPDC_PXP_REG(HW_PXP_AS_CLRKEYHIGH_0),
++	EPDC_PXP_REG(HW_PXP_CSC2_CTRL),
++	EPDC_PXP_REG(HW_PXP_CSC2_COEF0),
++	EPDC_PXP_REG(HW_PXP_CSC2_COEF1),
++	EPDC_PXP_REG(HW_PXP_CSC2_COEF2),
++	EPDC_PXP_REG(HW_PXP_CSC2_COEF3),
++	EPDC_PXP_REG(HW_PXP_CSC2_COEF4),
++	EPDC_PXP_REG(HW_PXP_CSC2_COEF5),
++	EPDC_PXP_REG(HW_PXP_LUT_CTRL),
++	/*
++	 * CTRL1 is dumped alongside CTRL0 although only CTRL0 differs
++	 * between SoCs: the two are written together and a dump that
++	 * showed one of a pair would invite the wrong conclusion.
++	 */
++	EPDC_PXP_REG(HW_PXP_DATA_PATH_CTRL0),
++	EPDC_PXP_REG(HW_PXP_DATA_PATH_CTRL1),
++	EPDC_PXP_REG(HW_PXP_IRQ_MASK),
++	EPDC_PXP_REG(HW_PXP_IRQ),
++};
++
++static int epdc_pxp_regs_show(struct seq_file *s, void *unused)
++{
++	struct epdc_pxp *pxp = s->private;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(epdc_pxp_dump_regs); i++)
++		seq_printf(s, "%-24s 0x%03x 0x%08x\n",
++			   epdc_pxp_dump_regs[i].name,
++			   epdc_pxp_dump_regs[i].offset,
++			   epdc_pxp_read(pxp, epdc_pxp_dump_regs[i].offset));
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(epdc_pxp_regs);
++
++void mxc_epdc_pxp_probe(struct mxc_epdc *priv)
++{
++	struct device *dev = priv->drm.dev;
++	struct device_node *np;
++	struct epdc_pxp *pxp;
++	int ret;
++
++	priv->pxp = NULL;
++
++	np = of_parse_phandle(dev->of_node, "fsl,pxp", 0);
++	if (!np)
++		np = of_find_compatible_node(NULL, NULL,
++					     EPDC_PXP_COMPATIBLE);
++	if (!np) {
++		dev_info(dev,
++			 "pxp: no fsl,pxp phandle and no %s node; the conversion stays on the CPU\n",
++			 EPDC_PXP_COMPATIBLE);
++		return;
++	}
++
++	if (!of_device_is_available(np)) {
++		dev_info(dev,
++			 "pxp: %pOF is disabled in the device tree; the conversion stays on the CPU\n",
++			 np);
++		goto out_put;
++	}
++
++	pxp = devm_kzalloc(dev, sizeof(*pxp), GFP_KERNEL);
++	if (!pxp)
++		goto out_put;
++
++	init_completion(&pxp->done);
++
++	pxp->base = of_iomap(np, 0);
++	if (!pxp->base) {
++		dev_info(dev, "pxp: cannot map %pOF; the conversion stays on the CPU\n",
++			 np);
++		goto out_put;
++	}
++
++	pxp->clk = of_clk_get_by_name(np, "axi");
++	if (IS_ERR(pxp->clk)) {
++		dev_info(dev, "pxp: no axi clock on %pOF (%pe); the conversion stays on the CPU\n",
++			 np, pxp->clk);
++		goto out_unmap;
++	}
++
++	pxp->irq_legacy = of_irq_get(np, 0);
++	pxp->irq_wfe = of_irq_get(np, 1);
++	if (pxp->irq_legacy <= 0) {
++		dev_info(dev, "pxp: no legacy interrupt on %pOF (%d); the conversion stays on the CPU\n",
++			 np, pxp->irq_legacy);
++		goto out_clk_put;
++	}
++
++	ret = clk_prepare_enable(pxp->clk);
++	if (ret) {
++		dev_info(dev, "pxp: cannot enable the axi clock (%d); the conversion stays on the CPU\n",
++			 ret);
++		goto out_clk_put;
++	}
++
++	ret = request_irq(pxp->irq_legacy, epdc_pxp_irq, 0, "mxc-epdc-pxp",
++			  pxp);
++	if (ret) {
++		dev_info(dev, "pxp: cannot take interrupt %d (%d); the conversion stays on the CPU\n",
++			 pxp->irq_legacy, ret);
++		goto out_clk_disable;
++	}
++
++	ret = epdc_pxp_soft_reset(pxp);
++	if (ret) {
++		dev_info(dev, "pxp: soft reset timed out (%d); the conversion stays on the CPU\n",
++			 ret);
++		goto out_free_irq;
++	}
++
++	pxp->version = epdc_pxp_read(pxp, HW_PXP_VERSION);
++
++	/*
++	 * The one line this patch adds to a normal boot, and it is the
++	 * measurement the survey's phase 0 asks for: the block answered a
++	 * soft reset and reports a version, on interrupts whose numbers
++	 * can be checked against /proc/interrupts and against the stock
++	 * kernel's own pair.
++	 */
++	dev_info(dev,
++		 "pxp: version %u.%u.%u at %pOF, legacy irq %d, wfe irq %d (not requested)\n",
++		 (unsigned int)FIELD_GET(BM_PXP_VERSION_MAJOR, pxp->version),
++		 (unsigned int)FIELD_GET(BM_PXP_VERSION_MINOR, pxp->version),
++		 (unsigned int)FIELD_GET(BM_PXP_VERSION_STEP, pxp->version),
++		 np, pxp->irq_legacy, pxp->irq_wfe);
++
++	pxp->dbg_regs = debugfs_create_file("pxp_regs", 0444,
++					    priv->drm.debugfs_root, pxp,
++					    &epdc_pxp_regs_fops);
++
++	priv->pxp = pxp;
++	of_node_put(np);
++	return;
++
++out_free_irq:
++	free_irq(pxp->irq_legacy, pxp);
++out_clk_disable:
++	clk_disable_unprepare(pxp->clk);
++out_clk_put:
++	clk_put(pxp->clk);
++out_unmap:
++	iounmap(pxp->base);
++out_put:
++	of_node_put(np);
++}
++
++void mxc_epdc_pxp_remove(struct mxc_epdc *priv)
++{
++	struct epdc_pxp *pxp = priv->pxp;
++
++	if (!pxp)
++		return;
++
++	/*
++	 * The debugfs file reads registers through pxp->base, so it goes
++	 * before the unmap rather than being left to the DRM device's own
++	 * recursive removal, which runs after this function returns.
++	 */
++	debugfs_remove(pxp->dbg_regs);
++	pxp->dbg_regs = NULL;
++
++	free_irq(pxp->irq_legacy, pxp);
++	clk_disable_unprepare(pxp->clk);
++	clk_put(pxp->clk);
++	iounmap(pxp->base);
++
++	priv->pxp = NULL;
++}
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -33,6 +33,7 @@
+ #include "mxc_epdc.h"
+ #include "epdc_hw.h"
+ #include "epdc_ioctl.h"
++#include "epdc_pxp.h"
+ #include "epdc_update.h"
+ #include "epdc_waveform.h"
+ 
+@@ -557,6 +558,18 @@
+ 	ret = drm_dev_register(&priv->drm, 0);
+ 
+ 	drm_client_setup(&priv->drm, NULL);
++
++	/*
++	 * libra2 round 19a: the PXP, LAST, and the position is the point.
++	 * Its clock, mapping and interrupt belong to a device node that is
++	 * not this platform device, so none of the three can be devm-managed
++	 * against it and a probe failure after this call would leak all
++	 * three. Nothing in this function can fail after it returns, so
++	 * there is no such failure to have. It never fails itself: a PXP
++	 * that does not come up leaves priv->pxp NULL and says why.
++	 */
++	mxc_epdc_pxp_probe(priv);
++
+ 	return 0;
+ }
+ 
+@@ -564,6 +577,14 @@
+ {
+ 	struct mxc_epdc *priv = platform_get_drvdata(pdev);
+ 
++	/*
++	 * Before the DRM device goes, because the register dump this frees
++	 * reads through the mapping it unmaps, and the DRM device's own
++	 * recursive debugfs removal does not run until this function has
++	 * returned.
++	 */
++	mxc_epdc_pxp_remove(priv);
++
+ 	drm_dev_unregister(&priv->drm);
+ 	drm_kms_helper_poll_fini(&priv->drm);
+ 	drm_mode_config_cleanup(&priv->drm);

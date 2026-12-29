@@ -1,0 +1,9 @@
+# Cross build for the reMarkable 2 (i.MX7D, Cortex-A7) with the toolchain the
+# RM1 binaries use: Debian's arm-linux-gnueabihf gcc as the linker and a fully
+# static glibc link. The build script adds +neon and -C target-cpu=cortex-a7
+# through CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS for the nightly
+# build and leaves this file's flags alone for the stable scalar build.
+[target.armv7-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+rustflags = ["-C", "target-feature=+crt-static"]
+runner = ["qemu-arm-static"]

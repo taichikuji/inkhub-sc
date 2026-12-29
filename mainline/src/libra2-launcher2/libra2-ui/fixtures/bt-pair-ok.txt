@@ -1,0 +1,3 @@
+pair ok
+trust ok
+connect ok

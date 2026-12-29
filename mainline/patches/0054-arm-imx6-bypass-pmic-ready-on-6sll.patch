@@ -1,0 +1,55 @@
+ARM: imx6: set BYPASS_PMIC_READY on the i.MX6SLL, as stock does
+
+Stock sets CLPCR[2] for the 6SLL in BOTH stop modes:
+
+  arch/arm/mach-imx/pm-imx6.c:677  (STOP_POWER_ON)
+  arch/arm/mach-imx/pm-imx6.c:700  (STOP_POWER_OFF)
+
+both reading
+
+  if (cpu_is_imx6sl() || cpu_is_imx6sx() || cpu_is_imx6sll())
+          val |= BM_CLPCR_BYPASS_PMIC_READY;
+
+Mainline omits the 6SLL from both. It is the ONLY bit of the CLPCR word
+that differs between the two kernels for this SoC: the STBY_COUNT, VSTBY,
+SBYOS, BYP_MMDC_CH0_LPM_HS and the ERR007265 IRQ#32 handling all match
+already. A divergence present in both tiers is the right shape for a
+discrepancy that shows up in both tiers.
+
+WHAT IT DOES. Clear, the CCM waits on a PMIC-ready handshake in the
+standby state machine. NXP sets the bypass on exactly the SoCs where that
+handshake is unused, and this board muxes no PMIC handshake pad: grep for
+PMIC in the vendor's own imx6sll-e70k14-base.dts returns nothing.
+
+WHY IT IS SAFE EITHER WAY. Bypassing means not waiting, so the failure
+mode it removes is a stall, not a hang, and we already resume cleanly with
+the handshake honoured.
+
+UNMEASURED, AND HONESTLY A HYPOTHESIS. If the handshake never arrives, the
+standby assertion and with it the SBYOS oscillator power-down may not
+complete, leaving the part in STOP with the analog alive rather than in
+full DSM. That would cost current in both tiers. It has not been put on a
+meter, and the resume side working argues it may be a no-op. It is here
+because it is one line, matches stock exactly, and is the only candidate
+in the SoC suspend path with the right shape.
+
+--- a/arch/arm/mach-imx/pm-imx6.c
++++ b/arch/arm/mach-imx/pm-imx6.c
+@@ -359,7 +359,7 @@
+ 		val |= 0x2 << BP_CLPCR_LPM;
+ 		val &= ~BM_CLPCR_VSTBY;
+ 		val &= ~BM_CLPCR_SBYOS;
+-		if (cpu_is_imx6sl())
++		if (cpu_is_imx6sl() || cpu_is_imx6sll())
+ 			val |= BM_CLPCR_BYPASS_PMIC_READY;
+ 		if (cpu_is_imx6sl() || cpu_is_imx6sx() || cpu_is_imx6ul() ||
+ 		    cpu_is_imx6ull() || cpu_is_imx6sll() || cpu_is_imx6ulz())
+@@ -377,7 +377,7 @@
+ 		val |= 0x3 << BP_CLPCR_STBY_COUNT;
+ 		val |= BM_CLPCR_VSTBY;
+ 		val |= BM_CLPCR_SBYOS;
+-		if (cpu_is_imx6sl() || cpu_is_imx6sx())
++		if (cpu_is_imx6sl() || cpu_is_imx6sx() || cpu_is_imx6sll())
+ 			val |= BM_CLPCR_BYPASS_PMIC_READY;
+ 		if (cpu_is_imx6sl() || cpu_is_imx6sx() || cpu_is_imx6ul() ||
+ 		    cpu_is_imx6ull() || cpu_is_imx6sll() || cpu_is_imx6ulz())

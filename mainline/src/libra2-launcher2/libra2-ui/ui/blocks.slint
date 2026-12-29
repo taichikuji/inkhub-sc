@@ -1,0 +1,373 @@
+// Blocks (round 41d, docs/round-41d-games.md).
+//
+// A NINTH COMPILATION ROOT (build.rs, src/blocks/ui.rs). The shipped launcher
+// carries not one byte of it, for ui/calculator.slint's own reason.
+//
+// WHAT IT SHARES RATHER THAN COPIES. The theme, the status strip, the page
+// head and key-cap geometry. Its six controls use Listen-style outlined
+// buttons and a filled Pause/Resume control.
+//
+// WHAT IT DECIDES: nothing. Every rectangle, every number and every word
+// arrives as a model from src/blocks/layout.rs and src/blocks/view.rs.
+//
+// THE FIELD IS TWO LEVELS AND THAT IS WHY THIS GAME IS PLAYABLE. A cell is ink
+// or it is paper and there is nothing in between: no shading to tell one piece
+// from another, no grey grid, no ghost. That is what lets src/blocks/view.rs
+// hand the driver a rectangle it KNOWS is two level and ask for the fast
+// waveform, about 260 ms and no flash, on every step of gravity. At level 10
+// that is five updates a second, and the sixteen-level mode cannot do it.
+//
+// THE GRID INSIDE THE FIELD IS DRAWN BY THE CELLS THEMSELVES, not by rules
+// over them: a filled cell is ink with a paper inset, so two blocks side by
+// side read as two blocks. A hairline grid would be grey, and grey inside the
+// field is the one thing this page may not have.
+//
+// THE FIELD IS TAPPED AND SWIPED. One touch area over the whole of it turns
+// the piece; the drop is a swipe, which src/bin/blocks.rs reads off /dev/input
+// as two points and hands to src/blocks/board.rs::swipe_down, exactly as
+// ui/2048.slint's own comment describes for that app. Two hundred touch areas
+// would be two hundred ways to do the same one thing.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { LightSheet } from "chrome.slint";
+import { AppHeader } from "app-header.slint";
+import { KeyCaps, KeyCap } from "keyboard.slint";
+
+// One cell, of the field or of a preview panel, as src/blocks/layout.rs lays
+// it out and src/blocks/view.rs fills it in.
+export struct Cell {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    // Something in it. There is no third state, which is the whole of why this
+    // game can be drawn on the fast waveform.
+    on: bool,
+}
+
+export component BlocksWindow inherits Window {
+    in property <string> back-label: "My Apps";
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    // --- the field -----------------------------------------------------------
+    in property <[Cell]> cells;
+    in property <length> field-x;
+    in property <length> field-y;
+    in property <length> field-w;
+    in property <length> field-h;
+
+    // --- the two preview panels ---------------------------------------------
+    in property <[Cell]> hold;
+    in property <length> hold-caption-x;
+    in property <length> hold-caption-y;
+    in property <length> hold-caption-w;
+    in property <length> hold-caption-h;
+    in property <length> hold-panel-x;
+    in property <length> hold-panel-y;
+    in property <length> hold-panel-w;
+    in property <length> hold-panel-h;
+
+    in property <[Cell]> next;
+    in property <length> next-caption-x;
+    in property <length> next-caption-y;
+    in property <length> next-caption-w;
+    in property <length> next-caption-h;
+    in property <length> next-panel-x;
+    in property <length> next-panel-y;
+    in property <length> next-panel-w;
+    in property <length> next-panel-h;
+
+    // --- the three numbers and the sentence ---------------------------------
+    in property <string> score: "";
+    in property <length> score-x;
+    in property <length> score-y;
+    in property <length> score-w;
+    in property <length> score-h;
+
+    in property <string> lines: "";
+    in property <length> lines-x;
+    in property <length> lines-y;
+    in property <length> lines-w;
+    in property <length> lines-h;
+
+    in property <string> level: "";
+    in property <length> level-x;
+    in property <length> level-y;
+    in property <length> level-w;
+    in property <length> level-h;
+
+    in property <string> message: "";
+    in property <length> message-x;
+    in property <length> message-y;
+    in property <length> message-w;
+    in property <length> message-h;
+
+    // --- the six controls ----------------------------------------------------
+    in property <[KeyCap]> caps;
+
+    callback cap-pressed(int);
+    callback field-tapped();
+    callback back();
+
+    title: "Blocks";
+    width: root.surface-w;
+    height: root.surface-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0;
+        heading: "Blocks";
+        back-label: root.back-label;
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // --- the field -----------------------------------------------------------
+    //
+    // One ink rule round the whole of it. Ink and not the hairline grey the
+    // rest of this UI frames things with, for the waveform reason at the head
+    // of this file: the rule is inside the two-tone zone, and a grey inside
+    // that zone would be thresholded to one side or the other by the blit.
+    Rectangle {
+        x: root.field-x - 3px;
+        y: root.field-y - 3px;
+        width: root.field-w + 6px;
+        height: root.field-h + 6px;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 3px;
+    }
+
+    for c[i] in root.cells: Rectangle {
+        x: c.x;
+        y: c.y;
+        width: c.w;
+        height: c.h;
+        background: c.on ? Theme.ink : Theme.paper;
+        // The paper inset that makes two blocks side by side read as two
+        // blocks. It is drawn as the cell's own border in PAPER rather than as
+        // a smaller rectangle inside it, so an empty cell and a filled one are
+        // the same element with one property different and the renderer
+        // damages one cell when one cell changes.
+        border-color: Theme.paper;
+        border-width: c.on ? 2px : 0px;
+    }
+
+    // ONE TOUCH AREA OVER THE FIELD, which turns the piece. Declared after the
+    // cells so it is over them, and before the caps so the caps win where they
+    // meet.
+    TouchArea {
+        x: root.field-x;
+        y: root.field-y;
+        width: root.field-w;
+        height: root.field-h;
+        clicked => { root.field-tapped(); }
+    }
+
+    // --- the two preview panels ---------------------------------------------
+    Text {
+        x: root.hold-caption-x;
+        y: root.hold-caption-y;
+        width: root.hold-caption-w;
+        height: root.hold-caption-h;
+        text: "Hold";
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    Rectangle {
+        x: root.hold-panel-x;
+        y: root.hold-panel-y;
+        width: root.hold-panel-w;
+        height: root.hold-panel-h;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 2px;
+    }
+    for c[i] in root.hold: Rectangle {
+        x: c.x;
+        y: c.y;
+        width: c.w;
+        height: c.h;
+        background: Theme.ink;
+        border-color: Theme.paper;
+        border-width: 2px;
+    }
+
+    Text {
+        x: root.next-caption-x;
+        y: root.next-caption-y;
+        width: root.next-caption-w;
+        height: root.next-caption-h;
+        text: "Next";
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    Rectangle {
+        x: root.next-panel-x;
+        y: root.next-panel-y;
+        width: root.next-panel-w;
+        height: root.next-panel-h;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 2px;
+    }
+    for c[i] in root.next: Rectangle {
+        x: c.x;
+        y: c.y;
+        width: c.w;
+        height: c.h;
+        background: Theme.ink;
+        border-color: Theme.paper;
+        border-width: 2px;
+    }
+
+    // --- the three numbers ---------------------------------------------------
+    //
+    // Composed in Rust, so this file has no opinion about the word in front of
+    // each number and there is no second place for one to be spelled.
+    Text {
+        x: root.score-x;
+        y: root.score-y;
+        width: root.score-w;
+        height: root.score-h;
+        text: root.score;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    Text {
+        x: root.lines-x;
+        y: root.lines-y;
+        width: root.lines-w;
+        height: root.lines-h;
+        text: root.lines;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+    Text {
+        x: root.level-x;
+        y: root.level-y;
+        width: root.level-w;
+        height: root.level-h;
+        text: root.level;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    // --- the sentence --------------------------------------------------------
+    //
+    // A RUNNING LINE, which is the one kind ui/theme.slint's own note says
+    // takes a width and word-wrap rather than a width and elide: the rail is
+    // narrow and this sentence is a sentence.
+    Text {
+        x: root.message-x;
+        y: root.message-y;
+        width: root.message-w;
+        height: root.message-h;
+        text: root.message;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: top;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    // --- the six controls ----------------------------------------------------
+    for k[i] in root.caps: Rectangle {
+        x: k.x + 10px; y: k.y + 10px;
+        width: k.w - 20px; height: k.h - 20px;
+        background: k.filled != k.pressed ? Theme.ink : Theme.paper;
+        border-width: 3px; border-color: Theme.ink;
+        property <color> mark: k.filled != k.pressed ? Theme.paper : Theme.ink;
+        if k.glyph == 4: Path {
+            x: (parent.width - 48px) / 2; y: (parent.height - 48px) / 2;
+            width: 48px; height: 48px; viewbox-width: 24; viewbox-height: 24;
+            stroke: parent.mark; stroke-width: 1.8px; fill: transparent;
+            commands: "M 20 12 L 4 12 M 11 5 L 4 12 L 11 19";
+        }
+        if k.glyph == 5: Path {
+            x: (parent.width - 48px) / 2; y: (parent.height - 48px) / 2;
+            width: 48px; height: 48px; viewbox-width: 24; viewbox-height: 24;
+            stroke: parent.mark; stroke-width: 1.8px; fill: transparent;
+            commands: "M 4 12 L 20 12 M 13 5 L 20 12 L 13 19";
+        }
+        if k.glyph == 7: Path {
+            x: (parent.width - 48px) / 2; y: (parent.height - 48px) / 2;
+            width: 48px; height: 48px; viewbox-width: 24; viewbox-height: 24;
+            stroke: parent.mark; stroke-width: 1.8px; fill: transparent;
+            commands: "M 12 4 L 12 20 M 5 13 L 12 20 L 19 13";
+        }
+        if k.glyph == 0: Text {
+            x: 12px; y: 0; width: parent.width - 24px; height: parent.height;
+            text: k.label; color: parent.mark;
+            font-family: Theme.face-sans; font-size: Theme.size-value;
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+        }
+        TouchArea { x: k.hx - parent.x; y: k.hy - parent.y; width: k.hw; height: k.hh;
+            clicked => { root.cap-pressed(i); } }
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open && root.has-frontlight: LightSheet {
+        x: 0;
+        y: 0;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: root.surface-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

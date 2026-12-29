@@ -1,0 +1,249 @@
+Add a force_wv_mode module parameter to pin the AUTOWV waveform mode.
+
+Round 3e's instrument, not a fix, following the 0002 buf_fmt pattern.
+The evidence chain it answers (docs/kernel-boot-experiments.md sections
+17-19, DEVIATIONS items 104-110): grayscale is scrambled on this panel,
+the round 3d field session photographed the panel's full 256-cell
+(from, to) transfer matrix, and the bench search proved NO static
+addressing of the waveform's decoded LUT chunks reproduces it -
+identity/flips, ~11.8M affine bit-maps, and the 32x32 alternative
+geometry all negative (DEVIATIONS 109, section 19). The one mechanism
+every broken session shares and no simulation can see is AUTOWV: every
+fb flush submits with WAVEFORM_MODE_AUTO (257, mxc_epdc.h:31), which
+becomes the EPDC_UPD_CTRL_AUTOWV bit (epdc_update.c:409-410), and the
+hardware classifies each update and picks the waveform mode itself.
+Different updates - the from-bands draw, the to-bars draw, fbcon's own
+damage rectangles - may have run different modes, which no single-chunk
+model can fit. This patch pins the mode so the next matrix photo is a
+1:1 comparison against one known chunk.
+
+The choke point, verified by reading every AUTO producer: all
+non-init update paths funnel through epdc_submit_update. The fb-flush
+entry hardcodes AUTO (epdc_update.c:888, mxc_epdc_send_single_update),
+merge normalisation collapses differing modes to AUTO (:316-317,
+epdc_submit_merge), and collision resubmission forces AUTO
+(:566-567) - and all three only reach the hardware through
+epdc_submit_work_func's single call at :761-765, into the :409 branch
+this patch guards. The mode0 INIT pass is unaffected BY CONSTRUCTION:
+mxc_epdc_draw_mode0 calls epdc_submit_update with
+priv->wv_modes.mode_init (:827-828), which is hardcoded to 0
+(epdc_waveform.c:135) and can never equal WAVEFORM_MODE_AUTO (257), so
+the new "arriving as AUTO" test is false for INIT whatever the
+parameter holds. INIT worked in every field session and keeps its
+exact register writes (EPDC_UPD_FIXED with FIXNP = 0xFF, :397-404).
+
+The override sits at the last possible moment, inside
+epdc_submit_update itself, deliberately: everything upstream still
+sees AUTO, so merge behaviour (:316-317), the wv_modes_update
+AUTOWV_LUT reprogram gate (:754-759) and collision handling are
+byte-identical to today - only the final EPDC_UPD_CTRL value changes,
+from AUTOWV to an explicit mode in the WAVEFORM_MODE field
+(:412-414). The AUTOWV_LUT still being programmed under the pin is
+harmless: that table is only consulted when the AUTOWV bit is set,
+which the pin prevents.
+
+Default-path bit-identity, the review gate: force_wv_mode defaults to
+-1, the new branch is not taken, waveform_mode flows to the same :409
+comparison with the same value, and every register write is
+bit-for-bit today's. log_hist defaults to false and gates the only
+new register access.
+
+What the mode numbers mean, established from both trees: the register
+WAVEFORM_MODE field indexes the container's own per-mode chunk table.
+Both drivers hand the EPDC the waveform data area whole
+(EPDC_WVADDR = the container past header+TRT, epdc_hw.c:363,
+epdc_waveform.c:159-173) and write raw mode numbers into
+EPDC_UPD_CTRL; the hardware resolves them through the mode offset
+table inside that data (out/phase3/epdc-fw-report.txt: ten offsets at
+bytes 112..1120). So register mode N IS container chunk N. The vendor
+confirms and names them: our waveform's mode-version byte (offset
+0x10) is 0x58, and the vendor's table for 0x58
+(mxc_epdc_v2_fb.c:7399, :7428-7455, baseline :8704-8710) assigns
+0=INIT, 1=DU, 2=GC16, 3=GL16, 4=GLR16(REAGL), 6=A2, 7=DU4, 8=GCK16
+(night, black background), 9=GLKW16 (night white-on-black), with
+chunk 5 unassigned. That matches the chunk survey frame counts
+(DEVIATIONS 107: 67/14/29/23/23/1/8/1/29/29) - INIT long flash, DU
+short, GC16 29 frames, A2 8 frames, the two 1-frame chunks exactly
+the ones the vendor never selects for 0x58. Mainline's hardcoded
+wv_modes (epdc_waveform.c:135-140: gc4=3, gc8=gc16=gc32=2) mislabel
+chunk 3 (really GL16), but that only skews the AUTOWV_LUT
+programming, not this pin.
+
+Modes 5 and 7 (single-frame chunks) are ALLOWED with a probe-time
+warning rather than refused: they are real chunks the hardware can
+index (mode 7 is even the vendor's DU4 slot), a 1-frame drive is the
+gentlest update this panel can receive, and the knob exists precisely
+to sweep empirically. The probe-time range check rejects anything
+outside -1..9 back to -1 with a warning, so no mode number beyond the
+container's ten chunks (mc = 9, DEVIATIONS 100) can reach
+EPDC_UPD_CTRL.
+
+The AUTOWV readback question (round 3e deliverable 1): NO register in
+either tree reports the mode AUTOWV chose. EPDC_AUTOWV_LUT (0x1C0) is
+the write-only classifier map; EPDC_DEBUG_LUT (0x530) reports per-LUT
+address/frame/state-machine (vendor epdc_v2_regs.h:473-479), not a
+mode. The closest thing is EPDC_STATUS[20:16]/[12:8]
+HISTOGRAM_CP/HISTOGRAM_NP (epdc_regs.h:367-370; vendor :439-442),
+which neither driver ever reads and no public RM documents (the item
+107 gap): plausibly the EPDC's own histogram classification of the
+last working-buffer pass - the input AUTOWV feeds through its LUT.
+The log_hist parameter (default off, zero new reads when off) logs
+those fields at each WB completion; EPDC_STATUS is already read every
+IRQ-work pass (epdc_update.c:927), so the read itself is proven
+side-effect-free. Two hard facts scoped the hunt: mainline's
+AUTOWV_LUT programming (all 8 entries initialised to 2 at
+epdc_hw.c:243-246, entries 0-5 rewritten to 1,1,3,2,2,2 on the first
+AUTO update via epdc_waveform.c:44-70 from :754-759) means the
+hardware could only ever have chosen modes 1, 2 or 3 in sections
+18-19; and the vendor never uses hardware AUTOWV at all - with
+epdc_wb_mode=1 (its only setting, mxc_epdc_v2_fb.c:8175) it resolves
+AUTO in software from the PXP histogram before submission
+(:3889-3935, and :4305-4320 for rev<=20), so NXP's own production
+path pins the mode in software, exactly what this knob does.
+
+The field plan (one boot, buf_fmt=4 constant, one matrix draw -
+bands, settle, bars, tools/gen-testpat.py - and one photo per leg):
+
+  leg 1  force_wv_mode=2  GC16, the grayscale workhorse; one of the
+         only three modes AUTOWV could have picked, highest prior.
+  leg 2  force_wv_mode=8  GCK16; same 29-frame size as mode 2 but
+         UNREACHABLE by AUTOWV, so a hit here validates pin + chunk
+         decode on a mode the broken sessions never ran; its
+         night-mode (inverted) look is recognisable at a glance.
+  leg 3  force_wv_mode=3  GL16, the third AUTOWV-reachable mode.
+  leg 4  force_wv_mode=1  DU control, if session time allows: its
+         predicted matrix is fully known (zero diagonal, to-row-0
+         drives black, DEVIATIONS 107) and instantly validates axis
+         orientation and the photo pipeline.
+
+Between legs: rmmod mxc_epdc_drm + modprobe with the new value (the
+0444 parameter is probe-time only). DEVIATIONS 105's analysis says
+the cycle is sound - fresh update/working buffers, and the INIT pass
+that never reads them re-runs, which also scrubs the panel to a known
+white from-state before each leg. Before each re-probe, check
+vposneg and vcom read "disabled" in /sys/class/regulator (the
+powerdown path disables them, epdc_hw.c:107-119); if a regulator is
+stuck on or the probe dmesg deviates from section 17's known-good
+sequence, fall back to reboot (item 105's dma_free_wc-vs-coherent
+caveat, mxc_epdc_drv.c:199-204 vs :235-240, is the standing reason
+reboot stays the conservative option; the field call is Fable's).
+
+What each outcome concludes: a 1:1 fingerprint hit - the measured
+matrix matching item 107's chunk for the pinned mode cell-for-cell -
+proves working-buffer construction, LUT chunk decode (to4*16+from4,
+low-nibble-first) and mode numbering all correct, and convicts AUTOWV
+mode-mixing as section 18/19's scrambler; the convention question
+collapses to a table read off a photograph and round 3f makes the
+right mode the pinned default. Another miss UNDER A PINNED MODE means
+the problem is below the LUT: the working buffer the EPDC reads
+differs from every modelled from-state, or the WB_FIELD LEN encoding
+(the item 108 open question) intervenes - and round 3f goes after the
+working buffer with the RM gap recorded in DEVIATIONS 108.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/delay.h>
++#include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <asm/cacheflush.h>
+ #include "mxc_epdc.h"
+@@ -388,6 +389,32 @@
+ 	}
+ }
+ 
++/*
++ * Waveform-mode pin (libra2 grayscale experiment, round 3e).
++ * -1 = keep today's behaviour bit-for-bit: updates carrying
++ * WAVEFORM_MODE_AUTO set the AUTOWV bit below and the EPDC hardware
++ * classifies each update and picks the waveform mode itself. 0..9 =
++ * submit those updates with this fixed mode instead; the AUTOWV bit is
++ * never set, so the hardware's classifier is out of the loop. Values
++ * outside -1..9 are rejected at probe (mxc_epdc_init_update) and fall
++ * back to -1; the range check there is the only thing standing between
++ * this parameter and EPDC_UPD_CTRL, so it must stay.
++ */
++static int force_wv_mode = -1;
++module_param(force_wv_mode, int, 0444);
++MODULE_PARM_DESC(force_wv_mode,
++		 "Pin WAVEFORM_MODE_AUTO updates to a fixed waveform mode 0..9; -1=hardware AUTOWV (default)");
++
++/*
++ * Optional AUTOWV forensics: when true, read EPDC_STATUS at every
++ * working-buffer completion and log the HISTOGRAM_NP/CP fields. With the
++ * default (false) no extra register access happens at all.
++ */
++static bool log_hist;
++module_param(log_hist, bool, 0444);
++MODULE_PARM_DESC(log_hist,
++		 "Log EPDC_STATUS histogram fields at each working-buffer completion (default off)");
++
+ static void epdc_submit_update(struct mxc_epdc *priv,
+ 			       u32 lut_num, u32 waveform_mode, u32 update_mode,
+ 			       bool use_dry_run, bool use_test_mode, u32 np_val)
+@@ -406,6 +433,12 @@
+ 		epdc_write(priv, EPDC_UPD_FIXED, reg_val);
+ 	}
+ 
++	if (force_wv_mode >= 0 && waveform_mode == WAVEFORM_MODE_AUTO) {
++		dev_dbg(priv->drm.dev, "force_wv_mode: AUTO -> %d\n",
++			force_wv_mode);
++		waveform_mode = force_wv_mode;
++	}
++
+ 	if (waveform_mode == WAVEFORM_MODE_AUTO)
+ 		reg_val |= EPDC_UPD_CTRL_AUTOWV;
+ 	else
+@@ -1016,6 +1049,18 @@
+ 	if (epdc_waiting_on_wb) {
+ 		dev_dbg(priv->drm.dev, "\nWorking buffer completed\n");
+ 
++		if (log_hist) {
++			u32 stat = epdc_read(priv, EPDC_STATUS);
++
++			dev_info(priv->drm.dev,
++				 "WB hist: NP=0x%02x CP=0x%02x (EPDC_STATUS=0x%08x)\n",
++				 (stat & EPDC_STATUS_HISTOGRAM_NP_MASK) >>
++					EPDC_STATUS_HISTOGRAM_NP_OFFSET,
++				 (stat & EPDC_STATUS_HISTOGRAM_CP_MASK) >>
++					EPDC_STATUS_HISTOGRAM_CP_OFFSET,
++				 stat);
++		}
++
+ 		/* Signal completion if submit workqueue was waiting on WB */
+ 		if (priv->waiting_for_wb) {
+ 			complete(&priv->update_res_free);
+@@ -1169,6 +1214,31 @@
+ 	int ret;
+ 	int irq;
+ 	int i;
++
++	/*
++	 * Validate and announce the waveform-mode pin once per probe. The
++	 * range check keeps anything outside 0..9 away from EPDC_UPD_CTRL:
++	 * this container carries exactly ten modes (mc = 9, DEVIATIONS item
++	 * 100), and an unknown mode number must never reach the hardware.
++	 */
++	if (force_wv_mode < -1 || force_wv_mode > 9) {
++		dev_warn(priv->drm.dev,
++			 "force_wv_mode=%d is outside 0..9; keeping hardware AUTOWV\n",
++			 force_wv_mode);
++		force_wv_mode = -1;
++	} else if (force_wv_mode >= 0) {
++		if (force_wv_mode == 5 || force_wv_mode == 7)
++			dev_warn(priv->drm.dev,
++				 "force_wv_mode=%d names a single-frame chunk in this waveform; expect a near-no-op\n",
++				 force_wv_mode);
++		dev_info(priv->drm.dev,
++			 "force_wv_mode=%d: WAVEFORM_MODE_AUTO updates will be pinned, AUTOWV disabled\n",
++			 force_wv_mode);
++	}
++	if (log_hist)
++		dev_info(priv->drm.dev,
++			 "log_hist: EPDC_STATUS histogram will be logged at each WB completion\n");
++
+ 	/*
+ 	 * Initialize lists for pending updates,
+ 	 * active update requests, update collisions,

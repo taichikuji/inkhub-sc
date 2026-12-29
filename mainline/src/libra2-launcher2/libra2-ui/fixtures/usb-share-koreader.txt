@@ -1,0 +1,1 @@
+libra2-usb: Close what you are reading first, then try again. (koreader is still using /mnt/onboard)

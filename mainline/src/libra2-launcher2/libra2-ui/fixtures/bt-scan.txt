@@ -1,0 +1,5 @@
+08:C7:F5:E8:B8:20	-	-
+4F:13:A5:11:85:EA	-	0xffffffc8 (-56)
+5C:F3:70:1A:2B:44	Jus's iPhone	0xffffffbe (-66)
+A0:8C:FD:32:19:07	Anker SoundCore	0xffffffd4 (-44)
+E4:5F:01:9D:C2:3B	-	0xffffffa9 (-87)

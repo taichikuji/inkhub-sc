@@ -1,0 +1,51 @@
+# Build environment for Kobo's vendor trees: U-Boot 2016.x and Linux 4.1.15.
+#
+# Separate from docker/Dockerfile on purpose. Those trees are from 2015-2016 and
+# do not build with a 2022-era compiler. Debian bookworm's only ARM cross
+# compiler is GCC 12, which trips ARM's __asmeq register-allocation assertion in
+# asm/uaccess.h and fails the kernel build with "Error: .err encountered".
+# Ubuntu 22.04 still ships GCC 9 cross compilers for arm64 hosts, which is close
+# enough to the period toolchain Kobo used. See DEVIATIONS.md.
+#
+# Soft float (gnueabi, not gnueabihf): both trees are built soft float, and the
+# hard-float compiler defaults to -mfloat-abi=hard, which makes U-Boot's
+# "-march=armv7-a" probe fail and fall back to -march=armv5, which no modern GCC
+# accepts.
+#
+# qemu-system-arm is here for scripts/in-container/bench-bootcmd.sh, which runs
+# a second U-Boot built from this same tree under an emulated i.MX6 so that the
+# boot command round 2c phase 2 would write can be executed before it is
+# written. See docs/kernel-boot-experiments.md.
+FROM ubuntu:22.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG GCC_VERSION=9
+ARG BUILDER_UID=1000
+ARG BUILDER_GID=1000
+
+RUN set -eux; \
+	apt-get update; \
+	apt-get install --yes --no-install-recommends \
+		bash bc binutils bison build-essential bzip2 ca-certificates \
+		cpio device-tree-compiler file flex kmod libssl-dev lzop make \
+		python3 rsync u-boot-tools util-linux xz-utils \
+		qemu-system-arm \
+		"gcc-${GCC_VERSION}-arm-linux-gnueabi" \
+		; \
+	rm -rf /var/lib/apt/lists/*; \
+	ln -sf "/usr/bin/arm-linux-gnueabi-gcc-${GCC_VERSION}" \
+		/usr/bin/arm-linux-gnueabi-gcc; \
+	arm-linux-gnueabi-gcc --version | head -1
+
+RUN set -eux; \
+	groupadd --gid "${BUILDER_GID}" builder 2>/dev/null || true; \
+	useradd --uid "${BUILDER_UID}" --gid "${BUILDER_GID}" \
+		--create-home --shell /bin/bash builder 2>/dev/null || true; \
+	mkdir -p /build /out /dl /vendor
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
+WORKDIR /repo
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["bash"]

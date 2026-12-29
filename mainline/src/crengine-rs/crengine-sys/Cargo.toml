@@ -1,0 +1,16 @@
+[package]
+name = "crengine-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raw FFI over crengine_shim.h, the flat C boundary on crengine-ng's LVDocView"
+# One package owns the native archives, which is what `links` is for: Cargo
+# refuses a build where two packages claim the same native library, and the
+# link lines build.rs prints are inherited by everything downstream.
+links = "crengine_shim"
+build = "build.rs"
+publish = false
+
+# None, and see the workspace manifest for why that matters.
+[dependencies]

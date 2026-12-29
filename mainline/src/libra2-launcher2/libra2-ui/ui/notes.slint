@@ -1,0 +1,887 @@
+// NOTES (round 41c, docs/round-41c-notes.md).
+//
+// THIS IS AN EIGHTH COMPILATION ROOT, the way ui/reader.slint is a second one,
+// ui/files.slint a third, ui/calculator.slint a fourth and round 41b's three
+// games the fifth, sixth and seventh (build.rs, src/notes/ui.rs). The shipped
+// launcher carries not one byte of it: `slint::include_modules!()` expands to
+// the LAST root build.rs compiled, which is ui/app.slint, and this one is
+// reached only by the module that includes it by name.
+//
+// WHAT IT SHARES RATHER THAN COPIES, and this app shares more than any other
+// of ours because everything it does this device already had:
+//
+//   the theme, the status strip and the page head        ui/chrome.slint
+//   the list: the row, the ellipsis, the chip, the menu  ui/list.slint
+//   the paging bar                                       ui/chrome.slint
+//   the keyboard, its caps and the rename sheet          ui/keyboard.slint
+//   the delete confirmation                              ui/screens.slint
+//
+// A NOTE'S ROW IS A BOOK'S ROW. `ListingRow` draws the title where a book's
+// title sits, the first line of body text where its author sits, the date
+// modified where its format line sits, and the same ellipsis on the same
+// column. What a note has that a book has not is no plate, so this file hands
+// the row no child at all - which is the whole of the difference and is why
+// there is one row component in this tree and not three.
+//
+// WHAT IT DECIDES: nothing. Which rows there are, what is on them, which menu
+// is open, where its box goes, which screen is up and where every rectangle on
+// this surface sits are all Rust's - src/notes/app.rs for the state and
+// src/notes/view.rs for the placement - published as properties and models,
+// which is the division every other screen in this tree keeps.
+//
+// BOTH WAYS UP. Every width comes off `surface-w` and every height off
+// `surface-h`, and the list's own top, the rail's five numbers and the
+// keyboard's band all arrive from Rust, so this file draws the portrait and
+// the landscape without knowing which one it has. That is round 41a's own
+// arrangement, and it is why the row, the confirmation and the rename sheet
+// each took a surface this round: every one of them defaults to Theme's page,
+// so every other caller in this tree passes nothing and is unchanged.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { AppHeader } from "app-header.slint";
+import { PagingBar, LightSheet } from "chrome.slint";
+import { ListingRow, Dots, LibChip, LibMenu, MenuRow } from "list.slint";
+// The board, its caps, and the one sheet in this UI that takes a name. Both
+// are imported rather than drawn again: a second field would be a second caret
+// rule, a second refusal that keeps the typing, and a second thing to keep
+// right.
+import { Keyboard, KeyCap, RenameSheet } from "keyboard.slint";
+// The destructive dialog, whole. There is ONE of those on this device and it
+// must read the same wherever it is raised - the reversed buttons, the paper
+// dismiss and the words are all argued in the file it lives in.
+import { ConfirmDelete } from "screens.slint";
+// The tick in a task's box, which is the same tick a menu row is ticked with.
+import { IcTick } from "icons.slint";
+
+// THE WEIGHT OF THE READING FACE, imported HERE and not in ui/theme.slint, for
+// exactly the reason that file gives: an `import` of a .ttf embeds the face and
+// bakes its glyphs at every size the compilation unit uses, and theme.slint is
+// imported by ui/app.slint as well. Imported there it would put a bold serif
+// into the SHIPPED LAUNCHER, which never draws one. Imported here it reaches
+// this root and no other, and it is baked at ONE size - `Theme.size-body`,
+// which is what the Read view sets a bold word and a third level heading in.
+import "../fonts/NotoSerifBold-Regular.ttf";
+
+/// One row of the list.
+///
+/// Every field is a finished string, composed in `src/notes/store.rs`: the
+/// title is the note's first line or its file name, the line under it is the
+/// first line of body text, and the date is `files::fmt_date`, which is this
+/// device's one date formatter.
+export struct NoteRow {
+    title: string,
+    line: string,
+    modified: string,
+}
+
+/// One run of one face in the Read view, placed by `src/notes/read.rs`.
+///
+/// SLINT HAS NO RICH TEXT: a `Text` is one face at one size, and there is no
+/// way to put a bold word inside a wrapped paragraph. So the Rust side breaks
+/// every line itself and hands this file a list of positioned runs; this file
+/// draws them and decides nothing, which is the same division every other
+/// screen in this tree keeps.
+export struct ReadRun {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    /// `src/notes/read.rs`'s `Face`, in its own order: 0 body, 1 slope,
+    /// 2 weight, 3 the second heading size, 4 the first.
+    face: int,
+    text: string,
+    /// A link, and a link only.
+    underline: bool,
+}
+
+/// And one ink mark beside a block: a bullet, a task's box, or a rule.
+export struct ReadMark {
+    /// `read::MarkKind`: 0 bullet, 1 box, 2 box with a tick, 3 rule.
+    kind: int,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    /// The line of the FILE a box belongs to, so a tap turns the right task
+    /// over. Negative on a mark that answers no tap.
+    line: int,
+}
+
+export component NotesWindow inherits Window {
+    in property <string> back-label: "My Apps";
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    /// The surface, from src/notes/app.rs. The two the panel can present are
+    /// 1264x1680 and 1680x1264; nothing here assumes either.
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    /// Which of the app's three screens is up: "list", "read" or "edit".
+    in property <string> screen: "list";
+
+    // --- the list ------------------------------------------------------------
+
+    /// The notes on THIS page, already cut to the page by Rust, exactly as My
+    /// Library's and My Apps' rows are.
+    in property <[NoteRow]> rows;
+    /// Where this list's first row sits, which is lower than My Library's
+    /// because this page begins with a page head rather than a tab strip.
+    in property <length> list-top: 344.5px;
+    in property <length> body-top: 247px;
+    /// False when the card is not there. Then there is nothing to list, and
+    /// saying so is the whole content of the page.
+    in property <bool> mounted: false;
+    in property <bool> private-storage: false;
+    /// One line, where the reader is looking: a refusal, or the sentence a
+    /// Share says. Empty the rest of the time.
+    in property <string> notice: "";
+    in property <length> notice-y: 1580px;
+    /// Said in the middle of the page when there are no notes at all.
+    in property <string> empty-head: "";
+    in property <string> empty-line: "";
+    /// Where a row's two lines of words begin, which on this list is the
+    /// page's own margin and not My Library's plate column. See
+    /// `notes::ROW_TEXT_X`.
+    in property <length> row-text-x: 80px;
+    /// What the sort chip says. Empty draws no chip at all.
+    in property <string> sort: "";
+    /// The ellipsis at the end of the chip row.
+    in property <length> over-x: 1144px;
+    in property <length> over-y: 332px;
+
+    in-out property <int> page: 0;
+    in property <int> pages: 1;
+
+    /// The rail, placed by Rust because it moves with both edges of the
+    /// surface. `PagingBar` already takes every one of these.
+    in property <length> rail-cx: 1193px;
+    in property <length> rail-thumb-x: 1187px;
+    in property <length> rail-track-y: 505.5px;
+    in property <length> rail-track-h: 912.5px;
+    in property <length> rail-up-y: 437.5px;
+    in property <length> rail-down-y: 1472px;
+
+    /// Which menu is open: "", "row", "over" or "sort".
+    in property <string> menu: "";
+    in property <[MenuRow]> menu-rows;
+    in property <bool> menu-ticks: false;
+    in property <length> menu-x: 0px;
+    in property <length> menu-y: 0px;
+    in property <length> menu-w: 380px;
+    in property <int> menu-notch: 0;
+    in property <length> menu-notch-at: 0px;
+
+    /// Which sheet is up: "", "name" or "confirm".
+    in property <string> sheet: "";
+    in property <string> sheet-notice: "";
+    in-out property <string> sheet-text: "";
+    in property <int> sheet-caret: 0;
+    in property <string> sheet-name: "";
+    in property <length> sheet-box-y: 300px;
+    in property <length> confirm-box-y: 560px;
+
+    // --- the editor ----------------------------------------------------------
+
+    /// THE NOTE ITSELF, and this is the ONLY copy of it while the editor is
+    /// up. The keyboard holds no text: it dispatches keystrokes at the window
+    /// and this TextInput receives them, which is the arrangement every field
+    /// on this device has had since round 7. `src/bin/notes.rs` reads it back
+    /// on the two second pause and on the way out.
+    in-out property <string> body: "";
+    /// What the editor's top bar says: the note's title as of the last save.
+    /// See `notes::App::open_title` for why it is not the first line as of the
+    /// last keystroke.
+    in property <string> editor-title: "New note";
+
+    // --- the board -----------------------------------------------------------
+
+    // --- the Read view (round 41c-2) -----------------------------------------
+
+    /// The note's Markdown, read and placed by `src/notes/read.rs`.
+    ///
+    /// EVERY LINE BREAK AND EVERY POSITION IS RUST'S, for the reason
+    /// [`ReadRun`] gives: Slint has no rich text, so a paragraph with a bold
+    /// word in it is several elements on one line and only the side that knows
+    /// where they all go can break the line between them.
+    in property <[ReadRun]> read-runs;
+    in property <[ReadMark]> read-marks;
+    /// Which page of a long note this is, at the foot. Empty when the note is
+    /// one page, because a page count of one is a count of nothing.
+    in property <string> read-foot: "";
+    in property <length> read-foot-y: 1560px;
+    /// ONE RUN, MEASURED BY THE RENDERER ITSELF, and nothing draws it.
+    ///
+    /// The Read view's whole arrangement rests on one claim: that a run's
+    /// width computed in Rust is the run's width on the glass. This is how
+    /// that claim is CHECKED rather than asserted - `src/bin/hittest.rs` sets
+    /// a run and a face here, reads the width back, and compares it against
+    /// `notesread::width`. If the renderer ever starts kerning, this is the
+    /// check that fails.
+    in property <string> probe: "";
+    in property <int> probe-face: 0;
+    out property <length> probe-w: probetext.preferred-width;
+
+    /// The two words in the bar, and which of them the reader is on.
+    in property <string> read-word: "Read";
+    in property <string> edit-word: "Edit";
+    /// The paper between the two words.
+    out property <length> toggle-gap: 44px;
+    /// How wide the pair of them is, measured off the words themselves by the
+    /// two elements at the foot of this file, and handed to the page head so
+    /// that a long title elides BEFORE the toggle rather than under it.
+    ///
+    /// The three are `out` so that `src/bin/hittest.rs` taps the toggle where
+    /// the toggle IS. Only the words know how wide they are, so a harness that
+    /// worked out its own answer would be tapping a second opinion.
+    out property <length> toggle-w:
+        editmeasure.preferred-width + root.toggle-gap + readmeasure.preferred-width;
+    out property <length> toggle-edit-w: editmeasure.preferred-width;
+    out property <length> toggle-read-w: readmeasure.preferred-width;
+
+    /// The keys, laid out. `src/keyboard.rs` on whichever surface this is.
+    in property <[KeyCap]> keys;
+    /// Where the band starts, from `keyboard::top_on`. Passed in for the same
+    /// reason the key rectangles are: one definition of the layout, in Rust.
+    in property <length> keyboard-top: 1040px;
+
+    callback opened(int);
+    callback row-menu(int);
+    callback back();
+    callback chip();
+    callback overflow();
+    callback paged(int);
+    callback menu-chosen(int);
+    callback menu-dismissed();
+    callback sheet-committed();
+    callback sheet-cancelled();
+    callback key-pressed(int);
+    /// The toggle in the bar, both ways, and a tap on a task's box.
+    callback to-read();
+    callback to-edit();
+    callback task-toggled(int);
+
+    title: "Notes";
+    width: root.surface-w;
+    height: root.surface-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0; width: root.surface-w;
+        heading: root.screen == "list" ? "Notes" : root.editor-title;
+        heading-tail: root.screen == "list" ? 0px : root.toggle-w + Theme.lib-tab-gap;
+        back-label: root.screen == "list" ? root.back-label : (root.screen == "edit" ? "Read note" : "Notes");
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // --- the list ------------------------------------------------------------
+    //
+    // ONE CHIP AND NOT TWO, which is My Apps' own arrangement: there is
+    // nothing here to filter, so the row carries Sort alone on the page's own
+    // left margin. It is a chip rather than a run of text because a word set
+    // in this register that could not be pressed would be the only dead
+    // control on the screen.
+    if root.screen == "list" && root.mounted && root.sort != "": LibChip {
+        x: Theme.lib-edge;
+        y: 231px;
+        label: "Sort";
+        value: root.sort;
+        open: root.menu == "sort";
+        pressed => { root.chip(); }
+    }
+
+    // While the overflow's menu is open the ellipsis inverts into a filled
+    // disc, which is stock's own signal that the box below belongs to it
+    // (fb-113607).
+    if root.screen == "list" && root.mounted && root.menu == "over": Rectangle {
+        x: root.over-x + Theme.lib-dot + Theme.lib-dot-pitch - 36px;
+        y: root.over-y + Theme.lib-dot / 2 - 36px;
+        width: 72px;
+        height: 72px;
+        border-radius: 36px;
+        background: Theme.ink;
+    }
+    if root.screen == "list" && root.mounted: Dots {
+        x: root.over-x;
+        y: root.over-y;
+        tone: root.menu == "over" ? Theme.paper : Theme.ink;
+    }
+    if root.screen == "list" && root.mounted: TouchArea {
+        x: root.over-x - 60px;
+        y: root.over-y - 55px;
+        width: 180px;
+        height: 120px;
+        clicked => { root.overflow(); }
+    }
+
+    // --- the rows ------------------------------------------------------------
+    //
+    // Each row's top is rounded once, which is what puts our separators on
+    // stock's own rows: the pitch is 242 and two thirds and rounding the pitch
+    // instead of the position walks two pixels off by the fourth row.
+    //
+    // THE NOTES BEGIN AT THE LIST'S TOP (round 41c-3). Rounds 41c and 41c-2
+    // spent slot zero of every page on a New note row and started the notes at
+    // slot one; the bench ruled the row out - "leave the dots button, remove
+    // the row" - because the overflow's one item is the same act and costs the
+    // list no row. So `index` is the row's own place in the model, the first
+    // note sits at `list-top`, and it draws the list's first separator itself:
+    // the `first` hand-off existed only because the New note row drew that
+    // pixel, and it went with it.
+    if root.screen == "list" && root.mounted: Rectangle {
+        x: 0; y: 0; width: 0; height: 0; background: transparent;
+        for row[i] in root.rows: ListingRow {
+            x: 0;
+            y: Math.round((root.list-top + i * Theme.lib-list-row) / 1px) * 1px;
+            width: root.surface-w;
+            height: Theme.lib-list-row;
+            surface-w: root.surface-w;
+            list-top: root.list-top;
+            text-x: root.row-text-x;
+            title: row.title;
+            sub: row.line;
+            state: "";
+            meta: row.modified;
+            index: i;
+            opened => { root.opened(i); }
+            menu => { root.row-menu(i); }
+        }
+    }
+
+    // --- the two empty states, which are different things ---------------------
+    if root.screen == "list" && !root.mounted: Text {
+        x: Theme.lib-edge;
+        y: root.list-top + 80px;
+        width: root.surface-w - 2 * Theme.lib-edge;
+        height: 200px;
+        text: root.private-storage ? "Notes storage is unavailable. Return Home and try again." : "The card is not there. Notes live on the card, and this comes back on its own the moment it does.";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+    // A LABEL.
+    if root.screen == "list" && root.mounted && root.rows.length == 0 && root.empty-head != "": Text {
+        x: Theme.lib-edge;
+        y: root.list-top + Theme.lib-list-row + 40px;
+        width: root.surface-w - 2 * Theme.lib-edge;
+        height: 70px;
+        text: root.empty-head;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-head;
+        color: Theme.ink;
+        overflow: elide;
+    }
+    if root.screen == "list" && root.mounted && root.rows.length == 0 && root.empty-line != "": Text {
+        x: Theme.lib-edge;
+        y: root.list-top + Theme.lib-list-row + 130px;
+        width: root.surface-w - 2 * Theme.lib-edge;
+        height: 200px;
+        text: root.empty-line;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+
+    // Something happened, or something refused to, in words where the reader
+    // is looking. Not a toast and not a log line: this device has no
+    // notification surface, and a tap that quietly did nothing is the worst
+    // outcome available. It is My Library's own notice line, on My Library's
+    // own row.
+    if root.screen == "list" && root.notice != "": Text {
+        x: Theme.lib-edge;
+        y: root.notice-y;
+        width: root.surface-w - 2 * Theme.lib-edge;
+        height: 52px;
+        text: root.notice;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // --- the paging bar -------------------------------------------------------
+    if root.screen == "list" && root.mounted && root.pages > 1: PagingBar {
+        page: root.page;
+        pages: root.pages;
+        cx: root.rail-cx;
+        track-x: root.rail-cx;
+        thumb-x: root.rail-thumb-x;
+        track-y: root.rail-track-y;
+        track-h: root.rail-track-h;
+        up-y: root.rail-up-y;
+        down-y: root.rail-down-y;
+        to-page(p) => { root.paged(p); }
+    }
+
+    // --- the toggle in the bar ------------------------------------------------
+    //
+    // TWO WORDS, BOTH IN INK, AND EITHER CAN BE PRESSED. Which one the reader
+    // is on is said with stock's own tab mark - the 6 px ink rule
+    // `ui/library.slint` puts under the tab you are looking at, at
+    // `lib-tab-mark-h` - and NOT by dimming the other one: the parity rule
+    // this UI is built on forbids tone as a state, and a word set in this
+    // register that could not be pressed would be a dead control.
+    //
+    // It is in the page head's own bar, ending on the page margin every right
+    // edge in this UI ends on, and it is up on both of the note's screens so
+    // that the way back is in the same place in both.
+    if root.screen != "list": Rectangle {
+        x: root.surface-w - Theme.margin - self.width;
+        y: 143px;
+        width: root.toggle-w;
+        height: 56px;
+        background: transparent;
+
+        Text {
+            x: 0;
+            y: 0;
+            width: editmeasure.preferred-width;
+            height: parent.height;
+            text: root.edit-word;
+            font-family: Theme.face-sans;
+            font-size: Theme.lib-tab-size;
+            color: Theme.ink;
+            vertical-alignment: center;
+            // A LABEL bounded by its own words, which is how the tab strip
+            // this borrows from bounds its four.
+            wrap: no-wrap;
+        }
+        Text {
+            x: editmeasure.preferred-width + root.toggle-gap;
+            y: 0;
+            width: readmeasure.preferred-width;
+            height: parent.height;
+            text: root.read-word;
+            font-family: Theme.face-sans;
+            font-size: Theme.lib-tab-size;
+            color: Theme.ink;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+        Rectangle {
+            x: root.screen == "edit" ? 0 : editmeasure.preferred-width + root.toggle-gap;
+            y: parent.height + 8px;
+            width: root.screen == "edit"
+                ? editmeasure.preferred-width
+                : readmeasure.preferred-width;
+            height: Theme.lib-tab-mark-h;
+            background: Theme.ink;
+        }
+        // The targets clear the button height everything pressable on this
+        // device clears, and they reach up into the paper above the words
+        // because the bar is near the top edge.
+        TouchArea {
+            x: -Theme.lib-tab-pad;
+            y: -20px;
+            width: editmeasure.preferred-width + 2 * Theme.lib-tab-pad;
+            height: Theme.confirm-button-h;
+            clicked => { root.to-edit(); }
+        }
+        TouchArea {
+            x: editmeasure.preferred-width + root.toggle-gap - Theme.lib-tab-pad;
+            y: -20px;
+            width: readmeasure.preferred-width + 2 * Theme.lib-tab-pad;
+            height: Theme.confirm-button-h;
+            clicked => { root.to-read(); }
+        }
+    }
+
+    // --- the Read view --------------------------------------------------------
+    //
+    // THE NOTE'S MARKDOWN, RENDERED, and every position in it arrived from
+    // `src/notes/read.rs`. This file chooses a face out of an integer, draws a
+    // rectangle for a mark and hangs a target on a task's box; it breaks no
+    // line, measures no word and decides no page.
+    //
+    // WHY IT IS NOT THE ENGINE: crengine-ng reads Markdown and the shim would
+    // open one, but the binding is behind a cargo feature and a cargo feature
+    // is per CRATE, so reaching it from here would put five megabytes of
+    // reading engine into the LAUNCHER and break the gate tests/89c-reader.sh
+    // holds it to. src/notes/read.rs opens with the whole finding.
+    if root.screen == "read": Rectangle {
+        x: 0;
+        y: 0;
+        width: root.surface-w;
+        height: root.surface-h;
+        background: transparent;
+
+        for run in root.read-runs: Rectangle {
+            x: run.x;
+            y: run.y;
+            width: run.w;
+            height: run.h;
+            background: transparent;
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                text: run.text;
+                // The five faces, in read::Face's own order. A run is one face
+                // at one size by construction, which is the whole reason the
+                // Rust side cuts a line into runs at all.
+                font-family: run.face == 0 ? Theme.face-serif
+                    : run.face == 1 ? Theme.face-serif-italic
+                    : run.face == 2 ? Theme.face-serif-bold
+                    : Theme.face-head;
+                font-size: run.face == 3 ? Theme.size-sub
+                    : run.face == 4 ? Theme.size-head
+                    : Theme.size-body;
+                color: Theme.ink;
+                vertical-alignment: center;
+                // A LABEL: the run was measured to this box in Rust, so there
+                // is nothing here to wrap and nothing to elide.
+                wrap: no-wrap;
+            }
+            // A LINK IS UNDERLINED AND NOT FOLLOWED. This device has a browser
+            // nowhere; the mark says there was a link, and the address is
+            // still in the note, one tap away in Edit.
+            if run.underline: Rectangle {
+                x: 0;
+                y: parent.height - 14px;
+                width: parent.width;
+                height: 2px;
+                background: Theme.ink;
+            }
+        }
+
+        for mark in root.read-marks: Rectangle {
+            x: mark.x;
+            y: mark.y;
+            width: mark.w;
+            height: mark.h;
+            // A bullet is a disc, a box is an outline, and a rule is a
+            // hairline: three shapes out of one rectangle and no glyph, so
+            // none of them depends on a face carrying a character.
+            border-radius: mark.kind == 0 ? mark.w / 2 : 0;
+            border-width: mark.kind == 1 || mark.kind == 2 ? 3px : 0;
+            border-color: Theme.ink;
+            background: mark.kind == 0 ? Theme.ink
+                : mark.kind == 3 ? Theme.grey-rule
+                : transparent;
+
+            if mark.kind == 2: IcTick {
+                x: (parent.width - 28px) / 2;
+                y: (parent.height - 28px) / 2;
+                size: 28px;
+                tone: Theme.ink;
+            }
+        }
+        // The targets, over the boxes only. A tap anywhere else in Read does
+        // nothing at all, which is what reading is.
+        for mark in root.read-marks: TouchArea {
+            x: mark.x - 24px;
+            y: mark.y - 30px;
+            width: mark.w + 48px;
+            height: mark.h + 60px;
+            visible: mark.line >= 0;
+            clicked => { root.task-toggled(mark.line); }
+        }
+
+        if root.read-foot != "": Text {
+            x: Theme.margin;
+            y: root.read-foot-y;
+            width: root.surface-w - 2 * Theme.margin;
+            height: 52px;
+            text: root.read-foot;
+            font-family: Theme.face-sans;
+            font-size: Theme.size-label;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // --- the editor -----------------------------------------------------------
+    //
+    // THE NOTE'S OWN TEXT, in the body serif, wrapped to the page, with the
+    // board under it. There is nothing else on this screen and that is the
+    // whole design: a page of words and the keys to change them.
+    //
+    // MARKDOWN IS NOT RENDERED IN THE EDITOR, and round 41c-2 did not change
+    // that: what is typed is what the file holds, so a `#` at the front of a
+    // line is a `#` on the glass, because a panel whose full waveform is 402
+    // ms cannot reflow a heading into a bigger face under the reader's hand.
+    // The READ view above is where it is rendered, one word away in the bar,
+    // and that is the whole of the arrangement.
+    //
+    // THE INPUT IS AS TALL AS ITS CONTENT AND THE BOX CLIPS IT, which is
+    // Slint's own arrangement from its LineEditBase turned on its side, and it
+    // is `TextField`'s own for the same reason: the caret has to stay in view
+    // with no line budget and no ellipsis, and a version of this that measured
+    // the text itself is exactly the sort of binding this project has been
+    // bitten by before.
+    if root.screen == "edit": Rectangle {
+        x: Theme.margin;
+        y: root.body-top;
+        width: root.surface-w - 2 * Theme.margin;
+        height: root.keyboard-top - root.body-top;
+        background: Theme.paper;
+        clip: true;
+
+        page := TextInput {
+            property <length> computed-y;
+            /// One line box of the body serif, which is how far the caret is
+            /// kept clear of the bottom edge.
+            property <length> line: 64px;
+
+            x: 0;
+            y: min(0px, max(parent.height - self.height, self.computed-y));
+            width: parent.width;
+            height: max(parent.height, self.preferred-height);
+            single-line: false;
+            wrap: word-wrap;
+
+            text <=> root.body;
+            font-family: Theme.face-serif;
+            font-size: Theme.size-body;
+            color: Theme.ink;
+            // A rule, and never a blinking one: the Platform in
+            // src/bin/notes.rs returns Duration::ZERO for the flash cycle,
+            // because on this panel a blink is a refresh twice a second for as
+            // long as the editor is open.
+            text-cursor-width: 3px;
+            // Two levels, like everything else that repaints under a finger.
+            // A grey selection would drag the whole damaged rect onto the slow
+            // waveform.
+            selection-background-color: Theme.ink;
+            selection-foreground-color: Theme.paper;
+
+            cursor-position-changed(cursor-position) => {
+                if cursor-position.y + page.computed-y < 0px {
+                    page.computed-y = 0px - cursor-position.y;
+                } else if cursor-position.y + page.computed-y
+                        > parent.height - page.line {
+                    page.computed-y = parent.height - cursor-position.y - page.line;
+                }
+            }
+
+            init => { self.focus(); }
+        }
+    }
+
+    // --- the menus ------------------------------------------------------------
+    //
+    // Last but for the sheets and the board, so a menu lies over the list
+    // rather than inside it, and with a paper dismiss under it: a tap anywhere
+    // else closes the menu and must not press whatever is beneath.
+    if root.menu != "": TouchArea {
+        x: 0; y: 0; width: root.surface-w; height: root.surface-h;
+        clicked => { root.menu-dismissed(); }
+    }
+    if root.menu != "": LibMenu {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: root.menu-w;
+        rows: root.menu-rows;
+        ticks: root.menu-ticks;
+        notch: root.menu-notch;
+        notch-at: root.menu-notch-at;
+        chosen(i) => { root.menu-chosen(i); }
+    }
+
+    // --- the sheets -----------------------------------------------------------
+    if root.sheet == "confirm": ConfirmDelete {
+        name: root.sheet-name;
+        title: "Delete this note?";
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        box-y: root.confirm-box-y;
+        confirmed => { root.sheet-committed(); }
+        cancelled => { root.sheet-cancelled(); }
+    }
+    if root.sheet == "name": RenameSheet {
+        title: "Rename this note";
+        commit-label: "Rename";
+        notice: root.sheet-notice;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        box-y: root.sheet-box-y;
+        text <=> root.sheet-text;
+        caret: root.sheet-caret;
+        committed => { root.sheet-committed(); }
+        cancelled => { root.sheet-cancelled(); }
+    }
+
+    // The board, last, so it lies over everything that raised it. It is up
+    // whenever something has focus, which is Slint's own flag and not one of
+    // ours: the editor's own input takes the focus as the screen appears, and
+    // so does the rename sheet's field.
+    if TextInputInterface.text-input-focused: Keyboard {
+        keys: root.keys;
+        top: root.keyboard-top;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.key-pressed(i); }
+    }
+
+    // The probe, in the same face and at the same size a run of that face is
+    // drawn in, written once here and once above so that what is measured is
+    // what is drawn.
+    probetext := Text {
+        visible: false;
+        text: root.probe;
+        font-family: root.probe-face == 0 ? Theme.face-serif
+            : root.probe-face == 1 ? Theme.face-serif-italic
+            : root.probe-face == 2 ? Theme.face-serif-bold
+            : Theme.face-head;
+        font-size: root.probe-face == 3 ? Theme.size-sub
+            : root.probe-face == 4 ? Theme.size-head
+            : Theme.size-body;
+        wrap: no-wrap;
+    }
+
+    // --- what the toggle measures -----------------------------------------------
+    //
+    // TWO WORDS, MEASURED WHEREVER THE READER IS, including on the list where
+    // no toggle is drawn. The page head has to reserve the room the toggle
+    // takes before the toggle exists, and only the words themselves know how
+    // wide they are: this UI sets every label in a box measured from its own
+    // text rather than cutting the text to a box, which is `LibChip`'s own
+    // rule. Neither is drawn.
+    editmeasure := Text {
+        visible: false;
+        text: root.edit-word;
+        font-family: Theme.face-sans;
+        font-size: Theme.lib-tab-size;
+        wrap: no-wrap;
+    }
+    readmeasure := Text {
+        visible: false;
+        text: root.read-word;
+        font-family: Theme.face-sans;
+        font-size: Theme.lib-tab-size;
+        wrap: no-wrap;
+    }
+
+    // --- glyph coverage ---------------------------------------------------------
+    //
+    // Not decoration, and not dead code. ui/app.slint's own block says it at
+    // length and this is the same rule on this root: Slint's software-renderer
+    // font embedding bakes only the characters it can SEE in a string literal
+    // in this compilation unit, plus a fixed set it adds itself - a-z, A-Z,
+    // 0-9 and a run of ASCII punctuation. Anything Rust hands the UI at run
+    // time outside that set renders as a blank gap, silently, with no warning
+    // at build time and none at run time.
+    //
+    // THIS APP IS THE WORST PLACE ON THE DEVICE FOR THAT FAULT. Every other
+    // screen draws words the image chose; this one draws words the reader
+    // typed, on the keyboard whose six layers are two thirds accented letters
+    // and symbols. A missing glyph here is a character a reader typed, saw as
+    // a gap, typed again, and found twice in the file on their computer.
+    //
+    // Declared at every face and size the reader's own characters reach the
+    // glass at: the sans at 48px, which is what a key is drawn with; the serif
+    // at `size-body`, which is the editor and the rename field; the serif at
+    // the list row's two sizes, which is a note's title and the line under it;
+    // and the display serif at `size-head`, which is the editor's top bar.
+    // All are `visible: false` and none is drawn anywhere.
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-sans;
+        font-size: 48px;
+    }
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+    }
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-title-size;
+    }
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-author-size;
+    }
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-head;
+        font-size: Theme.size-head;
+    }
+    // AND THE READ VIEW'S OWN THREE (round 41c-2), which are three more faces
+    // and sizes a reader's own characters reach the glass at: the slope and
+    // the weight at `size-body`, which is emphasis inside a paragraph and a
+    // third level heading, and the display serif at `size-sub`, which is a
+    // second level one. The body serif at `size-body` is already declared
+    // above and is the same face and size the editor sets, so a note reads
+    // with the same glyphs it was typed with.
+    //
+    // ALL EIGHT DECLARE THE SAME SET, and the set gained the four typographic
+    // marks a note written on a computer and copied into the folder arrives
+    // with: the two rules, the curly quotes and the ellipsis. The rules are
+    // written as `\u{2013}` and `\u{2014}` rather than as themselves because
+    // this house does not put an em rule in its own files and
+    // tests/89i-notes.sh greps for one; the compiler unescapes a literal
+    // before it collects the characters to bake, so the glyph is baked all the
+    // same.
+    //
+    // The set is `build.rs`'s own `read_chars`, which is what the Read view's
+    // advance tables measure. The two lists have to agree: a character the
+    // table cannot measure is laid out at the wrong width, and a character
+    // this block does not declare is a blank gap whatever its width.
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.size-body;
+    }
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-serif-bold;
+        font-size: Theme.size-body;
+    }
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆŒœ\u{2013}\u{2014}‘’“”…";
+        font-family: Theme.face-head;
+        font-size: Theme.size-sub;
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open && root.has-frontlight: LightSheet {
+        x: 0;
+        y: 0;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: root.surface-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

@@ -1,0 +1,18 @@
+# libra2-linux reader: the annotations in this book.
+# One per line, six fields, one tab between each:
+#   kind<TAB>start<TAB>end<TAB>created<TAB>passage<TAB>note
+# kind is highlight, note or bookmark. start and end are the engine's own
+# positions. created is seconds since the Unix epoch, so that the date can be
+# drawn in whatever time zone the device is set to.
+# In the last two fields a backslash is written \\, a tab \t, a newline \n.
+#
+# A worked example, for src/reader/notes.rs's own tests. The book is Regime
+# Change, which is the book the survey frames were taken in. The third record
+# line has no start position: it is meant to be reported and skipped, and the
+# records either side of it are meant to load anyway.
+highlight	/body/DocFragment[11]/body/p[4]/text()[1].0	/body/DocFragment[11]/body/p[4]/text()[1].37	1788426000	the allure of tariffs	
+note	/body/DocFragment[11]/body/p[9]/text()[1].12	/body/DocFragment[11]/body/p[9]/text()[1].41	1788444000	a settlement of a kind	I love this
+highlight		/body/DocFragment[11]/body/p[9]/text()[1].60	1788444600	no start position, so this line is reported and skipped	
+bookmark	/body/DocFragment[7]/body/p[1]/text()[1].0	/body/DocFragment[7]/body/p[1]/text()[1].0	1788364800		
+highlight	/body/DocFragment[12]/body/table[1]/tr[2]/td[1]/text()[1].0	/body/DocFragment[12]/body/table[1]/tr[2]/td[2]/text()[1].9	1788447600	1980\t21.4\n1990\t18.9	a backslash \\ in a note
+note	/body/DocFragment[4]/body/p[22]/text()[1].8	/body/DocFragment[4]/body/p[22]/text()[1].55	1787997600	an older passage, from the week before	made five days earlier

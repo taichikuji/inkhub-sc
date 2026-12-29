@@ -1,0 +1,1139 @@
+drm/mxc-epdc: convert on the PXP's legacy path where the source has a DMA address
+
+Phase A of docs/display-parity/pxp-survey.md section 4, and DEFAULT OFF.
+With pxp_convert unset not one PXP register is written by any update, the
+CPU walk runs exactly as it has since round 4, and every byte of every
+buffer is what it was.
+
+WHAT IT DOES. When the parameter is set and the five conditions below all
+hold, epdc_send_update's call to epdc_from_rgb_y4 is replaced by one
+synchronous PXP pass: PS reads the framebuffer as RGB888, CSC2 turns it
+into luminance with the SAME weights the CPU walk uses, OUT stores Y8 into
+the update buffer at the same offsets and the same stride, rotation 0, no
+scaling, LUT bypassed. The two trace lines the stage table is built from,
+"damage" before and "levels" after, are byte-identical and stay exactly
+where they are, so tools/page-turn-probe.sh prices a PXP pass into the
+same "convert" column it prices the CPU walk into.
+
+THE BRIEF'S SOURCE BUFFER IS NOT THERE, AND THAT IS THIS PATCH'S ONE
+DEVIATION. The round 19a brief asks for the conversion on the
+explicit-ioctl path, with "the GEM object's dma_addr plus the clip's byte
+offset" as the PXP's source. The explicit path does not read the GEM
+object. mxcfb_send_update hands mxc_epdc_send_explicit_update
+info->screen_buffer (epdc_ioctl.c:318), and that is the fbdev shadow
+drm_fbdev_ttm vzallocs (drm_fbdev_ttm.c:200-212): the client writes it
+through its own mmap, this ioctl is served straight out of it, and
+epdc_ioctl.c's own defio_delay_ms comment has said so since round 6a-2,
+"a client that issues SEND_UPDATE is served straight from
+info->screen_buffer and never waits on this timer". Two things follow and
+neither is fixable in this patch. The shadow is vmalloc'd, so it has no
+contiguous physical address the PXP could fetch. And the GEM object beside
+it is a COPY that the deferred-io worker refreshes up to 50 ms later,
+which under the explicit latch produces no update of its own
+(mxc_epdc_send_single_update stands down), so at the moment the ioctl
+arrives gem->dma_addr names the previous frame. Handing the engine either
+one would be wrong: the first cannot be read at all, the second would put
+last page on the glass.
+
+SO THE RULE IS ABOUT THE BUFFER, NOT THE DOOR. src_dma is threaded down
+from each entry point and the PXP path requires one. The deferred-io path
+has a real one, because there the source IS the GEM object: pipe_enable
+and pipe_update both take drm_fb_dma_get_gem_obj and pass gem->vaddr
+today, so gem->dma_addr names the very bytes the CPU walk reads. The
+ioctl path passes 0, says so once in dmesg, and converts on the CPU, which
+is exactly what it has always done. The day the ioctl path has a
+physically contiguous source, this patch serves it without another line.
+
+WHAT THAT COSTS, PLAINLY. KOReader's page turn and every launcher paint
+go through the ioctl (DEVIATIONS 334 and 374), so on a device running
+either of them phase A as built here converts nothing they submit. What it
+does serve is the deferred-io door: the pipe's first full-screen update at
+boot, and every client that writes /dev/fb0 without taking the mxcfb
+latch. That door is where the CPU conversion is DEAREST, not cheapest: its
+source is uncached write-combining DMA memory and DEVIATIONS 272 measured
+the walk there at 158 ns per pixel against the ioctl path's cached shadow,
+which is about 21. A full-screen conversion through that door is a third
+of a second of CPU. Giving the PXP the expensive walk and leaving it the
+cheap one is the opposite of what the brief intended, and it is what the
+buffers permit.
+
+THE FIVE CONDITIONS. pxp_convert set; the working buffer external, because
+internal mode has the EPDC fetching the update buffer itself and this
+round has never been near it; the update buffer NOT patch 0028's cached
+one; the source has a DMA address; and the engine up and not stood down.
+The third is a refusal rather than a resolution, with one dev_warn_once:
+0028's buffer is cached precisely because no device reads it, the PXP is a
+device and it writes it, so upd_cached and pxp_convert are mutually
+exclusive by construction.
+
+THE LUMINANCE WEIGHTS ARE READ OUT OF THE WALK, NOT OUT OF A TABLE, and
+this is the number that would have been wrong from memory. epdc_y4_from_rgb
+computes (3 * r + 6 * g + b) / 10, which is 0.3 / 0.6 / 0.1, while the
+comment above it names ITU BT.601, which is 0.299 / 0.587 / 0.114. The
+walk is what has produced every pixel this panel has shown, so the CSC2
+row reproduces it: 77, 154 and 25 over 256, or 0.30078, 0.60156 and
+0.09766 in the register's 11-bit signed 8-fraction form. They sum to
+exactly 256, so white stays 255 and black stays 0, and the largest
+disagreement with the walk anywhere in the cube is 0.6 of a Y8 step before
+rounding. The high nibble, which is the only part anything downstream
+reads, agrees everywhere except at a level boundary.
+
+Y8 OUT NEEDS NOTHING DOWNSTREAM. The CPU walk writes "gray & 0xf0", Y4 in
+the high nibble with the low nibble zeroed; the PXP writes the whole byte.
+Nothing reads the low nibble: epdc_extwb_entry takes (upd_byte >> 4) and
+so does the claim recorder's histogram, which is the vendor's own contract
+(the WFE-A reads the update byte's span 4 to 7, pxp_dma_v3.c:2062-2070).
+The quantiser lives in the reader, which is item 133's finding.
+
+NO ALIGNMENT IS REQUIRED AND NONE IS IMPOSED, and that was checked rather
+than assumed, because it is the kind of thing that produces a diagonal
+page. The vendor biases its source by (top * width + left) * bpp with no
+rounding at all for rev >= 20, the 4-byte rounding above it being guarded
+by rev < 20 (mxc_epdc_v2_fb.c:4118-4133), and drops the output offset's
+ALIGN for rev >= 20 too (:4180-4194). Stronger still, its output stride is
+the update region's width, which is routinely odd, so on the vendor's own
+path every second row of a Y8 store begins at an odd address. This EPDC is
+rev 30. The guard in the code is the vendor's own condition rather than a
+claim about ours.
+
+NO CACHE MAINTENANCE, AND NONE OMITTED, which is the same shape of
+argument patch 0028 makes and for the same reason. The source is a
+drm_gem_dma_object, which drm_gem_dma_create allocates with dma_alloc_wc
+because this driver never sets map_noncoherent (drm_gem_dma_helper.c:
+148-157): write-combining, not cached. The destination is the update
+buffer, dma_alloc_wc as well, and the condition above refuses the path
+outright when 0028 has made it cached. Both ends are memory no cache
+holds, so there is nothing to clean before the engine reads and nothing to
+invalidate after it writes.
+
+SYNCHRONOUS, WITH A 200 MS BUDGET AND ONE STRIKE. DEVIATIONS 251 named the
+hazard: the client owns the source buffer again the moment the ioctl or
+the damage callback returns, so the read has to finish inside it. The
+vendor blocks on its own pass with a 2 second timeout
+(mxc_epdc_v2_fb.c:10147); 200 ms is chosen instead because a page turn
+that has already lost 200 ms to a silent engine should go back to the CPU
+and finish rather than wait out another 1.8 seconds and then do the work
+anyway. A timeout logs once, stands the engine down for the rest of the
+boot, and returns an error, and the caller converts that same update on
+the CPU, so nothing is lost but the milliseconds already spent. It is not
+retried and not re-reset: an engine that missed one completion has not
+earned the next page.
+
+WHAT PHASE A ALONE COSTS, and both are recovered later. The PXP writes the
+update buffer and tells this driver nothing about what it wrote, so
+`levels` is EPDC_LEVELS_UNKNOWN on this path and patch 0013's AUTO-to-DU
+question cannot be asked: an AUTO update that really is two-level gets
+GL16 (patch 0024) rather than the DU that is exact for it and half the
+drive. Phase C puts that back by reading HIST_B, which is the block the
+vendor answers the same question from. What is NOT lost, and the brief
+expected otherwise: patch 0022's claimed box and its second AUTO question
+are computed by the working-buffer build walking the update buffer's
+bytes, not by the conversion, so they are exactly as unaffected by who
+wrote those bytes as the build itself is.
+
+THE COMPARE, AND WHY IT IS ONE SHOT. Writing 1 to pxp_diff in the DRM
+device's debugfs directory arms exactly one comparison. The next converted
+update runs the CPU walk as well, into a kvmalloc scratch buffer of the
+clip's own size, and logs one line: pixels compared, how far the two
+engines' luminance is apart, how many pixels disagree in the high nibble,
+and how long each path took. Then the scratch is freed and the arming is
+gone. The scratch is the clip's size rather than the panel's, and the clip
+is re-based to 0,0 with the source pointer moved to its first pixel, so
+the walk fills its buffer from byte zero rather than being handed a
+pointer biased backwards out of its own allocation. The CPU pass's levels
+mask is thrown away rather than used: an armed update that behaved
+differently from an unarmed one would be measuring something other than
+what ships.
+
+THE TWO SIDES OF THAT COMPARE ARE NOT THE SAME KIND OF NUMBER, and
+reading them as if they were is how "at most 2" would come back as 15 on
+pixels that agree perfectly. The PXP stores raw Y8; the CPU walk stores
+"gray & 0xf0", its own luminance with the low nibble discarded. So the
+CPU's unquantised value is not the byte in the scratch buffer, it is
+somewhere in [byte, byte + 15], and the honest distance between the
+engines is how far the PXP's byte falls OUTSIDE that window: zero while
+it is inside it, the overshoot when it is not. That is what maxdiff
+reports. nibbles needs no such care, because the high nibble is the only
+part of either byte anything downstream reads.
+
+THE TRACE LINE IS A NEW LINE, not a change to an old one. The five stage
+lines the 0010 instrument contract names and 0013's levels line are
+untouched, exactly as 0022 gave its box and its skip lines of their own.
+tools/page-turn-report.py ignores a kind it does not know, so a capture
+with pxp-diff lines in it reads identically.
+
+WHAT TO MEASURE. tools/page-turn-probe.sh cannot see this patch at all
+while KOReader holds the mxcfb latch, and that is the honest headline. The
+leg that CAN see it is the deferred-io door with no client latched: write
+a frame into /dev/fb0, capture the trace with pxp_convert=0 and again with
+pxp_convert=1, and read the damage-to-levels interval. The prediction,
+registered before the measurement: a full-screen conversion falls from
+about 335 ms to between 10 and 20 ms, and the CPU is idle for it.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_pxp.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.h
+@@ -906,6 +906,7 @@
+  * "behave exactly as at HEAD" contract.
+  */
+ struct mxc_epdc;
++struct drm_rect;
+ 
+ /*
+  * Bring the PXP up: find the node, map it, enable its axi clock, soft reset
+@@ -921,4 +922,38 @@
+  */
+ void mxc_epdc_pxp_remove(struct mxc_epdc *priv);
+ 
++/*
++ * True when the block came up AND has not been stood down. One PXP pass
++ * that does not raise its completion inside the timeout stands the engine
++ * down for the rest of the boot, because a block that missed one interrupt
++ * has no business being asked for the next page turn.
++ */
++bool mxc_epdc_pxp_ready(struct mxc_epdc *priv);
++
++/*
++ * Convert one clip of an XRGB8888 buffer into the update buffer's one byte
++ * per pixel, on the PXP's documented legacy path: PS in, CSC2 to luminance,
++ * OUT as Y8, no rotation and no scaling.
++ *
++ * src_dma is the DMA address of the SOURCE FRAMEBUFFER's first byte and
++ * src_pitch its stride; the clip's offset is added here. The destination is
++ * priv->epdc_mem_phys at priv->epdc_mem_width stride, at the same clip
++ * offset, which is byte for byte where the CPU walk writes.
++ *
++ * SYNCHRONOUS, and it has to be: the caller is inside an ioctl or a damage
++ * callback and the client owns the source buffer again the moment either
++ * returns (DEVIATIONS 251). Returns 0 when the pass completed, a negative
++ * error when it did not, in which case the caller must convert on the CPU:
++ * nothing is ever left half done and no update is ever lost.
++ */
++int mxc_epdc_pxp_convert(struct mxc_epdc *priv, const struct drm_rect *clip,
++			 dma_addr_t src_dma, unsigned int src_pitch);
++
++/*
++ * Take the one-shot compare if it is armed, disarming it. Armed by writing
++ * 1 to the pxp_diff file in the DRM device's debugfs directory; nothing is
++ * armed by default and one write is worth exactly one comparison.
++ */
++bool mxc_epdc_pxp_diff_take(struct mxc_epdc *priv);
++
+ #endif /* __EPDC_PXP_H__ */
+--- a/drivers/gpu/drm/mxc-epdc/epdc_pxp.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_pxp.c
+@@ -62,10 +62,12 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
++#include <linux/mutex.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ 
+ #include <drm/drm_device.h>
++#include <drm/drm_rect.h>
+ 
+ #include "mxc_epdc.h"
+ #include "epdc_pxp.h"
+@@ -110,7 +112,27 @@
+ 	struct completion done;
+ 	/* HW_PXP_STAT as the last interrupt found it, for the dump */
+ 	u32 last_stat;
++	/*
++	 * libra2 round 19a phase A. True from the moment the block came up
++	 * until a pass misses its completion, and never true again after
++	 * that: see mxc_epdc_pxp_convert's timeout arm for why one miss is
++	 * the end of it.
++	 */
++	bool healthy;
++	/*
++	 * The one-shot compare, armed by writing 1 to the pxp_diff debugfs
++	 * file and disarmed by the update that takes it. Nothing is armed
++	 * by default.
++	 */
++	bool diff_armed;
++	/*
++	 * One engine, and epdc_send_update has two doors. Held across the
++	 * whole of a pass: the register programming, the start and the
++	 * wait.
++	 */
++	struct mutex lock;
+ 	struct dentry *dbg_regs;
++	struct dentry *dbg_diff;
+ };
+ 
+ static inline u32 epdc_pxp_read(struct epdc_pxp *pxp, u32 reg)
+@@ -253,7 +275,33 @@
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(epdc_pxp_regs);
++
++/*
++ * The one-shot compare's arming file (libra2 round 19a phase A). Writing 1
++ * arms exactly one comparison; the update that takes it disarms it, so the
++ * file reads back 0 again afterwards and a second comparison costs a second
++ * write. Written through a debugfs attribute rather than debugfs_create_bool
++ * because that helper returns nothing, and this file has to be removed by
++ * name before the memory it points at goes.
++ */
++static int epdc_pxp_diff_get(void *data, u64 *val)
++{
++	struct epdc_pxp *pxp = data;
+ 
++	*val = READ_ONCE(pxp->diff_armed);
++	return 0;
++}
++
++static int epdc_pxp_diff_set(void *data, u64 val)
++{
++	struct epdc_pxp *pxp = data;
++
++	WRITE_ONCE(pxp->diff_armed, !!val);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(epdc_pxp_diff_fops, epdc_pxp_diff_get,
++			 epdc_pxp_diff_set, "%llu\n");
++
+ void mxc_epdc_pxp_probe(struct mxc_epdc *priv)
+ {
+ 	struct device *dev = priv->drm.dev;
+@@ -286,6 +334,7 @@
+ 		goto out_put;
+ 
+ 	init_completion(&pxp->done);
++	mutex_init(&pxp->lock);
+ 
+ 	pxp->base = of_iomap(np, 0);
+ 	if (!pxp->base) {
+@@ -350,7 +399,12 @@
+ 	pxp->dbg_regs = debugfs_create_file("pxp_regs", 0444,
+ 					    priv->drm.debugfs_root, pxp,
+ 					    &epdc_pxp_regs_fops);
++	pxp->dbg_diff = debugfs_create_file_unsafe("pxp_diff", 0644,
++						   priv->drm.debugfs_root,
++						   pxp,
++						   &epdc_pxp_diff_fops);
+ 
++	pxp->healthy = true;
+ 	priv->pxp = pxp;
+ 	of_node_put(np);
+ 	return;
+@@ -381,6 +435,8 @@
+ 	 */
+ 	debugfs_remove(pxp->dbg_regs);
+ 	pxp->dbg_regs = NULL;
++	debugfs_remove(pxp->dbg_diff);
++	pxp->dbg_diff = NULL;
+ 
+ 	free_irq(pxp->irq_legacy, pxp);
+ 	clk_disable_unprepare(pxp->clk);
+@@ -388,4 +444,412 @@
+ 	iounmap(pxp->base);
+ 
+ 	priv->pxp = NULL;
++}
++
++/*
++ * ---- Phase A: the conversion, on the documented legacy path ----
++ *
++ * WHAT MOVES. epdc_send_update's RGB-to-Y4 pass, the one the trace prices
++ * between its "damage" and "levels" lines. The CPU walk reads four bytes
++ * per pixel and writes one; the PXP does the same read and the same write
++ * over the AXI bus with the CPU idle, which is what the vendor's own
++ * pxp_legacy_process has always done on this SoC
++ * (mxc_epdc_v2_fb.c:9500-9640).
++ *
++ * WHY THE LUMINANCE WEIGHTS ARE NOT BT.601, and this is the one number
++ * that had to be read rather than remembered. epdc_y4_from_rgb in
++ * epdc_update.c computes (3 * r + 6 * g + b) / 10, which is 0.3 / 0.6 /
++ * 0.1, not the 0.299 / 0.587 / 0.114 its own comment names. That walk has
++ * produced every pixel this panel has shown since round 4, so the PXP has
++ * to reproduce IT rather than the standard, or an A/B on the glass would
++ * be comparing two different pictures. CSC2 coefficients are 11-bit signed
++ * with 8 fractional bits (imx-pxp.c:553-565 spells 0x081 as 0.5039, which
++ * is 129/256), so the three weights below are 77, 154 and 25 over 256:
++ * 0.30078, 0.60156 and 0.09766. They sum to exactly 256, so white stays
++ * 255 and black stays 0, and the largest disagreement with the CPU walk
++ * over the whole cube is 0.6 of a Y8 step before rounding, which is 0 or 1
++ * levels of the low nibble nobody reads and never a full Y4 step of the
++ * high nibble that everybody does.
++ *
++ * WHY THE OUTPUT IS Y8 AND WHY THAT NEEDS NOTHING DOWNSTREAM. The CPU walk
++ * writes "gray & 0xF0": Y4 in the high nibble, low nibble zero. The PXP's
++ * OUT format Y8 writes the whole byte. Nothing reads the low nibble:
++ * epdc_extwb_entry takes (upd_byte >> 4) and so does the claim recorder's
++ * histogram, which is the vendor's own contract (the WFE-A reads the
++ * update byte's span 4 to 7, pxp_dma_v3.c:2062-2070). So the quantiser is
++ * implicit in the reader, exactly as item 133 found it.
++ *
++ * ALIGNMENT: NONE IS REQUIRED AND NONE IS IMPOSED, and that was checked
++ * rather than assumed. The source address is biased by
++ * (top * width + left) * bytes_per_pixel with no rounding at all for
++ * rev >= 20 in the vendor's own driver (mxc_epdc_v2_fb.c:4123-4133; the
++ * 4-byte rounding above it is guarded by rev < 20), and the output is
++ * biased by post_rotation_ycoord * width + post_rotation_xcoord with the
++ * ALIGN dropped for rev >= 20 (:4180-4194). Stronger still, the vendor's
++ * output STRIDE is the update region's width, which is routinely odd, so
++ * on that path every second row of a store begins at an odd address. This
++ * EPDC is rev 30. The guard below is the vendor's own condition rather
++ * than a claim about ours.
++ *
++ * ROTATION 0. Every client on this device renders pre-rotated: the
++ * launcher paints the panel's own orientation and KOReader does its own
++ * rotation before it writes. ROTATE0 is programmed as 0 rather than left
++ * out, because the register is written whole and a stale rotation from a
++ * previous owner of the block would be a scrambled page.
++ *
++ * NO CACHE MAINTENANCE, AND NONE OMITTED. The source is a
++ * drm_gem_dma_object, which drm_gem_dma_create allocates with dma_alloc_wc
++ * unless map_noncoherent is set and this driver never sets it
++ * (drm_gem_dma_helper.c:148-157): write-combining, not cached. The
++ * destination is the update buffer, dma_alloc_wc as well, and the guard
++ * below refuses the whole path when patch 0028's upd_cached has made it
++ * cached instead. So both ends of this pass are memory the CPU never
++ * caches, there is nothing to clean before the engine reads and nothing to
++ * invalidate after it writes, and this file contains no maintenance call
++ * for the same reason patch 0028 contains none: the argument is that no
++ * cache holds these bytes, not that the maintenance is elsewhere.
++ *
++ * SYNCHRONOUS, WITH A 200 MS BUDGET. DEVIATIONS 251 named the hazard this
++ * closes: the client owns the source buffer again the moment the ioctl
++ * returns, so the read has to be finished before it does. The vendor
++ * blocks on its own pass with a 2 second timeout
++ * (mxc_epdc_v2_fb.c:10147); 200 ms is chosen instead because a page turn
++ * that has already lost 200 ms to a silent engine should go back to the
++ * CPU and finish, not wait out another 1.8 seconds and then do the work
++ * anyway. A timeout stands the engine down for the rest of the boot: an
++ * engine that missed one completion has not earned the next page.
++ */
++
++/* The one-pass budget. See the paragraph above for why it is not 2 s. */
++#define EPDC_PXP_CONVERT_TIMEOUT_MS	200
++
++/* PXP-CSC2-BEGIN (bench self-test marker; keep self-contained) */
++/*
++ * The CSC2 RGB-to-Y row, in the register's 11-bit signed 8-fraction form
++ * (imx-pxp.c:553-565 spells 0x081 as 0.5039, which is 129/256). Read out of
++ * epdc_from_rgb_wide's own (3 * r + 6 * g + b) / 10 rather than out of a
++ * colour-space table, because that walk is what has produced every pixel
++ * this panel has shown and reproducing the standard instead would be a
++ * different picture.
++ *
++ * 77 + 154 + 25 = 256 EXACTLY, and the unity gain is the property worth
++ * having: white converts to 255, black to 0, and every grey with r = g = b
++ * converts to itself, which is what the CPU walk's (10 * v) / 10 does too.
++ * So on the grey axis, where an e-ink page's pixels actually live, the two
++ * paths do not merely agree closely, they agree exactly.
++ *
++ * Fenced so tests/56-mainline-kernel.sh can lift these three numbers out
++ * beside patch 0018's own CONV-WALK block, compile both natively and sweep
++ * the whole 24-bit cube, the way 0005's entry builder, 0018's walks,
++ * 0022's claimed box, 0027's copy, 0028's allocator rule and 0030's
++ * whole-panel rule are all already swept.
++ */
++#define EPDC_PXP_CSC2_A1	0x04d	/* 77/256  = 0.30078, the walk's 3/10 */
++#define EPDC_PXP_CSC2_A2	0x09a	/* 154/256 = 0.60156, the walk's 6/10 */
++#define EPDC_PXP_CSC2_A3	0x019	/* 25/256  = 0.09766, the walk's 1/10 */
++/* PXP-CSC2-END */
++
++/*
++ * The chroma rows and the three offsets. Y is the only row this driver
++ * reads, so Cb and Cr are the full-range BT.601 rows imx-pxp uses
++ * (imx-pxp.c:574-587) rather than zeros: a row of zeros would be a claim
++ * about what the engine does with an all-zero coefficient set, and copying
++ * a working table makes no claim at all. D1 is 0 because the Y this panel
++ * wants is full range, black at 0 rather than at 16, which is the same
++ * choice imx-pxp makes for FULL_RANGE.
++ */
++#define EPDC_PXP_CSC2_B1	0x7d5	/* -0.1680 */
++#define EPDC_PXP_CSC2_B2	0x7ac	/* -0.3281 */
++#define EPDC_PXP_CSC2_B3	0x080	/*  0.5000 */
++#define EPDC_PXP_CSC2_C1	0x080	/*  0.5000 */
++#define EPDC_PXP_CSC2_C2	0x795	/* -0.4180 */
++#define EPDC_PXP_CSC2_C3	0x7ec	/* -0.0781 */
++
++bool mxc_epdc_pxp_ready(struct mxc_epdc *priv)
++{
++	return priv->pxp && priv->pxp->healthy;
++}
++
++bool mxc_epdc_pxp_diff_take(struct mxc_epdc *priv)
++{
++	struct epdc_pxp *pxp = priv->pxp;
++
++	if (!pxp || !READ_ONCE(pxp->diff_armed))
++		return false;
++
++	WRITE_ONCE(pxp->diff_armed, false);
++	return true;
++}
++
++/*
++ * The data path, mainline's 6ULL table (imx-pxp.c:761-789), which is the
++ * table for the LEGACY path and is the one the survey's section 2.3 says
++ * to start from. The vendor's V3P values (MUX14 = 1, MUX9 = 1, everything
++ * else 0) are written once at probe for its STANDARD-mode flow, where the
++ * WFE engine is the consumer; they are not this pass's. The comments are
++ * imx-pxp's own, kept so the two can be read side by side.
++ */
++static u32 epdc_pxp_data_path_ctrl0(void)
++{
++	u32 ctrl0 = 0;
++
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX15_SEL(3);
++	/* Bypass Dithering x3CH */
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX14_SEL(1);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX13_SEL(3);
++	/* Select Rotation */
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX12_SEL(0);
++	/* Bypass LUT */
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX11_SEL(1);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX10_SEL(3);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX9_SEL(3);
++	/* Select CSC 2 */
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX8_SEL(0);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX7_SEL(3);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX6_SEL(3);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX5_SEL(3);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX4_SEL(3);
++	/* Bypass Rotation 2 */
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX3_SEL(0);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX2_SEL(3);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX1_SEL(3);
++	ctrl0 |= BF_PXP_DATA_PATH_CTRL0_MUX0_SEL(3);
++
++	return ctrl0;
++}
++
++/*
++ * Programme one pass. Every register imx-pxp's pxp_start writes is written
++ * here, in its order, so the two can be diffed line by line
++ * (imx-pxp.c:988-1032). The differences are named where they occur.
++ */
++static void epdc_pxp_program(struct epdc_pxp *pxp, dma_addr_t src,
++			     unsigned int src_pitch, dma_addr_t dst,
++			     unsigned int dst_pitch, u32 w, u32 h)
++{
++	/*
++	 * CTRL whole, not CTRL_SET: rotation 0, no flips, 8x8 blocks, and
++	 * every enable bit cleared, so the pass starts from a known state
++	 * whatever the previous one left behind.
++	 */
++	epdc_pxp_write(pxp, HW_PXP_CTRL,
++		       BF_PXP_CTRL_VFLIP0(0) | BF_PXP_CTRL_HFLIP0(0) |
++		       BF_PXP_CTRL_ROTATE0(BV_PXP_CTRL_ROTATE0__ROT_0) |
++		       BF_PXP_CTRL_BLOCK_SIZE(BV_PXP_CTRL_BLOCK_SIZE__8X8));
++
++	/*
++	 * OUT_CTRL is the format and nothing else, which is the vendor's
++	 * legacy pass rather than imx-pxp's (pxp_set_ctrl writes
++	 * BF_PXP_OUT_CTRL_FORMAT alone, pxp_dma_v3.c:539-540, while
++	 * imx-pxp adds ALPHA and ALPHA_OUTPUT). A Y8 store has no alpha
++	 * channel to take an alpha from, and the pass that has actually
++	 * produced Y8 update buffers on this SoC is the vendor's.
++	 */
++	epdc_pxp_write(pxp, HW_PXP_OUT_CTRL,
++		       BF_PXP_OUT_CTRL_FORMAT(BV_PXP_OUT_CTRL_FORMAT__Y8));
++	epdc_pxp_write(pxp, HW_PXP_OUT_BUF, (u32)dst);
++	epdc_pxp_write(pxp, HW_PXP_OUT_BUF2, 0);
++	epdc_pxp_write(pxp, HW_PXP_OUT_PITCH,
++		       BF_PXP_OUT_PITCH_PITCH(dst_pitch));
++	epdc_pxp_write(pxp, HW_PXP_OUT_LRC,
++		       BF_PXP_OUT_LRC_X(w - 1) | BF_PXP_OUT_LRC_Y(h - 1));
++	/* the PS covers the whole output; there is no AS */
++	epdc_pxp_write(pxp, HW_PXP_OUT_PS_ULC,
++		       BF_PXP_OUT_PS_ULC_X(0) | BF_PXP_OUT_PS_ULC_Y(0));
++	epdc_pxp_write(pxp, HW_PXP_OUT_PS_LRC,
++		       BF_PXP_OUT_PS_LRC_X(w - 1) |
++		       BF_PXP_OUT_PS_LRC_Y(h - 1));
++	epdc_pxp_write(pxp, HW_PXP_OUT_AS_ULC,
++		       BF_PXP_OUT_AS_ULC_X(1) | BF_PXP_OUT_AS_ULC_Y(1));
++	epdc_pxp_write(pxp, HW_PXP_OUT_AS_LRC,
++		       BF_PXP_OUT_AS_LRC_X(0) | BF_PXP_OUT_AS_LRC_Y(0));
++
++	/*
++	 * PS: XRGB8888, which the PXP calls RGB888 and which is the only
++	 * format this driver's plane advertises. No decimation, because
++	 * the destination rect is the source rect.
++	 */
++	epdc_pxp_write(pxp, HW_PXP_PS_CTRL,
++		       BF_PXP_PS_CTRL_DECX(0) | BF_PXP_PS_CTRL_DECY(0) |
++		       BF_PXP_PS_CTRL_FORMAT(BV_PXP_PS_CTRL_FORMAT__RGB888));
++	epdc_pxp_write(pxp, HW_PXP_PS_BUF, (u32)src);
++	epdc_pxp_write(pxp, HW_PXP_PS_UBUF, 0);
++	epdc_pxp_write(pxp, HW_PXP_PS_VBUF, 0);
++	epdc_pxp_write(pxp, HW_PXP_PS_PITCH,
++		       BF_PXP_PS_PITCH_PITCH(src_pitch));
++	epdc_pxp_write(pxp, HW_PXP_PS_BACKGROUND_0, 0x00ffffff);
++	/*
++	 * 0x1000 is 1.0 in the scaler's 12-fraction form, which is what
++	 * imx-pxp's (src - 1) * 0x1000 / (dst - 1) reduces to when the two
++	 * are equal. Written as the constant rather than the expression
++	 * because the expression divides by zero for a one-pixel clip and
++	 * this path must never refuse a rect for being small.
++	 */
++	epdc_pxp_write(pxp, HW_PXP_PS_SCALE,
++		       BF_PXP_PS_SCALE_YSCALE(0x1000) |
++		       BF_PXP_PS_SCALE_XSCALE(0x1000));
++	epdc_pxp_write(pxp, HW_PXP_PS_OFFSET,
++		       BF_PXP_PS_OFFSET_YOFFSET(0) |
++		       BF_PXP_PS_OFFSET_XOFFSET(0));
++	/* colour keying off on both surfaces */
++	epdc_pxp_write(pxp, HW_PXP_PS_CLRKEYLOW_0, 0x00ffffff);
++	epdc_pxp_write(pxp, HW_PXP_PS_CLRKEYHIGH_0, 0x00000000);
++	epdc_pxp_write(pxp, HW_PXP_AS_CLRKEYLOW_0, 0x00ffffff);
++	epdc_pxp_write(pxp, HW_PXP_AS_CLRKEYHIGH_0, 0x00000000);
++
++	/* CSC2, RGB to full-range Y: the whole point of the pass */
++	epdc_pxp_write(pxp, HW_PXP_CSC2_CTRL,
++		       BF_PXP_CSC2_CTRL_CSC_MODE(BV_PXP_CSC2_CTRL_CSC_MODE__RGB2YUV));
++	epdc_pxp_write(pxp, HW_PXP_CSC2_COEF0,
++		       BF_PXP_CSC2_COEF0_A2(EPDC_PXP_CSC2_A2) |
++		       BF_PXP_CSC2_COEF0_A1(EPDC_PXP_CSC2_A1));
++	epdc_pxp_write(pxp, HW_PXP_CSC2_COEF1,
++		       BF_PXP_CSC2_COEF1_B1(EPDC_PXP_CSC2_B1) |
++		       BF_PXP_CSC2_COEF1_A3(EPDC_PXP_CSC2_A3));
++	epdc_pxp_write(pxp, HW_PXP_CSC2_COEF2,
++		       BF_PXP_CSC2_COEF2_B3(EPDC_PXP_CSC2_B3) |
++		       BF_PXP_CSC2_COEF2_B2(EPDC_PXP_CSC2_B2));
++	epdc_pxp_write(pxp, HW_PXP_CSC2_COEF3,
++		       BF_PXP_CSC2_COEF3_C2(EPDC_PXP_CSC2_C2) |
++		       BF_PXP_CSC2_COEF3_C1(EPDC_PXP_CSC2_C1));
++	epdc_pxp_write(pxp, HW_PXP_CSC2_COEF4,
++		       BF_PXP_CSC2_COEF4_D1(0) |
++		       BF_PXP_CSC2_COEF4_C3(EPDC_PXP_CSC2_C3));
++	epdc_pxp_write(pxp, HW_PXP_CSC2_COEF5,
++		       BF_PXP_CSC2_COEF5_D3(128) |
++		       BF_PXP_CSC2_COEF5_D2(128));
++
++	/*
++	 * The LUT is BYPASSED rather than enabled, and that is a deliberate
++	 * difference from the vendor, whose legacy pass enables it to serve
++	 * the inversion, monochrome and colour-map update flags. This
++	 * driver refuses all three at the ioctl already
++	 * (MXCFB_REFUSED_FLAGS, epdc_ioctl.c), so there is nothing for a
++	 * LUT to do and an enabled one would be 256 bytes of state nobody
++	 * had written.
++	 */
++	epdc_pxp_write(pxp, HW_PXP_LUT_CTRL, BM_PXP_LUT_CTRL_BYPASS);
++
++	epdc_pxp_write(pxp, HW_PXP_DATA_PATH_CTRL0, epdc_pxp_data_path_ctrl0());
++	epdc_pxp_write(pxp, HW_PXP_DATA_PATH_CTRL1,
++		       BF_PXP_DATA_PATH_CTRL1_MUX17_SEL(3) |
++		       BF_PXP_DATA_PATH_CTRL1_MUX16_SEL(3));
++
++	epdc_pxp_write(pxp, HW_PXP_IRQ_MASK, 0xffff);
++
++	/* ungate, enable PS/AS/OUT, CSC2 and rotation, and go */
++	epdc_pxp_write(pxp, HW_PXP_CTRL_SET, BM_PXP_CTRL_IRQ_ENABLE);
++	epdc_pxp_write(pxp, HW_PXP_CTRL_SET,
++		       BM_PXP_CTRL_ENABLE | BM_PXP_CTRL_ENABLE_CSC2 |
++		       BM_PXP_CTRL_ENABLE_ROTATE0 |
++		       BM_PXP_CTRL_ENABLE_PS_AS_OUT);
+ }
++
++int mxc_epdc_pxp_convert(struct mxc_epdc *priv, const struct drm_rect *clip,
++			 dma_addr_t src_dma, unsigned int src_pitch)
++{
++	struct epdc_pxp *pxp = priv->pxp;
++	u32 w = drm_rect_width(clip);
++	u32 h = drm_rect_height(clip);
++	dma_addr_t src, dst;
++	int ret = 0;
++
++	if (!pxp || !pxp->healthy)
++		return -ENODEV;
++
++	/*
++	 * The vendor's own rev gate, restated rather than assumed: below
++	 * revision 20 both the source offset and the output offset have to
++	 * be rounded, and this pass rounds neither
++	 * (mxc_epdc_v2_fb.c:4118-4133 and :4180-4194). This EPDC is rev 30.
++	 */
++	if (priv->rev < 20) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_convert: refused, EPDC rev %d is below 20 and its PXP needs the aligned source and output offsets this pass does not compute; converting on the CPU\n",
++			      priv->rev);
++		return -EOPNOTSUPP;
++	}
++
++	/*
++	 * The destination has to have a real physical address, and this is
++	 * the same failure patch 0028's WARN_ON_ONCE guards from the other
++	 * side: a zero here would point a DMA STORE at the bottom of
++	 * physical memory. It cannot happen through the guards the caller
++	 * already applied, and it is refused anyway, because the cost of
++	 * being wrong about that is not a wrong pixel.
++	 */
++	if (!priv->epdc_mem_phys) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_convert: refused, the update buffer has no physical address for the PXP to store into; converting on the CPU\n");
++		return -ENODEV;
++	}
++
++	if (!w || !h)
++		return 0;
++
++	src = src_dma + (dma_addr_t)clip->y1 * src_pitch +
++			(dma_addr_t)clip->x1 * 4;
++	dst = priv->epdc_mem_phys +
++			(dma_addr_t)clip->y1 * priv->epdc_mem_width +
++			(dma_addr_t)clip->x1;
++
++	/*
++	 * One engine, and epdc_send_update can be entered from the mxcfb
++	 * ioctl and the damage callback at the same time. The CPU walk they
++	 * replace has no lock either and races into the same buffer, which
++	 * is a fault this patch does not inherit for its own registers:
++	 * two passes programmed into one register file would produce one
++	 * scrambled rect and one lost update.
++	 */
++	mutex_lock(&pxp->lock);
++
++	reinit_completion(&pxp->done);
++	/*
++	 * A stale IRQ0, if a previous pass ever left one, would complete
++	 * this one before the engine had read a byte. Cleared before the
++	 * start rather than trusted to the handler.
++	 */
++	epdc_pxp_write(pxp, HW_PXP_STAT_CLR, BM_PXP_STAT_IRQ0);
++
++	epdc_pxp_program(pxp, src, src_pitch, dst, priv->epdc_mem_width, w, h);
++
++	if (!wait_for_completion_timeout(&pxp->done,
++					 msecs_to_jiffies(EPDC_PXP_CONVERT_TIMEOUT_MS))) {
++		/*
++		 * SOFT RESET FIRST, AND IT IS NOT TIDINESS. The caller is
++		 * about to convert this same clip on the CPU, into the same
++		 * bytes of the same buffer, and an engine that is merely
++		 * un-enabled may still have an AXI store in flight. Reset
++		 * is the one write that certainly stops it, and its own
++		 * poll is bounded at 100 us, so the failure path cannot
++		 * become a second wait. Whether the reset itself succeeds
++		 * changes nothing that follows.
++		 */
++		epdc_pxp_soft_reset(pxp);
++
++		/*
++		 * STOOD DOWN FOR THE REST OF THE BOOT, and not retried: an
++		 * engine that did not answer inside 200 ms with a source
++		 * buffer the client is about to overwrite is an engine
++		 * whose next answer cannot be trusted either. The caller
++		 * converts this update on the CPU, so the page still turns
++		 * and nothing is lost but the milliseconds already spent
++		 * waiting.
++		 */
++		pxp->healthy = false;
++		dev_warn(priv->drm.dev,
++			 "pxp_convert: no completion in %d ms for %ux%u at %d,%d (stat 0x%08x); the PXP is stood down for this boot and the CPU converts from here\n",
++			 EPDC_PXP_CONVERT_TIMEOUT_MS, w, h,
++			 clip->x1, clip->y1,
++			 epdc_pxp_read(pxp, HW_PXP_STAT));
++		ret = -ETIMEDOUT;
++	}
++
++	/* leave the block idle rather than enabled between passes */
++	epdc_pxp_write(pxp, HW_PXP_CTRL_CLR,
++		       BM_PXP_CTRL_ENABLE | BM_PXP_CTRL_IRQ_ENABLE);
++
++	mutex_unlock(&pxp->lock);
++
++	return ret;
++}
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.h
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.h
+@@ -1,7 +1,14 @@
+ /* SPDX-License-Identifier: GPL-2.0+ */
+ /* Copyright (C) 2020 Andreas Kemnade */
++/*
++ * libra2 round 19a: src_dma is the DMA address of the buffer vaddr maps,
++ * or 0 when the caller has none to give. It is the PXP's source address
++ * and it is the ONLY thing that decides whether the conversion can run on
++ * the PXP at all, because the PXP fetches over the AXI bus and a virtual
++ * address is not an address it can use.
++ */
+ int mxc_epdc_send_single_update(struct drm_rect *clip, int pitch,
+-				void *vaddr,
++				void *vaddr, dma_addr_t src_dma,
+                                 struct mxc_epdc *priv);
+ /*
+  * The same path, with the waveform and update mode chosen by the
+@@ -10,7 +17,8 @@
+  * request, sanitised inside against the modes proven on this panel.
+  */
+ int mxc_epdc_send_explicit_update(struct drm_rect *clip, int pitch,
+-				  void *vaddr, struct mxc_epdc *priv,
++				  void *vaddr, dma_addr_t src_dma,
++				  struct mxc_epdc *priv,
+ 				  u32 waveform_mode, u32 update_mode);
+ void mxc_epdc_draw_mode0(struct mxc_epdc *priv);
+ int mxc_epdc_init_update(struct mxc_epdc *priv);
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -18,6 +18,7 @@
+ #include <asm/cacheflush.h>
+ #include "mxc_epdc.h"
+ #include "epdc_hw.h"
++#include "epdc_pxp.h"
+ #include "epdc_regs.h"
+ #include "epdc_update.h"
+ #include "epdc_waveform.h"
+@@ -2681,10 +2682,209 @@
+ 
+ 	return priv->wv_modes.mode_gc16;
+ }
++
++/*
++ * ---- The conversion on the PXP (libra2 round 19a phase A) ----
++ *
++ * DEFAULT OFF. With pxp_convert unset not one register of the PXP is
++ * written by any update, the CPU walk above runs exactly as it has since
++ * round 4, and every byte of every buffer is what it was.
++ *
++ * WHAT IT REPLACES, AND WHERE. epdc_send_update's call to
++ * epdc_from_rgb_y4, and nothing else. The two trace lines the stage table
++ * is built from, "damage" before the conversion and "levels" after it, are
++ * untouched and stay exactly where they are, so tools/page-turn-probe.sh
++ * prices a PXP pass into the same "convert" column it prices the CPU walk
++ * into and the before-and-after tables line up column for column.
++ *
++ * WHAT IT COSTS WHILE PHASE A IS ALONE, and both are recovered later.
++ * The PXP writes the update buffer but tells this driver nothing about
++ * what it wrote, so `levels` is EPDC_LEVELS_UNKNOWN on this path and
++ * patch 0013's AUTO-to-DU question cannot be asked: an AUTO update that
++ * really is two-level gets GL16 (patch 0024) instead of the DU that is
++ * exact for it and half the drive. Phase C puts the histogram back by
++ * reading HIST_B, which is the block the vendor answers the same question
++ * from. What is NOT lost, and it is worth saying because the brief
++ * expected otherwise: patch 0022's claimed box and its second AUTO
++ * question are computed by the working-buffer build walking the update
++ * buffer's bytes, not by the conversion, so they are exactly as
++ * unaffected by who wrote those bytes as the build itself is.
++ *
++ * THE ARMED COMPARE IS NOT A SECOND ANSWER. When pxp_diff has been armed
++ * the CPU walk runs too, into a scratch buffer, and its levels mask is
++ * thrown away rather than used. An armed update that behaved differently
++ * from an unarmed one would be measuring something other than the thing
++ * that ships.
++ */
++static bool pxp_convert;
++module_param(pxp_convert, bool, 0644);
++MODULE_PARM_DESC(pxp_convert,
++		 "external-WB: convert RGB to the update buffer on the PXP's legacy path instead of the CPU, where the source buffer has a DMA address (default off)");
++
++/*
++ * The one-shot compare's report. Converts the same clip on the CPU into a
++ * scratch buffer of exactly the clip's size and says how far apart the two
++ * answers are.
++ *
++ * THE TWO SIDES ARE NOT THE SAME KIND OF NUMBER, and reading them as if
++ * they were would give a difference of up to 15 on pixels that agree
++ * perfectly. The PXP stores raw Y8; the CPU walk stores "gray & 0xf0",
++ * its own luminance with the low nibble thrown away. So the CPU's
++ * unquantised value is not cpu[x], it is somewhere in
++ * [cpu[x], cpu[x] + 15], and the honest distance between the two ENGINES
++ * is how far the PXP's byte falls OUTSIDE that window: zero while it is
++ * inside, and the overshoot when it is not. That is the number maxdiff
++ * reports, and it is the one the acceptance leg's "at most 2" is about.
++ *
++ * nibbles is the other half and needs no such care: it counts the pixels
++ * whose HIGH nibble differs, which is the only part of either byte that
++ * anything downstream reads (epdc_extwb_entry takes upd_byte >> 4).
++ *
++ * The clip is re-based to 0,0 and the source pointer moved to the clip's
++ * first pixel, so the walk fills the scratch buffer from its first byte
++ * rather than being handed a pointer biased backwards out of its own
++ * allocation.
++ */
++static void epdc_pxp_diff_report(struct mxc_epdc *priv, struct drm_rect *clip,
++				 void *vaddr, int pitch, u64 pxp_ns)
++{
++	u32 w = drm_rect_width(clip);
++	u32 h = drm_rect_height(clip);
++	size_t pixels = (size_t)w * h;
++	const u8 *pxp_out = (const u8 *)priv->epdc_mem_virt;
++	struct drm_rect local;
++	ktime_t t0, t1;
++	u32 maxdiff = 0;
++	u32 nibbles = 0;
++	u8 *scratch;
++	u32 x, y;
+ 
++	scratch = kvmalloc(pixels, GFP_KERNEL);
++	if (!scratch) {
++		dev_warn(priv->drm.dev,
++			 "pxp_diff: no memory for a %zu byte scratch buffer; the compare is skipped and stays disarmed\n",
++			 pixels);
++		return;
++	}
++
++	drm_rect_init(&local, 0, 0, w, h);
++	t0 = ktime_get();
++	epdc_from_rgb_y4(&local,
++			 (char *)vaddr + (size_t)clip->y1 * pitch +
++					 (size_t)clip->x1 * 4,
++			 pitch, scratch, w);
++	t1 = ktime_get();
++
++	for (y = 0; y < h; y++) {
++		const u8 *cpu = scratch + (size_t)y * w;
++		const u8 *pxp = pxp_out +
++				(size_t)(clip->y1 + y) * priv->epdc_mem_width +
++				clip->x1;
++
++		for (x = 0; x < w; x++) {
++			/* the window the CPU walk's own luminance came from */
++			int lo = cpu[x];
++			int hi = cpu[x] + 15;
++			int v = pxp[x];
++			int d = 0;
++
++			if (v < lo)
++				d = lo - v;
++			else if (v > hi)
++				d = v - hi;
++
++			if ((u32)d > maxdiff)
++				maxdiff = d;
++			if ((pxp[x] >> 4) != (cpu[x] >> 4))
++				nibbles++;
++		}
++	}
++
++	dev_info(priv->drm.dev,
++		 "epdc-trace: pxp-diff t=%llu rect=%d,%d %dx%d pixels=%zu maxdiff=%u nibbles=%u pxp_ns=%llu cpu_ns=%llu\n",
++		 ktime_get_ns(), clip->x1, clip->y1, w, h, pixels,
++		 maxdiff, nibbles, pxp_ns,
++		 ktime_to_ns(ktime_sub(t1, t0)));
++
++	kvfree(scratch);
++}
++
++/*
++ * Should this update's conversion run on the PXP, and did it? Returns true
++ * only when the PXP has written the whole clip; every false is the caller's
++ * cue to run the CPU walk, and every reason for one is said out loud once.
++ *
++ * THE FIVE CONDITIONS, and the fourth is the one that decides most updates.
++ *
++ *  1. pxp_convert. Off by default, live at 0644, because the A/B leg is a
++ *     write and a page turn rather than a reflash.
++ *  2. The working buffer is external. Internal mode has the EPDC fetching
++ *     the update buffer itself and this round has never been near it.
++ *  3. The update buffer is NOT patch 0028's cached one. A cached buffer
++ *     is chosen precisely because no device reads it; the PXP is a device
++ *     and it writes it, so the two are mutually exclusive by construction
++ *     and asking for both is refused rather than resolved.
++ *  4. The SOURCE HAS A DMA ADDRESS, and this is the deviation this round
++ *     carries. The brief expected the mxcfb ioctl path to hand over the
++ *     GEM object's dma_addr; it does not, and cannot. That path is served
++ *     from info->screen_buffer (epdc_ioctl.c), which drm_fbdev_ttm
++ *     vzallocs as the fbdev shadow (drm_fbdev_ttm.c:200-212) and which
++ *     KOReader and the launcher both write through their mmap. It is
++ *     cached, it is not physically contiguous, and the GEM object beside
++ *     it is only brought up to date later, by the deferred-io blit, so its
++ *     dma_addr names a stale frame at the moment the ioctl arrives.
++ *     Handing the PXP either one would be wrong: the vmalloc'd shadow
++ *     because the engine cannot fetch it at all, the GEM because it is
++ *     last frame. So the ioctl path passes 0 here, says so once, and
++ *     converts on the CPU. The deferred-io path passes the GEM object's
++ *     own dma_addr, which is the buffer it is already reading through
++ *     gem->vaddr, and it converts on the PXP.
++ *  5. The engine is up and has not been stood down by a timeout.
++ */
++static bool epdc_convert_on_pxp(struct mxc_epdc *priv, struct drm_rect *clip,
++				void *vaddr, int pitch, dma_addr_t src_dma)
++{
++	ktime_t t0, t1;
++
++	if (!pxp_convert)
++		return false;
++
++	if (!priv->wb_external) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_convert: refused, the working buffer is internal and the EPDC fetches the update buffer itself there; converting on the CPU\n");
++		return false;
++	}
++
++	if (priv->epdc_mem_cached) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_convert: refused, upd_cached put the update buffer in cached kernel memory with no physical address for the PXP to store into; converting on the CPU\n");
++		return false;
++	}
++
++	if (!src_dma) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_convert: this update's source has no DMA address, so the PXP cannot read it; converting on the CPU. The mxcfb ioctl path is served from the fbdev shadow, which is vmalloc'd and which the GEM copy trails by one deferred-io flush, so it always lands here (DEVIATIONS: round 19a)\n");
++		return false;
++	}
++
++	if (!mxc_epdc_pxp_ready(priv))
++		return false;
++
++	t0 = ktime_get();
++	if (mxc_epdc_pxp_convert(priv, clip, src_dma, pitch))
++		return false;
++	t1 = ktime_get();
++
++	if (mxc_epdc_pxp_diff_take(priv))
++		epdc_pxp_diff_report(priv, clip, vaddr, pitch,
++				     ktime_to_ns(ktime_sub(t1, t0)));
++
++	return true;
++}
++
+ static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
+-			    struct mxc_epdc *priv, u32 waveform_mode,
+-			    u32 update_mode, bool defio)
++			    dma_addr_t src_dma, struct mxc_epdc *priv,
++			    u32 waveform_mode, u32 update_mode, bool defio)
+ {
+ 	struct update_desc_list *upd_desc;
+ 	u32 levels;
+@@ -2711,11 +2911,21 @@
+ 	 * mxc_epdc_v2_fb.c:10275), whatever the header selected.
+ 	 */
+ 	if (priv->wb_external ||
+-	    (priv->rev < 30) || (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N))
+-		levels = epdc_from_rgb_y4(clip, vaddr, pitch,
+-					  (u8 *)priv->epdc_mem_virt,
+-					  priv->epdc_mem_width);
+-	else {
++	    (priv->rev < 30) || (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N)) {
++		/*
++		 * Round 19a: the PXP writes the same bytes into the same
++		 * buffer when it can, and says nothing about them, so the
++		 * histogram is unknown on that path. See
++		 * epdc_convert_on_pxp above for the five conditions and
++		 * for which of the two doors can meet them.
++		 */
++		if (epdc_convert_on_pxp(priv, clip, vaddr, pitch, src_dma))
++			levels = EPDC_LEVELS_UNKNOWN;
++		else
++			levels = epdc_from_rgb_y4(clip, vaddr, pitch,
++						  (u8 *)priv->epdc_mem_virt,
++						  priv->epdc_mem_width);
++	} else {
+ 		epdc_from_rgb_shift(clip, vaddr, pitch,
+ 				    (u8 *)priv->epdc_mem_virt,
+ 				    priv->epdc_mem_width);
+@@ -2809,22 +3019,23 @@
+  * path resumes.
+  */
+ int mxc_epdc_send_single_update(struct drm_rect *clip, int pitch, void *vaddr,
+-				struct mxc_epdc *priv)
++				dma_addr_t src_dma, struct mxc_epdc *priv)
+ {
+ 	if (READ_ONCE(priv->mxcfb_explicit))
+ 		return 0;
+ 
+-	return epdc_send_update(clip, pitch, vaddr, priv,
++	return epdc_send_update(clip, pitch, vaddr, src_dma, priv,
+ 				WAVEFORM_MODE_AUTO, UPDATE_MODE_PARTIAL,
+ 				true);
+ }
+ 
+ /* the explicit path: a client's own region, waveform and update mode */
+ int mxc_epdc_send_explicit_update(struct drm_rect *clip, int pitch,
+-				  void *vaddr, struct mxc_epdc *priv,
++				  void *vaddr, dma_addr_t src_dma,
++				  struct mxc_epdc *priv,
+ 				  u32 waveform_mode, u32 update_mode)
+ {
+-	return epdc_send_update(clip, pitch, vaddr, priv,
++	return epdc_send_update(clip, pitch, vaddr, src_dma, priv,
+ 				epdc_sanitize_waveform(priv, waveform_mode),
+ 				update_mode == UPDATE_MODE_FULL ?
+ 					UPDATE_MODE_FULL : UPDATE_MODE_PARTIAL,
+--- a/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_ioctl.c
+@@ -315,8 +315,20 @@
+ 
+ 	mxcfb_latch_explicit(priv);
+ 
++	/*
++	 * libra2 round 19a: NO DMA ADDRESS, and it is a fact about this
++	 * path rather than an omission. info->screen_buffer is the fbdev
++	 * shadow drm_fbdev_ttm vzallocs (drm_fbdev_ttm.c:200-212): the
++	 * client writes it through its own mmap and this ioctl is served
++	 * straight from it, which is the whole reason SEND_UPDATE is fast.
++	 * It is vmalloc'd, so it has no contiguous physical address the
++	 * PXP could fetch, and the GEM object beside it is a copy the
++	 * deferred-io worker refreshes 50 ms later, so its address names
++	 * last frame. Passing 0 makes epdc_send_update convert on the CPU,
++	 * which is exactly what it has always done here.
++	 */
+ 	return mxc_epdc_send_explicit_update(&rect, info->fix.line_length,
+-					     info->screen_buffer, priv,
++					     info->screen_buffer, 0, priv,
+ 					     u.waveform_mode, u.update_mode);
+ }
+ 
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c
+@@ -349,6 +349,39 @@
+ 	priv->epdc_mem_phys = 0;
+ }
+ 
++/*
++ * libra2 round 19a: the DMA address the PXP would fetch this frame from,
++ * or 0 when there is not one it may use.
++ *
++ * The damage path is the one door in this driver whose source really is
++ * the GEM object: drm_gem_dma_create allocates it with dma_alloc_wc and
++ * the same object is handed on as gem->vaddr, so gem->dma_addr names the
++ * very bytes the CPU walk would read. The mxcfb ioctl path is not, and
++ * epdc_convert_on_pxp's fourth condition says why.
++ *
++ * THE FORMAT IS CHECKED RATHER THAN ASSUMED, even though this driver
++ * advertises exactly one plane format: the PXP is told RGB888, which is
++ * XRGB8888's byte order and nothing else's, and a second format added to
++ * mxc_epdc_formats one day must fall back to the CPU rather than be
++ * converted as if it had not changed.
++ */
++static dma_addr_t mxc_epdc_pxp_src(struct mxc_epdc *priv,
++				   struct drm_framebuffer *fb,
++				   struct drm_gem_dma_object *gem)
++{
++	if (!fb || !gem)
++		return 0;
++
++	if (fb->format->format != DRM_FORMAT_XRGB8888) {
++		dev_warn_once(priv->drm.dev,
++			      "pxp_convert: framebuffer format 0x%08x is not XRGB8888, which is the only format the PXP is programmed for here; converting on the CPU\n",
++			      fb->format->format);
++		return 0;
++	}
++
++	return gem->dma_addr;
++}
++
+ static void mxc_epdc_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 				   struct drm_crtc_state *crtc_state,
+ 				   struct drm_plane_state *plane_state)
+@@ -401,7 +434,11 @@
+ 		gem = drm_fb_dma_get_gem_obj(plane_state->fb, 0);
+ 		mxc_epdc_send_single_update(&clip,
+ 					    plane_state->fb->pitches[0],
+-					    gem->vaddr, priv);
++					    gem->vaddr,
++					    mxc_epdc_pxp_src(priv,
++							     plane_state->fb,
++							     gem),
++					    priv);
+ 	}
+ 
+ }
+@@ -455,7 +492,11 @@
+ 			clip.x1, clip.y1, clip.x2, clip.y2);
+ 
+ 		mxc_epdc_send_single_update(&clip, old_state->fb->pitches[0],
+-					    gem->vaddr, priv);
++					    gem->vaddr,
++					    mxc_epdc_pxp_src(priv,
++							     old_state->fb,
++							     gem),
++					    priv);
+ 	}
+ 
+ 	return;

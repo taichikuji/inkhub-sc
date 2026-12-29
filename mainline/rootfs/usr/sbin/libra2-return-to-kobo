@@ -1,0 +1,641 @@
+#!/bin/sh
+#
+# libra2-return-to-kobo - put a device running this system back to Kobo's own
+# software, by driving Kobo's own recovery the way the factory-restore gesture
+# would.
+#
+# WHY THIS EXISTS. The gesture is power and a page key held together for the
+# whole of the bootloader's ten second wait, and it selects
+# NTX_BOOTMODE_RECOVERY, which boots whatever is in the kernel slot with
+# root=/dev/mmcblk0p2 (docs/fastboot-entry.md 2.4). With STOCK's kernel and
+# device tree in the raw slots that works and the device comes back as a Kobo:
+# measured, DEVIATIONS 343. With OURS in the slots the wait leaves early and
+# the gesture does not fire at all, four attempts, two builds: DEVIATIONS 347.
+# So the net still exists and the buttons cannot reach it. This is the way in
+# that does not need them.
+#
+# WHAT IT DOES, in order, and every one of these is Kobo's own step:
+#   1. reads this board's hardware record and resolves the payload names from
+#      it by the rule p2's own /etc/init.d/rcS uses at :66-99;
+#   2. mounts the recovery filesystem READ ONLY and checks it really is the
+#      recovery filesystem, by its rcS and its upgrade directory;
+#   3. writes stock's kernel to the kernel slot, zeroes the device tree
+#      header, writes stock's device tree body, then writes its header LAST;
+#      the sectors and the order are upgrade-generic.sh:36,59-60 and
+#      docs/standalone-boot.md 5.4, and every write is read back;
+#   4. writes p2's OWN u-boot.recovery over the bootloader environment, which
+#      is the whole of the arming: rcS:3-11 defines
+#        write_uboot_env() { dd if=$2 of=/dev/mmcblk0 bs=128k count=1 seek=6; }
+#      and calls it at :60. 6 * 128 KiB = sector 1536 = CONFIG_ENV_OFFSET
+#      (12 * SZ_64K, mx6sll_ntx.h:204). There is no redundant copy: that
+#      header defines neither CONFIG_ENV_OFFSET_REDUND nor
+#      CONFIG_SYS_REDUNDAND_ENVIRONMENT, so one plain 128 KiB write at sector
+#      1536 is the entire mechanism;
+#   5. reboots. Kobo's recovery then re-arms itself, rewrites all four raw
+#      slots from its own copies, reformats the system and book partitions,
+#      unpacks its own two archives, disarms and powers the device off
+#      (docs/fastboot-entry.md section 9).
+#
+# WHAT IT DOES NOT WRITE. The bootloader (sector 2) and the front light tables
+# are left alone, because the recovery rewrites both from its own copies as
+# soon as it runs (upgrade-generic.sh:8-21,45-55). The two written here are
+# written because they are what the recovery has to RUN under.
+#
+# WHAT IS DESTROYED. Everything. The recovery reformats the system partition
+# and the book partition without a prompt, a flag file or a test of any kind
+# (docs/fastboot-entry.md section 9, tests/69-recovery-path.sh). This program
+# does not ask either: the caller is what asks.
+#
+# EXIT STATUS. 0 the writes were made and checked; 1 a refusal, and nothing
+# has been written; 2 something could not be read at all, and nothing has been
+# written. There is no partial success above status 0 and no fallback: on any
+# refusal the device is exactly as it was.
+#
+# Usage:
+#   libra2-return-to-kobo             do it
+#   libra2-return-to-kobo --dry-run   every check and every read, no write and
+#                                     no restart
+#   libra2-return-to-kobo --explain   say what it would do and why, touching
+#                                     nothing at all
+#   libra2-return-to-kobo --no-reboot write and check, then stop
+#
+# POSIX sh, busybox ash clean. No bashisms, no arrays, no process
+# substitution. Same shape as usr/sbin/libra2-waveform, which reads raw slots
+# off the same card with the same care.
+set -eu
+
+PROG=libra2-return-to-kobo
+
+# ---------------------------------------------------------------------------
+# Where everything is. Overridable from the environment for the reason
+# libra2-update's roots are: it is what lets tests/83-return-to-kobo.sh drive
+# the whole thing against files it built itself. None of these overrides
+# exists on the device.
+# ---------------------------------------------------------------------------
+
+LAYOUT="${LIBRA2_RETURN_LAYOUT:-/etc/libra2-linux/layout.conf}"
+CONF="${LIBRA2_RETURN_CONF:-/etc/libra2-linux/hwconfig.conf}"
+
+# An already-mounted recovery tree. When this is set nothing is mounted and
+# nothing is unmounted, and the checks below run against the tree as given.
+RECOVERY_DIR="${LIBRA2_RETURN_RECOVERY_DIR:-}"
+MOUNT_DIR="${LIBRA2_RETURN_MOUNT_DIR:-${TMPDIR:-/tmp}/${PROG}.$$}"
+
+# The battery floor. It is the one libra2-update installs against and it is
+# the same number for the same reason: this writes raw slots and then hands
+# the device to a restore that runs for minutes, and a power loss anywhere in
+# that costs the card. Charging is the exemption, not a lower number.
+# tests/83 holds this and libra2-update's copy to the same value.
+BATTERY_FLOOR="${LIBRA2_RETURN_BATTERY_FLOOR:-30}"
+
+# Kobo's own environment write, as constants. The dd is rcS:3-11; the width is
+# the vendor's 128 KiB, sixteen times the 8 KiB the bootloader reads, so the
+# write also clears everything up to sector 1791 (mainline/phase2/recovery.conf
+# says the same numbers, and tests/83 holds these to them).
+ENV_BLOB_BYTES=131072
+ENV_BLOB_NAME=u-boot.recovery
+
+# Where the recovery keeps what it flashes, relative to its own root. rcS
+# builds the directory name as "$CPU-ntx" at :16-20, and the file names inside
+# it at :90-98.
+PLATFORM_SUFFIX=-ntx
+UPGRADE_DIR=/upgrade
+ENV_DIR=/etc/u-boot
+RCS_PATH=/etc/init.d/rcS
+
+# The NTX raw-slot header sector, from _load_ntx_bin_header()
+# (board/freescale/common/ntx_comm.c:578-598). Identical to
+# tools/ntx-bin-header.py and to mainline/phase2/finish/ntx-header, and
+# tests/83 proves all three produce the same 512 bytes.
+HDR_SECTOR_BYTES=512
+HDR_MAGIC_OFFSET=496
+HDR_SWAP_OFFSET=500
+HDR_SIZE_OFFSET=504
+HDR_U32_MAX=4294967295
+
+DRY_RUN=0
+EXPLAIN=0
+DO_REBOOT=1
+
+say() {
+	printf '%s: %s\n' "${PROG}" "$*" >&2
+}
+
+# A refusal: a rule said no, and nothing has been written.
+refuse() {
+	say "$*"
+	exit 1
+}
+
+# Something could not be read or done at all.
+die() {
+	say "$*"
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--dry-run) DRY_RUN=1 ;;
+	--explain) EXPLAIN=1 ;;
+	--no-reboot) DO_REBOOT=0 ;;
+	--layout)
+		shift
+		[ $# -gt 0 ] || die "This did not start. (--layout needs a path)"
+		LAYOUT="$1"
+		;;
+	--conf)
+		shift
+		[ $# -gt 0 ] || die "This did not start. (--conf needs a path)"
+		CONF="$1"
+		;;
+	-h | --help)
+		sed -n '2,64p' "$0"
+		exit 0
+		;;
+	*) die "This did not start. (unknown argument: $1)" ;;
+	esac
+	shift
+done
+
+# ---------------------------------------------------------------------------
+# What the reader is told, before anything is touched
+# ---------------------------------------------------------------------------
+
+if [ "${EXPLAIN}" = "1" ]; then
+	say "This is a factory reset to Kobo's own software, not a switch between systems."
+	say "It copies Kobo's own start-up files out of the recovery area this device has always carried, and puts them back where the device looks for them. (the kernel and the device tree, out of ${UPGRADE_DIR} on the recovery partition)"
+	say "Then it tells the device to start Kobo's restore instead of this system, and restarts. (Kobo's own u-boot.recovery blob, written over the start-up settings exactly as Kobo's own scripts write it)"
+	say "Kobo's restore does the rest on its own: it puts Kobo's software back and turns the device off when it has finished."
+	say "Everything on the device is erased. Books, settings, InkHub and the backup folder on the card all go."
+	say "This uses Kobo's original recovery partition, NOT your backup folder. That folder is a safety copy for manual recovery."
+	say "Copy your backup folder, books and documents to a computer before confirming. Opening this page does not start the reset."
+	# The --dry-run hint used to be printed here too; it is a sentence for
+	# somebody at a shell, and --explain is also the body of the launcher's
+	# page (DEVIATIONS 354), so it lives in the usage text only.
+	exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# The refusals that come before anything is read off the card
+# ---------------------------------------------------------------------------
+
+[ "$(id -u)" = "0" ] ||
+	refuse "Going back to Kobo has to be started by the device itself. Nothing has been written. (must run as root)"
+
+[ -r "${LAYOUT}" ] ||
+	die "This device cannot put Kobo's software back by itself. Plug it into a computer. (no layout at ${LAYOUT}, so nothing here knows which partition is which)"
+# shellcheck source=/dev/null
+. "${LAYOUT}"
+
+[ -r "${CONF}" ] ||
+	die "This device cannot put Kobo's software back by itself. Plug it into a computer. (no ${CONF}, and the hardware record cannot be decoded without it)"
+# shellcheck source=/dev/null
+. "${CONF}"
+
+: "${POWER_SUPPLY_DIR:=/sys/class/power_supply}"
+POWER_SUPPLY_DIR="${LIBRA2_RETURN_POWER_SUPPLY_DIR:-${POWER_SUPPLY_DIR}}"
+
+DISK="${LIBRA2_RETURN_DISK:-${TARGET_DISK}}"
+RECOVERY_PART="${LIBRA2_RETURN_RECOVERY_PART:-${RECOVERY_PART}}"
+
+for var in HWCFG_SECTOR HWCFG_SECTORS HWCFG_MAGIC \
+	HWCFG_BPCB_OFFSET HWCFG_BCPU_OFFSET \
+	HWCFG_BPCB_REV_OFFSET HWCFG_BPCB_LVL_OFFSET \
+	HWCFG_PCB_NAMES HWCFG_CPU_NAMES HWCFG_PCB_LVL_NAMES \
+	HWCFG_PCB_REV_FORMAT; do
+	eval "value=\${${var}:-}"
+	[ -n "${value}" ] ||
+		die "This device cannot put Kobo's software back by itself. Plug it into a computer. (${CONF} does not set ${var})"
+done
+
+# The raw slots, DERIVED from layout.conf rather than typed again here, for
+# the reason libra2-update derives them: a second copy of a sector number on
+# this device is a second thing that can drift, and a drifted one is a brick.
+# The hex has to go through $(( )) before dd sees it, because dd reads a
+# leading "0x" as zero.
+KERNEL_BODY_SECTOR=$((  $((KERNEL_OFFSET)) / 512 ))
+DTB_BODY_SECTOR=$((     $((DTB_OFFSET)) / 512 ))
+DTB_HDR_SECTOR=$((      DTB_BODY_SECTOR - 1 ))
+ENV_SECTOR=$((          $((UBOOT_ENV_OFFSET)) / 512 ))
+DTB_SLOT_SECTORS=$((    ( $((UBOOT_ENV_OFFSET)) - $((DTB_OFFSET)) ) / 512 ))
+KERNEL_SLOT_MAX=$((     $((KERNEL_LOADER_WINDOW)) - $((KERNEL_LOADER_MARGIN)) ))
+
+[ -e "${DISK}" ] ||
+	die "This device cannot put Kobo's software back by itself. Plug it into a computer. (${DISK} does not exist, so nothing can be read or written)"
+
+# ---------------------------------------------------------------------------
+# The hardware record, and the names the recovery's own script would resolve
+# ---------------------------------------------------------------------------
+
+WORK="${TMPDIR:-/tmp}/${PROG}.work.$$"
+MOUNTED=0
+
+# shellcheck disable=SC2317  # it runs from the trap below, not from here
+cleanup() {
+	if [ "${MOUNTED}" = "1" ]; then
+		umount "${MOUNT_DIR}" 2>/dev/null || true
+		rmdir "${MOUNT_DIR}" 2>/dev/null || true
+		MOUNTED=0
+	fi
+	rm -rf "${WORK}" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "${WORK}" ||
+	die "This device cannot put Kobo's software back by itself. Plug it into a computer. (could not make a working directory at ${WORK})"
+
+hwcfg="${WORK}/hwcfg.bin"
+dd if="${DISK}" of="${hwcfg}" bs=512 skip="${HWCFG_SECTOR}" \
+	count="${HWCFG_SECTORS}" 2>/dev/null ||
+	die "The device's own hardware record could not be read, so nothing has been written. (could not read ${DISK} at sector ${HWCFG_SECTOR})"
+
+hwcfg_size="$(wc -c <"${hwcfg}" | tr -d ' ')"
+[ "${hwcfg_size}" -ge 64 ] ||
+	die "The device's own hardware record came back short, so nothing has been written. (read ${hwcfg_size} bytes and the four fields this needs live in the first 64)"
+
+magic="$(dd if="${hwcfg}" bs=1 count=9 2>/dev/null)"
+[ "${magic}" = "${HWCFG_MAGIC}" ] ||
+	refuse "This does not look like the device this was written for, so nothing has been written. (the record at sector ${HWCFG_SECTOR} reads '${magic}', not '${HWCFG_MAGIC}')"
+
+hwcfg_bytes="$(od -An -tu1 -v -N 64 "${hwcfg}")"
+
+# byte_at OFFSET - the unsigned byte at that zero-based offset of the record.
+# The positional parameters are set inside the function, so they are the
+# function's own and the caller's arguments are untouched. Same shape as
+# libra2-vcom's, which decodes two other fields of the same record.
+byte_at() {
+	index=$(($1 + 1))
+	# shellcheck disable=SC2086  # the list is a list, and splitting it is the point
+	set -- ${hwcfg_bytes}
+	eval "printf '%s' \"\${${index}}\""
+}
+
+# name_at LIST INDEX - the INDEXth word of a space separated list, counting
+# from zero. Empty and status 1 when the index is past the end, which is a
+# hardware record naming something this table has never heard of.
+name_at() {
+	name_index=$(($2 + 1))
+	# shellcheck disable=SC2086  # ditto
+	set -- $1
+	[ "${name_index}" -ge 1 ] && [ "${name_index}" -le $# ] || return 1
+	eval "printf '%s' \"\${${name_index}}\""
+}
+
+b_pcb="$(byte_at "${HWCFG_BPCB_OFFSET}")"
+b_cpu="$(byte_at "${HWCFG_BCPU_OFFSET}")"
+b_pcb_rev="$(byte_at "${HWCFG_BPCB_REV_OFFSET}")"
+b_pcb_lvl="$(byte_at "${HWCFG_BPCB_LVL_OFFSET}")"
+
+case "${b_pcb}${b_cpu}${b_pcb_rev}${b_pcb_lvl}" in
+'' | *[!0-9]*)
+	die "The device's own hardware record did not decode, so nothing has been written. (the four bytes read '${b_pcb}' '${b_cpu}' '${b_pcb_rev}' '${b_pcb_lvl}')"
+	;;
+esac
+
+pcb="$(name_at "${HWCFG_PCB_NAMES}" "${b_pcb}")" ||
+	refuse "This device's own record names a board this system does not know, so nothing has been written. (bPCB is ${b_pcb} and the table in ${CONF} does not go that far)"
+cpu="$(name_at "${HWCFG_CPU_NAMES}" "${b_cpu}")" ||
+	refuse "This device's own record names a processor this system does not know, so nothing has been written. (bCPU is ${b_cpu} and the table in ${CONF} does not go that far)"
+pcb_lvl="$(name_at "${HWCFG_PCB_LVL_NAMES}" "${b_pcb_lvl}")" ||
+	refuse "This device's own record names a board revision this system does not know, so nothing has been written. (bPCB_LVL is ${b_pcb_lvl} and the table in ${CONF} does not go that far)"
+# shellcheck disable=SC2059  # the format comes from the conf, exactly as ntx_hwconfig prints it
+pcb_rev="$(printf "${HWCFG_PCB_REV_FORMAT}" "${b_pcb_rev}")"
+
+PLATFORM="${cpu}${PLATFORM_SUFFIX}"
+say "Read what this device says it is. (${pcb}, ${pcb_lvl}, ${pcb_rev}, ${PLATFORM}, out of the record at sector ${HWCFG_SECTOR})"
+
+# ---------------------------------------------------------------------------
+# The recovery filesystem, read only
+# ---------------------------------------------------------------------------
+
+if [ -n "${RECOVERY_DIR}" ]; then
+	[ -d "${RECOVERY_DIR}" ] ||
+		die "Kobo's recovery files could not be read, so nothing has been written. (${RECOVERY_DIR} is not a directory)"
+	root="${RECOVERY_DIR}"
+	say "Opened Kobo's own recovery files. (reading them from ${RECOVERY_DIR}, already mounted)"
+else
+	[ -e "${RECOVERY_PART}" ] ||
+		die "Kobo's recovery files could not be read, so nothing has been written. (${RECOVERY_PART} does not exist)"
+	mkdir -p "${MOUNT_DIR}" ||
+		die "Kobo's recovery files could not be read, so nothing has been written. (could not make ${MOUNT_DIR})"
+	if ! mount -o ro "${RECOVERY_PART}" "${MOUNT_DIR}" 2>/dev/null; then
+		rmdir "${MOUNT_DIR}" 2>/dev/null || true
+		die "Kobo's recovery files could not be read, so nothing has been written. (${RECOVERY_PART} would not mount read only at ${MOUNT_DIR})"
+	fi
+	MOUNTED=1
+	root="${MOUNT_DIR}"
+	say "Opened Kobo's own recovery files, read only. (${RECOVERY_PART} mounted read only at ${MOUNT_DIR})"
+fi
+
+# Is it really the recovery filesystem? Its own start-up script is the answer,
+# and the three lines checked for are the three that make it a restore rather
+# than a rootfs: it arms itself, it flashes the raw slots, and it reformats.
+rcs="${root}${RCS_PATH}"
+[ -r "${rcs}" ] ||
+	refuse "That is not Kobo's recovery area, so nothing has been written. (there is no ${RCS_PATH} on ${RECOVERY_PART})"
+rcs_text="$(cat "${rcs}")"
+for needle in "${ENV_BLOB_NAME}" "upgrade-generic.sh" "mkfs.ext4"; do
+	case "${rcs_text}" in
+	*"${needle}"*) ;;
+	*) refuse "That is not Kobo's recovery area, so nothing has been written. (${RCS_PATH} on ${RECOVERY_PART} does not mention ${needle})" ;;
+	esac
+done
+
+payload="${root}${UPGRADE_DIR}/${PLATFORM}"
+[ -d "${payload}" ] ||
+	refuse "Kobo's own start-up files for this device are not there, so nothing has been written. (no ${UPGRADE_DIR}/${PLATFORM} on ${RECOVERY_PART})"
+say "Checked that this really is Kobo's recovery area. (its ${RCS_PATH} arms itself, flashes the slots and reformats, and ${UPGRADE_DIR}/${PLATFORM} is there)"
+
+# The name rule, exactly as rcS resolves it at :90-98: most specific first,
+# each fallback taken only when the file above it is not there. There is no
+# last resort: a name that resolves to nothing is a refusal, because
+# "totally_not_used" is how rcS says the same thing and it is not an answer
+# this program may act on.
+KERNEL=""
+for candidate in "zImage-${pcb}${pcb_lvl}" "zImage-${pcb}"; do
+	if [ -f "${payload}/${candidate}" ]; then
+		KERNEL="${payload}/${candidate}"
+		break
+	fi
+done
+[ -n "${KERNEL}" ] ||
+	refuse "Kobo's own start-up files for this device are not there, so nothing has been written. (neither zImage-${pcb}${pcb_lvl} nor zImage-${pcb} is in ${UPGRADE_DIR}/${PLATFORM})"
+
+DTB=""
+for candidate in "${cpu}-${pcb}${pcb_lvl}${pcb_rev}.dtb" \
+	"${cpu}-${pcb}${pcb_lvl}.dtb" "${cpu}-${pcb}.dtb"; do
+	if [ -f "${payload}/${candidate}" ]; then
+		DTB="${payload}/${candidate}"
+		break
+	fi
+done
+[ -n "${DTB}" ] ||
+	refuse "Kobo's own start-up files for this device are not there, so nothing has been written. (no ${cpu}-${pcb}${pcb_lvl}${pcb_rev}.dtb, ${cpu}-${pcb}${pcb_lvl}.dtb or ${cpu}-${pcb}.dtb in ${UPGRADE_DIR}/${PLATFORM})"
+
+ENV_BLOB="${root}${ENV_DIR}/${PLATFORM}/${ENV_BLOB_NAME}"
+[ -f "${ENV_BLOB}" ] ||
+	refuse "Kobo's own start-up settings are not there, so nothing has been written. (no ${ENV_DIR}/${PLATFORM}/${ENV_BLOB_NAME} on ${RECOVERY_PART})"
+
+kernel_bytes="$(wc -c <"${KERNEL}" | tr -d ' ')"
+dtb_bytes="$(wc -c <"${DTB}" | tr -d ' ')"
+env_bytes="$(wc -c <"${ENV_BLOB}" | tr -d ' ')"
+
+say "Found Kobo's own start-up files for this device. ($(basename "${KERNEL}") ${kernel_bytes} bytes, $(basename "${DTB}") ${dtb_bytes} bytes)"
+
+# ---------------------------------------------------------------------------
+# Everything about those three files that has to be true before a write
+# ---------------------------------------------------------------------------
+
+[ "${kernel_bytes}" -gt 0 ] ||
+	refuse "Kobo's own start-up file is empty, so nothing has been written. ($(basename "${KERNEL}") is 0 bytes)"
+[ "${kernel_bytes}" -le "${KERNEL_SLOT_MAX}" ] ||
+	refuse "Kobo's own start-up file is too big for the space it goes in, so nothing has been written. (${kernel_bytes} bytes against the ${KERNEL_SLOT_MAX} the loader reads)"
+[ "${dtb_bytes}" -gt 0 ] ||
+	refuse "Kobo's own start-up file is empty, so nothing has been written. ($(basename "${DTB}") is 0 bytes)"
+[ "${dtb_bytes}" -le $((DTB_SLOT_SECTORS * 512)) ] ||
+	refuse "Kobo's own start-up file is too big for the space it goes in, so nothing has been written. (${dtb_bytes} bytes against ${DTB_SLOT_SECTORS} sectors)"
+[ "${env_bytes}" = "${ENV_BLOB_BYTES}" ] ||
+	refuse "Kobo's own start-up settings are not the size Kobo's own scripts write, so nothing has been written. (${ENV_BLOB_NAME} is ${env_bytes} bytes and the write is ${ENV_BLOB_BYTES})"
+
+# --- the header sector, built here the way the tool builds it ---------------
+#
+# The sector is created as 512 zero bytes and only the NON-ZERO bytes are
+# poked in, one at a time. A shell cannot carry a NUL through a variable and
+# printf writing a NUL is the thing that differs between shells, so the zeros
+# are never written by printf at all: they are already there. This is the same
+# method mainline/phase2/finish/ntx-header uses, and tests/83 proves this
+# function, that script and tools/ntx-bin-header.py all produce the same
+# bytes, including against the header sectors Kobo itself ships beside these
+# very files.
+HDR="${WORK}/dtb.header"
+
+poke() {
+	[ "$2" -ne 0 ] || return 0
+	# The format string IS the byte: an octal escape built from the value.
+	# shellcheck disable=SC2059  # the escape is the point, not an accident
+	printf "\\$(printf '%03o' "$2")" |
+		dd of="${HDR}" bs=1 seek="$1" count=1 conv=notrunc 2>/dev/null ||
+		die "Getting ready to write did not finish, so nothing has been written. (could not write byte $1 of ${HDR})"
+}
+
+poke_word() {
+	poke_offset="$1"
+	poke_value="$2"
+	poke_i=0
+	while [ "${poke_i}" -lt 4 ]; do
+		poke $((poke_offset + poke_i)) \
+			$(((poke_value >> (poke_i * 8)) & 255))
+		poke_i=$((poke_i + 1))
+	done
+}
+
+[ "${dtb_bytes}" -le "${HDR_U32_MAX}" ] ||
+	refuse "Kobo's own start-up file is too big to describe, so nothing has been written. (${dtb_bytes} does not fit the u32 size word)"
+
+dd if=/dev/zero of="${HDR}" bs="${HDR_SECTOR_BYTES}" count=1 2>/dev/null ||
+	die "Getting ready to write did not finish, so nothing has been written. (could not create ${HDR})"
+poke $((HDR_MAGIC_OFFSET + 0)) $((0xff))
+poke $((HDR_MAGIC_OFFSET + 1)) $((0xf5))
+poke $((HDR_MAGIC_OFFSET + 2)) $((0xaf))
+poke $((HDR_MAGIC_OFFSET + 3)) $((0xff))
+poke $((HDR_SWAP_OFFSET + 0)) $((0x78))
+poke $((HDR_SWAP_OFFSET + 1)) $((0x56))
+poke $((HDR_SWAP_OFFSET + 2)) $((0x34))
+poke $((HDR_SWAP_OFFSET + 3)) $((0x12))
+poke_word "${HDR_SIZE_OFFSET}" "${dtb_bytes}"
+
+hdr_bytes="$(wc -c <"${HDR}" | tr -d ' ')"
+[ "${hdr_bytes}" = "${HDR_SECTOR_BYTES}" ] ||
+	die "Getting ready to write did not finish, so nothing has been written. (the header sector came out ${hdr_bytes} bytes and it is exactly ${HDR_SECTOR_BYTES})"
+
+# Kobo ships a header sector beside every one of these files and
+# upgrade-generic.sh:59 writes THAT one. If ours and Kobo's ever disagree,
+# one of the two readings of the format is wrong and this must not guess
+# which: it stops instead.
+if [ -f "${DTB}.header" ]; then
+	if cmp -s "${HDR}" "${DTB}.header"; then
+		say "Checked the small record the device reads to find its start-up file. (the sector built here is byte for byte the one Kobo ships beside $(basename "${DTB}"))"
+	else
+		refuse "The small record the device reads at start-up does not agree with Kobo's own copy, so nothing has been written. (the sector built here differs from $(basename "${DTB}").header)"
+	fi
+fi
+
+# --- what should be there afterwards ----------------------------------------
+
+sum_of() {
+	sha256sum <"$1" | cut -d' ' -f1
+}
+
+KERNEL_SHA="$(sum_of "${KERNEL}")"
+DTB_SHA="$(sum_of "${DTB}")"
+HDR_SHA="$(sum_of "${HDR}")"
+ENV_SHA="$(sum_of "${ENV_BLOB}")"
+case "${KERNEL_SHA}${DTB_SHA}${HDR_SHA}${ENV_SHA}" in
+'' | *[!0-9a-f]*)
+	die "The files could not be checked, so nothing has been written. (sha256sum did not return four hex digests)"
+	;;
+esac
+
+# ---------------------------------------------------------------------------
+# The power rule, which is about the reader rather than about the bytes
+# ---------------------------------------------------------------------------
+
+is_number() {
+	case "${1:-}" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+battery_percent() {
+	for d in "${POWER_SUPPLY_DIR}"/*; do
+		[ -r "${d}/type" ] || continue
+		[ "$(cat "${d}/type")" = "Battery" ] || continue
+		[ -r "${d}/capacity" ] || continue
+		cat "${d}/capacity"
+		return 0
+	done
+	return 1
+}
+
+on_external_power() {
+	for d in "${POWER_SUPPLY_DIR}"/*; do
+		[ -r "${d}/type" ] || continue
+		case "$(cat "${d}/type")" in
+		Mains | USB) : ;;
+		*) continue ;;
+		esac
+		[ -r "${d}/online" ] || continue
+		[ "$(cat "${d}/online")" = "1" ] && return 0
+	done
+	return 1
+}
+
+check_power() {
+	if on_external_power; then
+		say "On external power."
+		return 0
+	fi
+	if ! pct="$(battery_percent)"; then
+		say "WARNING Going back to Kobo without knowing how much charge is left. (this kernel publishes no battery capacity, so the floor of ${BATTERY_FLOOR} percent cannot be checked)"
+		return 0
+	fi
+	is_number "${pct}" ||
+		refuse "The battery level could not be read, so nothing has been written. (it reads '${pct}', which is not a percentage)"
+	[ "${pct}" -ge "${BATTERY_FLOOR}" ] ||
+		refuse "Battery too low to do this. Charge to ${BATTERY_FLOOR} percent and try again. (the battery is at ${pct} percent, and Kobo's restore runs for minutes after the writes)"
+	say "Battery ${pct} percent, enough to do this."
+}
+
+check_power
+
+# ---------------------------------------------------------------------------
+# The dry run stops here, having read everything and written nothing
+# ---------------------------------------------------------------------------
+
+if [ "${DRY_RUN}" = "1" ]; then
+	say "A dry run. Everything was found and read, and not one byte was written. (stopping before the first write)"
+	say "  (the kernel: ${KERNEL} -> ${DISK} sector ${KERNEL_BODY_SECTOR}, ${kernel_bytes} bytes, ${KERNEL_SHA})"
+	say "  (the device tree: ${DTB} -> ${DISK} sector ${DTB_BODY_SECTOR}, ${dtb_bytes} bytes, ${DTB_SHA})"
+	say "  (the device tree header: built here -> ${DISK} sector ${DTB_HDR_SECTOR}, last, ${HDR_SHA})"
+	say "  (the start-up settings: ${ENV_BLOB} -> ${DISK} sector ${ENV_SECTOR}, ${env_bytes} bytes, ${ENV_SHA})"
+	exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# The writes
+# ---------------------------------------------------------------------------
+
+# write_raw FILE SEEK_SECTOR WANT_SHA256 SENTENCE - put a payload in a raw slot
+# and read it back. The read-back is the whole point: these slots have no
+# integrity check of their own, and their failure mode is a silent truncation
+# that only shows up as a device that will not start. Same function, same
+# argument order and the same reason as libra2-update's.
+write_raw() {
+	raw_file="$1"
+	raw_seek="$2"
+	raw_want="$3"
+	raw_what="$4"
+	raw_bytes="$(wc -c <"${raw_file}" | tr -d ' ')"
+	raw_sectors=$(((raw_bytes + 511) / 512))
+
+	say "${raw_what}. ($(basename "${raw_file}"), ${raw_bytes} bytes, to ${DISK} at sector ${raw_seek})"
+	# notrunc as well as fsync. On the device this writes to a block
+	# device, where truncation cannot happen and the flag costs nothing;
+	# against an image file, which is how tests/83 drives the whole write
+	# path, dd with seek= and no notrunc CUTS THE FILE OFF at the end of
+	# what it just wrote, so the slot written a moment ago disappears and
+	# every read-back still passes because each one runs before the next
+	# write destroys it. Measured here before it was fixed.
+	dd if="${raw_file}" of="${DISK}" bs=512 seek="${raw_seek}" \
+		conv=fsync,notrunc 2>/dev/null || return 1
+	sync
+	if command -v blockdev >/dev/null 2>&1; then
+		blockdev --flushbufs "${DISK}" 2>/dev/null || true
+	fi
+
+	raw_got="$(dd if="${DISK}" bs=512 skip="${raw_seek}" count="${raw_sectors}" 2>/dev/null |
+		head -c "${raw_bytes}" | sha256sum | cut -d' ' -f1)"
+	[ "${raw_got}" = "${raw_want}" ] || {
+		say "  What came back is not what went in. (read back ${raw_got}, wanted ${raw_want})"
+		return 1
+	}
+	say "  Checked what was written. (read back ${raw_bytes} bytes from sector ${raw_seek} and it matches)"
+	return 0
+}
+
+say "Putting Kobo's software back. Do not turn the device off. (writing Kobo's own start-up files into the raw slots)"
+
+# 1. The kernel slot. upgrade-generic.sh:36 writes the body and nothing else:
+#    the kernel slot's header sector is ignored on this branch
+#    (ntx_comm.c:1267-1271), which is why Kobo ships no zImage header.
+write_raw "${KERNEL}" "${KERNEL_BODY_SECTOR}" "${KERNEL_SHA}" \
+	"Writing Kobo's start-up file" ||
+	die "Putting Kobo's software back did not finish. Do not switch the device off; plug it into a computer. (the kernel slot did not read back, and the device tree gate is still the old one)"
+
+# 2. The device tree, gate last. The header sector is the only magic U-Boot
+#    checks on every boot, so with it zeroed an interruption anywhere below
+#    leaves a device that stops cleanly at "WARN: Cannot load the DT" rather
+#    than one that starts something mismatched. docs/standalone-boot.md 5.4.
+say "Nearly there. (invalidating the device tree header at sector ${DTB_HDR_SECTOR})"
+dd if=/dev/zero of="${DISK}" bs=512 seek="${DTB_HDR_SECTOR}" count=1 \
+	conv=fsync,notrunc 2>/dev/null ||
+	die "Putting Kobo's software back stopped, and nothing below the device tree header has been written. Plug the device into a computer. (could not zero the header at sector ${DTB_HDR_SECTOR})"
+sync
+
+write_raw "${DTB}" "${DTB_BODY_SECTOR}" "${DTB_SHA}" "Writing the device tree" ||
+	die "Putting Kobo's software back did not finish. Do not switch the device off; plug it into a computer. (the device tree did not read back, and the gate is invalid, so this device will stop cleanly rather than start something broken)"
+
+write_raw "${HDR}" "${DTB_HDR_SECTOR}" "${HDR_SHA}" "Finishing the device tree" ||
+	die "Putting Kobo's software back did not finish. Plug the device into a computer. (the device tree header did not read back, so this device will stop cleanly at start-up)"
+
+# 3. The arming, and it is one write. rcS:3-11 is a plain 128 KiB dd at
+#    seek=6, there is no redundant copy of the settings on this board, and the
+#    write also clears the 120 KiB above them, which is where this project's
+#    own boot-once flag lives. That is Kobo's behaviour and it is deliberate.
+write_raw "${ENV_BLOB}" "${ENV_SECTOR}" "${ENV_SHA}" \
+	"Telling the device to start Kobo's restore" ||
+	die "Putting Kobo's software back did not finish. Plug the device into a computer. (the start-up settings did not read back at sector ${ENV_SECTOR}, so the restore is not armed)"
+
+sync
+if [ "${MOUNTED}" = "1" ]; then
+	umount "${MOUNT_DIR}" 2>/dev/null || true
+	rmdir "${MOUNT_DIR}" 2>/dev/null || true
+	MOUNTED=0
+fi
+sync
+
+say "Everything went in and was read back. (all four writes verified)"
+
+if [ "${DO_REBOOT}" = "0" ]; then
+	say "Not restarting, because this run was told not to. The device will go to Kobo's restore the next time it starts. (--no-reboot)"
+	exit 0
+fi
+
+say "Restarting now. The screen stays dark for several minutes while Kobo's software is put back, and the device turns itself off when it has finished. (Kobo's own recovery reformats both partitions, unpacks its two archives and powers down)"
+sync
+sleep 1
+reboot
+sleep 5
+say "WARNING The device could not restart itself. Hold the power button down for about 20 seconds. (everything is written and checked, and Kobo's restore runs on the next start)"
+exit 0

@@ -1,0 +1,429 @@
+Speed the external-WB promote walk: four pixels per iteration, five bus
+transactions where the round-4 walk spends twelve.
+
+Round 6a-2's first fix, and the round's biggest single lever
+(docs/plans/round-6-snappiness-ui.md, 6a deliverable 2; the pricing is
+docs/kernel-boot-experiments.md section 35). The golden row measured
+there -- one anchored KOReader menu tap -- reads:
+
+  ev->damage 426 ms | damage->submit 1524 ms | build 1028 ms |
+  submit->drive 402 ms | ev->drive 2353 ms
+
+The build stage alone is 1028 ms of that 2353 ms: 2,124,720 pixels
+(1680x1264) at ~484 ns each. 484 ns is roughly 480 cycles at 1 GHz for
+what is, arithmetically, a shift, an and, and an or. The arithmetic is
+not the cost. The memory is.
+
+The round-4 walk (0005) spends THREE separate bus transactions per
+pixel:
+
+  wb[row + x]           16-bit read   of the working buffer
+  upd[row + x]           8-bit read   of the Y4 update buffer
+  wb[row + x] = entry   16-bit write  of the working buffer
+
+and both buffers are allocated UNCACHED, deliberately, because the
+EPDC's TCE and the CPU builder share them: dma_alloc_wc for the update
+buffer and dma_alloc_coherent for the working buffer
+(drivers/gpu/drm/mxc-epdc/mxc_epdc_drv.c:196 and :200-201). On an
+in-order single-core Cortex-A9 with no cache to absorb them, each of
+those three is a full trip to DRAM that nothing overlaps and no
+prefetcher hides. Three transactions x 2.12M pixels is the 1028 ms.
+
+This patch does not change what the walk computes. It changes how many
+times it crosses the bus. Four pixels are processed per iteration:
+
+  one 32-bit load  from the update buffer   (four Y4 bytes)
+  two 32-bit loads from the working buffer  (two entries each)
+  up to two 32-bit stores back
+
+Five transactions per four pixels against twelve: 2.4x fewer, before
+counting the stores that vanish. Because the working-buffer entry is
+16 bits, two entries live in one naturally-aligned 32-bit word, and
+the promote is a pure function of (old entry, update byte, LUT
+number) -- so the pair can be unpacked, promoted and repacked in
+registers with no extra memory traffic at all.
+
+The store elision is the second half of the win. When the promoted
+pair is bit-identical to what is already in the working buffer, the
+store is skipped. This is value-identical to the round-4 walk, which
+wrote back entries that could equal what was already there; it is not
+a semantic change, it is a removed transaction. On a full-screen
+rebuild where most of the screen did not change, most stores go away.
+
+Correctness, spelled out, because this is the driver's hottest and
+most concurrent loop:
+
+  Alignment.  A head loop advances x to a multiple of four before any
+  wide access, and the caller only selects the fast walk when the row
+  stride epdc_mem_width is itself a multiple of four (it is 1680 =
+  4x420 on this panel, mxc_epdc_drv.c:194 sets it from hdisplay).
+  Together those guarantee every 32-bit access is naturally aligned,
+  so no unaligned access is ever issued against the uncached mappings,
+  where ARMv7 does not permit them. A tail loop finishes the last one
+  to three pixels. If a future mode gives an odd stride, the fast walk
+  simply is not selected and the reference walk runs.
+
+  Atomicity.  A naturally-aligned 32-bit store is single-copy atomic
+  on ARMv7, so the TCE -- which scans the working buffer concurrently
+  while driving other regions, exactly as it does under the vendor's
+  WFE-A -- never observes half of an entry pair. The round-4 walk's
+  16-bit stores had the same property for one entry; this has it for
+  two.
+
+  Collisions.  A pixel whose old entry names a LUT that is still
+  driving is left untouched and its LUT recorded (the vendor's policy,
+  mxc_epdc_v2_fb.c:9848-9850). Collisions are NOT rare -- back-to-back
+  updates overlap routinely, and the golden row itself submits twice
+  -- so the fast loop tests for them inline: any quad containing a
+  collided pixel drops to the reference walk for those four pixels,
+  keeping the bookkeeping (colliding LUT mask, collision bounding box,
+  claimed count) pixel-exact rather than approximate.
+
+  The LUT-0 guard is hoisted.  The round-4 walk tested "old_lut != 0
+  && (active_luts & BIT(old_lut))" per pixel. LUT 0 is the reserved,
+  never-assigned number, so clearing bit 0 of active_luts ONCE per
+  build is exactly equivalent -- and it makes the quiet case (nothing
+  driving) a single test of a register against zero, which lets the
+  whole per-quad collision check be skipped.
+
+  The collision bounding box is accumulated per row and merged by the
+  caller, producing the same rect the round-4 walk produced: minimum
+  x over all collided pixels, first and last collided row.
+
+  Endianness.  The two-entries-per-word packing is little-endian by
+  construction; a #error guards CONFIG_CPU_BIG_ENDIAN rather than
+  producing silently transposed entries. i.MX6SLL is little-endian.
+
+Proof, on the bench and on the device, both:
+
+  On the bench, the new walk and the round-4 walk sit between a pair
+  of row-walk bench markers, so tests/56-mainline-kernel.sh extracts
+  BOTH out of this patch text, compiles them natively alongside the
+  0005 entry packer, and runs them against randomised rows -- random
+  old entries, random update bytes, random active-LUT masks, partial
+  and full modes, every start/end alignment from 0 to 7 -- asserting
+  the resulting buffers, claimed counts, collision masks and collision
+  extents are IDENTICAL. Equality with the shipped round-4 code is the
+  test, not a hand-checked table of vectors.
+
+  On the device, extwb_build_v1=1 (module parameter, 0644,
+  runtime-writable) restores the round-4 walk, so the A/B is a
+  measurement against the section 35 golden row rather than an
+  argument. Default is off: the fast walk ships.
+
+Registered prediction, to be judged against the re-measured golden row
+and recorded either way (DEVIATIONS item 201): build falls from
+1028 ms to between 300 and 500 ms for the same full-screen rect. The
+transaction count says 2.4x; the store elision should better it; the
+remaining floor is the 2.12M uncached loads that no reordering can
+remove. If it lands outside that band, the model is wrong and the
+memo says so.
+
+The recorded alternative, NOT taken here: making the working buffer
+cached and doing explicit cache maintenance before submit would beat
+this by a wide margin -- but the TCE scans the working buffer WHILE
+driving, and scrub-on-complete writes it from the interrupt workqueue,
+so the flush/invalidate discipline has to be proven correct against
+concurrent hardware reads before it can be trusted on glass. That is
+its own round with its own gate, not a rider on this one.
+
+No ARM compiler on this bench: plain kernel C throughout, the compile
+proof is the next Mac build (the standing 0005 arrangement).
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -542,6 +542,186 @@
+ /* EXTWB-ENTRY-END */
+ 
+ /*
++ * Round 6a-2: the promote walk was measured, on the golden row of
++ * section 35, at 1028 ms for one full-screen build -- 2,124,720 pixels
++ * at ~484 ns each. The cost is not arithmetic, it is bus transactions:
++ * the round-4 walk spends three per pixel (a 16-bit working-buffer
++ * read, an 8-bit update read, a 16-bit working-buffer write) against
++ * memory the driver allocates uncached for the EPDC's benefit
++ * (dma_alloc_wc for the Y4 update buffer, dma_alloc_coherent for the
++ * working buffer, mxc_epdc_drv.c:196 and :200-201). On an in-order
++ * single-core A9 each of those is a full trip to DRAM that nothing
++ * overlaps.
++ *
++ * The walk below spends five transactions per FOUR pixels instead of
++ * twelve: one 32-bit update-buffer load (four Y4 bytes), two 32-bit
++ * working-buffer loads (two entries each), and up to two 32-bit
++ * working-buffer stores -- elided entirely when the promoted pair is
++ * bit-identical to what is already there, which is the common case for
++ * the untouched majority of a full-screen rect.
++ *
++ * Set extwb_build_v1=1 to restore the round-4 one-pixel-at-a-time walk;
++ * the two are kept side by side, the bench self-test in
++ * tests/56-mainline-kernel.sh compiles both out of this patch and
++ * proves them equal over randomised rows, and the module parameter
++ * makes the A/B a runtime measurement on the device rather than an
++ * argument.
++ */
++static bool extwb_build_v1;
++module_param(extwb_build_v1, bool, 0644);
++MODULE_PARM_DESC(extwb_build_v1,
++		 "external-WB: use the round-4 one-pixel-at-a-time promote walk (default off; for A/B measurement)");
++
++/* EXTWB-ROW-BEGIN (bench self-test marker; keep self-contained) */
++#ifdef CONFIG_CPU_BIG_ENDIAN
++#error "extwb fast walk packs two little-endian 16-bit entries per 32-bit word"
++#endif
++
++/* coll_x1 sentinel: no collided pixel seen in this row yet */
++#define EXTWB_ROW_NO_COLL 0xffffffffu
++
++struct extwb_row_stats {
++	int claimed;		/* pixels this update won, accumulated */
++	u64 coll_luts;		/* LUTs still driving over our pixels */
++	u32 coll_x1;		/* [coll_x1, coll_x2) collided columns, */
++	u32 coll_x2;		/* this row; empty when coll_x2 <= coll_x1 */
++};
++
++/*
++ * Promote one pixel. Returns the entry to store, or old_entry itself
++ * when a partial update must leave the pixel out -- the caller elides
++ * the store on equality, which is value-identical to the round-4 walk
++ * (it wrote back entries that could equal what was already there) and
++ * saves the transaction.
++ */
++static inline u16 extwb_promote(u16 old, u8 upd_byte, u32 lut_num,
++				int partial, int *claimed)
++{
++	u16 entry = epdc_extwb_entry(old, upd_byte, lut_num);
++
++	if (partial && (entry & 0xf) == ((entry >> 4) & 0xf))
++		return old;		/* unchanged pixel stays out */
++	(*claimed)++;
++	return entry;
++}
++
++/*
++ * One pixel, collision test included. active_luts arrives with bit 0
++ * already cleared by the caller, which is the hoisted form of the
++ * round-4 walk's "old_lut != 0 &&" guard: LUT 0 is the reserved,
++ * never-assigned number, so masking it once per build is exactly
++ * equivalent to testing it once per pixel.
++ */
++static inline void extwb_one(u16 *wb, const u8 *upd, u32 x, u32 lut_num,
++			     int partial, u64 active_luts,
++			     struct extwb_row_stats *st)
++{
++	u16 old = wb[x];
++	u32 old_lut = (old >> 10) & 0x3f;
++	u16 entry;
++
++	if ((active_luts >> old_lut) & 1) {
++		/* still driving: this pixel is a collision */
++		st->coll_luts |= 1ULL << old_lut;
++		if (x < st->coll_x1)
++			st->coll_x1 = x;
++		if (x + 1 > st->coll_x2)
++			st->coll_x2 = x + 1;
++		return;
++	}
++
++	entry = extwb_promote(old, upd[x], lut_num, partial, &st->claimed);
++	if (entry != old)
++		wb[x] = entry;
++}
++
++/* two entries packed in one 32-bit word, low half first */
++static inline u32 extwb_pair(u32 old2, u32 upd2, u32 lut_num, int partial,
++			     int *claimed)
++{
++	u16 e0 = extwb_promote((u16)old2, (u8)upd2, lut_num, partial, claimed);
++	u16 e1 = extwb_promote((u16)(old2 >> 16), (u8)(upd2 >> 8), lut_num,
++			       partial, claimed);
++
++	return (u32)e0 | ((u32)e1 << 16);
++}
++
++/* does either entry of the pair name a LUT that is still driving? */
++static inline int extwb_pair_hit(u32 old2, u64 active_luts)
++{
++	return ((active_luts >> ((old2 >> 10) & 0x3f)) & 1) ||
++	       ((active_luts >> ((old2 >> 26) & 0x3f)) & 1);
++}
++
++/* the round-4 walk, one pixel at a time: the reference implementation */
++static void epdc_extwb_row_v1(u16 *wb, const u8 *upd, u32 x1, u32 x2,
++			      u32 lut_num, int partial, u64 active_luts,
++			      struct extwb_row_stats *st)
++{
++	u32 x;
++
++	for (x = x1; x < x2; x++)
++		extwb_one(wb, upd, x, lut_num, partial, active_luts, st);
++}
++
++/*
++ * The round-6a-2 walk: four pixels per iteration. The head loop aligns
++ * x to a multiple of four, which -- given a row stride that is itself a
++ * multiple of four, checked by the caller -- makes every wide access
++ * naturally aligned, so no unaligned 32-bit access is ever issued
++ * against the uncached DMA mappings.
++ *
++ * Any collision inside a quad drops that quad to the reference walk, so
++ * the collision bookkeeping stays pixel-exact. Collisions are not rare
++ * (back-to-back updates -- a page turn, the golden row's paired
++ * submissions -- routinely overlap), which is why the fast loop tests
++ * for them inline rather than abandoning the whole row.
++ */
++static void epdc_extwb_row(u16 *wb, const u8 *upd, u32 x1, u32 x2,
++			   u32 lut_num, int partial, u64 active_luts,
++			   struct extwb_row_stats *st)
++{
++	u32 x = x1;
++
++	while (x < x2 && (x & 3))
++		extwb_one(wb, upd, x++, lut_num, partial, active_luts, st);
++
++	for (; x + 4 <= x2; x += 4) {
++		u32 uw = *(const u32 *)(upd + x);
++		u32 *wp = (u32 *)(wb + x);
++		u32 p0 = wp[0], p1 = wp[1], n0, n1;
++
++		if (active_luts &&
++		    (extwb_pair_hit(p0, active_luts) ||
++		     extwb_pair_hit(p1, active_luts))) {
++			extwb_one(wb, upd, x, lut_num, partial,
++				  active_luts, st);
++			extwb_one(wb, upd, x + 1, lut_num, partial,
++				  active_luts, st);
++			extwb_one(wb, upd, x + 2, lut_num, partial,
++				  active_luts, st);
++			extwb_one(wb, upd, x + 3, lut_num, partial,
++				  active_luts, st);
++			continue;
++		}
++
++		n0 = extwb_pair(p0, uw, lut_num, partial, &st->claimed);
++		n1 = extwb_pair(p1, uw >> 16, lut_num, partial, &st->claimed);
++
++		/* a 32-bit aligned store is single-copy atomic on ARMv7, so
++		 * the TCE never observes half an entry pair */
++		if (n0 != p0)
++			wp[0] = n0;
++		if (n1 != p1)
++			wp[1] = n1;
++	}
++
++	while (x < x2)
++		extwb_one(wb, upd, x++, lut_num, partial, active_luts, st);
++}
++/* EXTWB-ROW-END */
++
++/*
+  * Rebuild the external working-buffer entries for one update region:
+  * the CPU replacement for the vendor's per-update pxp_wfe_a_process
+  * pass (fetch update buffer + old WB, store new WB). Runs under
+@@ -562,9 +742,12 @@
+ {
+ 	u16 *wb = (u16 *)priv->working_buffer_virt;
+ 	u8 *upd = (u8 *)priv->epdc_mem_virt;
++	struct extwb_row_stats st = { 0 };
++	int partial = (update_mode == UPDATE_MODE_PARTIAL);
++	u32 cx1 = EXTWB_ROW_NO_COLL, cx2 = 0, cy1 = 0, cy2 = 0;
+ 	u64 active_luts;
+-	u32 x, y;
+-	int claimed = 0;
++	bool fast;
++	u32 y;
+ 
+ 	/* Round 6a-1 trace: the rect logged is the rect BUILT -- the
+ 	 * partial-vs-full-screen answer reads straight off this line. */
+@@ -576,48 +759,46 @@
+ 
+ 	active_luts = (u64)epdc_read(priv, EPDC_STATUS_LUTS) |
+ 		      ((u64)epdc_read(priv, EPDC_STATUS_LUTS2) << 32);
++	/* LUT 0 is reserved and never assigned: clearing it here is the
++	 * hoisted form of the per-pixel "old_lut != 0" guard, and it lets
++	 * the common quiet case be a single test against zero. */
++	active_luts &= ~1ULL;
+ 
+ 	priv->extwb_colliding_luts = 0;
+ 	drm_rect_init(&priv->extwb_coll_rect, 0, 0, 0, 0);
+ 
++	/* the four-at-a-time walk needs each row to start 4-entry aligned */
++	fast = !extwb_build_v1 && (priv->epdc_mem_width & 3) == 0;
++
+ 	for (y = rect->y1; y < rect->y2; y++) {
+ 		u32 row = y * priv->epdc_mem_width;
+ 
+-		for (x = rect->x1; x < rect->x2; x++) {
+-			u16 old = wb[row + x];
+-			u32 old_lut = (old >> 10) & 0x3f;
+-			u16 entry;
+-
+-			if (old_lut != 0 &&
+-			    (active_luts & BIT_ULL(old_lut))) {
+-				/* still driving: this pixel is a collision */
+-				if (priv->extwb_colliding_luts == 0)
+-					drm_rect_init(&priv->extwb_coll_rect,
+-						      x, y, 1, 1);
+-				priv->extwb_coll_rect.x1 =
+-					min_t(int, priv->extwb_coll_rect.x1, x);
+-				priv->extwb_coll_rect.y1 =
+-					min_t(int, priv->extwb_coll_rect.y1, y);
+-				priv->extwb_coll_rect.x2 =
+-					max_t(int, priv->extwb_coll_rect.x2, x + 1);
+-				priv->extwb_coll_rect.y2 =
+-					max_t(int, priv->extwb_coll_rect.y2, y + 1);
+-				priv->extwb_colliding_luts |= BIT_ULL(old_lut);
+-				continue;
+-			}
+-
+-			entry = epdc_extwb_entry(old, upd[row + x], lut_num);
+-
+-			if (update_mode == UPDATE_MODE_PARTIAL &&
+-			    (entry & 0xf) == ((entry >> 4) & 0xf))
+-				/* partial update: unchanged pixel stays out */
+-				continue;
++		st.coll_x1 = EXTWB_ROW_NO_COLL;
++		st.coll_x2 = 0;
+ 
+-			wb[row + x] = entry;
+-			claimed++;
++		if (fast)
++			epdc_extwb_row(wb + row, upd + row,
++				       rect->x1, rect->x2, lut_num,
++				       partial, active_luts, &st);
++		else
++			epdc_extwb_row_v1(wb + row, upd + row,
++					  rect->x1, rect->x2, lut_num,
++					  partial, active_luts, &st);
++
++		if (st.coll_x2 > st.coll_x1) {
++			if (cx2 == 0)		/* first collided row */
++				cy1 = y;
++			cx1 = min_t(u32, cx1, st.coll_x1);
++			cx2 = max_t(u32, cx2, st.coll_x2);
++			cy2 = y + 1;
+ 		}
+ 	}
+ 
++	priv->extwb_colliding_luts = st.coll_luts;
++	if (cx2 > cx1)
++		drm_rect_init(&priv->extwb_coll_rect, cx1, cy1,
++			      cx2 - cx1, cy2 - cy1);
++
+ 	/* the region this LUT's entries live in, for scrub-on-complete */
+ 	priv->extwb_lut_rect[lut_num & 0x3f] = *rect;
+ 
+@@ -626,12 +807,12 @@
+ 
+ 	dev_dbg(priv->drm.dev,
+ 		"extwb build: lut %u, %d claimed, collisions 0x%llx\n",
+-		lut_num, claimed, priv->extwb_colliding_luts);
++		lut_num, st.claimed, priv->extwb_colliding_luts);
+ 
+ 	if (update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: build-end t=%llu lut=%u claimed=%d collisions=0x%llx\n",
+-			 ktime_get_ns(), lut_num, claimed,
++			 ktime_get_ns(), lut_num, st.claimed,
+ 			 priv->extwb_colliding_luts);
+ }
+ 

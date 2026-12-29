@@ -1,0 +1,78 @@
+Allow post-reset-deassert-delay-ms from a devicetree. The parse side
+already exists: i2c-hid-of.c has read this property since the x86
+platform plumbing landed, and sleeps it in exactly the right place
+(power_up, after the reset GPIO is deasserted, before any I2C
+traffic reaches the device). What forbids DT use is a comment and the
+binding: "this MUST not be used in devicetree files without first
+adding it to the DT bindings" (i2c-hid-of.c:108-112). This patch adds
+it to the binding and retires the comment. No behavioral code change:
+a node without the property runs today's driver bit-for-bit
+(post_reset_delay_ms stays 0, the msleep at :62-63 is skipped).
+
+Round 5b-prime, the silent-reports failure of section 26
+(docs/kernel-boot-experiments.md; DEVIATIONS 157-160 carry the full
+memo). The field evidence in one line: the generic transport fetched
+the HID descriptor at 0x0001 and the controller self-reported as
+Elan 04F3:0732, hid-multitouch bound five interfaces -- and zero
+input events ever arrived; the IRQ line stormed 3436 interrupts at
+probe ("IRQ triggered but there's no data", the 0xffff BOGUS_IRQ
+signature the core quirks onto every 04F3 part,
+i2c-hid-core.c:147-149,:554-559) and then froze forever.
+
+The mechanism: the generic power_up releases reset and returns with
+no delay (i2c-hid-of.c:61-63, post_reset_delay_ms 0), so the whole
+probe conversation -- address ping (i2c-hid-core.c:1049,:178-193),
+descriptor fetch (:1055), then SET_POWER + the HID RESET command
+from i2c_hid_parse (:767, via :458-500) -- lands within ~70 ms of
+reset release, inside the controller's firmware boot window. The
+command interface answers from early boot (the descriptor reads
+succeeded), but the reset handshake hit a booting firmware: INT
+stuck low, reads returned bus-idle 0xFF (ret_size 0xffff), the
+reset-complete zero-length report never arrived, and the input
+report engine never started. Elan's own i2c-hid transport driver
+exists to prevent exactly this: every Elan entry in
+i2c-hid-of-elan.c waits post_gpio_reset_on_delay_ms = 300 between
+reset deassert and the first I2C traffic (:157,:165), where the
+generic driver waits 0. The vendor driver never needs the long wait
+because it never sends a HID RESET at all: it waits 20 ms for the
+I2C front end (ELAN_RESET_DELAY_MSEC, vendor elants_i2c.c:155,
+:2754) and then commands the firmware up explicitly (sw-reset
+:1211 + 30 ms :537, fastboot "Main" :1218); its own number for a
+controller booting to runnable firmware is msleep(300)
+(:1408-1409, "wait 200ms for WDT and rest is for hello packets").
+
+Scope, provable: one binding property added, one comment replaced,
+zero generated-code differences for every existing user of this
+driver. Falsification clause (the section 26 target): with
+post-reset-deassert-delay-ms = <300> in the node, the fix is right
+when gpio4-24's interrupt counter moves under a finger and ABS_MT
+events reach evdev; wrong if the probe storm repeats or the
+descriptor fetch breaks.
+
+--- a/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
++++ b/Documentation/devicetree/bindings/input/hid-over-i2c.yaml
+@@ -52,2 +52,8 @@
+ 
++  post-reset-deassert-delay-ms:
++    description: Time required by the device after its reset GPIO is
++      deasserted, before it is ready for communication. Some controllers
++      answer enumeration reads from ROM while their firmware is still
++      booting and need this even though the early reads succeed.
++
+   touchscreen-inverted-x: true
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -105,12 +105,8 @@
+ 	if (!device_property_read_u32(dev, "post-power-on-delay-ms", &val))
+ 		ihid_of->post_power_delay_ms = val;
+ 
+-	/*
+-	 * Note this is a kernel internal device-property set by x86 platform code,
+-	 * this MUST not be used in devicetree files without first adding it to
+-	 * the DT bindings.
+-	 */
++	/* Set by x86 platform code, or by a devicetree (hid-over-i2c.yaml). */
+ 	if (!device_property_read_u32(dev, "post-reset-deassert-delay-ms", &val))
+ 		ihid_of->post_reset_delay_ms = val;
+ 
+ 	/* Start out with reset asserted */

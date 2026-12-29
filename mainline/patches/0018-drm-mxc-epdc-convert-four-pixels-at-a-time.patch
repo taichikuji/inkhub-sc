@@ -1,0 +1,464 @@
+drm/mxc-epdc: the RGB-to-Y4 conversion walks four pixels at a time
+
+Round 7d-2, deliverable 1, and it is the half of patch 0017 that was
+actually paying.
+
+0017 did two independent things in one walk. It compared each pixel
+against the update buffer to gather a changed-pixel bounding box, and it
+restructured the loop to take four pixels at a time with one 32-bit
+store instead of four byte stores. Flown, those two halves went in
+opposite directions, and DEVIATIONS 271 has the numbers. The box was
+worth nothing on a page turn -- 1632x1224 of a 1680x1264 rect on all
+twelve turns, so the build had 6 percent to give -- while the compare
+cost 95 ms of a 55 ms conversion. 0017 is therefore reverted.
+
+But the four-wide walk is worth a great deal, on a path the page-turn
+probe never touches, and the two conversion paths in this driver do not
+read the same kind of memory:
+
+  the mxcfb ioctl path (0012) converts out of info->screen_buffer, the
+  fbdev SHADOW, which is CACHED vmalloc memory. KOReader's page turns
+  are all here.
+
+  the damage path converts out of gem->vaddr (mxc_epdc_drv.c:249 and
+  :302, drm_fb_dma_get_gem_obj), which is UNCACHED DMA memory. Every
+  deferred-io flush is here: the launcher, the terminal, anything that
+  writes bytes into /dev/fb0.
+
+Measured on the device, same 200-row band written into /dev/fb0 sixteen
+times, alternating black and white so that every pixel of every update
+genuinely changes, under performance, with 0017's walk switched on and
+then off by its own module parameter (docs/display-perf/round7d2-smallui/):
+
+    conversion, damage path      four-wide   byte at a time
+    least-squares fit             158.3        219.6   ns/px
+    build, same updates            92.8         94.0   ns/px
+
+The build is identical, which is the control: nothing about the box was
+in play, every pixel changed. The conversion is 61 ns/px apart, and
+that is with the four-wide walk still paying for 0017's compare, one
+uncached read per four pixels, which the page-turn legs price at
+45 ns/px. Take the compare away and the walk should be about half the
+cost of the byte loop on this path.
+
+WHY IT IS FASTER, and why it is not faster everywhere. The byte loop
+reads one source word, computes, stores one byte, and goes round again;
+the store is dependent on the load, so on uncached memory each
+iteration waits a full round trip to DDR. The four-wide loop issues
+four independent loads before it needs any of them, so the A9 can have
+them outstanding together. On the cached ioctl path there is nothing to
+overlap and nothing to win, which is exactly what the page-turn legs
+show: 54.9 ms with 0017's walk minus its compare is the same 54.9 ms
+the byte loop already achieves. So this patch is a large win on one
+path and a no-op on the other, and it is the no-op half that has to be
+watched after the flash.
+
+WHAT IT DOES NOT DO. No compare, so no read of the destination at all.
+No bounding box, no changed_region, no union at merge time, no seeding
+of the update buffer at probe, no extra trace line. Every pixel of the
+clip is written, exactly as before, and the levels histogram is
+gathered exactly as before. This is a code-generation change with
+identical observable behaviour, which is why it can be proven on the
+bench rather than argued: both walks are fenced between CONV-WALK
+markers and tests/56-mainline-kernel.sh extracts them, compiles them
+natively side by side and runs them against each other over 200,000
+randomised rects, including an x1 that is not a multiple of four, an x2
+that is not, widths under four, and an odd destination pitch so that
+the row base itself is unaligned.
+
+THE OLD WALK IS NOT TOUCHED. epdc_from_rgb_clear_lower_nibble keeps its
+name and its body, down to the comment about Tolino's PXP_LUT_AA, and
+the new walk is added beside it; a small dispatcher, epdc_from_rgb_y4,
+is what the call site now names. The quantiser is therefore written out
+twice rather than factored into a shared helper, and that is deliberate:
+a common helper would make the two agree by construction and prove
+nothing, whereas the bench test compares them as they actually ship. It
+also keeps this patch's footprint on a function four rounds depend on
+down to zero lines.
+
+ALIGNMENT. The word store is aligned on the DESTINATION pointer rather
+than on x. dst_pitch is priv->epdc_mem_width and x1 is the client's,
+and neither is this walk's to assume: testing (x & 3) would be correct
+only if both the row base and the pitch were multiples of four. The
+head loop therefore runs until (dst + x) is word aligned, whatever made
+it unaligned.
+
+ENDIANNESS. The body packs four little-endian Y4 bytes into a word, so
+a big-endian build must not compile silently into something that writes
+the panel backwards. #error, not a runtime check.
+
+THE ESCAPE HATCH, the tree's usual shape: conv_wide=0 restores the byte
+loop exactly, live, at 0644, with no reflash -- which is what let 0017's
+two halves be told apart in the first place, and is how the claim above
+gets checked on the glass.
+
+THE CONTEXT IS 45 LINES, not the usual three, and that is load bearing
+rather than careless: the region between the CONV-WALK markers has an
+untouched function in the middle of it, and at three lines of context
+that function is simply absent from the patch text, so the bench
+extraction gets half a walk and the proof cannot run. Widened until the
+fence is contiguous.
+
+No ARM compiler on this bench: plain kernel C throughout, the compile
+proof is the next Mac build (the standing 0005 arrangement).
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -398,127 +398,259 @@
+ static int epdc_submit_merge(struct update_desc_list *upd_desc_list,
+ 				struct update_desc_list *update_to_merge,
+ 				struct mxc_epdc *priv)
+ {
+ 	struct mxcfb_update_data *a, *b;
+ 	struct drm_rect *arect, *brect;
+ 
+ 	a = &upd_desc_list->upd_data;
+ 	b = &update_to_merge->upd_data;
+ 	arect = &upd_desc_list->upd_data.update_region;
+ 	brect = &update_to_merge->upd_data.update_region;
+ 
+ 	if (a->update_mode != b->update_mode)
+ 		a->update_mode = UPDATE_MODE_FULL;
+ 
+ 	if (a->waveform_mode != b->waveform_mode)
+ 		a->waveform_mode = WAVEFORM_MODE_AUTO;
+ 
+ 	if ((arect->x1 > brect->x2) ||
+ 	    (brect->x1 > arect->x2) ||
+ 	    (arect->y1 > brect->y2) ||
+ 	    (brect->y1 > arect->y2))
+ 		return MERGE_FAIL;
+ 
+ 	arect->x1 = min(arect->x1, brect->x1);
+ 	arect->x2 = max(arect->x2, brect->x2);
+ 	arect->y1 = min(arect->y1, brect->y1);
+ 	arect->y2 = max(arect->y2, brect->y2);
+ 
+ 	/* Merged update should take on the earliest order */
+ 	upd_desc_list->update_order =
+ 		(upd_desc_list->update_order > update_to_merge->update_order) ?
+ 		upd_desc_list->update_order : update_to_merge->update_order;
+ 
+ 	return MERGE_OK;
+ }
+ 
+ /*
+  * Round 6a-2: the conversion returns the SET of grey levels it wrote,
+  * one bit per Y4 level, because it is the only pass that already looks
+  * at every target pixel -- gathering the histogram here costs a shift
+  * and an OR against work the loop was doing anyway, and it is what
+  * lets AUTO resolve to DU. See epdc_levels_bichrome() below.
+  */
+ #define EPDC_LEVELS_UNKNOWN	0xffffU
++
++/* CONV-WALK-BEGIN */
++/*
++ * libra2 round 7d-2: the conversion, twice. The walk below is untouched and
++ * has produced every pixel this panel has shown since round 4; this one is
++ * the same arithmetic, four pixels at a time.
++ *
++ * Both live between the CONV-WALK markers so that
++ * tests/56-mainline-kernel.sh can lift them out of this patch, compile them
++ * natively side by side and prove them identical over randomised rects. That
++ * proof is why the quantiser is written out twice rather than shared: a
++ * common helper would make them agree by construction and prove nothing,
++ * while the test compares the two as they actually ship.
++ */
++
++/*
++ * The Y4 quantiser. ITU BT.601: Y = 0.299 R + 0.587 G + 0.114 B, in
++ * integers, then the vendor's own "gcPix & 0xf0" (mxc_epdc_v2_fb.c:10275).
++ * done in Tolino 3.0.x kernels via PXP_LUT_AA; needed for 5 bit waveforms.
++ */
++static inline u8 epdc_y4_from_rgb(u32 px)
++{
++	u8 r = (px & 0x00ff0000) >> 16;
++	u8 g = (px & 0x0000ff00) >> 8;
++	u8 b = px & 0x000000ff;
++	u8 gray = (3 * r + 6 * g + b) / 10;
++
++	return gray & 0xF0;
++}
++
++/*
++ * Four source pixels in, one destination word out.
++ *
++ * The walk below reads a source word, computes, stores one byte and goes
++ * round again, and the store depends on the load. On the damage path, where
++ * the source is UNCACHED DMA memory (gem->vaddr, mxc_epdc_drv.c:249 and
++ * :302), that means every iteration waits a whole round trip to DDR. This
++ * one issues four independent loads before it needs any of them, so they can
++ * be outstanding together. Measured on the device at 158 ns/px against the
++ * byte walk's 219, and that measurement was still paying for patch 0017's
++ * per-pixel compare on top.
++ *
++ * On the mxcfb ioctl path the source is the fbdev shadow, which is CACHED,
++ * so there is nothing to overlap and nothing to win. A no-op there, by
++ * design; DEVIATIONS 272 has both halves.
++ *
++ * Aligned on the DESTINATION pointer rather than on x: dst_pitch is
++ * priv->epdc_mem_width and x1 is the client's, and neither is this walk's to
++ * assume a multiple of four.
++ */
++static u32 epdc_from_rgb_wide(struct drm_rect *clip, void *vaddr, int pitch,
++			      u8 *dst, int dst_pitch)
++{
++	int x, y;
++	u32 levels = 0;
++
++	dst += clip->y1 * dst_pitch;
++
++	for (y = clip->y1; y < clip->y2; y++, dst += dst_pitch) {
++		u32 *src = (u32 *)((char *)vaddr + (y * pitch)) + clip->x1;
++
++		x = clip->x1;
++
++		/* head: one pixel at a time until dst + x is word aligned */
++		while (x < clip->x2 && (((unsigned long)(dst + x)) & 3)) {
++			u8 y4 = epdc_y4_from_rgb(*src++);
++
++			levels |= 1U << (y4 >> 4);
++			dst[x] = y4;
++			x++;
++		}
+ 
++		/* body */
++		for (; x + 4 <= clip->x2; x += 4) {
++			u32 w = (u32)epdc_y4_from_rgb(src[0]) |
++				((u32)epdc_y4_from_rgb(src[1]) << 8) |
++				((u32)epdc_y4_from_rgb(src[2]) << 16) |
++				((u32)epdc_y4_from_rgb(src[3]) << 24);
++
++			/* the same branchless histogram, four levels at once */
++			levels |= 1U << ((w >> 4) & 0xf);
++			levels |= 1U << ((w >> 12) & 0xf);
++			levels |= 1U << ((w >> 20) & 0xf);
++			levels |= 1U << ((w >> 28) & 0xf);
++
++			*(u32 *)(dst + x) = w;
++			src += 4;
++		}
++
++		/* tail */
++		while (x < clip->x2) {
++			u8 y4 = epdc_y4_from_rgb(*src++);
++
++			levels |= 1U << (y4 >> 4);
++			dst[x] = y4;
++			x++;
++		}
++	}
++
++	return levels;
++}
++
+ static u32 epdc_from_rgb_clear_lower_nibble(struct drm_rect *clip, void *vaddr, int pitch, u8 *dst, int dst_pitch)
+ {
+ 	unsigned int x, y;
+ 	u32 levels = 0;
+ 
+ 	dst += clip->y1 * dst_pitch;
+ 
+ 	for (y = clip->y1; y < clip->y2; y++, dst += dst_pitch) {
+ 		u32 *src;
+ 		src = vaddr + (y * pitch);
+ 		src += clip->x1;
+ 		for (x = clip->x1; x < clip->x2; x++) {
+ 			u8 r = (*src & 0x00ff0000) >> 16;
+ 			u8 g = (*src & 0x0000ff00) >> 8;
+ 			u8 b =  *src & 0x000000ff;
+ 
+ 			/* ITU BT.601: Y = 0.299 R + 0.587 G + 0.114 B */
+ 			u8 gray = (3 * r + 6 * g + b) / 10;
+ 			u8 y4;
+ 
+ 			/*
+ 			 * done in Tolino 3.0.x kernels via PXP_LUT_AA
+ 			 * needed for 5 bit waveforms
+ 			 */
+ 
+ 			y4 = gray & 0xF0;
+ 			/* branchless histogram: bit N set means level N used */
+ 			levels |= 1U << (y4 >> 4);
+ 			dst[x] = y4;
+ 			src++;
+ 		}
+ 	}
+ 
+ 	return levels;
++}
++/* CONV-WALK-END */
++
++#ifdef CONFIG_CPU_BIG_ENDIAN
++#error "epdc_from_rgb_wide packs four little-endian Y4 bytes into a word"
++#endif
++
++/*
++ * The escape hatch, and the instrument that told patch 0017's two halves
++ * apart in the first place: 0 restores the byte walk exactly, live, with no
++ * reflash.
++ */
++static bool conv_wide = true;
++module_param(conv_wide, bool, 0644);
++MODULE_PARM_DESC(conv_wide,
++		 "convert four pixels per iteration with one word store (default on; 0 restores the byte-at-a-time walk exactly)");
++
++/*
++ * One name for the call site, because which walk runs is a performance
++ * question rather than a semantic one: the two write identical bytes and
++ * return an identical levels mask, proven on the bench.
++ */
++static u32 epdc_from_rgb_y4(struct drm_rect *clip, void *vaddr, int pitch,
++			    u8 *dst, int dst_pitch)
++{
++	if (conv_wide)
++		return epdc_from_rgb_wide(clip, vaddr, pitch, dst, dst_pitch);
++
++	return epdc_from_rgb_clear_lower_nibble(clip, vaddr, pitch, dst,
++						dst_pitch);
+ }
+ 
++
+ /* found by experimentation, reduced number of levels of gray */
+ static void epdc_from_rgb_shift(struct drm_rect *clip, void *vaddr, int pitch, u8 *dst, int dst_pitch)
+ {
+ 	unsigned int x, y;
+ 
+ 	dst += clip->y1 * dst_pitch;
+ 
+ 	for (y = clip->y1; y < clip->y2; y++, dst += dst_pitch) {
+ 		u32 *src;
+ 		src = vaddr + (y * pitch);
+ 		src += clip->x1;
+ 		for (x = clip->x1; x < clip->x2; x++) {
+ 			u8 r = (*src & 0x00ff0000) >> 16;
+ 			u8 g = (*src & 0x0000ff00) >> 8;
+ 			u8 b =  *src & 0x000000ff;
+ 
+ 			/* ITU BT.601: Y = 0.299 R + 0.587 G + 0.114 B */
+ 			u8 gray = (3 * r + 6 * g + b) / 10;
+ 			dst[x] = (gray >> 2) | 0xC0;
+ 			src++;
+ 		}
+ 	}
+ }
+ 
+ /*
+  * ---- The external working buffer (libra2 round 4, wb_mode=external) ----
+  *
+  * The vendor architecture on this panel (docs/plans/round-4-external-wb.md
+  * and the round-4 DEVIATIONS entries): a 16-bit external working buffer is
+  * rebuilt per update -- there by the PXP WFE-A engine
+  * (mxc_epdc_v2_fb.c:3859, pxp_wfe_a_process), here by the CPU -- and the
+  * EPDC merely scans it. The entry format, pinned from the WFE-A engine
+  * configuration (pxp_dma_v3.c) and three independent cross-checks (the
+  * round-4 architecture study):
+  *
+  *   [3:0]   CP, the pixel's current 4-bit gray  (WFA_ARRAY_PIXEL0_MASK
+  *           span 0-3, pxp_dma_v3.c:2021-2029; "fetch CP" mask 0xf,
+  *           :2122-2123; WB_FIELD1 POR 0xa003 = USAGE CP, FROM 0)
+  *   [7:4]   NP, the 4-bit gray it is heading to (WFA_ARRAY_PIXEL1_MASK
+  *           span 4-7, :2031-2039; WB_FIELD2 POR 0xc443 = USAGE NP,
+  *           FROM 4; the vendor's own CPU init writes 0x00F0 = "at
+  *           black, heading to white", mxc_epdc_v2_fb.c:8670-8675)
+  *   [9:8]   PTS flags (WFA_ARRAY_PIXEL3_MASK span 8-9, :2041-2049; the
+  *           vendor's WB_FIELD3 PTS write names FROM 8,
+  *           mxc_epdc_v2_fb.c:2429-2441). Our waveform's frames
+@@ -1593,93 +1725,93 @@
+  * It benefits ioctl-less clients too -- the launcher's menu redraws
+  * and fbink's text are bichrome by construction -- which is the reason
+  * it is not folded into the ioctl patch.
+  */
+ static bool auto_du = true;
+ module_param(auto_du, bool, 0644);
+ MODULE_PARM_DESC(auto_du,
+ 		 "Resolve AUTO updates to DU when the region is two-level (default on; 0 restores AUTO=GC16 always)");
+ 
+ static bool epdc_levels_bichrome(u32 levels)
+ {
+ 	/* level 0 (black) and level 15 (white), and nothing else */
+ 	return levels && !(levels & ~(BIT(0) | BIT(15)));
+ }
+ 
+ static int epdc_send_update(struct drm_rect *clip, int pitch, void *vaddr,
+ 			    struct mxc_epdc *priv, u32 waveform_mode,
+ 			    u32 update_mode)
+ {
+ 	struct update_desc_list *upd_desc;
+ 	u32 levels;
+ 
+ 	/*
+ 	 * Round 6a-1 trace, damage: the entry point where fb damage --
+ 	 * fbdev deferred-io flushes and native DRM damage clips alike --
+ 	 * reaches this driver (mxc_epdc_pipe_update iterates the damage
+ 	 * clips into here; pipe_enable sends the one full-screen clip).
+ 	 * Logged BEFORE the RGB->Y4 conversion below, so damage->submit
+ 	 * includes the conversion cost.
+ 	 */
+ 	if (update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: damage t=%llu rect=%d,%d %dx%d\n",
+ 			 ktime_get_ns(), clip->x1, clip->y1,
+ 			 drm_rect_width(clip), drm_rect_height(clip));
+ 
+ 	/*
+ 	 * External mode always converts with the Y4-in-the-high-nibble
+ 	 * quantizer: the intermediate buffer plays the vendor's Y4
+ 	 * update-buffer role (the WFE-A reads the byte's high nibble,
+ 	 * pxp_dma_v3.c:2062-2070; the vendor quantizer is "gcPix & 0xf0",
+ 	 * mxc_epdc_v2_fb.c:10275), whatever the header selected.
+ 	 */
+ 	if (priv->wb_external ||
+ 	    (priv->rev < 30) || (priv->buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N))
+-		levels = epdc_from_rgb_clear_lower_nibble(clip, vaddr, pitch,
+-							  (u8 *)priv->epdc_mem_virt,
+-							  priv->epdc_mem_width);
++		levels = epdc_from_rgb_y4(clip, vaddr, pitch,
++					  (u8 *)priv->epdc_mem_virt,
++					  priv->epdc_mem_width);
+ 	else {
+ 		epdc_from_rgb_shift(clip, vaddr, pitch,
+ 				    (u8 *)priv->epdc_mem_virt,
+ 				    priv->epdc_mem_width);
+ 		/* the 6-bit quantizer's output is not a Y4 histogram */
+ 		levels = EPDC_LEVELS_UNKNOWN;
+ 	}
+ 
+ 	/*
+ 	 * force_wv_mode is the round-3e operator pin, and it must keep
+ 	 * winning: it exists so a human can nail every AUTO update to
+ 	 * one mode while looking at the glass. Standing down when it is
+ 	 * set keeps that instrument exact.
+ 	 */
+ 	if (waveform_mode == WAVEFORM_MODE_AUTO && auto_du &&
+ 	    force_wv_mode < 0 && epdc_levels_bichrome(levels))
+ 		waveform_mode = 1;	/* DU: exact here, and half the drive */
+ 
+ 	/*
+ 	 * Round 6a-2 trace: the histogram behind the AUTO decision. A
+ 	 * separate line, so the five stage lines the 0010 instrument
+ 	 * contract names stay byte-identical.
+ 	 */
+ 	if (update_trace)
+ 		dev_info(priv->drm.dev,
+ 			 "epdc-trace: levels t=%llu mask=0x%04x wv=%u\n",
+ 			 ktime_get_ns(), levels, waveform_mode);
+ 
+ 	/* Has EPDC HW been initialized? */
+ 	if (!priv->hw_ready) {
+ 		/* Throw message if we are not mid-initialization */
+ 		if (!priv->hw_initializing)
+ 			dev_err(priv->drm.dev, "Display HW not properly initialized. Aborting update.\n");
+ 		return -EPERM;
+ 	}
+ 
+ 	mutex_lock(&priv->queue_mutex);
+ 
+ 	if (priv->waiting_for_idle) {
+ 		dev_dbg(priv->drm.dev, "EPDC not active. Update request abort.\n");
+ 		mutex_unlock(&priv->queue_mutex);
+ 		return -EPERM;
+ 	}
+ 
+ 

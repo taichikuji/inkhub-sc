@@ -1,0 +1,175 @@
+Program EPDC_FIFOCTRL with the vendor's priority-enabled
+configuration: ENABLE_PRIORITY, FIFO_INIT_LEVEL 0, FIFO_H_LEVEL 255,
+FIFO_L_LEVEL 254. Mainline shipped the priority bit disabled with
+levels 100/200/100 -- a configuration no 16-bit-SDDO-bus fetch load
+had ever run under.
+
+Round 4d's fix (docs/plans/round-4d-fifoctrl.md), gated on the
+round's audit rather than the narrative. The incident first
+(docs/kernel-boot-experiments.md section 24): kernel #13 -- external
+WB, force_wv_mode=2, the new sddo-width=16 -- drew a full 0xFF field
+from an idle pipeline that passed every judgment (true white, zero
+stripes, ghost scrubbed), and then the session's SECOND update, the
+16-step ramp, took the device off the network entirely mid-draw: no
+ping, no SSH, no dmesg recovered, hard power-off. One unphotographed
+data point. The suspect was written down before it fired: round 4
+kept mainline's FIFOCTRL against the vendor's priority-enabled value
+with "an underrun would fire the TCE_UNDERRUN IRQ" beside it
+(DEVIATIONS 134, 143), and sddo-width=16 doubles the scan fetch per
+SDCLK -- exactly the change that turns a latent fetch-starvation into
+a live one.
+
+The audit that convicts this register and clears the rivals:
+
+1. THE VALUES, exact, both sides. Mainline (epdc_hw.c, the
+   "EPDC_FIFOCTRL (disabled)" block, pinned :224-232):
+   no priority bit, INIT_LEVEL 100, H_LEVEL 200, L_LEVEL 100
+   = 0x0064C864. Vendor (mxc_epdc_v2_fb.c:2443-2451):
+   ENABLE_PRIORITY | INIT_LEVEL 0 | H_LEVEL 255 | L_LEVEL 254
+   = 0x8000FFFE, written unconditionally -- every init path
+   (epdc_init_settings_ex serves probe AND its TCE-recovery re-init)
+   and both SDDO bus widths. Field meanings: the headers give names
+   only (EPDC_FIFOCTRL_ENABLE_PRIORITY / FIFO_INIT_LEVEL /
+   FIFO_H_LEVEL / FIFO_L_LEVEL, epdc_regs.h:210-217, identical
+   vendor epdc_v2_regs.h:269-276); the i.MX6SLL RM chapter stays
+   NXP-gated (the round-4c/148 experience), so the levels are
+   transcribed, not interpreted. The stock device is the existence
+   proof: 0x8000FFFE is what the shipped kernel programs on this
+   exact glass every boot of its life.
+
+2. UNDERRUN HANDLING: mainline is NOT blind. It unmasks
+   TCE_UNDERRUN at init (epdc_hw.c:350-351, the same lone-bit
+   EPDC_IRQ_MASK write as the vendor's :2630-2632) and its IRQ
+   handler dev_errs and clears it (epdc_update.c:238-243), so no
+   visibility line is needed here -- the §24 "no dmesg recovered"
+   is network death, not silence in the handler. The vendor
+   additionally RECOVERS: its shipped config (TCE_UNDERRUN_RECOVERY
+   == 2, :140) clears the IRQ and schedules a full-screen GC16
+   re-update one second later (:6373-6382, epdc_reupdate_work_func
+   :6242-6296); its prevention throttle (TCE_UNDERRUN_PREVENT_PATCH
+   == 2, :127-130, :4796-4852) is inert on this geometry (gate is
+   x>=1920 && y>=1440; this panel is 1680x1264) -- on this board the
+   vendor's whole underrun defense is this FIFOCTRL value plus a
+   cosmetic re-update. Recovery is deliberately NOT transcribed:
+   visibility exists, and a driver that silently repaints over a
+   throughput bug is how a bug stays unfound. One shared limitation,
+   recorded: both drivers self-disarm the underrun mask after the
+   first report (the generic MASK_CLEAR of ints_fired,
+   epdc_update.c:266, vendor :6419, and nothing re-sets the bit);
+   later underruns are still logged opportunistically because both
+   handlers test the RAW EPDC_IRQ read on every interrupt
+   (epdc_update.c:238, vendor :6361-6362). Kept as-is on vendor
+   parity. (Both headers also carry an unused
+   EPDC_DEBUG_UNDERRUN_RECOVER bit, epdc_regs.h:389; neither driver
+   writes EPDC_DEBUG; untouched.)
+
+3. THE 0005 SECOND-UPDATE PATH, re-read under the hang timeline and
+   CLEARED -- on symptom class, bounds, and lock shape. The symptom
+   first: a wedged workqueue or a mutex deadlock leaves interrupts,
+   the scheduler and the USB gadget alive -- the device stays on the
+   network with a stuck screen. §24's device dropped off the network
+   entirely mid-draw, which on this single-core SoC needs an
+   atomic-context spin, an IRQ storm, or a bus/interconnect wedge.
+   The 0005 code has none to offer: epdc_extwb_build and
+   epdc_extwb_scrub_lut are strictly rect-bounded loops in workqueue
+   context under queue_mutex (no while-loops, no retries); the
+   promote/collision walk reads EPDC_STATUS_LUTS once and cannot
+   cycle; queue_mutex is the ONLY lock in the update paths, so no
+   inversion exists; the two wait_for_completion sites
+   (epdc_submit_work_func's WB and LUT waits) set their flag and
+   init their completion UNDER queue_mutex before unlocking, and the
+   completer completes under the same mutex -- no lost wakeup; and
+   the hard-IRQ handler's 0005 additions are register-value
+   substitutions, loop-free, in a handler that structurally disarms
+   every interrupt it sees (MASK_CLEAR of ints_fired) -- no storm.
+   Worst case for the 0005 machinery is a soft wedge (an
+   uninterruptible wait for a WB_CMPLT that never comes) which
+   CANNOT produce §24's symptom. What CAN is the EPDC itself
+   starving mid-scan on its doubled fetch with priority disabled --
+   the one knob the vendor sets and mainline doesn't. FIFOCTRL
+   stands convicted by elimination plus the vendor's testimony.
+
+Before/after, this board, the only register that changes:
+
+  EPDC_FIFOCTRL:  0x0064C864 -> 0x8000FFFE
+                  (ENABLE_PRIORITY off -> ON,
+                   FIFO_INIT_LEVEL 100 -> 0,
+                   FIFO_H_LEVEL 200 -> 255,
+                   FIFO_L_LEVEL 100 -> 254)
+
+Scope, provable: one register write in epdc_init_settings changes,
+unconditionally, exactly as the vendor writes it -- no knob, because
+the vendor has no knob and the old value protects nothing (it was
+never validated under any fetch load this driver now generates). No
+voltage, VCOM, waveform, FORMAT, WB, timing or update-path register
+changes. Falsification clause: the hang is ONE data point; if the
+ramp hangs again under this value, the FIFOCTRL hypothesis is dead
+on its second data point and the suspect list rotates to the
+recorded alternates (the 0005 soft-wedge class -- then distinguishable
+by the network STAYING up -- and a genuine EPDC state-machine erratum
+beyond FIFOCTRL's reach).
+
+FIELD PLAN (Fable's session, one boot, kernel #14 = 0001-0008; this
+session judges TWO never-booted patches, 0007 and 0008, so their
+observables are kept separate: 0007 moves only the data window inside
+unchanged blanking totals -- HSCAN2/VSCAN begin/end swap, the
+inter-data gap is 24+36+200 = 260 pixclks before and after -- so it
+cannot alter fetch slack or FIFO behaviour and can neither cause nor
+cure the hang; its observable is edge/margin artifacts per its own
+falsification clause, and the hang predates it anyway, kernel #13
+being 0001-0006):
+
+  1. modprobe wb_mode=external force_wv_mode=2; POR/dmesg snapshot.
+  2. Full 0xFF -- re-confirm §24's true white; photograph any
+     edge-column/first-last-line change and judge it against 0007's
+     falsification clause, not this patch's.
+  3. THE RAMP -- the update that hung, now the go/no-go observable.
+     If it completes: photo, 16-step judgment.
+  4. Full-white, then the DU matrix under force_wv_mode=1, for the
+     record.
+  5. Stress coda if all green: three consecutive full-screen updates
+     back-to-back (the busy-pipeline case), dmesg tail after each --
+     "TCE underrun!" lines are the datum either way.
+
+Temps logged every draw. If the device wedges at ANY step, STOP: the
+step number is the datum, no retries within the session -- recovery
+gestures cost the operator's hands and the panel is irreplaceable.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_hw.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_hw.c
+@@ -359,13 +359,30 @@
+ 		}
+ 	}
+ 
+-	/* EPDC_FIFOCTRL (disabled) */
+-	reg_val =
+-	    ((100 << EPDC_FIFOCTRL_FIFO_INIT_LEVEL_OFFSET) &
++	/*
++	 * EPDC_FIFOCTRL
++	 *
++	 * The vendor's configuration, transcribed
++	 * (mxc_epdc_v2_fb.c:2443-2451): ENABLE_PRIORITY with
++	 * FIFO_INIT_LEVEL 0, FIFO_H_LEVEL 255, FIFO_L_LEVEL 254
++	 * = 0x8000FFFE, written unconditionally on every vendor init
++	 * path and for both SDDO bus widths.  The level fields'
++	 * semantics are undocumented outside the NXP-gated reference
++	 * manual; the field names (epdc_regs.h) and the shipped value
++	 * are all that is copied.  This driver used to write the
++	 * priority bit DISABLED with levels 100/200/100 (0x0064C864,
++	 * its own comment said "disabled"); on a 16-bit SDDO bus the
++	 * scan fetch runs at twice the per-SDCLK bandwidth that
++	 * configuration had ever carried, and the first session to
++	 * drive one hung the machine mid-draw on its second update
++	 * (libra2 round 4d, docs/kernel-boot-experiments.md section 24).
++	 */
++	reg_val = EPDC_FIFOCTRL_ENABLE_PRIORITY |
++	    ((0 << EPDC_FIFOCTRL_FIFO_INIT_LEVEL_OFFSET) &
+ 	     EPDC_FIFOCTRL_FIFO_INIT_LEVEL_MASK)
+-	    | ((200 << EPDC_FIFOCTRL_FIFO_H_LEVEL_OFFSET) &
++	    | ((255 << EPDC_FIFOCTRL_FIFO_H_LEVEL_OFFSET) &
+ 	       EPDC_FIFOCTRL_FIFO_H_LEVEL_MASK)
+-	    | ((100 << EPDC_FIFOCTRL_FIFO_L_LEVEL_OFFSET) &
++	    | ((254 << EPDC_FIFOCTRL_FIFO_L_LEVEL_OFFSET) &
+ 	       EPDC_FIFOCTRL_FIFO_L_LEVEL_MASK);
+ 	epdc_write(priv, EPDC_FIFOCTRL, reg_val);
+ 

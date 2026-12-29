@@ -1,0 +1,167 @@
+#!/bin/sh
+#
+# Mount the FAT partition and make the log directory, before syslogd starts.
+#
+# The FAT partition is the only part of the device readable from another
+# computer without a working system on it, so it is where the evidence goes
+# when a boot goes wrong.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+LOG_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}/log"
+BOOT_LOG="${LOG_DIR}/boot.log"
+DROPIN_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}"
+WIFI_DIR="${DROPIN_DIR}/${WIFI_CONF_SUBDIR}"
+WIFI_TEMPLATE=/usr/share/libra2-linux/wpa_supplicant.conf.example
+POWER_TEMPLATE=/usr/share/libra2-linux/power.conf.example
+
+say() {
+	printf 'libra2-logs: %s\n' "$*"
+}
+
+# How big boot.log is allowed to get before the last one is set aside.
+#
+# 262144 bytes and one generation, the number and the shape every log on this
+# device now uses: launcher.log's rotate() in libra2-session is the original,
+# powerd rotates power.log the same way, and round 67 gave the three boot-time
+# logs the same bound. Two lines a boot means this file will take years to
+# reach it; the point is that "years" is a number and "forever" was not.
+LOG_MAX_BYTES=262144
+
+# rotate - set boot.log aside when it has reached the bound.
+#
+# libra2-session's rotate(), copied rather than shared. These init scripts have
+# no library between them and should not grow one for six lines; what they have
+# instead is the same function with the same name in each of them, and this
+# comment naming where it came from.
+#
+# Tolerant of everything: a card that will not take the rename, a wc that
+# cannot read the file, a directory that went away between the check and the
+# move. None of them is a reason to fail a boot, so every path returns 0.
+rotate() {
+	[ -f "${BOOT_LOG}" ] || return 0
+	size="$(wc -c <"${BOOT_LOG}" 2>/dev/null || echo 0)"
+	case "${size}" in
+	'' | *[!0-9]*) return 0 ;;
+	esac
+	[ "${size}" -ge "${LOG_MAX_BYTES}" ] || return 0
+	if mv "${BOOT_LOG}" "${BOOT_LOG}.1" 2>/dev/null; then
+		say "boot.log had reached ${size} bytes, so it is now boot.log.1"
+	else
+		say "boot.log is ${size} bytes and could not be set aside - is the card read only?"
+	fi
+	return 0
+}
+
+# The WiFi config lives on the FAT partition so it can be written from any
+# computer over USB, with no shell and no network. Put the example there so
+# there is something to copy and edit; S40libra2-wifi does nothing at all until
+# a wpa_supplicant.conf sits next to it.
+install_wifi_template() {
+	mkdir -p "${WIFI_DIR}" || {
+		say "could not create ${WIFI_DIR}"
+		return 0
+	}
+	if [ ! -f "${WIFI_TEMPLATE}" ]; then
+		say "no WiFi template at ${WIFI_TEMPLATE}"
+		return 0
+	fi
+	dest="${WIFI_DIR}/wpa_supplicant.conf.example"
+	# Refresh it when the shipped one has changed, so a reflash updates the
+	# instructions, and leave the card alone when it has not.
+	if cmp -s "${WIFI_TEMPLATE}" "${dest}"; then
+		return 0
+	fi
+	if cp "${WIFI_TEMPLATE}" "${dest}"; then
+		say "installed ${dest}"
+	else
+		say "could not write ${dest}"
+	fi
+	return 0
+}
+
+# The power settings live at the top of the libra2-linux directory rather than
+# in a subdirectory of their own: there is one file, not a set. Same rule as
+# the WiFi template - the example goes on the card, power.conf never does, and
+# the device is happy with neither.
+install_power_template() {
+	if [ ! -f "${POWER_TEMPLATE}" ]; then
+		say "no power template at ${POWER_TEMPLATE}"
+		return 0
+	fi
+	dest="${DROPIN_DIR}/power.conf.example"
+	if cmp -s "${POWER_TEMPLATE}" "${dest}"; then
+		return 0
+	fi
+	if cp "${POWER_TEMPLATE}" "${dest}"; then
+		say "installed ${dest}"
+	else
+		say "could not write ${dest}"
+	fi
+	return 0
+}
+
+start() {
+	mkdir -p "${LOG_MOUNTPOINT}"
+
+	if mountpoint -q "${LOG_MOUNTPOINT}" 2>/dev/null; then
+		say "${LOG_MOUNTPOINT} already mounted"
+	elif mount -t vfat -o "${LOG_MOUNT_OPTIONS}" "${LOG_PART}" "${LOG_MOUNTPOINT}"; then
+		say "mounted ${LOG_PART} on ${LOG_MOUNTPOINT}"
+	else
+		# Loud, not silent: the path stays the same so syslogd still starts and
+		# the system still comes up, but the marker says the logs are on the
+		# rootfs and will be lost if the rootfs is reflashed.
+		say "FAILED to mount ${LOG_PART} on ${LOG_MOUNTPOINT}"
+		say "logging to the rootfs instead - these logs do not survive a reflash"
+		mkdir -p "${LOG_DIR}"
+		: >"${LOG_MOUNTPOINT}/${LOG_SUBDIR}/FAT-MOUNT-FAILED"
+		return 0
+	fi
+
+	mkdir -p "${LOG_DIR}"
+
+	# Drop-in authorised keys from the FAT partition: plug the device into a
+	# computer, drop a file in, reboot. Round 1 has no other way to install a
+	# key without a working shell.
+	if [ -f "${DROPIN_DIR}/authorized_keys" ]; then
+		mkdir -p /root/.ssh
+		cp "${DROPIN_DIR}/authorized_keys" /root/.ssh/authorized_keys
+		chmod 0700 /root/.ssh
+		chmod 0600 /root/.ssh/authorized_keys
+		say "installed authorized_keys from ${DROPIN_DIR}"
+	fi
+
+	install_wifi_template
+	install_power_template
+
+	# Before this boot's own two lines, so the file that is set aside is the
+	# one that filled up rather than one with a fresh header on the end.
+	rotate
+
+	{
+		echo "--------------------------------------------------------"
+		echo "libra2-linux boot at $(date) on $(uname -r)"
+	} >>"${BOOT_LOG}"
+}
+
+stop() {
+	if mountpoint -q "${LOG_MOUNTPOINT}" 2>/dev/null; then
+		sync
+		umount "${LOG_MOUNTPOINT}" && say "unmounted ${LOG_MOUNTPOINT}"
+	fi
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

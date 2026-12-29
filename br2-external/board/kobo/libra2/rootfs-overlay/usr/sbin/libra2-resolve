@@ -1,0 +1,228 @@
+#!/bin/sh
+#
+# libra2-resolve - turn a name on the local network into an address.
+#
+#   libra2-resolve NAME     prints one IPv4 address, or exits non-zero with
+#                           one line on stderr saying why not.
+#
+# WHY THIS EXISTS. musl's resolver speaks DNS and nothing else. A ".local"
+# name is not DNS: it is a question asked over multicast on the local link and
+# answered by whichever machine holds the name, and there is no NSS module
+# here to slip that in behind getaddrinfo - musl has no NSS at all, and even
+# where it does the module would have to be a shared library, which this
+# static rootfs cannot load. So a program that wants an address for
+# "max.local" has to ask for it, and this is the asking.
+#
+# WHAT DOES THE ASKING. avahi-resolve-host-name, which avahi ships for exactly
+# this and which reaches avahi-daemon over the system bus. This file is a
+# wrapper and nothing else: it bounds the wait, it takes the address out of
+# the answer, and it turns every other outcome into one sentence and a
+# non-zero status.
+#
+# HOW ITS CALLERS USE IT. Not as a resolver behind the C library, because it
+# cannot be one, but in front of curl:
+#
+#     ip="$(libra2-resolve max.local)" &&
+#         curl --resolve "max.local:80:${ip}" http://max.local/opds
+#
+# which is curl's own way of being told an answer rather than looking one up.
+# /usr/sbin/libra2-weather and /usr/sbin/libra2-update both do that for any
+# host whose name ends in ".local", and nothing else on this image opens a
+# socket (docs/apps.md).
+#
+# IT STARTS THE RESPONDER IF IT HAS TO, AND ROUND 28c IS WHY. avahi-daemon is
+# started by the DHCP client's own lease event, so by the time anybody asks for
+# a name it is normally there. When it is not, and the Wi-Fi link has an
+# address, this asks /usr/sbin/libra2-mdns for it and waits the helper's own
+# bound out before it looks anything up: a lookup is the one moment somebody is
+# waiting for the responder, and a refusal that could have been a start is not
+# a refusal worth printing. With no address on the link nothing is started,
+# because there would be nothing to publish and nothing to ask over.
+#
+# ONE ADDRESS AND IT IS IPv4. -4 is passed because this device has no IPv6
+# address on any network it has ever joined, and an address it cannot reach is
+# worse than no answer: curl would be handed it and would sit there.
+#
+# THE WAIT IS BOUNDED AND IT IS SHORT. An mDNS answer comes from a machine on
+# the same subnet and arrives in milliseconds; ${MDNS_RESOLVE_TIMEOUT_SECONDS}
+# is not a budget, it is the point past which nothing is going to answer. A
+# reader is waiting behind this for a page to fill. There is no timeout applet
+# in this busybox, so the bound is kept by hand, the way
+# /usr/share/udhcpc/default.script.d/50libra2-network-up keeps ntpd's: a small
+# killer subshell ends the lookup if it is still running, and the wait returns
+# either way. The on-demand start above is bounded by the same number the
+# helper's own start keeps, so the worst this can cost is that start and this
+# lookup, one after the other, and neither of them is unbounded.
+#
+# POSIX sh, busybox ash on the device.
+#
+# shellcheck source=/dev/null
+
+set -u
+
+LAYOUT="${LIBRA2_RESOLVE_LAYOUT:-/etc/libra2-linux/layout.conf}"
+
+die() {
+	printf 'libra2-resolve: %s\n' "$*" >&2
+	exit 1
+}
+
+[ -f "${LAYOUT}" ] || die "no layout.conf at ${LAYOUT}"
+. "${LAYOUT}"
+
+TOOL="${LIBRA2_RESOLVE_TOOL:-${MDNS_RESOLVE_TOOL}}"
+TIMEOUT="${LIBRA2_RESOLVE_TIMEOUT:-${MDNS_RESOLVE_TIMEOUT_SECONDS}}"
+
+# The daemon behind the tool, the helper that owns it, and the link it answers
+# on. Round 28c: a lookup is the one moment somebody is actually waiting for
+# the responder, so this asks for it rather than reporting its absence.
+DAEMON="${LIBRA2_RESOLVE_DAEMON:-${MDNS_DAEMON}}"
+HELPER="${LIBRA2_RESOLVE_HELPER:-${MDNS_HELPER}}"
+IFACE="${LIBRA2_RESOLVE_IFACE:-${WIFI_IFACE}}"
+
+# How long the on-demand start is given, a fifth of a second at a time.
+# ${MDNS_START_TRIES} is the helper's own bound for the same wait, so this is
+# the same two seconds asked twice rather than a second number to keep in step.
+START_TRIES="${LIBRA2_RESOLVE_START_TRIES:-${MDNS_START_TRIES}}"
+
+usage() {
+	cat <<'EOF'
+usage: libra2-resolve NAME
+
+Prints the IPv4 address of NAME on the local network, one line, nothing else.
+Exits non-zero with one sentence on stderr when there is no answer: the name
+is not on this network, nothing is announcing it, or this device is not
+listening for announcements because Wi-Fi is off.
+
+Meant to be read into a variable and handed to curl as --resolve, which is how
+this device reaches a ".local" address at all.
+EOF
+}
+
+name="${1:-}"
+case "${name}" in
+'')
+	usage >&2
+	exit 1
+	;;
+-h | --help | help)
+	usage
+	exit 0
+	;;
+# A name that is really a flag would reach avahi-resolve's own option parser
+# and be acted on. The same guard /usr/sbin/libra2-wifi puts in front of an
+# SSID, for the same reason.
+-*)
+	die "\"${name}\" starts with a dash, so it would be read as an option, not a name"
+	;;
+esac
+
+[ -x "${TOOL}" ] ||
+	die "this device cannot look up names on the local network. (There is no executable at ${TOOL})"
+
+# ---------------------------------------------------------------------------
+# The responder, on demand
+# ---------------------------------------------------------------------------
+#
+# ROUND 28c. Until this round a lookup asked the tool and reported whatever
+# came back, and what came back on the bench was
+#
+#     Failed to create client object: Daemon not running
+#
+# on a reader's screen, under a catalogue that would not open. Two things are
+# wrong with that. It is not a sentence for a reader: "client object" is a
+# libavahi internal and "the daemon" is a thing this device is supposed to look
+# after itself. And it is a refusal where there was a fix: the responder had
+# not been started because the DHCP lease arrived after the wait that used to
+# start it, and starting it here takes about a fifth of a second.
+#
+# So: if there is an address on the Wi-Fi link and no daemon, ask the helper
+# for one and wait its own bound out. With no address there is nothing to
+# publish and nothing to ask with, so nothing is started and the sentence at
+# the bottom says which of the two it was.
+
+# daemon_running - avahi's own answer. "-c" reads its pidfile at its own
+# compiled-in path and signals the process, which is what libra2-mdns and
+# S47libra2-bluetooth both ask.
+daemon_running() {
+	[ -n "${DAEMON}" ] || return 1
+	[ -x "${DAEMON}" ] || return 1
+	"${DAEMON}" -c >/dev/null 2>&1
+}
+
+# The address udhcpc gave the Wi-Fi interface, or nothing. The same read
+# /usr/sbin/libra2-share-wifi and /etc/init.d/S40libra2-wifi do, written out
+# again here rather than shared: this file has to work when the rest does not.
+iface_ipv4() {
+	ifconfig "${IFACE}" 2>/dev/null |
+		sed -n 's/.*inet addr:\([0-9][0-9.]*\).*/\1/p' | head -n 1
+}
+
+# A fifth of a second where busybox carries the applet and a whole one where it
+# does not. Bounded by ${START_TRIES}.
+nap() {
+	usleep 200000 2>/dev/null || sleep 1
+}
+
+link_address="$(iface_ipv4)"
+if ! daemon_running && [ -n "${link_address}" ] && [ -n "${HELPER}" ] &&
+	[ -x "${HELPER}" ]; then
+	"${HELPER}" start >/dev/null 2>&1 || true
+	tries=0
+	while [ "${tries}" -lt "${START_TRIES}" ]; do
+		daemon_running && break
+		nap
+		tries=$((tries + 1))
+	done
+fi
+
+out="$(mktemp 2>/dev/null)" || die "could not make a temporary file"
+err="${out}.err"
+# shellcheck disable=SC2064  # the paths are wanted now, not at trap time
+trap "rm -f '${out}' '${err}'" EXIT INT TERM
+
+"${TOOL}" -4 "${name}" >"${out}" 2>"${err}" &
+lookup_pid=$!
+(
+	sleep "${TIMEOUT}"
+	kill "${lookup_pid}" 2>/dev/null
+) &
+killer_pid=$!
+
+wait "${lookup_pid}"
+lookup_status=$?
+kill "${killer_pid}" 2>/dev/null
+
+# The answer is "NAME<TAB>ADDRESS", one line per address. The first is taken
+# and the rest are not looked at: a host with two addresses on one link is a
+# machine with two cards on the same network, and curl is being told one.
+address="$(awk 'NF >= 2 { print $2; exit }' "${out}" 2>/dev/null)"
+
+if [ -n "${address}" ]; then
+	printf '%s\n' "${address}"
+	exit 0
+fi
+
+# Everything else is one sentence, and it names what is actually wrong. The
+# tool's own complaint is carried in the brackets because "Timeout reached" and
+# "Invalid host name" are different problems for whoever is reading this.
+reason="$(head -n 1 "${err}" 2>/dev/null | tr -d '\r')"
+if [ "${lookup_status}" -ne 0 ] && [ -z "${reason}" ]; then
+	reason="nothing answered within ${TIMEOUT}s"
+fi
+
+# EXCEPT WHEN THERE IS NO DAEMON, and then the reason is this device's own
+# state rather than the tool's. Round 28c: the block above has already asked
+# for a responder if one could be started, so reaching here with none means
+# either the link has no address or the responder would not come up, and both
+# of those are sentences a reader can act on. "Failed to create client object"
+# is not one.
+if ! daemon_running; then
+	if [ -z "${link_address}" ]; then
+		reason="this device has no address on ${IFACE}, so it is not listening for names. Turn Wi-Fi on"
+	else
+		reason="${IFACE} is ${link_address}, but the name service on this device would not start"
+	fi
+fi
+
+die "${name} could not be found on this network. (${reason:-no address came back})"

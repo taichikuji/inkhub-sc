@@ -1,0 +1,3726 @@
+// libra2-linux launcher v2 - the window, and which screen it is showing.
+//
+// The reviewed design is docs/design/6b, rebuilt round 6d so that both bars
+// are working chrome in Nickel's idiom rather than a place to print the build
+// number. The rule it is built on is unchanged: every setting has exactly one
+// home. Device controls are reached through the top bar,
+// which is Nickel's own route (IMG_2517 into IMG_2499); the bottom bar is
+// navigation and nothing else.
+//
+// Round 6e settles how parity and honesty share the work, and it settles it
+// differently from 6d.
+//
+// PARITY COMES FIRST. The design matches Nickel completely - every icon Nickel
+// has in the top bar, every item it has in the bottom one, a card under every
+// icon, and every control drawn in the ordinary live style whatever this build
+// can currently do with it. Round 6d had a second tone for that: ink meant
+// live, a secondary grey meant nothing drives it yet, and a grey control took
+// no press at all. That tone is GONE. It turned the bar into an inventory of
+// what was missing, when a stock device's bar is six identical controls, and
+// it decided in the UI what only the device can answer.
+//
+// HONESTY MOVES INTO THE WORDS. Nothing is dimmed and nothing is left out; the
+// cards say plainly what does and does not work yet, and a control that has no
+// backend is drawn normally and is simply inert until one arrives. The one
+// mark that survives is the slash on a radio that is off, which is Nickel's
+// own and says a true thing about a state the device reports.
+
+import { Theme, Appearance } from "theme.slint";
+import { StatusBar, NavBar, Pill, QuickCard, LightControls, PageHead } from "chrome.slint";
+import { BatteryGauge, IcChargeBolt, IcSun, IcSunRays, IcMoon, IcChevronDown, IcWifi, IcLock, IcTick, IcBluetooth } from "icons.slint";
+import {
+    AppRow, AppOffer, NetEntry, BtEntry, FileEntry, WeatherDay, PlaceHit, ZoneRow,
+    SearchRow,
+    HomeBook,
+    HomeScreen, AppsScreen, ManageScreen, ConfirmDelete,
+    SettingsScreen, CloudScreen, FrontlightScreen, NaturalScreen, LockScreen, WelcomeScreen, SetupLayoutScreen, AddBooksScreen, SetupBar, WifiScreen, WifiJoinScreen,
+    WifiEditScreen, BluetoothScreen,
+    PowerScreen, DeviceScreen, HomeAppearanceScreen, SleepAppearanceScreen, AboutScreen, LanguageScreen,
+    TerminalScreen, WeatherScreen, WeatherSetupScreen,
+    TimeScreen, TimeZoneScreen, TimeSetScreen, UpdateScreen, AddAppsScreen,
+    ReturnScreen,
+    UsbScreen, ShareScreen, SyncScreen, AccountsScreen, TransferScreen, DeveloperScreen, HandoverScreen,
+} from "screens.slint";
+import {
+    KeyCap, Keyboard, RenameSheet, PlaceSheet, WifiLoginScreen, SearchScreen,
+} from "keyboard.slint";
+// My Library, round 23. Its own file rather than another two thousand lines in
+// screens.slint: this is one screen with two views, four tabs, four menus and
+// two sheets, and every coordinate in it was measured off one set of captures.
+import {
+    LibraryRow, MenuRow, LibraryScreen, DetailsSheet, AddBooksSheet,
+    GetBooksScreen,
+} from "library.slint";
+
+export { AppRow, AppOffer, NetEntry, BtEntry, FileEntry, WeatherDay, PlaceHit, ZoneRow, SearchRow, KeyCap }
+
+// Exported so the preview harness can flip the palette without a device, and
+// so Rust could persist it across a reboot later. Appearance is deliberately
+// the ONLY global exported: see theme.slint for what exporting Theme did to
+// the embedded font sizes.
+export { Appearance }
+
+// --- the quick-settings cards ----------------------------------------------
+//
+// Every icon in the top bar drops one of these, which is Nickel's own idiom:
+// a bordered card hanging under the icon you tapped with a notch pointing up
+// at it (IMG_2499 frontlight, IMG_2518 Wi-Fi, IMG_2522 sync, IMG_2523
+// bluetooth). Round 6d built exactly one of them, for the frontlight, and the
+// sun was the only glyph in the bar that did anything. Round 6e is the rest of
+// the bar, and the card itself is written ONCE here rather than six times.
+//
+// What each card contains is decided per icon and argued in its own comment.
+// What they all share - where the card sits, how wide it is, where the notch
+// points, and what does and does not dismiss it - is decided here and only
+// here.
+
+// THE CARD ITSELF IS ui/chrome.slint's `QuickCard` SINCE ROUND 48, unchanged
+// in the move: an app draws the frontlight sheet on the same card, and this
+// file is not one an app's root can import. Its three geometry rules and the
+// notch are argued where it now lives.
+
+// One row of a card that ends in a link out: a hairline across the full width
+// and a word under it. Written once because five of the six cards end this
+// way, and because the touch target has to be bigger than the word every time.
+component CardLink inherits Rectangle {
+    in property <string> label;
+    in property <length> row-y;
+    /// How tall the band is. 92 for the five cards that were drawn before the
+    /// panel was measured against a capture; 116 on the Wi-Fi panel, which is
+    /// what stock's own is (fb-121512: the rule at y 960, the card's bottom
+    /// border at 1076). The word sits on the band's own centre either way, so
+    /// one number moves it and everything under it.
+    in property <length> band-h: 92px;
+    callback pressed();
+
+    x: 0;
+    y: root.row-y;
+    width: Theme.card-w;
+    height: root.band-h;
+    background: transparent;
+
+    // Inside the border, for RadioHead's reason and off the same capture.
+    Rectangle {
+        x: Theme.card-border; y: 0;
+        width: parent.width - 2 * Theme.card-border;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+
+    // Sloped, because every one of these is a word you press: "Wi Fi
+    // Settings", "Bluetooth Settings", "Learn more" (IMG_2499, IMG_2523,
+    // IMG_2645). Round 9e shipped the face they were always meant to be in.
+    // A LABEL: "Wi Fi Settings", "Learn more", "Power settings".
+    Text {
+        x: Theme.card-pad;
+        y: 26px + (root.band-h - 92px) / 2;
+        width: Theme.card-inner;
+        text: root.label;
+        font-family: Theme.face-serif-italic;
+        font-size: 32px;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// The header row a radio card opens with: a switch, then the radio's name and
+// state in caps (IMG_2518, IMG_2523). Stock writes "WI FI: ENABLED" and
+// "BLUETOOTH ® DISABLED"; the register is stock's, the wording is ours.
+//
+// The switch is a plain live Pill in both states. An off radio is drawn as an
+// off switch, not as a dimmed one, and it takes the press either way.
+component RadioHead inherits Rectangle {
+    in property <string> name;
+    in-out property <bool> on: false;
+    /// How tall the band is, and the switch and the words stay on its centre.
+    /// 104 is what the Bluetooth card was drawn to; 116 is stock's own Wi-Fi
+    /// panel, measured off fb-121512 - the card's top border at y 139, the
+    /// rule under this band at 255, the switch's ink from 174 to 221 and so
+    /// centred on 197.5 against the band's own 197.
+    in property <length> band-h: 104px;
+    callback toggled();
+
+    x: 0;
+    y: 0;
+    width: Theme.card-w;
+    height: root.band-h;
+    background: transparent;
+
+    Pill {
+        x: Theme.card-pad;
+        y: 27px + (root.band-h - 104px) / 2;
+        on <=> root.on;
+        toggled => { root.toggled(); }
+    }
+
+    // A LABEL, composed of the radio's name and its state, running from the
+    // switch to the card's own padding.
+    Text {
+        x: Theme.card-pad + 96px + 26px;
+        y: 36px + (root.band-h - 104px) / 2;
+        width: Theme.card-w - (Theme.card-pad + 96px + 26px) - Theme.card-pad;
+        text: root.name + (root.on ? ": ENABLED" : ": DISABLED");
+        font-family: Theme.face-sans;
+        font-size: 30px;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // INSIDE THE BORDER, not over it: stock's own runs 303 to 1226 against an
+    // outline whose ink is 300 to 302 and 1227 to 1229 (fb-121512).
+    Rectangle {
+        x: Theme.card-border;
+        y: parent.height - 1px;
+        width: parent.width - 2 * Theme.card-border;
+        height: Theme.hairline;
+        background: Theme.grey-rule;
+    }
+}
+
+// A line of running text inside a card. Ink, not a secondary grey: stock's own
+// card copy is ink (IMG_2522), and this tree no longer has a tone that means
+// "unavailable".
+// A RUNNING LINE, and the element the photograph of build 283 was about: it
+// carried no width and no wrap, so "No networks found. Move closer to your
+// router and try again." was drawn on one line straight out of the card's
+// right edge and cut by the panel.
+//
+// The width is the card's own inner column and the wrap is word-wrap, so the
+// sentence folds inside the card. WHAT USES ONE MUST LET IT GROW: a caller
+// that lays a card out around this has to take its height from the element
+// rather than from a line count. WifiCard does, and its comment says how.
+component CardLine inherits Text {
+    x: Theme.card-pad;
+    width: Theme.card-inner;
+    font-family: Theme.face-serif;
+    font-size: 32px;
+    color: Theme.ink;
+    wrap: word-wrap;
+}
+
+// --- frontlight -------------------------------------------------------------
+
+// The card the sun drops (IMG_2499), unchanged from round 6d apart from the
+// AUTO switch and the bedtime row, which were drawn in the unavailable grey
+// and are now drawn live like everything else.
+//
+// Contents and order are Nickel's: Brightness, the value on its own line, a
+// slider with a small sun and a large sun at its ends, a hairline, Natural
+// light with the word AUTO and a pill to its right, a warmth slider from sun
+// to moon, Bedtime with a time and a chevron, a hairline, and Learn more.
+component FrontlightCard inherits Rectangle {
+    in property <length> charge-space: 0px;
+    in-out property <bool> frontlight-on;
+    in-out property <float> brightness;
+    in-out property <float> warmth;
+    in property <bool> warmth-available: false;
+    // The AUTO switch. Nothing schedules warmth against sunset yet, because
+    // that needs a clock this device does not have - the RTC is unset and
+    // there is no NTP client in the image. The switch is still drawn and wired
+    // exactly as stock draws it and it takes the press; what it will drive
+    // arrives with the clock.
+    in-out property <bool> natural-light-auto: false;
+    /// The bedtime the schedule runs to, as the clock preference writes it.
+    in property <string> bedtime: "";
+
+    callback dismissed();
+    callback natural-light-changed();
+    callback go(string);
+    callback light-changed();
+    // The pair the knob is on mid-drag. Not written back into the card's own
+    // properties: see FrontlightScreen.dragging-light for why that matters to
+    // the size of the repaint.
+    callback dragging-light(float, float);
+
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+
+    QuickCard {
+        anchor: Theme.bar-slot-light - root.charge-space;
+        card-h: 600px;
+        dismissed => { root.dismissed(); }
+
+        // --- the frontlight's own controls ---------------------------------
+        //
+        // ui/chrome.slint's, since round 48, on the coordinates this card drew
+        // them on: Brightness, the value, the slider, the hairline, Natural
+        // light with AUTO and its pill, and the warmth track or the sentence
+        // that says why there is not one. An app draws the same component in
+        // the same card, so there is one frontlight sheet on this device.
+        LightControls {
+            x: 0;
+            y: 0;
+            frontlight-on <=> root.frontlight-on;
+            brightness <=> root.brightness;
+            warmth <=> root.warmth;
+            warmth-available: root.warmth-available;
+            natural-light-auto <=> root.natural-light-auto;
+            light-changed => { root.light-changed(); }
+            natural-light-changed => { root.natural-light-changed(); }
+            dragging-light(b, w) => { root.dragging-light(b, w); }
+        }
+
+        // --- bedtime -------------------------------------------------------
+        // Drawn live, in ink, and inert, exactly as the Frontlight page draws
+        // the same row. The time is a placeholder until there is a scheduler
+        // to honour it.
+        // A LABEL, bounded by the time beside it.
+        Text {
+            x: Theme.card-pad;
+            y: 432px;
+            width: 190px - Theme.row-gap;
+            text: "Bedtime:";
+            font-family: Theme.face-serif;
+            font-size: 36px;
+            color: Theme.ink;
+            overflow: elide;
+        }
+
+        // A VALUE, one line, in the room before the chevron.
+        Text {
+            x: Theme.card-pad + 190px;
+            y: 436px;
+            width: 130px;
+            text: root.bedtime;
+            font-family: Theme.face-sans;
+            font-size: 32px;
+            color: Theme.ink;
+            overflow: elide;
+        }
+
+        // 330, not the 300 it was: "9:00 PM" is wider than the "--:--" that
+        // used to sit here and reached under the glyph.
+        IcChevronDown {
+            x: Theme.card-pad + 330px;
+            y: 430px;
+            size: 40px;
+            tone: Theme.ink;
+        }
+
+        // The row drops the schedule's own page (round 53), as the
+        // Frontlight page's row does.
+        TouchArea {
+            x: Theme.card-pad;
+            y: 424px;
+            width: Theme.card-inner;
+            height: 60px;
+            clicked => { root.go("natural"); }
+        }
+
+        // Nickel links out to its help site here. There is no help site, so
+        // this goes to the page that actually explains this device's
+        // frontlight: two channels, which one is warm, and why nothing here
+        // can be scheduled.
+        //
+        // Nickel sets this line in italic. This image carries three faces and
+        // all three are regular, so font-italic here would be a property that
+        // changes nothing on the glass - the same silent lie as a dead
+        // control, and it was in this file for one render before it came out.
+        // A fourth face costs about 350 KB of a 222 MB partition for one word,
+        // and that is a trade for a later round to make deliberately.
+        CardLink {
+            row-y: 500px;
+            label: "Learn more";
+            pressed => { root.go("frontlight"); }
+        }
+    }
+}
+
+// --- Wi-Fi ------------------------------------------------------------------
+
+// The panel the fan drops, and stock's own is IMG_2645 and fb-121512: the pill
+// and the radio's state in caps, the networks in range under it drawn exactly
+// as the Join page draws them, and "Wi Fi Settings" at the foot. Every band and
+// every column below is measured off fb-121512, which is stock's panel captured
+// on the bench with the same four networks in the room.
+//
+// IT ASKS WHEN IT OPENS, and that is round 9d-2. Round 9d drew a list here and
+// wired the rows, and nothing ever started a scan for it: this panel is opened
+// by the status bar, which sets `open-card` and cannot spawn a helper, so the
+// card came down showing whatever the last visit to the Wi-Fi page had left
+// behind - on most devices nothing at all. `wifi_panel_arrived` in src/main.rs
+// is the missing half. The connected network is on the glass in the frame the
+// panel opens, out of `status`; the rest arrive when the scan does, in one
+// partial repaint.
+//
+// Direct Connect/Disconnect actions share Bluetooth's row rhythm and touch
+// targets. The same NetEntry model feeds the quick card and network page.
+component WifiCard inherits Rectangle {
+    in property <length> charge-space: 0px;
+    in-out property <bool> on: false;
+    in property <[NetEntry]> networks;
+    in property <string> notice: "";
+    in property <bool> busy: false;
+    in property <string> joining: "";
+    in property <bool> disconnecting: false;
+    callback dismissed();
+    callback go(string);
+    callback toggled();
+    callback picked(int);
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+    property <length> head-h: 117px;
+    property <length> row-h: 137px;
+    property <length> foot-h: 116px;
+    property <length> note-h: root.notice == "" || root.shown == 0 ? 0px : 100px;
+    property <int> max-rows: max(0, floor((Theme.page-h - Theme.nav-h - Theme.margin
+        - Theme.card-top - root.head-h - root.foot-h - (root.notice == "" ? 0px : 100px)) / root.row-h));
+    property <int> shown: root.on ? min(root.networks.length, root.max-rows) : 0;
+    property <length> body-h: root.shown == 0 ? max(root.row-h, empty-note.preferred-height + 52px) : root.shown * root.row-h;
+    QuickCard {
+        anchor: Theme.bar-slot-wifi - root.charge-space;
+        card-h: root.head-h + root.body-h + root.note-h + root.foot-h;
+        dismissed => { root.dismissed(); }
+        RadioHead {
+            name: "WI-FI";
+            band-h: root.head-h;
+            on <=> root.on;
+            toggled => { root.toggled(); }
+        }
+        empty-note := CardLine {
+            visible: root.shown == 0;
+            y: root.head-h + 26px;
+            text: root.notice != "" ? root.notice
+                : !root.on ? "Turn on Wi-Fi to find a network."
+                : "No networks found. Scan again in Wi-Fi settings.";
+        }
+        for net[i] in root.networks: Rectangle {
+            x: Theme.card-border;
+            y: root.head-h + i * root.row-h;
+            width: Theme.card-w - 2 * Theme.card-border;
+            height: root.row-h;
+            visible: i < root.shown;
+            background: transparent;
+            IcWifi {
+                x: Theme.card-pad;
+                y: (parent.height - 58px) / 2;
+                size: 58px;
+                tone: Theme.ink;
+                bars: net.bars;
+            }
+            Text {
+                x: Theme.card-pad + 80px;
+                y: 22px;
+                width: parent.width - 2 * Theme.card-pad - 280px;
+                height: 48px;
+                text: net.name;
+                font-family: Theme.face-serif;
+                font-size: 34px;
+                color: Theme.ink;
+                overflow: elide;
+            }
+            Text {
+                x: Theme.card-pad + 80px;
+                y: 78px;
+                width: parent.width - 2 * Theme.card-pad - 280px;
+                text: root.joining == net.name ? "Connecting..."
+                    : net.connected ? (root.disconnecting ? "Disconnecting..." : "Connected")
+                    : net.known ? "Saved · Not connected"
+                    : net.secure ? "Password required" : "Open network";
+                font-family: Theme.face-sans;
+                font-size: 26px;
+                color: Theme.ink;
+                overflow: elide;
+            }
+            Rectangle {
+                x: parent.width - Theme.card-pad - 194px;
+                y: (parent.height - 76px) / 2;
+                width: 194px;
+                height: 76px;
+                border-width: 2px;
+                border-color: Theme.ink;
+                border-radius: 8px;
+                background: action.pressed ? Theme.ink : Theme.paper;
+                Text {
+                    width: parent.width; height: parent.height;
+                    overflow: elide;
+                    text: root.joining == net.name || (net.connected && root.disconnecting)
+                        ? "Please wait" : net.connected ? "Disconnect" : "Connect";
+                    font-family: Theme.face-sans;
+                    font-size: 27px;
+                    color: action.pressed ? Theme.paper : Theme.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                action := TouchArea {
+                    enabled: !root.busy;
+                    clicked => { root.picked(i); }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.grey-rule;
+            }
+        }
+        if root.note-h > 0px: Text {
+            x: Theme.card-pad;
+            y: root.head-h + root.body-h + 16px;
+            width: Theme.card-inner;
+            height: root.note-h - 24px;
+            text: root.notice;
+            font-family: Theme.face-sans;
+            font-size: 26px;
+            color: Theme.ink;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+        CardLink {
+            row-y: root.head-h + root.body-h + root.note-h;
+            band-h: root.foot-h;
+            label: root.networks.length > root.shown && root.on
+                ? "All networks & Wi-Fi settings" : "Wi-Fi settings";
+            pressed => { root.go("wifi"); }
+        }
+    }
+}
+
+// --- bluetooth --------------------------------------------------------------
+
+// Saved accessories and direct actions, refreshed on opening without discovery.
+component BluetoothCard inherits Rectangle {
+    in property <length> charge-space: 0px;
+    in-out property <bool> on: false;
+    in property <[BtEntry]> devices;
+    in property <bool> busy: false;
+    in property <bool> loading: false;
+    in property <string> notice;
+    callback dismissed();
+    callback go(string);
+    callback toggled();
+    callback picked(int);
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+    property <length> head-h: 117px;
+    property <length> row-h: 137px;
+    property <length> foot-h: 116px;
+    property <length> note-h: root.notice == "" ? 0px : 100px;
+    property <int> max-rows: max(0, floor((Theme.page-h - Theme.nav-h - Theme.margin
+        - Theme.card-top - root.head-h - root.foot-h - root.note-h) / root.row-h));
+    property <int> shown: root.on ? min(root.devices.length, root.max-rows) : 0;
+    property <length> body-h: max(1, root.shown) * root.row-h;
+    QuickCard {
+        anchor: Theme.bar-slot-bt - root.charge-space;
+        card-h: root.head-h + root.body-h + root.note-h + root.foot-h;
+        dismissed => { root.dismissed(); }
+        RadioHead {
+            name: "BLUETOOTH";
+            band-h: root.head-h;
+            on <=> root.on;
+            toggled => { root.toggled(); }
+        }
+        if root.shown == 0: CardLine {
+            y: root.head-h + 30px;
+            text: !root.on ? "Turn on Bluetooth to connect an accessory."
+                : root.loading ? "Checking saved devices..."
+                : "No saved devices. Add headphones or a speaker in Settings.";
+        }
+        for device[i] in root.devices: Rectangle {
+            x: Theme.card-border;
+            y: root.head-h + i * root.row-h;
+            width: Theme.card-w - 2 * Theme.card-border;
+            height: root.row-h;
+            visible: i < root.shown;
+            background: transparent;
+            IcBluetooth {
+                x: Theme.card-pad;
+                y: (parent.height - 48px) / 2;
+                size: 48px;
+                tone: Theme.ink;
+            }
+            Text {
+                x: Theme.card-pad + 80px;
+                y: 22px;
+                width: parent.width - 2 * Theme.card-pad - 280px;
+                height: 48px;
+                text: device.name;
+                font-family: Theme.face-serif;
+                font-size: 34px;
+                color: Theme.ink;
+                overflow: elide;
+            }
+            Text {
+                x: Theme.card-pad + 80px;
+                y: 78px;
+                width: parent.width - 2 * Theme.card-pad - 280px;
+                text: device.state == "Paired" ? "Saved · Not connected" : device.state;
+                font-family: Theme.face-sans;
+                font-size: 26px;
+                color: Theme.ink;
+                overflow: elide;
+            }
+            Rectangle {
+                x: parent.width - Theme.card-pad - 194px;
+                y: (parent.height - 76px) / 2;
+                width: 194px;
+                height: 76px;
+                border-width: 2px;
+                border-color: Theme.ink;
+                border-radius: 8px;
+                background: action.pressed ? Theme.ink : Theme.paper;
+                Text {
+                    overflow: elide;
+                    text: device.working ? "Please wait" : device.state == "Connected" ? "Disconnect" : "Connect";
+                    font-family: Theme.face-sans;
+                    font-size: 27px;
+                    color: action.pressed ? Theme.paper : Theme.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                action := TouchArea {
+                    enabled: !root.busy && !device.working;
+                    clicked => { root.picked(i); }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.grey-rule;
+            }
+        }
+        if root.notice != "": Text {
+            x: Theme.card-pad;
+            y: root.head-h + root.body-h + 16px;
+            width: Theme.card-inner;
+            height: root.note-h - 24px;
+            text: root.notice;
+            font-family: Theme.face-sans;
+            font-size: 26px;
+            color: Theme.ink;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+        CardLink {
+            row-y: root.head-h + root.body-h + root.note-h;
+            band-h: root.foot-h;
+            label: root.devices.length > root.shown && root.on ? "All devices & Bluetooth Settings" : "Bluetooth Settings";
+            pressed => { root.go("bluetooth"); }
+        }
+    }
+}
+
+// --- battery ----------------------------------------------------------------
+
+// Stock has no battery card - its gauge is an indicator and nothing more - so
+// this is the one card whose contents are ours rather than Nickel's. It holds
+// what the gauge actually knows and not one field more, all of it from the
+// SAME sysfs::find_battery read that fills the bar's gauge and the Power page:
+// the percentage, the pack's own status word, and the remaining-time estimate
+// when the driver gives enough to compute one. No second reader, and nothing
+// invented - every value here is empty until Rust has been to /sys.
+//
+// The link goes to Power, which is where the fuller story lives.
+//
+// IT ALSO COMES UP BY ITSELF NOW. docs/apps.md section 7 gives the launcher a
+// low-battery warning to draw, and this is where it is drawn: the reader is
+// told the battery is low over the charge, the state and the estimate that say
+// how low, on a surface a tap outside puts away. A warning that cannot be
+// dismissed is a device that cannot be used, and powerd does not raise the same
+// percentage twice, so dismissing is safe. See src/power.rs.
+component BatteryCard inherits Rectangle {
+    /// Percentage, or below zero for "no gauge". The bar draws no glyph at all
+    /// in that case, so this card cannot normally be opened without a gauge -
+    /// but it renders correctly if it is, and the preview harness shoots it.
+    in property <int> battery: -1;
+    /// The `status` attribute verbatim: Charging, Discharging, Full, Not
+    /// charging, Unknown. Empty until Rust has looked.
+    in property <string> battery-status: "";
+    in property <string> runtime: "";
+    /// Why the card came up by itself: libra2-powerd has published a
+    /// low-battery warning (docs/apps.md section 7). Empty the rest of the
+    /// time, and the card is then exactly the card it has always been - which
+    /// is why the three rows move rather than being laid out around a line that
+    /// is nearly always absent.
+    in property <string> low: "";
+    callback dismissed();
+    callback go(string);
+
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: transparent;
+
+    // What the warning costs the card when it is up: one line's height, and
+    // everything under the heading moves down by it. The sentence sits under
+    // the heading rather than at the foot because it is the REASON the card is
+    // on the glass, and a reason printed after the numbers it explains is a
+    // footnote.
+    property <length> shift: root.low == "" ? 0px : 66px;
+
+    QuickCard {
+        anchor: Theme.bar-slot-batt;
+        card-h: 392px + root.shift;
+        dismissed => { root.dismissed(); }
+
+        // A LABEL.
+        Text {
+            x: Theme.card-pad;
+            y: 30px;
+            width: Theme.card-inner;
+            text: "Battery";
+            font-family: Theme.face-serif;
+            font-size: 42px;
+            color: Theme.ink;
+            overflow: elide;
+        }
+
+        if root.low != "": Text {
+            x: Theme.card-pad;
+            y: 88px;
+            width: Theme.card-w - 2 * Theme.card-pad;
+            text: root.low;
+            font-family: Theme.face-sans;
+            font-size: 30px;
+            color: Theme.ink;
+            wrap: word-wrap;
+        }
+
+        BatteryGauge {
+            x: Theme.card-pad; y: 100px + root.shift;
+            size: 112px; percent: root.battery; status: root.battery-status;
+        }
+        Text {
+            x: Theme.card-pad + 138px; y: 108px + root.shift;
+            width: Theme.card-inner - 138px;
+            text: root.battery >= 0 ? min(root.battery, 100) + "%" : "Unavailable";
+            font-family: Theme.face-sans; font-size: 42px; color: Theme.ink;
+            overflow: elide;
+        }
+        Text {
+            x: Theme.card-pad + 138px; y: 164px + root.shift;
+            width: Theme.card-inner - 138px;
+            text: root.battery-status == "Full" ? "Fully charged"
+                : root.battery-status == "Discharging" ? "On battery"
+                : root.battery-status == "Not charging" ? "Charging paused"
+                : root.battery-status == "Charging" ? "Charging" : "Status unavailable";
+            font-family: Theme.face-sans; font-size: 30px; color: Theme.ink;
+            overflow: elide;
+        }
+        Text {
+            x: Theme.card-pad; y: 236px + root.shift;
+            width: Theme.card-inner;
+            text: root.battery-status == "Charging" ? "Connected to power"
+                : root.battery-status == "Full" ? "Ready to unplug"
+                : root.battery-status == "Not charging" ? "Connected; battery is not charging"
+                : root.runtime != "discharging" && root.battery-status == "Discharging"
+                    ? root.runtime + " remaining" : "";
+            font-family: Theme.face-sans; font-size: 28px; color: Theme.ink;
+            overflow: elide;
+        }
+
+        CardLink {
+            row-y: 300px + root.shift;
+            label: "Power settings";
+            pressed => { root.go("power"); }
+        }
+    }
+}
+
+// --- sync and search, and why there is no card for either any more ----------
+//
+// There were two more cards here, and both are deleted rather than left beside
+// a page that does the thing they apologised for.
+//
+// SyncCard said "There is no account here, so nothing syncs" and pointed at My
+// Library, which was true of a device with no updater on it. Round 9c gave the
+// glyph a real job - it is Software update now, docs/apps.md section 13 - and
+// a card explaining that nothing syncs, over a page that fetches and installs
+// releases, would be the launcher contradicting itself.
+//
+// SearchCard said "No index yet, so there is nothing to search". Round 9b
+// built the index. The magnifier opens the search page, and the words that
+// explained the absence went with the absence.
+//
+// Both glyphs still take the press, both are still full ink, and neither drops
+// anything: they navigate, which is what the two rows of a settings list they
+// replace would have done.
+
+export component MainWindow inherits Window {
+    width: Theme.page-w;
+    height: Theme.page-h;
+    background: Theme.paper;
+
+    // Named explicitly so the compiler never reaches for a font off the build
+    // host: what gets embedded must be decided by this repo, not by whichever
+    // machine ran the build.
+    default-font-family: "Noto Serif";
+    default-font-size: 40px;
+
+    // --- state, all owned by Rust ------------------------------------------
+    in-out property <string> screen: "home";
+    // THE MARKER'S CHARGE, for five seconds after it snaps on (Paper Pure,
+    // 23 September 2026). Stock shows it briefly where the pen attaches; the
+    // session sets these from the charger's own power supply. Off on every
+    // board without a pen charger.
+    in-out property <bool> pen-notice: false;
+    in-out property <int> pen-level: -1;
+    in-out property <bool> pen-charging: false;
+    // Which quick-settings card is down, by the name of the icon that drops
+    // it: "light", "wifi", "bt", "batt", "sync", "find", or "" for none.
+    //
+    // One string rather than six booleans, because the cards are mutually
+    // exclusive and six flags would be six chances to leave two of them true
+    // at once. It is also the one property a nav tap has to clear, whichever
+    // card is open.
+    in-out property <string> open-card: "";
+    /// Which screen the magnifier was tapped on, so back goes there rather
+    /// than to a fixed page. Written by Rust when the page is opened, for the
+    /// same reason the terminal's origin is: the magnifier is on every screen.
+    in-out property <string> search-from: "home";
+
+    /// My Apps' rows, ALREADY CUT TO THE TAB AND THE PAGE by `apps::publish`
+    /// (round 40d), exactly as My Library's rows are. What is on the glass is
+    /// what Rust decided is on the glass; this file counts nothing.
+    in property <[AppRow]> app-rows;
+    /// The tab strip's five slots and which of them is current: All, then one
+    /// per category, with an empty label for a category no app on this device
+    /// is in (`apps::tab_slots`).
+    in property <[string]> apps-tabs: ["All", "Reading", "Tools", "Games", "System"];
+    in property <int> apps-tab: 0;
+    /// `Sort: Name`, the only sort there is today.
+    in property <string> apps-sort: "";
+    /// The empty page, which is a device with no apps at all.
+    in property <string> apps-empty-head: "";
+    in property <string> apps-empty-line: "";
+    /// Which menu is open on My Apps: "", "sort", "over" or "row", and the box
+    /// itself. My Library's own five placement properties said again for this
+    /// screen rather than shared with it, because both screens can be behind a
+    /// sheet at once and a shared box would be one screen's menu on the other.
+    in property <string> apps-menu: "";
+    in property <[MenuRow]> apps-menu-rows;
+    in property <bool> apps-menu-ticks: false;
+    in property <length> apps-menu-x: 0px;
+    in property <length> apps-menu-y: 0px;
+    in property <length> apps-menu-w: 380px;
+    in property <int> apps-menu-notch: 0;
+    in property <length> apps-menu-notch-at: 0px;
+    /// MY APPS' DETAILS SHEET, which is My Library's box about an app.
+    ///
+    /// A second instance of the same component and not the same instance:
+    /// `library-details` is emptied every time the shelf publishes, and a sheet
+    /// about an app that a library redraw could put away would be a sheet that
+    /// closed itself. Empty means no sheet, which is `library-details`' own
+    /// rule.
+    in property <string> apps-details: "";
+    in property <string> apps-details-blurb: "";
+    in property <string> apps-details-synopsis: "";
+    in property <string> apps-details-pane: "synopsis";
+    in property <int> apps-details-icon: 0;
+    in property <[string]> apps-details-labels;
+    in property <[string]> apps-details-values;
+    callback apps-details-open();
+    callback apps-details-pane-picked(string);
+    callback apps-details-closed();
+    in property <[NetEntry]> networks;
+
+    // --- the clock and the Date and time page (round 9a) --------------------
+    //
+    // Every one of these arrives finished from src/clock.rs, which owns the
+    // zone table, the daylight-saving rule and both ways of writing a time.
+    // Not one of them is composed here: a .slint that formatted a date would
+    // be a second place that decides what a date looks like, and this file
+    // cannot do the arithmetic anyway.
+    in property <string> time-date;
+    in property <string> time-now;
+    in property <string> time-zone-label;
+    in property <string> time-zone-name;
+    in-out property <bool> time-24: true;
+    in property <string> time-notice;
+    in property <[string]> time-help-lines: [
+        "Your device sets the time by itself whenever you join a Wi Fi",
+        "network. Choose the time zone for where you are, or set the",
+        "time here by hand.",
+    ];
+    /// A program is out, so the Set button does not take a second press.
+    in property <bool> time-setting: false;
+    in property <[ZoneRow]> zone-rows;
+    in property <string> zone-title: "Time zone";
+    in property <string> zone-page-label;
+    in property <int> zone-pages: 1;
+    in property <int> zone-page: 0;
+    in property <string> set-date;
+    in property <string> set-hour;
+    in property <string> set-minute;
+
+    // --- search (round 9b) ---------------------------------------------------
+    //
+    // The rows and where each one sits are both src/search.rs's: a band and a
+    // result are different heights, so this list cannot be placed from an
+    // index. `search-query` is two-way and belongs to the field.
+    // --- software update (round 9c) ------------------------------------------
+    //
+    // Every one of these arrives finished from src/update.rs, which reads the
+    // helper's answers and the state file on the card. `update-available` is
+    // the dot on the top bar's sync glyph and the page's own state at once, so
+    // the bar and the page cannot come to disagree.
+    in property <bool> update-available: false;
+    in property <string> update-version;
+    in property <bool> stock-updates-available: false;
+    in property <string> stock-updates-value;
+    in property <string> stock-updates-notice;
+    callback stock-updates-toggle();
+    in property <string> update-headline;
+    in property <string> update-stage: "UPDATE INKHUB";
+    in property <string> update-checked;
+    in property <[string]> update-notes;
+    in property <[string]> update-lines;
+    in property <string> update-warning;
+    in property <string> update-notice;
+    in property <bool> update-can-download: false;
+    in property <bool> update-can-install: false;
+    in property <bool> update-busy: false;
+    in property <float> update-progress: 0.0;
+    in property <string> update-percent;
+
+    // --- Add apps (round 25b) ------------------------------------------------
+    //
+    // Every one of these arrives finished from src/addapps.rs, which reads
+    // `libra2-update apps` and knows what a release offers and what this device
+    // has of it. `update-apps-value` is the word on the Software update page's
+    // own row, so the count of app updates and the page that acts on them
+    // cannot come to disagree.
+    in property <string> update-apps-value: "Add";
+    in property <[AppOffer]> addapps-rows;
+    in property <string> addapps-headline;
+    in property <string> addapps-notice;
+    in property <[string]> addapps-lines;
+    in property <bool> addapps-busy: false;
+
+    // --- going back to Kobo (round 12) ---------------------------------------
+    //
+    // Every one of these arrives finished from src/kobo.rs. The first two are
+    // /usr/sbin/libra2-return-to-kobo's own stderr, drawn unedited by the same
+    // contract the update page's narration is drawn under (docs/apps.md
+    // section 14, DEVIATIONS 325). The last four are the launcher's own
+    // sentences, and they are the only ones on that page that are, because the
+    // helper does not ask and the caller is what asks.
+    in property <[string]> return-explain;
+    in property <[string]> return-lines;
+    in property <string> return-statement;
+    in property <string> return-notice;
+    in property <string> return-offer;
+    in property <string> return-confirm;
+    in property <string> return-leave;
+
+    // --- connect to computer (round 13) --------------------------------------
+    //
+    // Every one of these arrives finished from src/usb.rs, and the line between
+    // whose words they are is drawn there rather than here. `usb-statement` and
+    // `usb-notice` are /usr/sbin/libra2-usb's own sentences off stdout and
+    // stderr, drawn unedited under the same contract the update and Kobo pages
+    // are drawn under (docs/apps.md section 15, DEVIATIONS 325 and 359).
+    // `usb-body`, `usb-cable` and `usb-card` are the launcher's own, because
+    // what they say has no sentence behind it: the first is what a reader is
+    // owed before pressing anything, and the other two are `status`'s
+    // `key<TAB>value` lines read as data.
+    in property <[string]> usb-body;
+    in property <string> usb-statement;
+    in property <string> usb-notice;
+    in property <string> usb-cable;
+    in property <string> usb-card;
+    /// What of this device's own the helper stood down for the share, in the
+    /// launcher's own words: `status`'s sixth key is a list of program names,
+    /// which is data rather than a sentence. See usb::paused_line.
+    in property <string> usb-paused;
+    /// The band over the block of prose, composed in src/usb.rs. It was two
+    /// conditions spelled out here until round 68d, and the third state the
+    /// card can be in - away from this device and not on a computer either -
+    /// belonged to neither of them.
+    in property <string> usb-heading;
+    in property <string> usb-offer;
+    in property <string> usb-done;
+    in property <string> usb-leave;
+
+    // --- connect over wi-fi (round 28) ---------------------------------------
+    //
+    // The Connect to computer block's shape, said again because the contract is
+    // the same one: `share-address` and `share-notice` are
+    // /usr/sbin/libra2-share-wifi's own - it composes the URL and it writes its
+    // own refusals - and `share-body` is the launcher's, because there is no
+    // sentence of the helper's behind "or add it as a network drive".
+    // `share-qr` is a picture of `share-address` and of nothing else, drawn by
+    // src/qr.rs at whole pixels a module (docs/wifi-share.md).
+    in-out property <bool> usb-share-on: false;
+    in property <string> usb-share-address;
+    in property <string> usb-share-notice;
+    in property <[string]> usb-share-body;
+    callback usb-share-toggled();
+    in-out property <bool> share-on: false;
+    /// The page's second switch (round 30): calibre's own wireless device
+    /// connection, driven by /usr/sbin/libra2-calibre exactly as the first is
+    /// driven by /usr/sbin/libra2-share-wifi.
+    in-out property <bool> share-calibre-on: false;
+    /// The word on the Reading progress sync row, composed in src/kosync.rs.
+    in property <string> share-sync-word: "";
+    in property <string> share-address;
+    in property <image> share-qr;
+    in property <bool> share-has-qr: false;
+    in property <[string]> share-body;
+    in property <string> share-notice;
+    in property <string> share-wifi-door;
+
+    in-out property <string> search-query: "";
+    in property <[SearchRow]> search-rows;
+    in property <string> search-notice;
+    in property <length> search-notice-y;
+    /// Which ROW OF THE PAGE SHOWN the page keys are on in My Apps, or -1.
+    ///
+    /// MINUS ONE UNTIL A PAGE KEY IS PRESSED (round 24). The focus ring used
+    /// to be a 3 px tile border that grew to 6, so a focus of 0 on a screen
+    /// nobody had touched a page key on was a slightly heavier line and
+    /// nothing more. Stock has no such border, and what round 24 put in its
+    /// place is a full inversion of the plate - which on the first row,
+    /// permanently, would read as a screen that was stuck. src/main.rs sets
+    /// this on the first press of a page key and the ring appears then.
+    ///
+    /// A ROW OF THE PAGE AND NOT AN APP (round 40d): the ring walks the apps
+    /// on the current tab, and Rust turns the app it lands on into the page it
+    /// is on and the row it is - which the screen cannot do, because it is
+    /// handed one page of rows and knows nothing about the rest.
+    in-out property <int> apps-focus-row: -1;
+
+    /// And which row of the page shown has a launch in flight, or -1.
+    ///
+    /// Set by src/main.rs in the callback the finger fired, so the frame that
+    /// pass renders carries the inverted plate, and cleared when the app hands
+    /// the panel back. The inversion is on the glass from that frame until the
+    /// hand-over card replaces it, which is what a press means on this panel:
+    /// it is the acknowledgement, and there is no animation to make one out of.
+    in-out property <int> apps-pressed-row: -1;
+
+    /// How the app tiles are drawn, and the list of names the row on Device
+    /// information offers (round 35).
+    ///
+    /// THE KEY AND THE NAMES ARE TWO DIFFERENT THINGS and both are Rust's.
+    /// `app-tile-style` is `app-tiles=` as home.conf spells it - ink,
+    /// ink-bold, bold or line - and is what AppTile draws from;
+    /// `app-tile-options` is the same four in the words the chooser shows,
+    /// with `app-tile-current` saying which carries the tick. A name comes
+    /// back on the callback and Rust turns it into a key again, which is what
+    /// the two timer rows on the Energy saving page already do.
+    ///
+    /// Held here rather than on DeviceScreen because that screen is torn down
+    /// and rebuilt on every visit, and because the screen the choice is ABOUT
+    /// is a different one.
+    in property <string> app-tile-style: "ink";
+    in property <[string]> app-tile-options: [];
+    in property <int> app-tile-current: -1;
+    callback app-tile-picked(string);
+
+    /// And the same three for `home-layout=` (round 39): the two names, the
+    /// tick, and the name that comes back. Held here rather than on the page
+    /// for the reason the app tiles' are - the page is rebuilt on every visit
+    /// and a chooser whose state lived on it would forget itself.
+    in property <[string]> home-layout-options: [];
+    in property <int> home-layout-current: -1;
+    in-out property <string> weather-settings-from: "appearance";
+    callback dark-picked(bool);
+    callback home-card-picked(int, int);
+    callback library-view-picked(int);
+    callback home-layout-picked(string);
+
+    /// And the same three for `stats-card=` (round 47): the three names, the
+    /// tick, and the name that comes back. Held here for the same reason.
+    in property <[string]> stats-card-options: [];
+    in property <int> stats-card-current: -1;
+    callback stats-card-picked(string);
+
+    // Which page of the home grid is showing, zero-based. The pager on the
+    // screen drives it on its own, so Rust need do nothing for touch to work;
+    // it is in-out so Rust can reset it to 0 when the app list is rescanned,
+    // and read it back. Out-of-range values are clamped by HomeScreen.
+    in-out property <int> home-page: 0;
+
+    // --- HOME, AS STOCK DRAWS IT (round 21) ---------------------------------
+    //
+    // The four dashboard cells are gone with the ruling of 4 September 2026,
+    // and so are the four properties that filled two of them: an app is a tile
+    // in My Apps, the reader every book opens in is the system reader and is
+    // not a tile at all, and the battery is in the status bar. What is here is
+    // the row of recent books, the My Books stack, and the two cards under the
+    // hairline, each published whole by src/main.rs.
+    in property <[HomeBook]> recents;
+    in property <[HomeBook]> home-stack;
+    in property <string> books-count;
+    in property <string> home-empty-line;
+    in property <string> card-left-headline;
+    in property <string> card-left-sub;
+    in property <string> card-left-name;
+    in property <string> card-right-headline;
+    in property <string> card-right-sub;
+    in property <string> card-right-name;
+    /// The two cards' second form (round 42): a mark, the large figure and the
+    /// line of words under it, composed whole in src/weather.rs and
+    /// src/stats.rs. A card whose glyph is zero draws the headline above
+    /// instead, which is the two weather states with no reading behind them.
+    in property <int> card-left-glyph: 0;
+    in property <string> card-left-temperature;
+    in property <string> card-left-condition;
+    in property <int> card-right-glyph: 0;
+    in property <string> card-right-temperature;
+    in property <string> card-right-condition;
+    /// The Reading stats card's own two (round 47): the week's seven bar
+    /// heights, and the current book's plate with the width it hugs its jacket
+    /// at. Composed in src/stats.rs and src/recents.rs.
+    in property <[float]> card-left-bars;
+    in property <image> card-left-plate;
+    in property <length> card-left-plate-w;
+    in property <[float]> card-right-bars;
+    in property <image> card-right-plate;
+    in property <length> card-right-plate-w;
+    /// And the two cards' own drawings (round 62): the day on a line and the
+    /// book on a ring. `at` is the fraction each card's drawing stands at,
+    /// `mark` the caps word that belongs to it, `low` and `high` the day
+    /// line's end labels and `under` the second line beside the ring. All of
+    /// them are composed in src/weather.rs and src/stats.rs.
+    in property <float> card-left-at;
+    in property <string> card-left-mark;
+    in property <string> card-left-low;
+    in property <string> card-left-high;
+    in property <string> card-left-under;
+    in property <float> card-right-at;
+    in property <string> card-right-mark;
+    in property <string> card-right-low;
+    in property <string> card-right-high;
+    in property <string> card-right-under;
+
+    // --- HOME'S OTHER TWO LAYOUTS, THE READ CAROUSELS (rounds 39 and 39d) ---
+    //
+    // `home-layout` in home.conf, which src/prefs.rs owns. False is stock's
+    // Home and is what a device nobody has been near draws; true is the hero
+    // plate with its neighbours half behind it, and `home-carousel-wide` says
+    // whether that is the three-cover row or the five-cover one. The plates
+    // are published whole by src/recents.rs, which is also what holds the
+    // index inside the row it is about.
+    in property <bool> home-carousel: false;
+    in property <bool> home-carousel-wide: false;
+    in property <HomeBook> carousel-hero;
+    in property <bool> carousel-has-hero: false;
+    in property <HomeBook> carousel-before;
+    in property <bool> carousel-has-before: false;
+    in property <HomeBook> carousel-after;
+    in property <bool> carousel-has-after: false;
+    /// Where each of the three plates is and how wide it is. THE FRAME HUGS THE
+    /// COVER, so a width is a property of the picture in the plate and only
+    /// src/recents.rs knows what that is; the defaults are the plate a book
+    /// with no artwork gets.
+    in property <length> carousel-hero-x: Theme.home-hero-x;
+    in property <length> carousel-hero-w: Theme.home-hero-w;
+    in property <length> carousel-before-x: Theme.home-near-x-before;
+    in property <length> carousel-before-w: Theme.home-near-w;
+    in property <length> carousel-after-x: Theme.home-near-x-after;
+    in property <length> carousel-after-w: Theme.home-near-w;
+    /// The wide carousel's two extra plates and its own five widths and left
+    /// edges (round 39d). The three books in the middle are the three above.
+    in property <HomeBook> carousel-outer-before;
+    in property <bool> carousel-has-outer-before: false;
+    in property <HomeBook> carousel-outer-after;
+    in property <bool> carousel-has-outer-after: false;
+    in property <length> carousel-wide-hero-x: Theme.home-wide-hero-x;
+    in property <length> carousel-wide-hero-w: Theme.home-wide-hero-w;
+    in property <length> carousel-wide-before-x: Theme.home-wide-inner-x-before;
+    in property <length> carousel-wide-before-w: Theme.home-wide-inner-w;
+    in property <length> carousel-wide-after-x: Theme.home-wide-inner-x-after;
+    in property <length> carousel-wide-after-w: Theme.home-wide-inner-w;
+    in property <length> carousel-wide-outer-before-x: Theme.home-wide-outer-x-before;
+    in property <length> carousel-wide-outer-before-w: Theme.home-wide-outer-w;
+    in property <length> carousel-wide-outer-after-x: Theme.home-wide-outer-x-after;
+    in property <length> carousel-wide-outer-after-w: Theme.home-wide-outer-w;
+    in property <int> carousel-index: 0;
+    /// The row moved: -1 for the book before, +1 for the one after, and -2 or
+    /// +2 for the wide carousel's outer plates. A tap on a visible neighbour,
+    /// a horizontal swipe, or a page key.
+    callback carousel-stepped(int);
+    /// A press on one of the row's books, by index. A tap and a hold come down
+    /// the same callback: only Rust reads the touch node and only Rust knows
+    /// how long the finger was down.
+    callback recent-pressed(int);
+    callback open-books();
+    /// A card, by name: "weather" or "stats".
+    callback card-pressed(string);
+
+    // The long-press menu on a book, placed by Rust because where it goes
+    // depends on which book was pressed and whether the box fits beside it.
+    in property <bool> menu-open: false;
+    in property <length> menu-x: 0;
+    in property <length> menu-y: 0;
+    in property <bool> menu-notch-left: true;
+    /// Whether the notch is drawn at all. Home's carousel opens its menu ON
+    /// the hero, where a notch would point at nothing (src/home.rs).
+    in property <bool> menu-notch: true;
+    in property <[string]> menu-rows;
+    callback menu-chosen(int);
+    callback menu-dismissed();
+    /// MY APPS' OWN SEVEN (round 40d), which are My Library's seven said about
+    /// apps: a tab, a row, a row's ellipsis, the Sort chip, the overflow, the
+    /// bar, and a row of whichever menu is open. Every index is a row of the
+    /// page SHOWN, exactly as My Library's are, and Rust turns it into an app.
+    callback apps-tab-picked(int);
+    callback apps-row-opened(int);
+    callback apps-row-menu(int);
+    callback apps-chip();
+    callback apps-overflow();
+    callback apps-paged(int);
+    callback apps-menu-chosen(int);
+    callback apps-menu-dismissed();
+    in property <bool> storage-ready: false;
+
+    // --- the weather ---------------------------------------------------------
+    //
+    // Every string here is composed in src/weather.rs and arrives finished,
+    // degree signs and weekdays included. Nothing in this file formats a
+    // temperature, picks a word or decides which of the four states the cell
+    // is in - the same rule the battery cell keeps, and for the same reason:
+    // two places that decide what a reading looks like will eventually differ.
+    in property <int> weather-glyph: 4;
+    in property <string> weather-title: "";
+    in property <string> weather-hint: "";
+    in property <string> weather-note: "";
+    /// Home's weather CARD, composed whole in src/weather.rs (round 21). The
+    /// four above are still what the forecast page's own empty line reads, and
+    /// they are still where the four states are decided; these two are those
+    /// states joined up for the card's two lines.
+    in property <string> weather-headline: "";
+    in property <string> weather-sub: "";
+    /// And the three the focused card adds (round 42), also composed whole in
+    /// src/weather.rs: the sky, the temperature and the condition. The day's
+    /// high and low were a fourth from round 42b until round 48 moved them to
+    /// the caps line, which is `weather-sub` above.
+    in property <int> weather-card-glyph: 0;
+    in property <string> weather-card-temperature: "";
+    in property <string> weather-card-condition: "";
+    /// AND THE DAY AS A LINE (round 62), which is what the caps row is now:
+    /// the two end labels, the word under the marker - `NOW`, or `EARLIER`
+    /// where the reading is older than three hours - and where between the
+    /// low and the high the reading stands. `weather-sub` above is empty in
+    /// the state that draws these, and carries the card's own name in the two
+    /// states that have no reading and no day to draw.
+    in property <string> weather-card-low: "";
+    in property <string> weather-card-high: "";
+    in property <string> weather-card-mark: "";
+    in property <float> weather-card-at: 0.0;
+    /// True once a place has been chosen. It is what decides whether a tap on
+    /// the home cell opens the forecast or the page that asks for a place.
+    in property <bool> weather-located: false;
+    /// The place's name, for both weather pages.
+    in property <string> weather-place: "";
+    /// "Celsius" or "Fahrenheit".
+    in property <string> weather-units: "";
+    in property <string> weather-temperature: "";
+    in property <string> weather-condition: "";
+    in property <string> weather-feels: "";
+    in property <string> weather-high-low: "";
+    in property <string> weather-wind: "";
+    in property <string> weather-humidity: "";
+    /// When the reading was taken, or how old it is. The SAME string the home
+    /// cell shows in its note, published once.
+    in property <string> weather-as-of: "";
+    in property <[WeatherDay]> weather-days;
+    /// The pick list a place search produced, and the one line about it. That
+    /// line also says a search is still out: see WeatherSetupScreen.
+    in property <[PlaceHit]> weather-hits;
+    in property <string> weather-notice: "";
+
+    // --- Manage books (round 26) --------------------------------------------
+    //
+    // The library's own books, every one of them, folders flattened, in My
+    // Library's own sort. It used to be the card as a folder tree; that screen
+    // is an app now (mainline/apps/files/), so this page has no path, no root,
+    // no chips and no order of its own.
+    in property <[FileEntry]> manage-entries;
+    in property <bool> manage-mounted: false;
+    /// One line saying why something did not happen. Set by Rust, cleared by
+    /// Rust on the next navigation.
+    in property <string> manage-notice: "";
+    in-out property <int> manage-page: 0;
+    /// How many pages of rows there are, counted in Rust off the number below
+    /// (round 26). It is here rather than worked out inside ManageScreen
+    /// because a vertical swipe pages this list and the loop that reads that
+    /// gesture has to know the total; two answers would eventually be two
+    /// different answers.
+    in property <int> manage-pages: 1;
+    /// And how many rows a page holds, which is the .slint's own number
+    /// published so Rust can divide by it.
+    out property <int> manage-rows-per-page: Theme.lib-rows;
+
+    // --- ONE PAGING BEHAVIOUR, EVERYWHERE (round 36) -------------------------
+    //
+    // Every paged screen in this launcher draws `PagingBar` and answers a
+    // vertical swipe, and both want the same two numbers: which page is up and
+    // how many there are.
+    //
+    // THE PAGE COUNTS ARE HERE and nowhere else. A screen inside an `if` can
+    // neither be reached from outside it nor publish anything upward, so a
+    // count worked out inside one is a count `src/library.rs` cannot read -
+    // and the loop that reads a swipe has to know the total. Round 26 wrote
+    // the rule down about Manage books: two answers would eventually be two
+    // different answers. So the arithmetic is done once, here, the screen is
+    // handed the answer, and Rust reads the same property back.
+    //
+    // The PAGE is in-out on every one of them: the bar writes it straight
+    // through and Rust resets it to zero when the list underneath changes.
+
+    // MY APPS COUNTS ITS OWN PAGES IN RUST (round 40d), which is what My
+    // Library does and for My Library's reason: the screen is handed one page
+    // of rows, so the length on the glass says nothing about how many pages
+    // there are. `library::pages` over the apps on the current tab is the one
+    // answer, and the bar, the swipe and the hit test all read it.
+    in property <int> apps-pages: 1;
+
+    // Join a Wi Fi network, and Edit known networks.
+    in-out property <int> wifi-join-page: 0;
+    out property <int> wifi-join-pages:
+        Math.max(1, Math.ceil(root.networks.length / Theme.net-rows));
+    in-out property <int> wifi-known-page: 0;
+    out property <int> wifi-known-pages:
+        Math.max(1, Math.ceil(root.wifi-known.length / Theme.known-rows));
+
+    // Bluetooth's AVAILABLE DEVICES list, whose height is what is left of the
+    // page after the paired band above it and the sentence below it.
+    //
+    // TWO LINES ARE RESERVED FOR THE SENTENCE whenever there is one. Round
+    // 15c-2 printed a two line refusal straight through the footer rule, and
+    // the height of a wrapped Text is Slint's to know and not a number this
+    // arithmetic can have: reserving both lines costs at most one row of the
+    // list and can never clip.
+    out property <length> bt-list-top: 774px
+        + (root.bt-paired.length > 0
+            ? Theme.band-h + 22px + root.bt-paired.length * Theme.bt-row-h + 24px
+            : 0px)
+        + Theme.band-h + 22px;
+    // The shared pager fits its controls within the list and its footer bound.
+    out property <length> bt-list-floor: Theme.page-h - Theme.nav-h - 104px - Theme.row-gap
+        - (root.bt-fault == "" ? 0px : 2 * Theme.para-line-h + Theme.row-gap);
+    out property <int> bt-rows-per-page: Math.max(1,
+        Math.floor((root.bt-list-floor - root.bt-list-top) / Theme.bt-row-h));
+    in-out property <int> bt-page: 0;
+    out property <int> bt-pages:
+        Math.max(1, Math.ceil(root.bt-found.length / root.bt-rows-per-page));
+
+    // Add apps.
+    in-out property <int> addapps-page: 0;
+    out property <int> addapps-pages:
+        Math.max(1, Math.ceil(root.addapps-rows.length / Theme.offer-rows));
+
+    // --- My Library (round 23) ----------------------------------------------
+    //
+    // Every one of these is composed in Rust. src/library.rs owns which tab is
+    // current, what the filter and the sort are, which rows survive them and
+    // which page of them is on the glass; ui/library.slint draws what it is
+    // handed and decides nothing.
+    in property <[LibraryRow]> library-rows;
+    in property <[string]> library-tabs;
+    in property <int> library-tab: 0;
+    in property <bool> library-cover: false;
+    in property <bool> library-view-covers: false;
+    in property <bool> library-mounted: false;
+    /// The name of the author, series or collection whose books are on the
+    /// glass, or empty when the tab itself is.
+    in property <string> library-heading: "";
+    in property <string> library-filter: "";
+    in property <string> library-sort: "";
+    in property <string> library-notice: "";
+    in property <bool> library-export-open: false;
+    in property <bool> library-export-busy: false;
+    in property <string> library-export-notice;
+    callback library-export-dismissed();
+
+    in property <string> library-empty-head: "";
+    in property <string> library-empty-line: "";
+    in property <bool> library-add-button: false;
+    in property <bool> library-collection-tools: false;
+    in property <int> library-page: 0;
+    in property <int> library-pages: 1;
+    /// Which menu is open, or empty. One string rather than five bools, for
+    /// the reason open-card is one string.
+    in property <string> library-menu: "";
+    in property <[MenuRow]> library-menu-rows;
+    in property <bool> library-menu-ticks: false;
+    in property <length> library-menu-x: 0px;
+    in property <length> library-menu-y: 0px;
+    in property <length> library-menu-w: 380px;
+    in property <int> library-menu-notch: 0;
+    in property <length> library-menu-notch-at: 0px;
+
+    // --- Get books, round 29 -------------------------------------------------
+    //
+    // One screen with two stages - the saved catalogues, and one catalogue's
+    // feed - so one set of properties. `opds-heading` is which of the two is on
+    // the glass: it says "Get books" on the shelf and the feed's own title
+    // inside one. src/opds.rs composes every string here.
+    in property <string> opds-heading: "Get books";
+    /// Where in the catalogue the rows come from (round 59): `By Title`, or
+    /// the words a search was made with. Empty on the shelf and on a feed
+    /// whose title carries no path in it.
+    in property <string> opds-crumb: "";
+    /// `30 of 128`, where the catalogue publishes `opensearch:totalResults`,
+    /// and empty where it does not.
+    in property <string> opds-count: "";
+    in property <[LibraryRow]> opds-rows;
+    /// What the Search chip says, or empty where there is no search behind it.
+    in property <string> opds-search: "";
+    /// The band at the foot: a download's progress, a refusal, or what the
+    /// last press did.
+    in property <string> opds-note: "";
+    in property <string> opds-empty-line: "";
+    in property <int> opds-page: 0;
+    in property <int> opds-pages: 1;
+    in property <string> opds-menu: "";
+    in property <[MenuRow]> opds-menu-rows;
+    in property <length> opds-menu-x: 0px;
+    in property <length> opds-menu-y: 0px;
+    in property <length> opds-menu-w: 380px;
+    in property <int> opds-menu-notch: 0;
+    in property <length> opds-menu-notch-at: 0px;
+
+    /// The details sheet, and the Add books sheet. Empty means no sheet, which
+    /// is the same idiom confirm-name uses.
+    in property <string> library-details: "";
+    in property <string> library-details-author: "";
+    in property <image> library-details-cover;
+    in property <bool> library-details-has-cover: false;
+    in property <string> library-details-pane: "synopsis";
+    in property <string> library-details-synopsis: "";
+    in property <[string]> library-details-labels;
+    in property <[string]> library-details-values;
+    /// THE SAME SHEET, ABOUT AN APP (round 40d). My Apps' Details row opens
+    /// this box with the app's own facts in it, so these three say what the
+    /// box is about: the word at the top, the word on the button, and the
+    /// glyph in the plate (-1 for a book, whose plate is its jacket).
+    in property <string> details-heading: "My Library";
+    in property <string> details-action: "Read now";
+    in property <int> details-icon: -1;
+
+    in property <string> library-add-to: "";
+    in property <[LibraryRow]> library-add-rows;
+    in property <string> library-add-counts: "";
+    in property <int> library-add-page: 0;
+    in property <int> library-add-pages: 1;
+    /// The name in the delete confirmation, or "" when there is no dialog.
+    /// One string rather than a bool plus an index, for the same reason
+    /// open-card is one string.
+    in-out property <string> confirm-name: "";
+    in-out property <bool> confirm-is-dir: false;
+
+    // --- the keyboard --------------------------------------------------------
+    //
+    // EVERY RECTANGLE ON THE BOARD COMES FROM RUST. src/keyboard.rs lays the
+    // layout out and this is where it arrives; ui/keyboard.slint draws whatever
+    // it is handed and owns no geometry of its own. The reasoning is in that
+    // module's header, and it is the one place in this UI where the geometry
+    // does not live in Theme: a keyboard is a grid derived from a table, and a
+    // table transcribed into .slint literals would be a second copy for a rect
+    // and its character to disagree across.
+    in property <[KeyCap]> keys;
+    /// Where the band starts, from src/keyboard.rs::TOP.
+    in property <length> keyboard-top: 1040px;
+    /// Is the board on the glass? Derived HERE, from the same expression that
+    /// draws it at the bottom of this file, and read by Rust: the keyboard
+    /// band is a two-tone zone (src/twotone.rs) and a launcher that guessed
+    /// at the visibility rule would throw the greys away under a page that
+    /// has no keyboard on it. One definition, and it is the one that draws.
+    out property <bool> keyboard-showing: TextInputInterface.text-input-focused
+        || root.screen == "terminal";
+    /// Is a sheet's text field on the glass? The field's row is the other
+    /// zone that repaints under a finger, and it exists exactly while one of
+    /// the two sheets is up.
+    ///
+    /// THREE surfaces now, and the third one is a page rather than a sheet, so
+    /// its field is somewhere else: the Wi Fi login page puts it on the page
+    /// margin (IMG_2649) while both sheets put it inside their box. One
+    /// rectangle either way, chosen here, so Rust quantises the rectangle that
+    /// is actually being drawn.
+    out property <bool> wifi-field-showing: root.screen == "wifi-login";
+    /// The fourth surface with a field on it, and the fourth two-tone zone.
+    out property <bool> search-field-showing: root.screen == "search";
+    out property <bool> field-showing: root.rename-open || root.place-open
+        || root.opds-ask-open
+        || root.wifi-field-showing || root.search-field-showing;
+    /// Where that field is, in page coordinates. Republished from Theme
+    /// rather than restated, so the rectangle Rust quantises is the rectangle
+    /// ui/keyboard.slint draws.
+    out property <length> field-x:
+        root.wifi-field-showing || root.search-field-showing
+            ? Theme.wifi-field-x : Theme.field-x;
+    out property <length> field-y: root.wifi-field-showing ? Theme.wifi-field-y
+        : root.search-field-showing ? Theme.search-field-y
+        : Theme.field-y;
+    out property <length> field-w:
+        root.wifi-field-showing || root.search-field-showing
+            ? Theme.wifi-field-w : Theme.field-w;
+    /// ONE rectangle covering BOTH fields while a hidden network is being
+    /// added, rather than two zones: the paper between them quantises to
+    /// paper, so including it costs nothing, and a second zone would be a
+    /// second number for Rust and this file to disagree about.
+    out property <length> field-h: root.wifi-field-showing
+        ? (root.wifi-adding
+            ? Theme.wifi-field-gap + Theme.wifi-field-h
+            : Theme.wifi-field-h)
+        : Theme.field-h;
+    /// The clock's rectangle, republished from Theme for the same reason the
+    /// field's is: it is a two-tone zone, so Rust has to know where it is, and
+    /// the number it is told has to be the number ui/chrome.slint draws in.
+    /// Unlike the field's, this one is not conditional - the clock is on every
+    /// screen and repaints every minute.
+    out property <length> clock-x: Theme.clock-x;
+    out property <length> clock-y: Theme.clock-y;
+    out property <length> clock-w: Theme.clock-w;
+    out property <length> clock-h: Theme.clock-h;
+    /// The one grey in the keyboard band, republished for the same reason:
+    /// the rule at the top of the band is Theme.hairline tall and must stay
+    /// outside the two-tone zone or a hard threshold would take it to paper.
+    out property <length> hairline: Theme.hairline;
+    /// The word on the filled key at the end of the bottom row, and on the
+    /// sheet's own commit button. One value feeding both, so the two controls
+    /// that do the same thing cannot come to say different words.
+    in property <string> commit-label: "Go";
+
+    // --- the rename sheet ----------------------------------------------------
+    //
+    // The keyboard's first consumer, and the reason this round has one: a
+    // keyboard with nothing wired to it is a claim rather than a feature.
+    in property <bool> rename-open: false;
+    in property <string> rename-title: root.rename-is-dir ? "Rename this folder" : "Rename this file";
+    /// What is in the field. Two-way: Rust seeds it with the current name and
+    /// reads it back when the rename is committed. It is the ONLY copy of the
+    /// text - the keyboard holds none.
+    in-out property <string> rename-text: "";
+    /// The UTF-8 offset the caret opens at, from files::stem_bytes.
+    in property <int> rename-caret: 0;
+    in property <bool> rename-is-dir: false;
+    /// Why the last attempt was refused. The sheet stays open when this is
+    /// set, with the typing still in it.
+    in property <string> rename-notice: "";
+
+    // --- the place sheet -----------------------------------------------------
+    //
+    // The keyboard's second consumer, and the proof of the first one's design:
+    // it needed no new machinery at all. Same shape as the rename pair above.
+    in property <bool> place-open: false;
+    in-out property <string> place-text: "";
+
+    // --- the ask sheet, round 29 --------------------------------------------
+    //
+    // The keyboard's third consumer, and the SAME COMPONENT as the place
+    // sheet: a box with a question, a field, a line and two buttons is what
+    // both want, and PlaceSheet gained a `title` rather than being copied.
+    //
+    // Its own properties rather than the place sheet's, because the two are
+    // different state machines: one is asking the Weather page for a town and
+    // this one is asking Get books for either a catalogue's address or a
+    // search, and a callback that had to work out which page raised it would
+    // be the wrong shape. Rust closes all three sheets through one function,
+    // so no route can leave one standing.
+    in property <bool> opds-ask-open: false;
+    in-out property <string> opds-ask-text: "";
+    /// The question at the top of the box: what is being asked for this time.
+    in property <string> opds-ask-title: "";
+    /// Why the last attempt was refused. The sheet stays open with the typing
+    /// still in it.
+    in property <string> opds-ask-notice: "";
+
+    // Every default below is "not known yet", never a plausible reading.
+    // These render for the whole of the first frame, before Rust has been
+    // anywhere near /sys, and a made-up default is indistinguishable on the
+    // glass from a measurement: 9:41 was photographed on a device whose RTC
+    // had never been set, and 72% on one with no gauge node at all. The
+    // preview harness supplies its own representative content, which is where
+    // invented numbers belong.
+    /// Which of the status strip's six controls answer in this process:
+    /// `strip::LIVE_ALL` here, and `strip::LIVE_LIGHT` in an app. See
+    /// ui/chrome.slint's StatusBar.
+    in property <string> bar-live: "all";
+    in property <string> clock: "";
+    in property <[string]> wifi-help-lines: [
+        "When Wi-Fi is on, saved networks reconnect automatically.",
+        "After idle power-off, turn Wi-Fi on when you need it again.",
+        "Active connections and sharing keep Wi-Fi on.",
+    ];
+    in property <string> device-notice-title: "";
+    in property <string> device-notice-body: "";
+    in property <string> device-notice-back: "settings";
+    in property <string> developer-status;
+    in property <string> developer-address;
+    in property <string> developer-help;
+    in property <string> developer-key;
+    in property <string> developer-notice;
+    in property <bool> developer-can-remove;
+    callback developer-action(string);
+    in property <bool> has-frontlight: true;
+    in property <bool> has-bluetooth: true;
+    /// Battery percentage, or below zero for "no gauge". See StatusBar.
+    in property <int> battery: -1;
+    /// The pack's `status` attribute verbatim - Charging, Discharging, Full,
+    /// Not charging, Unknown - from the same sysfs::find_battery read that
+    /// fills `battery` and `runtime`. Empty until Rust has looked, like every
+    /// other value here.
+    in property <string> battery-status: "";
+    in property <string> runtime: "";
+    /// The release and the build, composed by format_build_label in
+    /// src/main.rs. It reaches Device information and About and NOWHERE ELSE:
+    /// round 16c took the line it used to draw off the home screen, on the
+    /// owner's word that a gap under the grid holding a string Settings
+    /// already shows makes no sense.
+    in property <string> version: "";
+    /// The commit the image was made from. About's small print; empty on an
+    /// image whose release file does not carry one, which is what an older
+    /// image looks like.
+    in property <string> commit: "";
+    in property <string> kernel: "";
+    /// What the Serial row on Device information shows, which is the masked
+    /// form until a tap asks for the rest of it. Rust holds the whole serial
+    /// and never puts it here: this property carries one of the two forms at a
+    /// time, and the log and the card only ever get the masked one.
+    in property <string> serial: "";
+    /// The Serial row was tapped. Rust toggles what `serial` carries, and Rust
+    /// puts it back to the masked form when the reader leaves the page - which
+    /// they can do by the navigation bar, and the bar knows nothing about this
+    /// row. See sysfs::serial_page_left.
+    callback serial-pressed();
+    // The USB login About shows. Empty until Rust has looked, like every
+    // other value here, and then whatever usb0 actually reports - an address,
+    // or the plain fact that there is none.
+    in property <string> ssh: "";
+    in property <string> orientation: "";
+    // The two idle timers, all of them composed by src/power.rs from what
+    // power.conf says. The lists come from Rust for My Library's reason: the
+    // page cannot offer a value the device does not take, and the word the
+    // chooser hands back is the word that goes in the file.
+    in-out property <int> power-page: 0;
+    in-out property <int> device-page: 0;
+    in property <string> power-hold-action: "Power off";
+    in property <string> sleep-after: "";
+    in property <string> power-off-after: "";
+    in property <[string]> sleep-options: [];
+    in property <[string]> power-off-options: [];
+    /// Which option is the one in the file, by index. Below zero when the file
+    /// holds a value that is not on the list, which somebody who edited it from
+    /// a computer can do and which the row still shows.
+    in property <int> sleep-current: -1;
+    in property <int> power-off-current: -1;
+    /// What libra2-powerd said when it was told about a change, or nothing.
+    in property <string> power-notice: "";
+    callback sleep-after-picked(string);
+    callback power-off-picked(string);
+    in property <string> books-size: "";
+    in property <string> system-size: "";
+    in property <string> free-size: "";
+    in property <float> used-fraction: 0.0;
+    /// The one sentence on the hand-over card, composed by src/handover.rs
+    /// from the app's own manifest name. Empty until a launch is under way.
+    in property <string> handover-line: "";
+
+    in-out property <bool> frontlight-on: false;
+    in-out property <float> brightness: 0.0;
+    // The warm share of the total: 0 is the cool channel alone, 1 the warm
+    // one. main.rs mixes it across FL1 (warm, 0-0036) and FL2 (cool, 1-0036).
+    in-out property <float> warmth: 0.0;
+    // Set by Rust from what /sys/class/backlight actually holds. False until
+    // BOTH channels have answered, because warmth is one balanced against the
+    // other and one channel cannot make a colour.
+    in property <bool> warmth-available: false;
+    in-out property <bool> wifi-on: false;
+    in-out property <bool> bt-on: false;
+    in property <bool> bt-connected: false;
+    in property <string> wifi-name: "";
+    in property <bool> wifi-busy: false;
+    in property <string> wifi-ssid: "";
+    in property <bool> wifi-connected: false;
+    in property <bool> wifi-connecting: false;
+    in property <int> wifi-bars: -1;
+    in property <string> wifi-joining-ssid: "";
+    in property <bool> wifi-disconnecting: false;
+
+    // --- the four Wi-Fi surfaces ---------------------------------------------
+    //
+    // Every one of these is composed in src/wifi.rs, which holds the state
+    // machine the whole round is really about: what the radio is doing, what
+    // the last scan found, which networks the card remembers, and what the
+    // last run of /usr/sbin/libra2-wifi said. A .slint that worked any of that
+    // out for itself would be a second authority on it.
+    /// One line about the radio, in the reader's words: "Scanning...", "No
+    /// networks found...", or the helper's own sentence about what just failed.
+    in property <string> wifi-notice: "";
+    /// ONLY what went wrong, for the two pages stock gives no line at all. See
+    /// wifi::publish.
+    in property <string> wifi-fault: "";
+    /// Bluetooth's one line: what the last step of a pairing said, or why the
+    /// last thing the reader pressed did not happen. The helper's own sentence
+    /// either way, composed in src/bt.rs from its stdout or its stderr, and
+    /// empty the rest of the time - the switch reading off IS the answer when
+    /// the radio is off, and stock's page carries no line at all (IMG_2523).
+    in property <string> bt-fault: "";
+    in property <bool> bt-busy: false;
+    in property <bool> bt-loading: false;
+
+    // --- the Bluetooth page's list (round 15c) -------------------------------
+    //
+    // Composed in src/bt.rs, which runs `libra2-bt scan` over and over for as
+    // long as the page is open and folds every cycle into one list by address.
+    // A .slint that merged, sorted or banded any of it would be a second
+    // authority on what is in the room.
+    /// What a scan has found and this device has no keys for.
+    in property <[BtEntry]> bt-found: [];
+    /// What it has keys for, which goes in a band above the available ones.
+    in property <[BtEntry]> bt-paired: [];
+    /// Is a scan cycle running right now?
+    in property <bool> bt-scanning: false;
+    /// The spinner's frame, 0 or 1, one step per completed cycle. See
+    /// IcSpinner for why two and not more.
+    in property <int> bt-spin: 0;
+    /// The sheet a tap on a paired row raises.
+    in property <bool> bt-sheet-open: false;
+    in property <string> bt-sheet: "";
+    /// Round 34a: the sheet is open on a connected audio sink and bluealsa is
+    /// holding a stream for it, so there is a volume to show. False for a page
+    /// turner, for a keyboard, and for a speaker that is paired but not
+    /// connected: the row is absent rather than dead.
+    in property <bool> bt-volume-known: false;
+    /// 0.0 to 1.0. src/bt.rs reads whole percent out of the helper; the sink's
+    /// own 0 to 127 never leaves /usr/sbin/libra2-bt.
+    in property <float> bt-volume: 0.0;
+    /// Is the Bluetooth Help card up?
+    in property <bool> bt-help: false;
+    /// Why the battery card came up by itself, in one sentence. Empty whenever
+    /// no low-battery warning is outstanding, which is nearly always.
+    /// docs/apps.md section 7, composed in src/power.rs.
+    in property <string> low-battery: "";
+    /// Why a tile did nothing, on the two screens a tile can be pressed from.
+    /// Empty the rest of the time. There is exactly one reason today - the card
+    /// is on a computer - and src/usb.rs composes it.
+    in property <string> launch-notice: "";
+    /// The remembered networks, for the Edit page, and which of them are
+    /// ticked. Two models rather than one of structs, so ticking one does not
+    /// rebuild the names. `ticked` rather than `picked` because `wifi-picked`
+    /// is the callback a row raises, and one word cannot be both.
+    in property <[string]> wifi-known;
+    in property <[bool]> wifi-ticked;
+    in property <bool> wifi-all-ticked: false;
+    /// "Select All (3)". Composed in Rust because .slint cannot put a number
+    /// in a string.
+    in property <string> wifi-select-all-label: "";
+    /// The login page. Its screen is "wifi-login"; these are what it draws.
+    in-out property <string> wifi-login-ssid: "";
+    in-out property <string> wifi-password: "";
+    /// One bullet per character of the password. See wifi::mask for why the
+    /// mask is ours rather than Slint's.
+    in property <string> wifi-mask: "";
+    /// Opened by "Add network", so the name is a field rather than a heading.
+    in property <bool> wifi-adding: false;
+    in-out property <bool> wifi-show-password: false;
+    in property <string> wifi-login-notice: "";
+    in property <bool> wifi-joining: false;
+    // The frontlight card's AUTO switch. Nothing schedules against it yet:
+    // that needs a clock this device does not have. It is drawn and wired like
+    // any other switch and it takes the press, so the day a clock arrives the
+    // control is already here.
+    in-out property <bool> natural-light-auto: false;
+    /// The schedule's two times, as the clock preference writes them (round 53).
+    in property <string> natural-bedtime: "22:00";
+    in property <string> natural-wake: "07:00";
+    /// The PIN lock (round 53, item 3): the sheet's words and dots, and the
+    /// switch on Device information.
+    in property <string> lock-title;
+    in property <int> lock-dots: 0;
+    in property <string> lock-line;
+    in property <string> lock-help;
+    in property <bool> lock-can-cancel: false;
+    in-out property <bool> lock-on: false;
+    in-out property <bool> lock-available: true;
+    in-out property <string> power-drop: "";
+    /// The first run (round 53, item 4): which step is up, or -1, and the
+    /// two words in the bar.
+    in property <int> setup-step: -1;
+    in property <string> setup-left;
+    in property <string> setup-right;
+    // The screen orientation, as a switch. Held here rather than on the
+    // screen because DeviceScreen is destroyed and rebuilt on every visit,
+    // and a switch that forgets what was asked for the moment you navigate
+    // away is worse than one that does nothing.
+    //
+    // Round 8d wired it to the accelerometer. Rust seeds it from the card at
+    // startup and writes it back on every toggle, and the callback below is
+    // what starts and stops the orientation daemon: off means nothing is
+    // measuring, rather than something measuring that nobody reads.
+    in-out property <bool> auto-rotate: false;
+    callback auto-rotate-changed();
+    /// `Show book covers full screen`, the row on the Energy saving page,
+    /// which chooses between the two sleep and powered-off compositions
+    /// src/face.rs builds (round 17c B3). Off is stock's own default.
+    in-out property <bool> sleep-my-images: false;
+    callback sleep-my-images-toggled();
+    in-out property <bool> sleep-without-text: false;
+    callback sleep-without-text-toggled();
+    in-out property <bool> show-battery-percentage: false;
+    callback show-battery-percentage-toggled();
+    in-out property <bool> covers-full-screen: false;
+    callback covers-full-screen-toggled();
+    // "left" or "right": which side the page keys are on in the rotation the
+    // launcher is drawing at. Published by Rust from src/orient.rs.
+    in property <string> keys-side: "right";
+
+    /// The product's name, read by Rust from the single file that holds it
+    /// (usr/share/libra2-linux/os-name). It is published rather than written
+    /// down here because a rename must leave nothing stale behind: tests/36
+    /// fails the build if the name appears anywhere else that ships.
+    in property <string> os-name: "";
+
+    // --- the terminal --------------------------------------------------------
+    //
+    // Where the grid sits, published by Rust from src/termdraw.rs, so the
+    // rasteriser that writes the cells and the touch target that receives the
+    // keys read the same four numbers. The keyboard's rectangles arrive the
+    // same way and for the same reason.
+    in property <length> term-x;
+    in property <length> term-y;
+    in property <length> term-w;
+    in property <length> term-h;
+    /// The shell has gone. Rust sets it on a read of zero bytes or a reaped
+    /// child, and clears it when a tap starts another.
+    in property <bool> terminal-exited: false;
+    /// The grid is showing scrollback rather than the live end.
+    in property <bool> terminal-scrolled: false;
+
+    in property <string> touch-debug: "";
+    in property <length> touch-x: -100px;
+    in property <length> touch-y: -100px;
+
+    /// Manage books, by index into `manage-entries`: a book to hand to
+    /// whichever app claims it.
+    callback manage-open(int);
+    /// The back chevron, which always goes back to My Library.
+    callback manage-up();
+    /// The bin on a row. Rust raises the dialog AND arms the input inhibition
+    /// window; the UI cannot do the second half.
+    callback manage-ask-delete(int);
+    callback manage-confirm-delete();
+    callback manage-cancel-delete();
+    /// The pencil on a row. Rust raises the sheet, loads the name into the
+    /// keyboard AND arms the input inhibition window, exactly as the bin does.
+    callback manage-ask-rename(int);
+
+    // My Library's own. Every one of them is answered in src/main.rs, which
+    // holds the state these change and republishes the screen.
+    callback library-tab-picked(int);
+    callback library-row-opened(int);
+    callback library-row-menu(int);
+    callback library-back();
+    callback library-chip(string);
+    callback library-overflow();
+    callback library-paged(int);
+    callback library-add-books();
+    callback library-menu-chosen(int);
+    callback library-menu-dismissed();
+
+    // Get books' own, round 29. The same shape as My Library's, because it is
+    // the same kind of page: rows, a menu, a pager and one control.
+    callback opds-row-opened(int);
+    callback opds-row-menu(int);
+    callback opds-back();
+    callback opds-open();
+    in-out property <string> opds-from: "library";
+    callback opds-paged(int);
+    callback opds-searched();
+    callback opds-menu-chosen(int);
+    callback opds-menu-dismissed();
+    callback opds-ask-committed();
+    callback opds-ask-cancelled();
+
+    callback library-details-read();
+    callback library-pane-picked(string);
+    callback library-details-closed();
+    callback library-add-toggled(int);
+    callback library-add-paged(int);
+    callback library-add-saved();
+    callback library-add-cancelled();
+    /// A key on the board, by index into `keys`. Rust owns every consequence:
+    /// what the key types, which layer it leaves the board on, and where the
+    /// caret ends up.
+    callback key-tapped(int);
+    callback rename-cancelled();
+    callback rename-committed();
+    /// The place sheet: the same pair, for the same four-link chain.
+    callback place-cancelled();
+    callback place-committed();
+    /// The Place row on the Weather settings page raises the sheet. Rust does
+    /// it rather than this file, because raising it also rebuilds the board
+    /// with its own commit word and shuts touch off for 800 ms, and neither of
+    /// those is something a .slint can do.
+    callback weather-ask-place();
+    /// A row of the pick list, by index into weather-hits.
+    callback weather-picked(int);
+    callback weather-units-toggled();
+    callback frontlight-changed();
+    /// The frontlight pair a finger is currently on, fired per touch move
+    /// while a slider is being dragged. Rust applies it to the hardware,
+    /// coalesced to one write per frame, and does NOT write it back into
+    /// `brightness` or `warmth` - `frontlight-changed` commits on release.
+    callback frontlight-dragged(float, float);
+    /// One key on the terminal page: the text Slint delivered and whether
+    /// control was held. Rust owns the mapping to bytes.
+    /// The back chevron on the terminal page. Rust rather than `navigate`,
+    /// because where back goes depends on where the reader came from: the
+    /// Home dashboard's Terminal cell and the My Apps tile both open the same
+    /// page, and a back that always landed on one of them would be wrong half
+    /// the time.
+    callback terminal-back();
+    /// One key on the terminal page: the text Slint delivered and whether
+    /// control was held. Rust owns the mapping to bytes.
+    callback terminal-key(string, bool);
+    /// A swipe on the grid. Positive pages back into the scrollback.
+    callback terminal-scrolled-by(int);
+    callback terminal-to-bottom();
+    callback terminal-restart();
+    /// The Wi-Fi switch moved, wherever the reader reached it from.
+    ///
+    /// ONE CALLBACK PER RADIO, and until round 15 there was one for both. That
+    /// was right while Bluetooth had nothing behind it: the callback sprang the
+    /// Bluetooth switch back and asked libra2-wifi about the only radio there
+    /// was. Both switches run a helper of their own now, so one callback would
+    /// have to work out which of the two moved, and the honest way to say which
+    /// moved is two callbacks. See src/bt.rs.
+    callback wifi-changed();
+    /// The Bluetooth switch moved. Runs /usr/sbin/libra2-bt, which writes the
+    /// switch file on the card and starts or stops the daemons.
+    callback bt-changed();
+    callback bt-scan-again();
+    /// The Bluetooth page's own surfaces. Every one of these ends in a child
+    /// process or in a state change src/bt.rs owns, which is why none of them
+    /// is answered in this file.
+    ///
+    /// `bt-picked` is a row of the available list, by index. One tap runs the
+    /// whole chain - pair, then trust, then connect - and Rust decides that,
+    /// not this file.
+    callback bt-picked(int);
+    /// A row of the paired list, by index. It raises the sheet.
+    callback bt-paired-picked(int);
+    callback bt-quick-picked(int);
+    callback bt-sheet-connect();
+    callback bt-sheet-forget();
+    callback bt-sheet-dismissed();
+    /// The sheet's volume slider, in whole percent, on the release of the
+    /// finger and never during the drag: one fork of /usr/sbin/libra2-bt per
+    /// touch sample would be dozens of processes for one gesture.
+    callback bt-volume-set(int);
+    /// Edit the controller's advertised name through the shared keyboard.
+    callback bt-edit-alias();
+    callback wifi-idle-changed();
+    in property <string> wifi-idle-label: "5 minutes";
+    callback bt-idle-changed();
+    in property <string> bt-idle-label: "10 minutes";
+    in property <string> bt-adapter-name: "";
+    in property <bool> bt-name-open: false;
+    in-out property <string> bt-name-text: "";
+    in property <string> bt-name-notice: "";
+    callback bt-name-cancelled();
+    callback bt-name-committed();
+    callback bt-help-opened();
+    callback bt-help-dismissed();
+    /// The Wi-Fi surfaces. Every one of these ends in a child process, which
+    /// is why none of them is answered in this file: see src/wifi.rs.
+    ///
+    /// The two that navigate do it in RUST rather than through `navigate`,
+    /// because walking to either page also starts a run of the helper - a scan
+    /// for the list, a `known` for the Edit page - and a .slint cannot spawn
+    /// anything.
+    callback wifi-join-networks();
+    callback wifi-edit-networks();
+    /// A row, by index into `networks`. What the tap does depends on the
+    /// network and Rust decides it: an open one is joined, a remembered one is
+    /// rejoined, and a new secured one raises the login page. Raised by the
+    /// Join page and by the top bar's panel alike, so the two cannot come to
+    /// behave differently.
+    callback wifi-picked(int);
+    callback wifi-rescan();
+    callback wifi-add-network();
+    /// The login page: the commit key and the button raise the same one, the
+    /// back chevron raises the other, and Show password is its own because it
+    /// changes nothing but what is drawn.
+    callback wifi-login-committed();
+    callback wifi-login-cancelled();
+    callback wifi-show-toggled();
+    callback wifi-password-edited();
+    /// The Edit page's ticks and its Delete.
+    callback wifi-edit-toggled(int);
+    callback wifi-edit-toggled-all();
+    callback wifi-delete-ticked();
+    /// The Date and time surfaces. The two that navigate do it in RUST, for
+    /// the reason the Wi-Fi pages do: opening the zone list means putting the
+    /// reader on the region they are already in and the page their own zone is
+    /// on, which is a search through the table rather than a screen name.
+    callback time-open-zones();
+    callback time-open-set();
+    callback time-24-toggled();
+    callback zone-picked(int);
+    callback zone-turned(int);
+    callback zone-back();
+    /// Which field, and by how much: "day", "hour" or "minute", and 1 or -1.
+    /// One callback rather than six, for the reason the top bar has one:
+    /// six would be six chances to wire a button to the wrong field.
+    callback time-stepped(string, int);
+    callback time-set-commit();
+    /// The frontlight's AUTO switch, from the card or the page (round 53).
+    callback natural-light-changed();
+    /// "bedtime" or "wake", and 1 or -1.
+    callback natural-stepped(string, int);
+    /// The PIN sheet's digits, its Delete, its Cancel, and the switch.
+    callback lock-digit(int);
+    callback lock-erase();
+    callback lock-cancel();
+    callback lock-toggled();
+    /// The first run's bar, its Back, and Device information's Set up again.
+    callback setup-left-pressed();
+    callback setup-right-pressed();
+    callback setup-back();
+    callback setup-again();
+    /// The magnifier, from every screen. Rust rather than `navigate` because
+    /// opening this page builds the index and raises the board with its own
+    /// commit word, and a .slint can walk no card.
+    callback search-open();
+    /// The sync glyph, from every screen, and the page's own three verbs.
+    /// Rust rather than `navigate`, because opening the page asks the helper
+    /// what state this device is in and a .slint can spawn nothing.
+    callback update-open();
+    callback update-check();
+    callback update-download();
+    callback update-install();
+    /// The Add apps row and the rows of the page it opens. Rust rather than
+    /// `navigate` for the update page's own reason: opening it asks the helper
+    /// what this release offers, and a .slint can spawn nothing.
+    callback addapps-open();
+    callback addapps-chosen(int);
+    /// The KOBO row on Device information, and the two steps of the page it
+    /// opens. Rust rather than `navigate` for the reason the update page is:
+    /// opening it runs the helper's own explanation, and the second step runs
+    /// the program that erases the device.
+    callback return-open();
+    callback return-offered();
+    callback return-confirmed();
+
+    // Connect to computer. Opening the page asks the helper what is true, so
+    // the row goes through Rust rather than setting a screen name: a .slint can
+    // start no program, and a page drawn before the answer arrived would be a
+    // page guessing where the card is.
+    callback usb-open();
+    callback usb-hand-over();
+    callback usb-take-back();
+    // Connect over Wi-Fi. Opening it asks the helper the same way, and for the
+    // same reason: a page drawn before the answer arrived would be a page
+    // guessing whether a door into the library is open.
+    in property <bool> cloud-available: false;
+    in-out property <bool> cloud-enabled: false;
+    in property <bool> cloud-busy: false;
+    in property <string> cloud-account;
+    in property <string> cloud-folder;
+    in property <string> cloud-notice;
+    // The one line of the page's setup text that is not true on every
+    // board: the Kobo names its card, a port names the folder Connect to
+    // computer serves. It comes from cloud::Paths, with the notices.
+    in property <string> cloud-import-hint;
+    callback cloud-action(string);
+    in property <bool> cloud-ask-open: false;
+    in-out property <string> cloud-ask-text;
+    callback cloud-ask-cancelled();
+    callback cloud-ask-committed();
+    callback share-open();
+    callback share-toggled();
+    callback share-calibre-toggled();
+
+    // --- reading progress sync (round 30) ------------------------------------
+    //
+    // The page behind the Connect over Wi-Fi page's third row. Every string
+    // here arrives finished from src/kosync.rs, which is the module the READER
+    // shares with this launcher: one spelling of the account, one spelling of
+    // every sentence, and one login that serves both readers on this card.
+    in property <string> sync-server: "";
+    in property <string> sync-username: "";
+    in property <string> sync-password: "";
+    in property <string> sync-login-word: "";
+    in property <string> sync-login-label: "";
+    in property <string> sync-register-word: "";
+    in property <string> sync-register-label: "";
+    in-out property <bool> sync-on: false;
+    in property <string> sync-last: "";
+    in property <string> sync-notice: "";
+    callback sync-open();
+    callback sync-row(string);
+    callback sync-register();
+    callback sync-login();
+    callback sync-toggled();
+
+    // The keyboard's FOURTH consumer, and the same component again: a box with
+    // a question, a field, a line and two buttons is what the server address,
+    // the user name and the password all want. Its own properties rather than
+    // round 29's, for round 29's own reason - two state machines that had to
+    // work out which page raised them would be the wrong shape.
+    in property <bool> sync-ask-open: false;
+    in property <bool> sync-ask-secret: false;
+    in property <string> sync-ask-mask;
+    callback sync-ask-edited();
+    in-out property <string> sync-ask-text: "";
+    in property <string> sync-ask-title: "";
+    in property <string> sync-ask-notice: "";
+    callback sync-ask-cancelled();
+    callback sync-ask-committed();
+    /// The search page. One keystroke, one search: the field raises this and
+    /// Rust re-runs the match and lays the rows out again.
+    callback search-edited();
+    /// The commit key: look inside the books (round 55).
+    callback search-committed();
+    callback search-picked(int);
+    callback sleep-now();
+    callback restart-now();
+    callback restart-into-stock();
+    callback power-off();
+    in-out property <bool> power-restart-choices: false;
+
+    // EVERY navigation in this UI goes through here, from the bar and from
+    // the cards alike. Written once because "library" does something the
+    // other destinations do not, and two copies of that rule is how the bar
+    // and a card come to disagree about what one word means.
+    //
+    // Closing the open card first is the older half of the rule: a link that
+    // navigates without closing leaves a card hanging over a page it does not
+    // belong to.
+    //
+    // MY LIBRARY IS A SCREEN AGAIN, and every destination in the bar is now
+    // one. It used to be a launch: the item started KOReader at the books
+    // directory and never lit, because a library page of ours would have been
+    // a second and worse implementation of KOReader's. That reasoning was
+    // sound about book libraries and beside the point about file management -
+    // an operating system that cannot move or delete a file on its own card
+    // is missing something no amount of KOReader makes up for. So every word
+    // here means the same thing it does anywhere else: navigate, and close
+    // whatever card was open first.
+    /// A page's Back while the first run is walking it goes to the previous
+    /// step, which Rust knows; on any other day it goes where the page says.
+    function page-back(where: string) {
+        if (root.setup-step >= 0) {
+            root.setup-back();
+        } else {
+            root.screen = where;
+        }
+    }
+
+    // Shared entry path for Settings and search. Loading callbacks are the
+    // same ones used by the nested rows; opening never submits an action.
+    public function open-setting(where: string, page: int) {
+        root.open-card = "";
+        root.confirm-name = "";
+        if (where == "power") { root.power-drop = ""; root.power-page = page; }
+        if (where == "device") { root.device-page = page; }
+        if (where == "update") { root.update-open(); }
+        else if (where == "usb") { root.usb-open(); }
+        else if (where == "share") { root.share-open(); }
+        else if (where == "developer") { root.developer-action("open"); }
+        else if (where == "sync") { root.sync-open(); }
+        else if (where == "cloud") { root.cloud-action("open"); }
+        else if (where == "addapps") { root.addapps-open(); }
+        else if (where == "return") { root.return-open(); }
+        else if (where == "time-zone") { root.time-open-zones(); }
+        else if (where == "time-set") { root.time-open-set(); }
+        else if (where == "wifi-join") { root.wifi-join-networks(); }
+        else if (where == "wifi-edit") { root.wifi-edit-networks(); }
+        else if (where == "wifi-login") { root.wifi-add-network(); }
+        else {
+            if (where == "weather-setup") { root.weather-settings-from = "appearance"; }
+            root.screen = where;
+        }
+    }
+
+    function navigate(where: string) {
+        if (where == "weather-setup") { root.weather-settings-from = root.screen; }
+        root.open-card = "";
+        root.confirm-name = "";
+        root.screen = where;
+    }
+
+    // --- screens ------------------------------------------------------------
+    if root.screen == "home": HomeScreen {
+        x: 0;
+        y: 0;
+        notice: root.launch-notice;
+        recents: root.recents;
+        stack: root.home-stack;
+        books-count: root.books-count;
+        empty-line: root.home-empty-line;
+        card-left-headline: root.card-left-headline;
+        card-left-sub: root.card-left-sub;
+        card-left-name: root.card-left-name;
+        card-right-headline: root.card-right-headline;
+        card-right-sub: root.card-right-sub;
+        card-right-name: root.card-right-name;
+        card-left-glyph: root.card-left-glyph;
+        card-left-temperature: root.card-left-temperature;
+        card-left-condition: root.card-left-condition;
+        card-right-glyph: root.card-right-glyph;
+        card-right-temperature: root.card-right-temperature;
+        card-right-condition: root.card-right-condition;
+        card-left-bars: root.card-left-bars;
+        card-left-plate: root.card-left-plate;
+        card-left-plate-w: root.card-left-plate-w;
+        card-right-bars: root.card-right-bars;
+        card-right-plate: root.card-right-plate;
+        card-right-plate-w: root.card-right-plate-w;
+        card-left-at: root.card-left-at;
+        card-left-mark: root.card-left-mark;
+        card-left-low: root.card-left-low;
+        card-left-high: root.card-left-high;
+        card-left-under: root.card-left-under;
+        card-right-at: root.card-right-at;
+        card-right-mark: root.card-right-mark;
+        card-right-low: root.card-right-low;
+        card-right-high: root.card-right-high;
+        card-right-under: root.card-right-under;
+        carousel: root.home-carousel;
+        carousel-wide: root.home-carousel-wide;
+        carousel-hero: root.carousel-hero;
+        carousel-has-hero: root.carousel-has-hero;
+        carousel-before: root.carousel-before;
+        carousel-has-before: root.carousel-has-before;
+        carousel-after: root.carousel-after;
+        carousel-has-after: root.carousel-has-after;
+        carousel-hero-x: root.carousel-hero-x;
+        carousel-hero-w: root.carousel-hero-w;
+        carousel-before-x: root.carousel-before-x;
+        carousel-before-w: root.carousel-before-w;
+        carousel-after-x: root.carousel-after-x;
+        carousel-after-w: root.carousel-after-w;
+        carousel-outer-before: root.carousel-outer-before;
+        carousel-has-outer-before: root.carousel-has-outer-before;
+        carousel-outer-after: root.carousel-outer-after;
+        carousel-has-outer-after: root.carousel-has-outer-after;
+        carousel-wide-hero-x: root.carousel-wide-hero-x;
+        carousel-wide-hero-w: root.carousel-wide-hero-w;
+        carousel-wide-before-x: root.carousel-wide-before-x;
+        carousel-wide-before-w: root.carousel-wide-before-w;
+        carousel-wide-after-x: root.carousel-wide-after-x;
+        carousel-wide-after-w: root.carousel-wide-after-w;
+        carousel-wide-outer-before-x: root.carousel-wide-outer-before-x;
+        carousel-wide-outer-before-w: root.carousel-wide-outer-before-w;
+        carousel-wide-outer-after-x: root.carousel-wide-outer-after-x;
+        carousel-wide-outer-after-w: root.carousel-wide-outer-after-w;
+        carousel-index: root.carousel-index;
+        carousel-stepped(by) => { root.carousel-stepped(by); }
+        menu-open: root.menu-open;
+        menu-x: root.menu-x;
+        menu-y: root.menu-y;
+        menu-notch-left: root.menu-notch-left;
+        menu-notch: root.menu-notch;
+        menu-rows: root.menu-rows;
+        recent-pressed(i) => { root.recent-pressed(i); }
+        open-books() => { root.open-books(); }
+        card-pressed(which) => { root.card-pressed(which); }
+        menu-chosen(i) => { root.menu-chosen(i); }
+        menu-dismissed() => { root.menu-dismissed(); }
+    }
+
+    if root.screen == "apps": AppsScreen {
+        x: 0;
+        y: 0;
+        rows: root.app-rows;
+        tabs: root.apps-tabs;
+        tab-x: root.apps-tab-x;
+        tab: root.apps-tab;
+        sort: root.apps-sort;
+        notice: root.launch-notice;
+        empty-head: root.apps-empty-head;
+        empty-line: root.apps-empty-line;
+        focus-row: root.apps-focus-row;
+        pressed-row: root.apps-pressed-row;
+        tile-style: root.app-tile-style;
+        page <=> root.home-page;
+        pages: root.apps-pages;
+        menu: root.apps-menu;
+        menu-rows: root.apps-menu-rows;
+        menu-ticks: root.apps-menu-ticks;
+        menu-x: root.apps-menu-x;
+        menu-y: root.apps-menu-y;
+        menu-w: root.apps-menu-w;
+        menu-notch: root.apps-menu-notch;
+        menu-notch-at: root.apps-menu-notch-at;
+        tab-picked(i) => { root.apps-tab-picked(i); }
+        row-opened(i) => { root.apps-row-opened(i); }
+        row-menu(i) => { root.apps-row-menu(i); }
+        chip() => { root.apps-chip(); }
+        overflow() => { root.apps-overflow(); }
+        paged(p) => { root.apps-paged(p); }
+        menu-chosen(i) => { root.apps-menu-chosen(i); }
+        menu-dismissed() => { root.apps-menu-dismissed(); }
+    }
+
+    // --- the two chips' own widths, measured once (round 26) -----------------
+    //
+    // Stock's Filter and Sort chips hug their words and the Sort chip begins a
+    // fixed gap after wherever the Filter chip's box ended, so neither has a
+    // column and neither can run into the other. Four things need those
+    // numbers and they must all read the SAME numbers: the chips themselves,
+    // the two menus that hang off them, `src/main.rs`, which places a menu
+    // under the chip that opened it, and both harnesses, which tap a chip by
+    // its middle.
+    //
+    // SLINT IS THE ONLY THING IN THIS PROGRAM THAT CAN MEASURE A STRING IN A
+    // FACE. Rust has no font metrics and never will - the launcher's rule is
+    // that Rust hands a screen finished strings, not that it lays them out -
+    // so the two strings are set here, once, in two Texts that are never on
+    // the glass, and everything else reads these three lengths.
+    //
+    // Off the panel rather than `visible: false`, because what is wanted from
+    // these two elements is their layout and nothing else, and a ruler parked
+    // at minus two panels cannot be drawn by any pass that goes wrong.
+    filter-rod := Text {
+        x: -2 * Theme.page-w;
+        y: 0;
+        text: "Filter: " + root.library-filter;
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.size-italic;
+        wrap: no-wrap;
+    }
+    sort-rod := Text {
+        x: -2 * Theme.page-w;
+        y: 0;
+        text: "Sort: " + root.library-sort;
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.size-italic;
+        wrap: no-wrap;
+    }
+    /// The Filter chip's box, which is its words plus stock's own paper. The
+    /// same expression `LibChip` sizes itself by, and it has to be: this is
+    /// what the Sort chip is placed from.
+    out property <length> library-chip-filter-w:
+        Theme.lib-chip-pad + filter-rod.preferred-width + Theme.lib-chip-gap
+        + Theme.lib-chev-w + Theme.lib-chip-tail;
+    /// And the Sort chip's.
+    out property <length> library-chip-sort-w:
+        Theme.lib-chip-pad + sort-rod.preferred-width + Theme.lib-chip-gap
+        + Theme.lib-chev-w + Theme.lib-chip-tail;
+    /// Where the Sort chip begins: `lib-chip-step` past the Filter box, or the
+    /// page's own edge on a tab that has no Filter chip.
+    out property <length> library-chip-sort-x: root.library-filter == ""
+        ? Theme.lib-edge
+        : Theme.lib-edge + root.library-chip-filter-w + Theme.lib-chip-step;
+
+    // --- MY APPS' OWN TAB COLUMNS, MEASURED THE SAME WAY (round 40d) --------
+    //
+    // My Library's four tabs stand on four columns measured off stock's own
+    // capture. My Apps cannot: All is always there and a category is a tab
+    // only when an app on this device is in it, so the fifth tab's column
+    // depends on whether the second one is drawn at all.
+    //
+    // SO THE FIVE WORDS ARE SET HERE, once, in five Texts that are never on
+    // the glass, and each column is the one before it plus that word and
+    // stock's own `lib-tab-gap`. It is the chips' own arrangement above and
+    // for the chips' own reason: Slint is the only thing in this program that
+    // can measure a string in a face, Rust has no font metrics and is not
+    // getting any, and `src/bin/hittest.rs` taps a tab by the same number the
+    // strip draws it at.
+    //
+    // THE RODS ARE SET IN THE BOLD FACE, which is the current tab's, so the
+    // columns do not move when a reader picks a tab: an inactive word is a
+    // little narrower than its column and the paper after it is a little
+    // wider, which is exactly what stock's own fixed columns do.
+    //
+    // A CATEGORY WITH NO APP CONTRIBUTES NOTHING. Its label is empty, its tab
+    // is not drawn, and the tabs after it close up.
+    tab-all-rod := Text {
+        x: -2 * Theme.page-w;
+        y: 0;
+        text: "All";
+        font-family: Theme.face-sans-bold;
+        font-size: Theme.lib-tab-size;
+        wrap: no-wrap;
+    }
+    tab-reading-rod := Text {
+        x: -2 * Theme.page-w;
+        y: 0;
+        text: "Reading";
+        font-family: Theme.face-sans-bold;
+        font-size: Theme.lib-tab-size;
+        wrap: no-wrap;
+    }
+    tab-tools-rod := Text {
+        x: -2 * Theme.page-w;
+        y: 0;
+        text: "Tools";
+        font-family: Theme.face-sans-bold;
+        font-size: Theme.lib-tab-size;
+        wrap: no-wrap;
+    }
+    tab-games-rod := Text {
+        x: -2 * Theme.page-w;
+        y: 0;
+        text: "Games";
+        font-family: Theme.face-sans-bold;
+        font-size: Theme.lib-tab-size;
+        wrap: no-wrap;
+    }
+    /// All stands on stock's own first tab column, which is where `Books`
+    /// stands on screen_002.
+    out property <length> apps-tab-x0: Theme.lib-tab-x[0];
+    out property <length> apps-tab-x1:
+        root.apps-tab-x0 + tab-all-rod.preferred-width + Theme.lib-tab-gap;
+    out property <length> apps-tab-x2: root.apps-tabs[1] == ""
+        ? root.apps-tab-x1
+        : root.apps-tab-x1 + tab-reading-rod.preferred-width + Theme.lib-tab-gap;
+    out property <length> apps-tab-x3: root.apps-tabs[2] == ""
+        ? root.apps-tab-x2
+        : root.apps-tab-x2 + tab-tools-rod.preferred-width + Theme.lib-tab-gap;
+    out property <length> apps-tab-x4: root.apps-tabs[3] == ""
+        ? root.apps-tab-x3
+        : root.apps-tab-x3 + tab-games-rod.preferred-width + Theme.lib-tab-gap;
+    // AND MY APPS' OWN CHIP, measured the same way the library's two are: the
+    // box is its words plus stock's own paper, so the menu that drops under it
+    // and the tap that opens it are placed from the box that is on the glass.
+    apps-sort-rod := Text {
+        x: -2 * Theme.page-w;
+        y: 0;
+        text: "Sort: " + root.apps-sort;
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.size-italic;
+        wrap: no-wrap;
+    }
+    out property <length> apps-chip-w:
+        Theme.lib-chip-pad + apps-sort-rod.preferred-width + Theme.lib-chip-gap
+        + Theme.lib-chev-w + Theme.lib-chip-tail;
+
+    /// The five, as the strip and the hit test read them.
+    out property <[length]> apps-tab-x: [
+        root.apps-tab-x0,
+        root.apps-tab-x1,
+        root.apps-tab-x2,
+        root.apps-tab-x3,
+        root.apps-tab-x4,
+    ];
+
+    if root.screen == "library": LibraryScreen {
+        x: 0;
+        y: 0;
+        sort-x: root.library-chip-sort-x;
+        rows: root.library-rows;
+        tabs: root.library-tabs;
+        tab: root.library-tab;
+        cover: root.library-cover;
+        mounted: root.library-mounted;
+        heading: root.library-heading;
+        filter: root.library-filter;
+        sort: root.library-sort;
+        notice: root.library-notice;
+        empty-head: root.library-empty-head;
+        empty-line: root.library-empty-line;
+        add-button: root.library-add-button;
+        collection-tools: root.library-collection-tools;
+        page: root.library-page;
+        pages: root.library-pages;
+        menu: root.library-menu;
+        menu-rows: root.library-menu-rows;
+        menu-ticks: root.library-menu-ticks;
+        menu-x: root.library-menu-x;
+        menu-y: root.library-menu-y;
+        menu-w: root.library-menu-w;
+        menu-notch: root.library-menu-notch;
+        menu-notch-at: root.library-menu-notch-at;
+        tab-picked(i) => { root.library-tab-picked(i); }
+        row-opened(i) => { root.library-row-opened(i); }
+        row-menu(i) => { root.library-row-menu(i); }
+        back => { root.library-back(); }
+        chip(which) => { root.library-chip(which); }
+        overflow => { root.library-overflow(); }
+        paged(p) => { root.library-paged(p); }
+        add-books => { root.library-add-books(); }
+        menu-chosen(i) => { root.library-menu-chosen(i); }
+        menu-dismissed => { root.library-menu-dismissed(); }
+    }
+
+    // The catalogue browser is shared by My Library and Sharing and transfer.
+    if root.screen == "get-books": GetBooksScreen {
+        x: 0;
+        y: 0;
+        heading: root.opds-heading;
+        crumb: root.opds-crumb;
+        count: root.opds-count;
+        rows: root.opds-rows;
+        search: root.opds-search;
+        note: root.opds-note;
+        empty-line: root.opds-empty-line;
+        page: root.opds-page;
+        pages: root.opds-pages;
+        menu: root.opds-menu;
+        menu-rows: root.opds-menu-rows;
+        menu-x: root.opds-menu-x;
+        menu-y: root.opds-menu-y;
+        menu-w: root.opds-menu-w;
+        menu-notch: root.opds-menu-notch;
+        menu-notch-at: root.opds-menu-notch-at;
+        back => { root.opds-back(); }
+        row-opened(i) => { root.opds-row-opened(i); }
+        row-menu(i) => { root.opds-row-menu(i); }
+        paged(p) => { root.opds-paged(p); }
+        searched => { root.opds-searched(); }
+        menu-chosen(i) => { root.opds-menu-chosen(i); }
+        menu-dismissed => { root.opds-menu-dismissed(); }
+    }
+
+    if root.screen == "manage": ManageScreen {
+        x: 0;
+        y: 0;
+        entries: root.manage-entries;
+        mounted: root.manage-mounted;
+        notice: root.manage-notice;
+        page <=> root.manage-page;
+        pages: root.manage-pages;
+        opened(i) => { root.manage-open(i); }
+        rename-asked(i) => { root.manage-ask-rename(i); }
+        delete-asked(i) => { root.manage-ask-delete(i); }
+        up => { root.manage-up(); }
+    }
+
+    if root.screen == "device-notice": Rectangle {
+        width: Theme.page-w;
+        height: Theme.page-h;
+        background: Theme.paper;
+        PageHead {
+            x: 0;
+            y: 0;
+            title: root.device-notice-title;
+            back-pressed => { root.screen = root.device-notice-back; }
+        }
+        Text {
+            x: Theme.margin;
+            y: 340px;
+            width: Theme.page-w - 2 * Theme.margin;
+            text: root.device-notice-body;
+            font-family: Theme.face-sans;
+            font-size: 34px;
+            color: Theme.ink;
+            wrap: word-wrap;
+        }
+    }
+
+    if root.screen == "settings": SettingsScreen {
+        has-frontlight: root.has-frontlight;
+        has-bluetooth: root.has-bluetooth;
+        cloud-available: root.cloud-available;
+        x: 0;
+        y: 0;
+        os-name: root.os-name;
+        open(s) => { root.open-setting(s, 0); }
+        back => { root.screen = "home"; }
+    }
+
+    if root.screen == "cloud": CloudScreen {
+        account: root.cloud-account; folder: root.cloud-folder;
+        notice: root.cloud-notice; busy: root.cloud-busy;
+        import-hint: root.cloud-import-hint;
+        on <=> root.cloud-enabled;
+        back => { root.screen = "settings"; }
+        action(a) => { root.cloud-action(a); }
+    }
+
+    if root.screen == "frontlight": FrontlightScreen {
+        x: 0;
+        y: 0;
+        on <=> root.frontlight-on;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        // The same switch the quick-settings card carries, not a second one:
+        // AUTO is one setting and the two surfaces must not disagree about it.
+        natural-light-auto <=> root.natural-light-auto;
+        bedtime: root.natural-bedtime;
+        wake: root.natural-wake;
+        natural-light-changed => { root.natural-light-changed(); }
+        natural-times => { root.screen = "natural"; }
+        back => { root.screen = "settings"; }
+        changed => { root.frontlight-changed(); }
+        dragging-light(b, w) => { root.frontlight-dragged(b, w); }
+    }
+
+    // The schedule's page, behind the Bedtime row (round 53).
+    if root.screen == "natural": NaturalScreen {
+        x: 0;
+        y: 0;
+        on: root.natural-light-auto;
+        bedtime: root.natural-bedtime;
+        wake: root.natural-wake;
+        back => { root.screen = "frontlight"; }
+        stepped(which, by) => { root.natural-stepped(which, by); }
+    }
+
+    // The PIN sheet, at boot and on a wake, and to choose the digits (round 53).
+    if root.screen == "lock": LockScreen {
+        x: 0;
+        y: 0;
+        title: root.lock-title;
+        dots: root.lock-dots;
+        line: root.lock-line;
+        help: root.lock-help;
+        can-cancel: root.lock-can-cancel;
+        digit(d) => { root.lock-digit(d); }
+        erase => { root.lock-erase(); }
+        cancel => { root.lock-cancel(); }
+    }
+
+    // The first run's own three pages (round 53, item 4).
+    if root.screen == "welcome": WelcomeScreen { x: 0; y: 0; }
+    if root.screen == "setup-layout": SetupLayoutScreen {
+        x: 0;
+        y: 0;
+        options: root.home-layout-options;
+        current: root.home-layout-current;
+        picked(name) => { root.home-layout-picked(name); }
+    }
+    if root.screen == "add-books": AddBooksScreen { x: 0; y: 0; }
+
+    if root.screen == "wifi": WifiScreen {
+        help-lines: root.wifi-help-lines;
+        idle-label: root.wifi-idle-label;
+        idle-changed => { root.wifi-idle-changed(); }
+        x: 0;
+        y: 0;
+        on <=> root.wifi-on;
+        notice: root.wifi-notice;
+        ssid: root.wifi-ssid;
+        connected: root.wifi-connected;
+        back => { root.page-back("settings"); }
+        toggled => { root.wifi-changed(); }
+        join-networks => { root.wifi-join-networks(); }
+        edit-networks => { root.wifi-edit-networks(); }
+    }
+
+    if root.screen == "wifi-join": WifiJoinScreen {
+        x: 0;
+        y: 0;
+        networks: root.networks;
+        busy: root.wifi-busy;
+        joining: root.wifi-joining-ssid;
+        disconnecting: root.wifi-disconnecting;
+        notice: root.wifi-notice;
+        page <=> root.wifi-join-page;
+        pages: root.wifi-join-pages;
+        back => { root.screen = "wifi"; }
+        picked(i) => { root.wifi-picked(i); }
+        rescan => { root.wifi-rescan(); }
+        add-network => { root.wifi-add-network(); }
+    }
+
+    if root.screen == "wifi-edit": WifiEditScreen {
+        x: 0;
+        y: 0;
+        known: root.wifi-known;
+        ticked: root.wifi-ticked;
+        all-ticked: root.wifi-all-ticked;
+        select-all-label: root.wifi-select-all-label;
+        notice: root.wifi-fault;
+        page <=> root.wifi-known-page;
+        pages: root.wifi-known-pages;
+        back => { root.screen = "wifi"; }
+        toggled(i) => { root.wifi-edit-toggled(i); }
+        toggled-all => { root.wifi-edit-toggled-all(); }
+        delete-ticked => { root.wifi-delete-ticked(); }
+    }
+
+    // The login page. Declared with the screens rather than with the sheets at
+    // the foot of this file because it IS a screen: stock draws no box round
+    // it, there is nothing behind it to see, and the board covers the
+    // navigation bar the same way it does on every other keyboard surface.
+    if root.screen == "wifi-login": WifiLoginScreen {
+        x: 0;
+        y: 0;
+        ssid <=> root.wifi-login-ssid;
+        password <=> root.wifi-password;
+        mask: root.wifi-mask;
+        adding: root.wifi-adding;
+        show-password: root.wifi-show-password;
+        notice: root.wifi-login-notice;
+        joining: root.wifi-joining;
+        back => { root.wifi-login-cancelled(); }
+        committed => { root.wifi-login-committed(); }
+        show-toggled => { root.wifi-show-toggled(); }
+        password-edited => { root.wifi-password-edited(); }
+    }
+
+    if root.screen == "time": TimeScreen {
+        x: 0;
+        y: 0;
+        date: root.time-date;
+        now: root.time-now;
+        zone-label: root.time-zone-label;
+        zone-name: root.time-zone-name;
+        twenty-four <=> root.time-24;
+        notice: root.time-notice;
+        help-lines: root.time-help-lines;
+        back => { root.screen = "settings"; }
+        open-zones => { root.time-open-zones(); }
+        open-set => { root.time-open-set(); }
+        toggled-24 => { root.time-24-toggled(); }
+    }
+
+    // Back on this page walks out of a region into the list of regions before
+    // it walks off the page, which is why it goes through Rust: what "back"
+    // means here depends on which of the two lists is showing, and that lives
+    // in src/clock.rs with the rest of the state.
+    if root.screen == "time-zone": TimeZoneScreen {
+        x: 0;
+        y: 0;
+        rows: root.zone-rows;
+        title: root.zone-title;
+        page-label: root.zone-page-label;
+        pages: root.zone-pages;
+        page: root.zone-page;
+        back => { root.zone-back(); }
+        picked(i) => { root.zone-picked(i); }
+        turned(by) => { root.zone-turned(by); }
+    }
+
+    if root.screen == "time-set": TimeSetScreen {
+        x: 0;
+        y: 0;
+        date: root.set-date;
+        hour: root.set-hour;
+        minute: root.set-minute;
+        notice: root.time-notice;
+        setting: root.time-setting;
+        back => { root.screen = "time"; }
+        stepped(which, by) => { root.time-stepped(which, by); }
+        commit => { root.time-set-commit(); }
+    }
+
+    // Search. A page like the Wi Fi login rather than a sheet, and declared
+    // here with the screens for the same reason: stock draws no box round it,
+    // and the board covers the navigation bar the way it does on every other
+    // keyboard surface.
+    if root.screen == "search": SearchScreen {
+        x: 0;
+        y: 0;
+        query <=> root.search-query;
+        rows: root.search-rows;
+        notice: root.search-notice;
+        notice-y: root.search-notice-y;
+        back => { root.navigate(root.search-from); }
+        edited => { root.search-edited(); }
+        committed => { root.search-committed(); }
+        picked(i) => { root.search-picked(i); }
+    }
+
+    if root.screen == "update": UpdateScreen {
+        x: 0;
+        y: 0;
+        version: root.update-version;
+        headline: root.update-headline;
+        stage: root.update-stage;
+        checked: root.update-checked;
+        notes: root.update-notes;
+        lines: root.update-lines;
+        warning: root.update-warning;
+        notice: root.update-notice;
+        can-download: root.update-can-download;
+        can-install: root.update-can-install;
+        busy: root.update-busy;
+        progress: root.update-progress;
+        percent: root.update-percent;
+        apps-value: root.update-apps-value;
+        stock-available: root.stock-updates-available;
+        stock-value: root.stock-updates-value;
+        stock-notice: root.stock-updates-notice;
+        stock-toggle => { root.stock-updates-toggle(); }
+        back => { root.screen = "settings"; }
+        check => { root.update-check(); }
+        download => { root.update-download(); }
+        install => { root.update-install(); }
+        add-apps => { root.addapps-open(); }
+    }
+
+    if root.screen == "addapps": AddAppsScreen {
+        x: 0;
+        y: 0;
+        rows: root.addapps-rows;
+        headline: root.addapps-headline;
+        notice: root.addapps-notice;
+        lines: root.addapps-lines;
+        busy: root.addapps-busy;
+        page <=> root.addapps-page;
+        pages: root.addapps-pages;
+        back => { root.screen = "update"; }
+        chosen(i) => { root.addapps-chosen(i); }
+    }
+
+    if root.screen == "bluetooth": BluetoothScreen {
+        adapter-name: root.bt-adapter-name;
+        idle-label: root.bt-idle-label;
+        idle-changed => { root.bt-idle-changed(); }
+        x: 0;
+        y: 0;
+        on <=> root.bt-on;
+        os-name: root.os-name;
+        notice: root.bt-fault;
+        found: root.bt-found;
+        paired: root.bt-paired;
+        scanning: root.bt-scanning;
+        spin: root.bt-spin;
+        sheet-open: root.bt-sheet-open;
+        sheet-name: root.bt-sheet;
+        volume-known: root.bt-volume-known;
+        volume: root.bt-volume;
+        volume-set(pct) => { root.bt-volume-set(pct); }
+        help: root.bt-help;
+        page <=> root.bt-page;
+        pages: root.bt-pages;
+        per-page: root.bt-rows-per-page;
+        rows-top: root.bt-list-top;
+        floor-y: root.bt-list-floor;
+        back => { root.screen = "settings"; }
+        toggled => { root.bt-changed(); }
+        scan-again => { root.bt-scan-again(); }
+        edit-alias => { root.bt-edit-alias(); }
+        picked(i) => { root.bt-picked(i); }
+        paired-picked(i) => { root.bt-paired-picked(i); }
+        sheet-connect => { root.bt-sheet-connect(); }
+        sheet-forget => { root.bt-sheet-forget(); }
+        sheet-dismissed => { root.bt-sheet-dismissed(); }
+        help-opened => { root.bt-help-opened(); }
+        help-dismissed => { root.bt-help-dismissed(); }
+    }
+
+    if root.screen == "power": PowerScreen {
+        drop <=> root.power-drop;
+        lock-available: root.lock-available;
+        hold-action: root.power-hold-action;
+        page <=> root.power-page;
+        lock-on <=> root.lock-on;
+        lock-toggled => { root.lock-toggled(); }
+        x: 0;
+        y: 0;
+        sleep-after: root.sleep-after;
+        power-off-after: root.power-off-after;
+        sleep-options: root.sleep-options;
+        power-off-options: root.power-off-options;
+        sleep-current: root.sleep-current;
+        power-off-current: root.power-off-current;
+        notice: root.power-notice;
+        sleep-after-picked(word) => { root.sleep-after-picked(word); }
+        power-off-picked(word) => { root.power-off-picked(word); }
+        battery: root.battery;
+        runtime: root.runtime;
+        show-battery-percentage <=> root.show-battery-percentage;
+        show-battery-percentage-toggled => { root.show-battery-percentage-toggled(); }
+        back => { root.screen = "settings"; }
+        sleep-now => { root.sleep-now(); }
+        restart-now => { root.restart-now(); }
+        restart-into-stock => { root.restart-into-stock(); }
+        restart-choices: root.power-restart-choices;
+        power-off => { root.power-off(); }
+    }
+
+    in-out property <string> sleep-images-folder: "libra2-linux/sleep";
+    if root.screen == "sleep-appearance": SleepAppearanceScreen {
+        images-folder: root.sleep-images-folder;
+        sleep-my-images <=> root.sleep-my-images;
+        sleep-my-images-toggled => { root.sleep-my-images-toggled(); }
+        sleep-without-text <=> root.sleep-without-text;
+        sleep-without-text-toggled => { root.sleep-without-text-toggled(); }
+        covers-full-screen <=> root.covers-full-screen;
+        covers-full-screen-toggled => { root.covers-full-screen-toggled(); }
+        back => { root.screen = "appearance"; }
+    }
+
+    // Home appearance controls share their existing preference callbacks.
+    if root.screen == "appearance": HomeAppearanceScreen {
+        left-card: root.card-left-name;
+        right-card: root.card-right-name;
+        library-cover: root.library-view-covers;
+        home-card-picked(slot, choice) => { root.home-card-picked(slot, choice); }
+        library-view-picked(choice) => { root.library-view-picked(choice); }
+        x: 0; y: 0;
+        app-tile-options: root.app-tile-options;
+        app-tile-current: root.app-tile-current;
+        app-tile-picked(name) => { root.app-tile-picked(name); }
+        home-layout-options: root.home-layout-options;
+        home-layout-current: root.home-layout-current;
+        home-layout-picked(name) => { root.home-layout-picked(name); }
+        stats-card-options: root.stats-card-options;
+        stats-card-current: root.stats-card-current;
+        stats-card-picked(name) => { root.stats-card-picked(name); }
+        dark-picked(on) => { root.dark-picked(on); }
+        weather => { root.navigate("weather-setup"); }
+        sleep-appearance => { root.navigate("sleep-appearance"); }
+        setup-again => { root.setup-again(); }
+        back => { root.screen = "settings"; }
+    }
+
+    // Device details, orientation/storage, then folders/network: three pages.
+    in-out property <string> device-model: "Kobo Libra 2";
+    in-out property <string> device-board: "E70K14";
+    in-out property <string> device-display: "7 inch E Ink, 300 ppi";
+    in-out property <bool> device-kobo-controls: true;
+    in-out property <bool> device-can-rotate: false;
+    in-out property <string> device-books-folder: "books";
+    in-out property <string> device-fonts-folder: "fonts";
+    in-out property <[string]> device-folders-note: ["Plug the device into a computer to fill these two folders", "on the card. A font you add shows up in your books."];
+    in-out property <string> device-storage-label: "System";
+    if root.screen == "device": DeviceScreen {
+        model: root.device-model;
+        board: root.device-board;
+        display: root.device-display;
+        kobo-controls: root.device-kobo-controls;
+        can-rotate: root.device-can-rotate;
+        books-folder: root.device-books-folder;
+        fonts-folder: root.device-fonts-folder;
+        folders-note: root.device-folders-note;
+        storage-label: root.device-storage-label;
+        page <=> root.device-page;
+        x: 0;
+        y: 0;
+        os-name: root.os-name;
+        orientation-mode: root.auto-rotate ? "auto" : "portrait";
+        orientation-picked(mode) => {
+            root.auto-rotate = mode == "auto";
+            root.auto-rotate-changed();
+        }
+        version: root.version;
+        commit: root.commit;
+        kernel: root.kernel;
+        serial: root.serial;
+        serial-pressed => { root.serial-pressed(); }
+        return-pressed => { root.return-open(); }
+        ssh: root.ssh;
+        books-size: root.books-size;
+        system-size: root.system-size;
+        free: root.free-size;
+        used-fraction: root.used-fraction;
+        back => { root.screen = "settings"; }
+    }
+
+    // Going back to Kobo. A page of its own rather than a card over Device
+    // information: what it carries is the helper's whole explanation and two
+    // deliberate steps, and neither fits, or belongs, in a box laid over
+    // something else.
+    if root.screen == "return": ReturnScreen {
+        x: 0;
+        y: 0;
+        explain: root.return-explain;
+        lines: root.return-lines;
+        statement: root.return-statement;
+        notice: root.return-notice;
+        offer: root.return-offer;
+        confirm: root.return-confirm;
+        leave: root.return-leave;
+        back => { root.screen = "device"; }
+        offered => { root.return-offered(); }
+        confirmed => { root.return-confirmed(); }
+    }
+
+    // Connect to computer. A page of its own rather than a card over Settings:
+    // it carries three sentences, two readings and one action, and it stays on
+    // the glass for as long as somebody's card is on somebody's desktop.
+    if root.screen == "accounts": AccountsScreen {
+        sync-word: root.share-sync-word;
+        open-sync => { root.sync-open(); }
+        back => { root.screen = "settings"; }
+    }
+    if root.screen == "transfer": TransferScreen {
+        open-developer => { root.developer-action("open"); }
+        open-usb => { root.usb-open(); }
+        open-share => { root.share-open(); }
+        open-catalogues => { root.opds-open(); }
+        back => { root.page-back("settings"); }
+    }
+
+    if root.screen == "developer": DeveloperScreen {
+        status: root.developer-status;
+        address: root.developer-address;
+        key-info: root.developer-key;
+        notice: root.developer-notice;
+        can-remove: root.developer-can-remove;
+        action(s) => { root.developer-action(s); }
+        help => { root.developer-action("help"); }
+        back => { root.screen = "transfer"; }
+    }
+
+    if root.screen == "usb": UsbScreen {
+        x: 0;
+        y: 0;
+        body: root.usb-body;
+        statement: root.usb-statement;
+        notice: root.usb-notice;
+        cable: root.usb-cable;
+        card: root.usb-card;
+        paused: root.usb-paused;
+        heading: root.usb-heading;
+        offer: root.usb-offer;
+        done: root.usb-done;
+        leave: root.usb-leave;
+        back => { root.screen = "transfer"; }
+        hand-over => { root.usb-hand-over(); }
+        take-back => { root.usb-take-back(); }
+    }
+
+    if root.screen == "sync": SyncScreen {
+        server: root.sync-server;
+        username: root.sync-username;
+        password: root.sync-password;
+        login-word: root.sync-login-word;
+        login-label: root.sync-login-label;
+        register-word: root.sync-register-word;
+        register-label: root.sync-register-label;
+        on <=> root.sync-on;
+        last: root.sync-last;
+        notice: root.sync-notice;
+        // Account configuration returns to its Settings group.
+        back => { root.screen = "accounts"; }
+        field-pressed(which) => { root.sync-row(which); }
+        register => { root.sync-register(); }
+        login => { root.sync-login(); }
+        toggled => { root.sync-toggled(); }
+    }
+
+    if root.screen == "share": ShareScreen {
+        x: 0;
+        y: 0;
+        on <=> root.share-on;
+        address: root.share-address;
+        qr: root.share-qr;
+        has-qr: root.share-has-qr;
+        body: root.share-body;
+        notice: root.share-notice;
+        wifi-door: root.share-wifi-door;
+        back => { root.screen = "transfer"; }
+        calibre-on <=> root.share-calibre-on;
+        toggled => { root.share-toggled(); }
+        calibre-toggled => { root.share-calibre-toggled(); }
+        // The door sets the screen name, which is exactly what the Settings
+        // row for that page does: the Wi-Fi page is drawn from state the
+        // launcher already keeps and opening it starts nothing.
+        open-wifi => { root.screen = "wifi"; }
+    }
+
+    if root.screen == "usb-share": ShareScreen {
+        x: 0; y: 0;
+        cable: true;
+        on <=> root.usb-share-on;
+        address: root.usb-share-address;
+        body: root.usb-share-body;
+        notice: root.usb-share-notice;
+        back => { root.screen = "transfer"; }
+        toggled => { root.usb-share-toggled(); }
+    }
+
+    if root.screen == "about": AboutScreen {
+        x: 0;
+        y: 0;
+        os-name: root.os-name;
+        back => { root.screen = "settings"; }
+    }
+
+    if root.screen == "language": LanguageScreen {
+        x: 0;
+        y: 0;
+        back => { root.page-back("settings"); }
+    }
+
+    // WEATHER. Two pages: the forecast, and the settings page that decides
+    // what it is a forecast OF. They are separate because they answer separate
+    // questions and because the settings one is reachable from Settings as
+    // well as from here, which is the rule this UI keeps - every setting has
+    // exactly one home, and its home is under Settings.
+    if root.screen == "weather": WeatherScreen {
+        x: 0;
+        y: 0;
+        place: root.weather-place;
+        temperature: root.weather-temperature;
+        condition: root.weather-condition;
+        feels: root.weather-feels;
+        high-low: root.weather-high-low;
+        wind: root.weather-wind;
+        humidity: root.weather-humidity;
+        as-of: root.weather-as-of;
+        glyph: root.weather-glyph;
+        days: root.weather-days;
+        // The page's own empty line is the cell's own big word, which is only
+        // ever set when there is no reading to draw.
+        notice: root.weather-days.length > 0 ? "" : root.weather-title;
+        back => { root.navigate("home"); }
+        settings => { root.navigate("weather-setup"); }
+    }
+
+    if root.screen == "weather-setup": WeatherSetupScreen {
+        x: 0;
+        y: 0;
+        place: root.weather-place;
+        units: root.weather-units;
+        hits: root.weather-hits;
+        notice: root.weather-notice;
+        back => { root.page-back(root.weather-settings-from); }
+        ask-place => { root.weather-ask-place(); }
+        picked(i) => { root.weather-picked(i); }
+        units-toggled => { root.weather-units-toggled(); }
+    }
+
+    // THE TERMINAL. A page of this launcher rather than an app it starts,
+    // which is what lets it use the board every other field uses. Its grid is
+    // not in this scene: see TerminalScreen and src/termdraw.rs.
+    if root.screen == "terminal": TerminalScreen {
+        x: 0;
+        y: 0;
+        grid-x: root.term-x;
+        grid-y: root.term-y;
+        grid-w: root.term-w;
+        grid-h: root.term-h;
+        exited: root.terminal-exited;
+        scrolled: root.terminal-scrolled;
+        back => { root.terminal-back(); }
+        key(text, ctrl) => { root.terminal-key(text, ctrl); }
+        scroll-by(n) => { root.terminal-scrolled-by(n); }
+        to-bottom => { root.terminal-to-bottom(); }
+        restart => { root.terminal-restart(); }
+    }
+
+    // AN EMPTY SHEET OF PAPER, AND THAT IS THE WHOLE OF IT (round 14j).
+    //
+    // What the panel holds while the device sleeps is a PICTURE and not a
+    // scene: src/face.rs composes the last book read in our reader, or the
+    // splash with `Sleeping` under the name, and main.rs blits that greymap
+    // straight to the glass. There used to be a text card here as well, and
+    // the launcher drew it on the pass AFTER the face and therefore over it -
+    // the fault round 14j is named for. It is deleted with its strings.
+    //
+    // The name is still routed, and it has two jobs left, both of them about
+    // what must NOT happen while a device is asleep. Nothing on this page is a
+    // touch target, so a finger on a sleeping glass cannot open a card or
+    // launch an app; and both bars are excluded from it below, so no chrome of
+    // ours is standing on a frame the panel will hold for a fortnight. Nothing
+    // paints it: main.rs skips every blit in the pass while the card is up.
+    if root.screen == "sleep": Rectangle {
+        x: 0;
+        y: 0;
+        width: Theme.page-w;
+        height: Theme.page-h;
+        background: Theme.paper;
+    }
+
+    // The last frame before an app has the panel (DEVIATIONS 350 and 356).
+    // Reached from the launch site in main.rs, which sets it, draws it, waits
+    // for the panel to take it and only then lets /dev/fb0 go; the screen goes
+    // back to where the reader was when the app returns.
+    if root.screen == "handover": HandoverScreen {
+        x: 0;
+        y: 0;
+        line: root.handover-line;
+    }
+
+    // --- chrome -------------------------------------------------------------
+    // Both bars sit over every screen except sleep and the hand-over card,
+    // which are the two images the glass holds with no power behind it - and
+    // the card is held while ANOTHER program owns the panel, so a bar left on
+    // it would be our chrome over their screen. There is no whole-bar touch
+    // area:
+    // each icon owns its own target, and a tap on empty bar does nothing, so a
+    // reader reaching for the frontlight cannot open it by hitting the clock.
+    //
+    // Every icon drops its own card, and the bar says which by name rather
+    // than by six separate callbacks.
+    if root.screen != "sleep" && root.screen != "handover" && root.screen != "lock": StatusBar {
+        has-frontlight: root.has-frontlight;
+        has-bluetooth: root.has-bluetooth;
+        x: 0;
+        y: 0;
+        // ALL SIX ARE LIVE HERE, which is what this process is: every sheet
+        // and both pages the cluster opens are the launcher's own. An app
+        // passes "light" and draws four of them. The word arrives from
+        // `strip::LIVE_ALL` rather than being written here, so the two
+        // spellings cannot drift.
+        live: root.bar-live;
+        show-battery-percentage: root.show-battery-percentage;
+        clock: root.clock;
+        battery: root.battery;
+        battery-status: root.battery-status;
+        wifi-on: root.wifi-on;
+        wifi-connected: root.wifi-connected;
+        wifi-connecting: root.wifi-connecting;
+        wifi-bars: root.wifi-bars;
+        bt-on: root.bt-on;
+        bt-connected: root.bt-connected;
+        update-available: root.update-available;
+        // TWO OF THE SIX ARE PAGES NOW, and the rest still drop a card.
+        //
+        // The magnifier opened a card that explained why there was nothing to
+        // search (round 6e) and the sync glyph opened one that explained why
+        // there was nothing to sync. Rounds 9b and 9c gave both of them
+        // something to do, so both cards are deleted rather than left beside a
+        // page that does the thing they apologised for.
+        icon-pressed(which) => {
+            if (which == "find") {
+                root.search-open();
+            } else if (which == "sync") {
+                root.update-open();
+            } else {
+                root.open-card = which;
+            }
+        }
+    }
+
+    // The first run's Skip and Next stand where the navigation bar stands
+    // while the sequence runs (round 53, item 4).
+    if root.setup-step >= 0 && root.screen != "lock": SetupBar {
+        left: root.setup-left;
+        right: root.setup-right;
+        left-pressed => { root.setup-left-pressed(); }
+        right-pressed => { root.setup-right-pressed(); }
+    }
+
+    if root.screen != "sleep" && root.screen != "handover" && root.screen != "lock" && root.setup-step < 0: NavBar {
+        // Four destinations now, and every settings page counts as Settings:
+        // a page you walked into from there is still that branch, which is
+        // why this is a chain of three tests rather than a straight equality.
+        active: root.screen == "home" ? "home"
+            // Get books is reached from My Library's overflow and puts books
+            // into the library, so the bar keeps saying Library the whole way
+            // in - the same reading Manage books gets.
+            : root.screen == "library" || root.screen == "manage"
+                || (root.screen == "get-books" && root.opds-from == "library") ? "library"
+            // The terminal is an app, and My Apps is where apps are, so the
+            // bar under it says so - even though the board covers the bar
+            // while the page is up, and a card opened over the terminal shows
+            // it again.
+            : root.screen == "apps" || root.screen == "terminal"
+                || (root.screen == "device-notice" && root.device-notice-back == "apps") ? "apps"
+            // The forecast is a home CELL opened, so the bar keeps saying
+            // Home; the page behind it that chooses a place is a setting, so
+            // it falls through to Settings with the rest of them.
+            : root.screen == "weather" ? "home"
+            : "settings";
+        go(where) => { root.navigate(where); }
+    }
+
+    // A crosshair where the UI thinks the finger landed. With the numbers
+    // below it, one photograph of one tap gives the whole transform: what the
+    // panel reported, what range it reported it in, and where that ended up.
+    // THE MARKER'S CHARGE: a small interrupted ring in the Pomodoro timer's
+    // manner, ten segments of ten per cent, as many in ink as the pen holds
+    // and the rest in the grey rule, with the bar battery's charging bolt in
+    // the middle while it charges. At the right-hand edge where the pen snaps
+    // on, halfway down from the bar's icon row to the middle of the page.
+    // Ink and grey both follow the theme, so it inverts in dark mode.
+    if root.pen-notice && root.screen != "sleep" && root.screen != "handover" && root.screen != "lock": Rectangle {
+        property <length> ring: 64px;
+        property <int> filled: root.pen-level < 0 ? 0 : min(10, floor((root.pen-level + 5) / 10));
+        width: self.ring; height: self.ring;
+        x: root.width - 44px - self.ring / 2;
+        y: 460px - self.ring / 2;
+        background: transparent;
+        for segment[i] in [
+            "M 53.49 10.15 A 40 40 0 0 1 70.60 15.71",
+            "M 76.24 19.81 A 40 40 0 0 1 86.82 34.37",
+            "M 88.97 41.00 A 40 40 0 0 1 88.97 59.00",
+            "M 86.82 65.63 A 40 40 0 0 1 76.24 80.19",
+            "M 70.60 84.29 A 40 40 0 0 1 53.49 89.85",
+            "M 46.51 89.85 A 40 40 0 0 1 29.40 84.29",
+            "M 23.76 80.19 A 40 40 0 0 1 13.18 65.63",
+            "M 11.03 59.00 A 40 40 0 0 1 11.03 41.00",
+            "M 13.18 34.37 A 40 40 0 0 1 23.76 19.81",
+            "M 29.40 15.71 A 40 40 0 0 1 46.51 10.15"
+        ]: Path {
+            x: 0; y: 0; width: parent.width; height: parent.height;
+            viewbox-width: 100; viewbox-height: 100; commands: segment;
+            stroke: i < parent.filled ? Theme.ink : Theme.grey-rule;
+            stroke-width: 5px; fill: transparent;
+        }
+        // The bolt's ink sits at 11.4, 12 of its 24-unit box; at 88 px that
+        // is a bolt about 19 px tall in the middle of the ring.
+        if root.pen-charging: IcChargeBolt {
+            size: 88px; tone: Theme.ink;
+            x: parent.width / 2 - self.size * (11.4 / 24);
+            y: parent.height / 2 - self.size * (12 / 24);
+        }
+    }
+    if root.touch-debug != "": Rectangle {
+        x: root.touch-x - 40px;
+        y: root.touch-y - 2px;
+        width: 80px;
+        height: 4px;
+        background: Theme.ink;
+    }
+    if root.touch-debug != "": Rectangle {
+        x: root.touch-x - 2px;
+        y: root.touch-y - 40px;
+        width: 4px;
+        height: 80px;
+        background: Theme.ink;
+    }
+
+    // Touch read-out. Drawn last so nothing covers it.
+    if root.touch-debug != "": Rectangle {
+        x: 0;
+        y: Theme.page-h - 210px;
+        width: Theme.page-w;
+        height: 70px;
+        background: Theme.ink;
+        // A VALUE, one line: a pair of coordinates on the debug strip.
+        Text {
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            text: root.touch-debug;
+            font-family: Theme.face-sans;
+            font-size: 30px;
+            color: Theme.paper;
+            overflow: elide;
+        }
+    }
+
+    // --- glyph coverage ------------------------------------------------------
+    //
+    // Not decoration, and not dead code. Slint's software-renderer font
+    // embedding bakes only the characters it can SEE in string literals in
+    // this project, plus a fixed set it adds itself: a-z, A-Z, 0-9, a run of
+    // ASCII punctuation, and two extras (i-slint-compiler passes/embed_glyphs
+    // .rs). Anything Rust hands the UI at run time outside that set renders as
+    // a blank gap the width of the missing glyph - silently, with no warning
+    // at build time and none at run time.
+    //
+    // NONE OF THE FOUR BELOW IS ONE OF THE THREE KINDS, and all four are on
+    // tests/41-slint-text-bounds.sh's allow-list: every one carries
+    // `visible: false` and is never drawn at all. A width or a wrap on a
+    // declaration whose only job is to be SEEN BY THE COMPILER would be a
+    // property that means nothing.
+    //
+    // This element declares what Rust may send. The middle dot is in the build
+    // label that main.rs::format_build_label builds and the home screen shows.
+    // It went missing exactly once already: the only literal middle dot in the
+    // project sat in the home screen's battery footer, that footer became the
+    // navigation bar, and the dot vanished from a string nothing had touched.
+    Text {
+        visible: false;
+        text: "·";
+        font-family: Theme.face-sans;
+        font-size: 28px;
+    }
+
+    // EVERYTHING THE KEYBOARD CAN TYPE, declared for the same reason and with
+    // the same evidence behind it.
+    //
+    // src/keyboard.rs carries six output layers, two of which are nothing but
+    // accented letters and two of which are symbols. Not one of those
+    // characters appears in a literal anywhere else in this project, so
+    // without this block every one of them would be typed, stored on the card,
+    // and drawn as a blank gap - on the key, in the field, and in the file
+    // listing afterwards. main.rs has the test that walks the real layout and
+    // holds it against this file.
+    //
+    // Declared TWICE, at the two faces and sizes these characters actually
+    // reach the glass at: the sans at 48px, which is what a key is drawn with,
+    // and the serif at Theme.size-body, which is what the rename field is
+    // drawn with. One declaration would cover the compiler's character set;
+    // the second declaration is retained without changing the baked sizes.
+    // Round 78 confirmed that the character set itself is global per root.
+    //
+    // The three fonts were checked rather than assumed, by parsing their cmap
+    // tables: all 108 characters the board can produce are present in Noto
+    // Sans, Noto Serif and Noto Serif Display. That is the OTHER half of the
+    // rule the serial mask below is about - embedded is not the same as
+    // drawable, and U+25CF was embedded and had no glyph in any of them.
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆ";
+        font-family: Theme.face-sans;
+        font-size: 48px;
+    }
+    Text {
+        visible: false;
+        text: "£€¥¢§©®°±×÷«»¬¦½¼¾µ¶·¿¡àáâäãåèéêëìíîïòóôöùúûüçñýÿøæÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÙÚÛÜÇÑÝŸØÆ";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+    }
+
+    // THE TYPOGRAPHIC MARKS a title can carry (round 59 and the reader TOC fix).
+    //
+    // From the bench, 6 September 2026: "Alice's" showed a GAP where its
+    // apostrophe should be. The character is U+2019 RIGHT SINGLE QUOTATION
+    // MARK, which is what a catalogue's own metadata is typed with and what
+    // every book title in this tree arrives carrying; it was in no literal in
+    // this project, so the compiler embedded no glyph for it and the software
+    // renderer drew the space it would have taken.
+    //
+    // The two quote pairs, U+2014 EM DASH, and U+2026 HORIZONTAL ELLIPSIS,
+    // the last of which the renderer draws ITSELF whenever a Text
+    // elides, so a face with no glyph for it loses the mark that says a line
+    // was cut short.
+    //
+    // Slint 1.17 collects one character set and embeds it in every imported
+    // face at every collected size. Round 78 measured one declaration costing
+    // the same as eleven; the former per-face coverage rule was mistaken.
+    // Keep the existing size declarations here to avoid changing the set of
+    // baked sizes in this fix. tests/41 checks the characters independently
+    // in this root and reader.slint, which compiles separately.
+    // a row's own title, which is where the bench saw the gap
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.lib-title-size;
+    }
+    // the same size upright
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-title-size;
+    }
+    // the author under it
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-author-size;
+    }
+    // the right-hand column of a list row
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-state-size;
+    }
+    // the format line beside it
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-sans;
+        font-size: Theme.lib-format-size;
+    }
+    // a list page's own head
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-serif;
+        font-size: 44px;
+    }
+    // a settings page's head
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-head;
+        font-size: Theme.size-head;
+    }
+    // the caps register: a crumb, a count, a card's sub-line
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-sans;
+        font-size: Theme.home-caps;
+    }
+    // the sheets' running lines
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+    }
+    // a menu row and the Add books row
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.size-italic;
+    }
+    // a notice and a band's label
+    Text {
+        visible: false;
+        text: "‘’“”—…";
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+    }
+
+    // The serial mask, for a SECOND reason worth stating separately, because
+    // getting the first one right is not enough.
+    //
+    // A glyph reaches the panel only if the compiler embeds the character AND
+    // the font has a glyph for it. This was U+25CF BLACK CIRCLE, chosen
+    // because Slint's compiler chains it into the default embedded set, which
+    // is true. But NONE of the three fonts this project ships has U+25CF: not
+    // Noto Sans, not Noto Serif, not Noto Serif Display. Checked by parsing
+    // their cmap tables, after the About screen rendered the serial with six
+    // characters simply absent.
+    //
+    // U+2022 BULLET is in all three, and is NOT in the compiler's default set,
+    // so it has to be declared here. The two halves of the rule, embedded and
+    // drawable, need different evidence.
+    Text {
+        visible: false;
+        text: "•";
+        font-family: Theme.face-sans;
+        font-size: 30px;
+    }
+
+    // --- the quick-settings cards -------------------------------------------
+    //
+    // One per icon in the bar, drawn last so nothing covers them, and never
+    // more than one at a time because `open-card` is one string.
+    //
+    // Every card is dismissed the same way and every link out of one behaves
+    // the same way: `go` hands the word to root.navigate, which closes the
+    // card AND navigates, in that order, so a reader never lands on a page
+    // with a card still hanging over it. Written once per card rather than
+    // once per link, identical in all six, and now the same one call the
+    // navigation bar makes - which is what keeps "library" meaning the same
+    // thing from the sync card as it does from the bar.
+    if root.open-card == "light": FrontlightCard {
+        charge-space: root.show-battery-percentage ? 88px : 0px;
+        x: 0;
+        y: 0;
+        frontlight-on <=> root.frontlight-on;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        natural-light-auto <=> root.natural-light-auto;
+        bedtime: root.natural-bedtime;
+        natural-light-changed => { root.natural-light-changed(); }
+        dismissed => { root.open-card = ""; }
+        go(s) => { root.navigate(s); }
+        light-changed => { root.frontlight-changed(); }
+        dragging-light(b, w) => { root.frontlight-dragged(b, w); }
+    }
+
+    if root.open-card == "wifi": WifiCard {
+        charge-space: root.show-battery-percentage ? 88px : 0px;
+        x: 0;
+        y: 0;
+        on <=> root.wifi-on;
+        networks: root.networks;
+        notice: root.wifi-notice;
+        busy: root.wifi-busy;
+        joining: root.wifi-joining-ssid;
+        disconnecting: root.wifi-disconnecting;
+        dismissed => { root.open-card = ""; }
+        go(s) => { root.navigate(s); }
+        toggled => { root.wifi-changed(); }
+        picked(i) => { root.wifi-picked(i); }
+    }
+
+    if root.open-card == "bt": BluetoothCard {
+        charge-space: root.show-battery-percentage ? 88px : 0px;
+        x: 0;
+        y: 0;
+        on <=> root.bt-on;
+        devices: root.bt-paired;
+        busy: root.bt-busy;
+        loading: root.bt-loading;
+        notice: root.bt-fault;
+        picked(i) => { root.bt-quick-picked(i); }
+        dismissed => { root.open-card = ""; }
+        go(s) => { root.navigate(s); }
+        toggled => { root.bt-changed(); }
+    }
+
+    if root.open-card == "batt": BatteryCard {
+        x: 0;
+        y: 0;
+        battery: root.battery;
+        battery-status: root.battery-status;
+        runtime: root.runtime;
+        low: root.low-battery;
+        dismissed => { root.open-card = ""; }
+        go(s) => { root.navigate(s); }
+    }
+
+    // --- the delete confirmation --------------------------------------------
+    //
+    // Drawn after everything, including both bars, so its scrim covers them:
+    // while this is up, the navigation bar must not take a tap either. A
+    // reader whose finger is still moving toward the row they just tapped
+    // should not be able to leave the page instead.
+    // My Library's two sheets, over everything including both bars, for the
+    // confirmation's reason: while one is up the navigation bar must not take
+    // a tap either.
+    if root.apps-details != "": DetailsSheet {
+        title: root.apps-details;
+        author: root.apps-details-blurb;
+        pane: root.apps-details-pane;
+        synopsis: root.apps-details-synopsis;
+        labels: root.apps-details-labels;
+        values: root.apps-details-values;
+        heading: "My Apps";
+        action: "Open";
+        icon: root.apps-details-icon;
+        tile-style: root.app-tile-style;
+        read-now => { root.apps-details-open(); }
+        pane-picked(p) => { root.apps-details-pane-picked(p); }
+        closed => { root.apps-details-closed(); }
+    }
+
+    if root.library-details != "": DetailsSheet {
+        title: root.library-details;
+        author: root.library-details-author;
+        cover: root.library-details-cover;
+        has-cover: root.library-details-has-cover;
+        pane: root.library-details-pane;
+        synopsis: root.library-details-synopsis;
+        labels: root.library-details-labels;
+        values: root.library-details-values;
+        heading: root.details-heading;
+        action: root.details-action;
+        icon: root.details-icon;
+        tile-style: root.app-tile-style;
+        read-now => { root.library-details-read(); }
+        pane-picked(p) => { root.library-pane-picked(p); }
+        closed => { root.library-details-closed(); }
+    }
+
+    if root.library-add-to != "": AddBooksSheet {
+        collection: root.library-add-to;
+        rows: root.library-add-rows;
+        counts: root.library-add-counts;
+        page: root.library-add-page;
+        pages: root.library-add-pages;
+        toggled(i) => { root.library-add-toggled(i); }
+        paged(p) => { root.library-add-paged(p); }
+        saved => { root.library-add-saved(); }
+        cancelled => { root.library-add-cancelled(); }
+    }
+
+    if root.confirm-name != "": ConfirmDelete {
+        name: root.confirm-name;
+        is-dir: root.confirm-is-dir;
+        confirmed => { root.manage-confirm-delete(); }
+        cancelled => { root.manage-cancel-delete(); }
+    }
+
+    // --- the keyboard, and what raised it ------------------------------------
+    //
+    // Last of all, and the order inside this pair matters as much as its
+    // position. The board is declared AFTER the navigation bar, so it covers it
+    // for touch as well as for ink - stock's keyboard covers its own bottom nav
+    // (IMG_2533), and a key at the bottom of the board sits exactly where the
+    // My Library item used to be. And the board is declared after the sheet, so
+    // that if the two ever overlap the keys win, because a keyboard you cannot
+    // type on is worse than a sheet you cannot read. They do not overlap today:
+    // Theme.rename-y plus Theme.rename-h finishes well above keyboard-top, and
+    // main.rs has the test that reads those numbers back out and says so.
+    if root.rename-open: RenameSheet {
+        title: root.rename-title;
+        text <=> root.rename-text;
+        caret: root.rename-caret;
+        is-dir: root.rename-is-dir;
+        notice: root.rename-notice;
+        commit-label: root.commit-label;
+        cancelled => { root.rename-cancelled(); }
+        committed => { root.rename-committed(); }
+    }
+
+    // The second sheet, declared beside the first and under the board for the
+    // same reason. The two are never up at once: one is raised from My Library
+    // and the other from a Settings page, and Rust closes both through one
+    // function so no route can leave one of them standing.
+    if root.place-open: PlaceSheet {
+        text <=> root.place-text;
+        notice: root.weather-notice;
+        commit-label: root.commit-label;
+        cancelled => { root.place-cancelled(); }
+        committed => { root.place-committed(); }
+    }
+
+    // The third, and the same component again with its own question in it.
+    // Round 29 uses it twice - for a catalogue's address and for a search of
+    // one - and which of the two it is asking is `opds-ask-title`, composed in
+    // src/opds.rs so that this file carries no vocabulary of its own.
+    if root.opds-ask-open: PlaceSheet {
+        text <=> root.opds-ask-text;
+        title: root.opds-ask-title;
+        notice: root.opds-ask-notice;
+        commit-label: root.commit-label;
+        cancelled => { root.opds-ask-cancelled(); }
+        committed => { root.opds-ask-committed(); }
+    }
+
+    // The fourth, round 30: the sync server's address, a user name, or a
+    // password.
+    //
+    // THE PASSWORD IS TYPED IN PLAIN SIGHT, and that is a decision rather than
+    // an oversight. This board is on a 400 ms panel: a masked field would have
+    // a reader typing a password they cannot check on a keyboard that redraws
+    // slowly, and getting it wrong produces a refusal from a server rather
+    // than an error they can see. Stock's own Wi Fi login page reaches the
+    // same conclusion from the other direction and offers Show password. What
+    // is typed here is never drawn again: the row shows six bullets, and what
+    // this device keeps is the MD5 (src/kosync.rs).
+    if root.cloud-ask-open: PlaceSheet {
+        text <=> root.cloud-ask-text;
+        title: "Cloud folder path";
+        notice: "Leave empty to use the account root.";
+        commit-label: root.commit-label;
+        cancelled => { root.cloud-ask-cancelled(); }
+        committed => { root.cloud-ask-committed(); }
+    }
+    if root.bt-name-open: PlaceSheet {
+        text <=> root.bt-name-text;
+        title: "Bluetooth name";
+        notice: root.bt-name-notice;
+        commit-label: root.commit-label;
+        cancelled => { root.bt-name-cancelled(); }
+        committed => { root.bt-name-committed(); }
+    }
+    if root.sync-ask-open: PlaceSheet {
+        text <=> root.sync-ask-text;
+        masked: root.sync-ask-secret;
+        mask: root.sync-ask-mask;
+        edited => { root.sync-ask-edited(); }
+        title: root.sync-ask-title;
+        notice: root.sync-ask-notice;
+        commit-label: root.commit-label;
+        cancelled => { root.sync-ask-cancelled(); }
+        committed => { root.sync-ask-committed(); }
+    }
+
+    // THE BOARD IS SHOWN BY SLINT'S OWN FOCUS GLOBAL, not by a flag of ours.
+    //
+    // TextInputInterface.text-input-focused is true whenever any TextInput
+    // anywhere in this UI has the focus, and it is what Slint's own
+    // documentation and its examples/virtual_keyboard use for exactly this.
+    // The rename sheet focuses its field when it appears and the board follows;
+    // the sheet closes, the field goes, the board goes.
+    //
+    // The alternative was a keyboard-open flag that Rust set and cleared. It
+    // works, and it works only for the screen whose author remembered to set
+    // it. This way the terminal next round, and a search box and a Wi-Fi
+    // password after that, get the keyboard by having a focused field and
+    // nothing else. See docs/osk-survey.md.
+    // ... OR the terminal is open, which is the one screen that needs the
+    // board and has no TextInput to raise it with. A terminal holds no text -
+    // the line being typed belongs to the shell - so the page takes its keys
+    // through a FocusScope, and Slint's focus global knows nothing about
+    // those. The alternative was a hidden TextInput that accumulated a copy of
+    // everything typed and had to be emptied by hand, which is a second
+    // authority on what the reader has typed and the exact thing
+    // docs/osk-survey.md rules out.
+    if root.keyboard-showing: Keyboard {
+        keys: root.keys;
+        top: root.keyboard-top;
+        tapped(i) => { root.key-tapped(i); }
+    }
+    if root.library-export-open: Rectangle {
+        width: parent.width; height: parent.height; background: transparent;
+        TouchArea { }
+        Rectangle {
+            x: Theme.margin; y: 520px; width: parent.width - 2 * Theme.margin; height: 420px;
+            background: Theme.paper; border-color: Theme.ink; border-width: 2px;
+            Text { x: 32px; y: 32px; width: parent.width - 64px; height: 220px;
+                text: root.library-export-notice; font-family: Theme.face-serif; font-size: 36px;
+                wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center; }
+            Rectangle {
+                x: 32px; y: 300px; width: parent.width - 64px; height: 88px;
+                background: Theme.paper; border-color: Theme.ink; border-width: 2px;
+                Text { overflow: elide; text: root.library-export-busy ? "Cancel export" : "OK";
+                    font-size: 36px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.library-export-dismissed(); } }
+            }
+        }
+    }
+
+}

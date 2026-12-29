@@ -1,0 +1,233 @@
+#!/bin/sh
+#
+# The live-image replacement for S00libra2-logs.
+#
+# The installed script mounts the FAT partition READ-WRITE and then writes to
+# it: a boot log, a WiFi template, a power template, and a marker file when the
+# mount fails. Every one of those is a write to a device the live image does
+# not own, so this replaces the whole script rather than editing it: one file,
+# one job, and the diff between an installed system and a live one stays
+# readable.
+#
+# What this one does instead:
+#
+#   - mounts the same partition READ ONLY, so My Library and KOReader find the
+#     reader's own books exactly where they always are;
+#   - gives our own directory on the card - libra2-linux, which holds the WiFi
+#     config, the launcher's settings and the logs - a tmpfs standing in its
+#     place, so the system can write everything it normally writes and every
+#     byte of it is in RAM;
+#   - reads a dropped-in authorized_keys if there is one, because reading is
+#     allowed and it is how somebody gets a shell on their own device;
+#   - writes nothing, anywhere, to the card.
+#
+# WHY THE TMPFS EXISTS, which is round 9d's half of this file. On the working
+# unit's first live session the launcher's Weather cell stayed at "Set your
+# location" however many times the owner set one, because home.conf lives in
+# libra2-linux/launcher on a partition mounted read only, and the radio never
+# came up because S40libra2-wifi will not touch it without a config on that
+# same read-only partition (DEVIATIONS 302). Both are the same fault: a live
+# session has nowhere to put the things a running system writes. With the
+# tmpfs, the WiFi page can scan, join and remember, the launcher can save its
+# settings, and a power cycle takes all of it away. That is the deal and it is
+# also the guarantee.
+#
+# THE TWO SHAPES, because a card is not always the same shape:
+#
+#   1. The card already carries libra2-linux (this system has been installed on
+#      this device, or the reader put a config there from a computer). The card
+#      is then mounted where it always is and the tmpfs goes over that one
+#      directory, seeded with the small files a session wants: the WiFi config,
+#      the launcher's settings, the dropped-in key. Everything else on the card
+#      is untouched and the reader's books are the real ones.
+#
+#   2. The card does not carry it, which is every device this system has never
+#      been installed on - the ordinary live session. A read-only mount cannot
+#      grow a directory, so the mount point itself has to be RAM: the card is
+#      mounted read only one level to the side, a tmpfs takes its place at
+#      LOG_MOUNTPOINT, and every top-level entry of the card is symlinked back
+#      into it. Books, fonts and the reader's own folders all read through
+#      exactly as before; libra2-linux is a real directory in RAM.
+#
+#      What that costs, named rather than left to be found: the launcher's
+#      storage figure on Home measures whatever is mounted at LOG_MOUNTPOINT,
+#      so in this shape it reports the tmpfs and not the card. Wrong number,
+#      right guarantee. There is no third way with this kernel - it is built
+#      without CONFIG_OVERLAY_FS - and mounting the card read-write to make one
+#      directory is the one thing this payload will never do.
+#
+# THE WIFI SWITCH IS TURNED ON HERE, in the tmpfs, so the radio comes up in a
+# live session without a config file having to exist first. That is the "load
+# the radio regardless" the round asked for, and it is done through the one
+# rule S40libra2-wifi already has rather than a second live-only branch inside
+# it. It is written to RAM, so it is gone with the power.
+#
+# shellcheck source=/dev/null
+. /etc/libra2-linux/layout.conf
+
+MOUNT_OPTIONS=ro,noatime
+LIVE_CARD_DIR=/mnt/live-card
+LIVE_DROPIN_TMPFS_SIZE=8m
+if [ -r /etc/libra2-linux/live.conf ]; then
+	# shellcheck source=/dev/null
+	. /etc/libra2-linux/live.conf
+	MOUNT_OPTIONS="${LIVE_FAT_MOUNT_OPTIONS:-${MOUNT_OPTIONS}}"
+	LIVE_CARD_DIR="${LIVE_CARD_DIR:-/mnt/live-card}"
+	LIVE_DROPIN_TMPFS_SIZE="${LIVE_DROPIN_TMPFS_SIZE:-8m}"
+fi
+
+DROPIN_DIR="${LOG_MOUNTPOINT}/${LOG_SUBDIR}"
+SEED=/tmp/live-dropin-seed
+
+say() {
+	printf 'libra2-logs: %s\n' "$*"
+	logger -t libra2-logs "$*" 2>/dev/null || true
+	return 0
+}
+
+# seed_from DIR - the small files a live session wants to start from.
+#
+# Named one by one rather than copied wholesale: libra2-linux on an installed
+# device also holds the KOReader library and the harvested Bluetooth firmware,
+# which are tens of megabytes and neither of which a live session can use. This
+# is a RAM disk, so what goes in it is chosen.
+seed_from() {
+	src="$1"
+	dst="$2"
+	[ -d "${src}" ] || return 0
+	mkdir -p "${dst}" 2>/dev/null || return 0
+	for entry in "${WIFI_CONF_SUBDIR}" launcher authorized_keys; do
+		[ -e "${src}/${entry}" ] || continue
+		cp -r "${src}/${entry}" "${dst}/${entry}" 2>/dev/null &&
+			say "carried ${entry} into the live session's copy of ${LOG_SUBDIR}"
+	done
+	return 0
+}
+
+# link_card_entries - the reader's own card, reachable through the tmpfs.
+#
+# One symlink per top-level entry, hidden ones included: a Kobo card keeps
+# .kobo beside the books. Our own directory is skipped, because that is the one
+# that has to be writable.
+link_card_entries() {
+	for entry in "${LIVE_CARD_DIR}"/* "${LIVE_CARD_DIR}"/.[!.]*; do
+		[ -e "${entry}" ] || continue
+		base="$(basename "${entry}")"
+		[ "${base}" = "${LOG_SUBDIR}" ] && continue
+		ln -s "${entry}" "${LOG_MOUNTPOINT}/${base}" 2>/dev/null || true
+	done
+	return 0
+}
+
+# turn_the_radio_on - the switch, in RAM, before S40libra2-wifi reads it.
+#
+# rcS runs S00 before S40, so writing it here is the whole mechanism. On a
+# card that already carried a switch saying off, the seed copied it in and this
+# overwrites it for the session only: a live session is somebody trying the
+# system out, and a WiFi page that cannot scan is not the system.
+turn_the_radio_on() {
+	dir="${DROPIN_DIR}/${WIFI_CONF_SUBDIR}"
+	mkdir -p "${dir}" 2>/dev/null || {
+		say "no writable ${dir}, so the radio stays off this session"
+		return 0
+	}
+	printf 'on\n' >"${dir}/${WIFI_SWITCH_NAME}" 2>/dev/null &&
+		say "WiFi switched on for this session (in RAM: it is gone at power off)"
+	return 0
+}
+
+start() {
+	mkdir -p "${LOG_MOUNTPOINT}" "${LIVE_CARD_DIR}"
+
+	if mountpoint -q "${LIVE_CARD_DIR}" 2>/dev/null; then
+		say "${LIVE_CARD_DIR} already mounted"
+		card=yes
+	elif mount -t vfat -o "${MOUNT_OPTIONS}" "${LOG_PART}" "${LIVE_CARD_DIR}"; then
+		say "mounted ${LOG_PART} on ${LIVE_CARD_DIR}, READ ONLY (live session)"
+		say "this device is not being written to: books are readable, nothing is saved"
+		card=yes
+	else
+		# Not a failure of the session. A device with no readable FAT
+		# partition still runs the whole system; it just has no books.
+		say "could not mount ${LOG_PART} read only - the session runs without the reader's own books"
+		card=no
+	fi
+
+	if [ "${card}" = yes ] && [ -d "${LIVE_CARD_DIR}/${LOG_SUBDIR}" ]; then
+		# Shape 1: the card has our directory, so the card goes where it
+		# always goes and only that one directory becomes RAM.
+		mount -o bind "${LIVE_CARD_DIR}" "${LOG_MOUNTPOINT}" ||
+			say "could not put the card at ${LOG_MOUNTPOINT}"
+		rm -rf "${SEED}"
+		seed_from "${LIVE_CARD_DIR}/${LOG_SUBDIR}" "${SEED}"
+		if mount -t tmpfs -o "size=${LIVE_DROPIN_TMPFS_SIZE}" \
+			libra2-live-dropin "${DROPIN_DIR}"; then
+			say "${DROPIN_DIR} is a tmpfs this session: settings and WiFi are writable and are not saved"
+			cp -r "${SEED}/." "${DROPIN_DIR}/" 2>/dev/null || true
+		else
+			say "could not put a tmpfs over ${DROPIN_DIR} - settings and WiFi will not be writable"
+		fi
+		rm -rf "${SEED}"
+	elif [ "${card}" = yes ]; then
+		# Shape 2: no directory of ours on the card, and a read-only
+		# mount cannot grow one, so the mount point itself is RAM.
+		if mount -t tmpfs -o "size=${LIVE_DROPIN_TMPFS_SIZE}" \
+			libra2-live-onboard "${LOG_MOUNTPOINT}"; then
+			link_card_entries
+			say "${LOG_MOUNTPOINT} is a tmpfs this session, with the card's own folders linked into it"
+			say "the storage figure on Home measures that tmpfs, not the card"
+		else
+			say "could not put a tmpfs at ${LOG_MOUNTPOINT} - settings and WiFi will not be writable"
+			mount -o bind "${LIVE_CARD_DIR}" "${LOG_MOUNTPOINT}" ||
+				say "could not put the card at ${LOG_MOUNTPOINT} either"
+		fi
+	fi
+
+	# The directories the running system writes into. On a card with no
+	# tmpfs over it these fail, and failing is right: nothing may be created
+	# on a device this payload does not own.
+	mkdir -p "${DROPIN_DIR}/${WIFI_CONF_SUBDIR}" "${DROPIN_DIR}/launcher" \
+		"${DROPIN_DIR}/log" 2>/dev/null || true
+
+	# Reading a dropped-in key is a read. It is how somebody who wants a
+	# shell on their own device during a live session gets one, without us
+	# writing anything to get it there.
+	if [ -f "${DROPIN_DIR}/authorized_keys" ]; then
+		mkdir -p /root/.ssh
+		cp "${DROPIN_DIR}/authorized_keys" /root/.ssh/authorized_keys
+		chmod 0700 /root/.ssh
+		chmod 0600 /root/.ssh/authorized_keys
+		say "installed authorized_keys from ${DROPIN_DIR} into the RAM rootfs"
+	fi
+
+	turn_the_radio_on
+
+	say "logs stay in RAM this session: ${DROPIN_DIR}/log, dmesg and logread, nothing on the card"
+	return 0
+}
+
+stop() {
+	if mountpoint -q "${DROPIN_DIR}" 2>/dev/null; then
+		umount "${DROPIN_DIR}" && say "unmounted ${DROPIN_DIR}"
+	fi
+	if mountpoint -q "${LOG_MOUNTPOINT}" 2>/dev/null; then
+		umount "${LOG_MOUNTPOINT}" && say "unmounted ${LOG_MOUNTPOINT}"
+	fi
+	if mountpoint -q "${LIVE_CARD_DIR}" 2>/dev/null; then
+		umount "${LIVE_CARD_DIR}" && say "unmounted ${LIVE_CARD_DIR}"
+	fi
+	return 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

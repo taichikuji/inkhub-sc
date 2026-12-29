@@ -1,0 +1,214 @@
+drm/mxc-epdc: answer REAGL and GL16 requests with GL16, not GC16
+
+Round 7d deliverable 3 (docs/plans/round-7d-page-turn.md). The
+measurement it comes from is DEVIATIONS 231: twelve injected KOReader
+page turns on the dev unit, every single one of them requesting
+waveform 6 through the mxcfb ioctl and every single one of them
+driven as GC16, at 405 ms and with a full black flash.
+
+KOReader is not guessing. Its Kobo Mark 7 profile names REAGL as the
+partial-update waveform because that is what the stock kernel gives it
+on this hardware, and the stock device's own sysfs shows the vendor
+resolving the family: waveform_mode_gl16 = 5:3, waveform_mode_reagl =
+6:4 (docs/display-perf/stock-libra2-display-snapshot.txt). Our
+epdc_sanitize_waveform, added by 0012, has answered everything except
+DU and GC16 with GC16 since it was written, on the honest ground that
+nothing else had been proven on this glass.
+
+WHY GL16 IS THE RIGHT ANSWER TO A REAGL REQUEST, and why REAGL itself
+is not available. REAGL is an ALGORITHM, not a lookup table: the
+vendor runs the PXP's WFE-A engine with reagl_en set, keyed off the
+waveform's acd tail (mxc_epdc_v2_fb.c:3846-3856). DEVIATIONS 106
+settled two years of suspicion about the eink_processing2 blob by
+establishing exactly this: what mainline permanently lacks without the
+PXP is REAGL-class ghosting reduction, and nothing else. So there is
+no version of this driver that can answer a REAGL request with REAGL.
+
+GL16 is what is left, and it is the same shape of thing: a light,
+non-flashing, sixteen-level partial update, run from a plain LUT with
+the algorithm switched off -- which is the configuration the vendor
+itself uses for GL16. It is container chunk 3, 23 frames at temp index
+9 against GC16's 29 (DEVIATIONS 107's survey), named GL16 by the
+vendor's 0x58 mode-version table (DEVIATIONS 113).
+
+Two gains, and the second is the one that matters. Six frames come off
+every page turn, roughly 80 ms of the measured 405 ms drive. And the
+page stops flashing: GC16 drives every pixel to black and back
+whatever the content, which is why a page turn on this build looks
+like a machine clearing its throat.
+
+The cost, stated in advance rather than discovered in the field: MORE
+GHOSTING than stock's REAGL, because the ghost reduction is precisely
+what the missing algorithm was doing. It is bounded rather than
+unbounded -- KOReader issues a flashing full refresh every six pages
+by default, that refresh arrives here as GC16 with UPDATE_MODE_FULL,
+and it still scrubs the page.
+
+THE GLASS GATE. Register mode 3 has been submitted to this panel
+exactly once, as leg 4 of the round 3e sweep (kernel-boot-experiments
+section 20), and that session predates the external working buffer:
+every leg of it produced a scrambled fingerprint and none of them
+means anything about how mode 3 renders today. So this is a mode with
+a structural case and no photograph, and it ships behind its own knob
+saying so. mxcfb_gl16 defaults ON, because a gate that is off measures
+nothing and the round 7d field session exists to photograph this leg;
+mxcfb_gl16=0 puts every REAGL and GL16 request back on GC16 exactly as
+before, live, with no reflash. Photograph the leg before trusting it,
+the way rounds 3d, 3e and 4 photographed theirs.
+
+Scope, deliberately narrow:
+
+  - Client waveform 5 (GL16) shares the arm with 6 (REAGL). The round
+    7d spec named REAGL only; answering "give me GL16" with GC16 while
+    answering "give me REAGL" with GL16 would be indefensible, and
+    KOReader's Mark 7 profile does not ask for 5 on this device
+    anyway, so the arm is wider and the behaviour under measurement is
+    identical.
+  - REAGL-D (7) is NOT included and still lands on GC16. It is the
+    deep, ghost-clearing variant, and GC16 is a closer answer to it
+    than GL16 is.
+  - AUTO is untouched: it still resolves downstream, to DU for
+    bichrome content (0013) and GC16 otherwise.
+  - The register number is 3 and comes from priv->wv_modes.mode_gl16,
+    a new field rather than a reuse of mode_gc4, which already holds 3
+    under a name DEVIATIONS 113 showed to be wrong. mode_gc4 feeds the
+    AUTOWV_LUT programming and is left exactly as it is; what that
+    register is told is not this patch's business.
+
+Verification, for the field: the trace's submit line reads wv=3 where
+it used to read wv=2
+
+  epdc-trace: submit t=<ns> lut=1 wv=3 mode=0x0
+
+and the drive stage should fall from 405 ms to about 320, or to about
+275 once the 120 MHz pixel clock of deliverable 2 is also in place.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
++++ b/drivers/gpu/drm/mxc-epdc/mxc_epdc.h
+@@ -58,6 +58,19 @@
+ 	int mode_gc8;
+ 	int mode_gc16;
+ 	int mode_gc32;
++	/*
++	 * libra2 round 7d. Added rather than reusing mode_gc4, which
++	 * already holds 3: DEVIATIONS 113 established that for this
++	 * container's mode version (0x58) chunk 3 is GL16 and that
++	 * calling it gc4 is a mislabel in this driver's hardcoded table.
++	 * mode_gc4 is left exactly as it is because it feeds the
++	 * AUTOWV_LUT programming (epdc_waveform.c, item 111) and
++	 * changing what that register is told is not this patch's
++	 * business. This field is the honest name for the same number,
++	 * used where a waveform is CHOSEN rather than where the AUTOWV
++	 * table is filled in.
++	 */
++	int mode_gl16;
+ };
+ 
+ struct imx_epdc_fb_mode {
+--- a/drivers/gpu/drm/mxc-epdc/epdc_update.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_update.c
+@@ -1476,6 +1476,36 @@
+ MODULE_PARM_DESC(mxcfb_du,
+ 		 "mxcfb ioctls: honour client DU (waveform 1) requests (default on; 0 forces every ioctl update to GC16)");
+ 
++/*
++ * Round 7d: the GLASS GATE on register mode 3.
++ *
++ * GL16 is the mode this driver has the least right to be confident
++ * about, and the knob says so out loud. It has been submitted to this
++ * panel exactly once, as leg 4 of the round 3e sweep (section 20), and
++ * that session ran BEFORE the external working buffer existed -- every
++ * leg of it produced a scrambled fingerprint, GL16's no worse and no
++ * better than GC16's. So nothing has ever been rendered correctly by
++ * mode 3 here. What IS known about it is structural rather than
++ * photographic: it is container chunk 3 at 23 frames against GC16's 29
++ * (DEVIATIONS 107), the vendor's 0x58 table names it GL16
++ * (DEVIATIONS 113), the shipped device maps its clients' GL16 onto it
++ * (waveform_mode_gl16 = 5:3), and the vendor drives it with the REAGL
++ * algorithm switched OFF (DEVIATIONS 106: reagl_en is keyed off the acd
++ * tail and applies to REAGL/REAGL-D/ECLIPSE only), which is precisely
++ * the configuration this driver can reproduce.
++ *
++ * ON by default, because a gate that is off measures nothing and the
++ * round 7d field session exists to photograph this leg. It is one write
++ * to take back: mxcfb_gl16=0 restores the previous behaviour exactly,
++ * every REAGL and GL16 request landing on GC16, with no rebuild and no
++ * reflash. That is the whole point of it being a gate and not a
++ * decision.
++ */
++static bool mxcfb_gl16 = true;
++module_param(mxcfb_gl16, bool, 0644);
++MODULE_PARM_DESC(mxcfb_gl16,
++		 "mxcfb ioctls: answer client GL16 (5) and REAGL (6) requests with GL16, register mode 3 (default on; 0 sends them to GC16 as before)");
++
+ static u32 epdc_sanitize_waveform(struct mxc_epdc *priv, u32 waveform_mode)
+ {
+ 	switch (waveform_mode) {
+@@ -1483,6 +1513,47 @@
+ 		return mxcfb_du ? 1 : 2;
+ 	case 2:				/* GC16: proven since round 4 */
+ 		return 2;
++	case 5:				/* GL16, the client naming it directly */
++	case 6:				/* REAGL, alias GLR16: KOReader's partial */
++		/*
++		 * Round 7d deliverable 3. KOReader's Kobo Mark 7 profile
++		 * asks for REAGL (6) on every page turn -- measured, on
++		 * this device, twelve turns out of twelve (DEVIATIONS 231
++		 * and its capture's "mxc_update: ... WFM: 6" lines) -- and
++		 * until now every one of them was answered with GC16. That
++		 * cost two things. It cost six frames, GC16's 29 against
++		 * GL16's 23, about 80 ms of the 405 ms drive. And it cost
++		 * the reading experience the whole difference between a
++		 * partial update and a full one: GC16 drives every pixel
++		 * to black and back, so the page FLASHES on every turn,
++		 * which is the single most complained-about thing an
++		 * e-reader can do.
++		 *
++		 * We cannot answer a REAGL request with REAGL. REAGL is an
++		 * algorithm, not a LUT: the vendor runs the PXP's WFE-A
++		 * engine with reagl_en set, and mainline has no PXP driver
++		 * and no such engine (DEVIATIONS 106, which settled that
++		 * losing eink_processing2 costs REAGL and nothing else).
++		 * GL16 is the closest thing this driver can actually
++		 * drive: the same class of light, non-flashing 16-level
++		 * partial, run from a plain LUT with the algorithm off.
++		 *
++		 * Expect MORE ghosting than stock's REAGL, because that is
++		 * exactly what the algorithm was removing. It is bounded
++		 * rather than unbounded: KOReader issues a flashing full
++		 * refresh every six pages by default, and that refresh
++		 * still arrives here as GC16 (2) with UPDATE_MODE_FULL and
++		 * still scrubs the page.
++		 *
++		 * The register number is 3, not 5 or 6. Client waveform
++		 * numbers and EPDC register waveform numbers are different
++		 * namespaces that happen to agree on DU and GC16 and
++		 * disagree here; DEVIATIONS 113 is the mapping and
++		 * wv_modes.mode_gl16 carries it.
++		 */
++		if (!mxcfb_gl16)
++			return 2;
++		return priv->wv_modes.mode_gl16;
+ 	case WAVEFORM_MODE_AUTO:
+ 		/* resolved downstream, in epdc_submit_update */
+ 		return WAVEFORM_MODE_AUTO;
+--- a/drivers/gpu/drm/mxc-epdc/epdc_waveform.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_waveform.c
+@@ -153,6 +153,16 @@
+ 	priv->wv_modes.mode_gc8 = 2;
+ 	priv->wv_modes.mode_gc16 = 2;
+ 	priv->wv_modes.mode_gc32 = 2;
++	/*
++	 * libra2 round 7d: GL16 is container chunk 3, 23 frames at temp
++	 * index 9 (DEVIATIONS 107's chunk survey), which DEVIATIONS 113
++	 * identified from the vendor's own 0x58 mode-version table
++	 * (mxc_epdc_v2_fb.c:7428-7455) and which the shipped device
++	 * confirms in its sysfs: waveform_mode_gl16 = 5:3, the client's
++	 * mxcfb 5 resolving to register mode 3
++	 * (docs/display-perf/stock-libra2-display-snapshot.txt).
++	 */
++	priv->wv_modes.mode_gl16 = 3;
+ 	priv->wv_modes_update = true;
+ 
+ 	wv_file = (struct mxcfb_waveform_data_file *)data;

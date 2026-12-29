@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.14)
+project(svgprobe LANGUAGES CXX)
+find_package(crengine-ng REQUIRED)
+add_executable(svgprobe main.cpp)
+target_include_directories(svgprobe PRIVATE ${CRENGINE_NG_INCLUDE_DIR})
+target_link_libraries(svgprobe PRIVATE crengine-ng::crengine-ng_static m dl pthread)

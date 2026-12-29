@@ -1,0 +1,11 @@
+libra2-return-to-kobo: Read what this device says it is. (E70K10, F, 0x00, mx6sll-ntx, out of the record at sector 1024)
+libra2-return-to-kobo: Opened Kobo's own recovery files. (reading them from /tmp/rec/recovery, already mounted)
+libra2-return-to-kobo: Checked that this really is Kobo's recovery area. (its /etc/init.d/rcS arms itself, flashes the slots and reformats, and /upgrade/mx6sll-ntx is there)
+libra2-return-to-kobo: Found Kobo's own start-up files for this device. (zImage-E70K10 4969904 bytes, mx6sll-E70K10F0x00.dtb 36826 bytes)
+libra2-return-to-kobo: Checked the small record the device reads to find its start-up file. (the sector built here is byte for byte the one Kobo ships beside mx6sll-E70K10F0x00.dtb)
+libra2-return-to-kobo: On external power.
+libra2-return-to-kobo: A dry run. Everything was found and read, and not one byte was written. (stopping before the first write)
+libra2-return-to-kobo:   (the kernel: /tmp/rec/recovery/upgrade/mx6sll-ntx/zImage-E70K10 -> /tmp/rec/disk.img sector 2048, 4969904 bytes, c6dcd55893eb4d2bcbe56111a84aa9271a5935b61a5b1256ac72f88a4a2d2c2b)
+libra2-return-to-kobo:   (the device tree: /tmp/rec/recovery/upgrade/mx6sll-ntx/mx6sll-E70K10F0x00.dtb -> /tmp/rec/disk.img sector 1286, 36826 bytes, c9045bb61eb22649d03032b494665d9b63db0c728e365e187917c2e40ad62072)
+libra2-return-to-kobo:   (the device tree header: built here -> /tmp/rec/disk.img sector 1285, last, 8eae392b0054baffef73fe7add4ca2738758e8350e50ab013a3ea551ec8676f0)
+libra2-return-to-kobo:   (the start-up settings: /tmp/rec/recovery/etc/u-boot/mx6sll-ntx/u-boot.recovery -> /tmp/rec/disk.img sector 1536, 131072 bytes, 0fcf479836be55c60b8a8080534e7a50529414bee190a37d48a84bad7886b2d3)

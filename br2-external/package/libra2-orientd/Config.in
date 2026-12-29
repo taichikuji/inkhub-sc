@@ -1,0 +1,21 @@
+config BR2_PACKAGE_LIBRA2_ORIENTD
+	bool "libra2-orientd"
+	help
+	  The libra2-linux orientation daemon: polls the Kionix KX122
+	  through IIO, applies the device tree's mount matrix, classifies
+	  the gravity vector with the same numbers stock writes into the
+	  chip's own tilt engine, and publishes the answer three ways -
+	  a file under /run, SIGUSR1 to the launcher, and the NTX
+	  MSC_RAW rotation codes from a uinput device that KOReader
+	  already understands.
+
+	  It needs CONFIG_IIO_KX022A_I2C and CONFIG_INPUT_UINPUT in the
+	  kernel and an accelerometer node in the device tree. Without
+	  either it says so and exits, and the device behaves as it did
+	  before it existed.
+
+	  Built from br2-external/package/libra2-orientd/src, in this
+	  repository. Its classifier is a separate translation unit with
+	  no I/O in it, unit tested on the build host by
+	  tests/61-orientd-core.sh; the daemon itself is driven end to
+	  end by tests/62-orientd-daemon.sh.

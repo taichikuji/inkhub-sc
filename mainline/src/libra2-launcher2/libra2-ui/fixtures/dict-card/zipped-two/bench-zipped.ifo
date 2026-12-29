@@ -1,0 +1,11 @@
+StarDict's dict ifo file
+version=3.0.0
+bookname=Bench pocket dictionary
+author=libra2-linux
+description=A card dictionary fixture, made by fixtures/dict-card/make.py.
+wordcount=2
+idxfilesize=26
+idxoffsetbits=32
+sametypesequence=m
+langfrom=German
+langto=English

@@ -1,0 +1,427 @@
+// THE CHESS BOARD (round 41b, docs/round-41b-games.md).
+//
+// A FIFTH COMPILATION ROOT, the way ui/calculator.slint is a fourth
+// (build.rs, src/chess/ui.rs). The shipped launcher carries not one byte of
+// it: `slint::include_modules!()` expands to the LAST root build.rs compiled,
+// which is ui/app.slint, and this one is reached only by the module that
+// includes it by name. That matters more here than anywhere else in this tree,
+// because this root embeds a font the launcher has no use for.
+//
+// WHAT IT SHARES RATHER THAN COPIES. The theme, the status strip, the page
+// head and the KEY CAPS are imported from the files that already own them.
+// Round 41b lifted `KeyCaps` out of `Keyboard` for exactly this: the controls
+// under this board are this device's own controls, drawn by this device's own
+// code, and a chess app with buttons of its own would be a second answer to
+// what a control looks like.
+//
+// WHAT IT DECIDES: nothing. Every rectangle, every glyph, every word and which
+// squares are marked arrive as a model from src/chess/layout.rs and
+// src/chess/view.rs.
+//
+// BOTH WAYS UP, and this is the one app in round 41b where the turn changes
+// the SHAPE of the page rather than its numbers: a chess board is square and a
+// panel is not, so the portrait puts the controls under the board and the
+// landscape puts them beside it. Both arrive already laid out.
+//
+// THE PIECES COME OUT OF A FONT, and the font is Noto Sans Symbols 2 (SIL Open
+// Font License 1.1, fonts/NotoSansSymbols2-OFL.txt). The survey docs/apps.md
+// asks for is in docs/round-41b-games.md: the chess fonts a search turns up
+// first, Chess Merida and Chess Alpha, are Armando Marroquin's and carry a
+// permission note rather than a licence we can ship under, and the OFL face
+// that has the twelve characters of the Unicode chess block is this one. It is
+// imported HERE and not in theme.slint, so it reaches this root and no other -
+// exactly as ui/reader.slint imports the bold serif.
+//
+// NOTHING HERE IS GREY. Every rule on this page is ink, which inverts the rest
+// of this UI and is a waveform decision rather than a stylistic one: the board
+// repaints on every move, and round 6a-2 resolves an update to the fast
+// two-level waveform only where the damaged rectangle is pure ink and paper.
+// One intermediate grey in it forces the 402 ms full waveform on every move.
+//
+// AND THAT IS ALSO WHY A DARK SQUARE IS A M 0.6 0.6 h 1.2 v 1.2 h -1.2 Z M 3.0 0.6 h 1.2 v 1.2 h -1.2 Z M 5.4 0.6 h 1.2 v 1.2 h -1.2 Z M 7.8 0.6 h 1.2 v 1.2 h -1.2 Z M 10.2 0.6 h 1.2 v 1.2 h -1.2 Z M 12.6 0.6 h 1.2 v 1.2 h -1.2 Z M 15.0 0.6 h 1.2 v 1.2 h -1.2 Z M 17.4 0.6 h 1.2 v 1.2 h -1.2 Z M 19.8 0.6 h 1.2 v 1.2 h -1.2 Z M 22.2 0.6 h 1.2 v 1.2 h -1.2 Z M 0.6 3.0 h 1.2 v 1.2 h -1.2 Z M 3.0 3.0 h 1.2 v 1.2 h -1.2 Z M 5.4 3.0 h 1.2 v 1.2 h -1.2 Z M 7.8 3.0 h 1.2 v 1.2 h -1.2 Z M 10.2 3.0 h 1.2 v 1.2 h -1.2 Z M 12.6 3.0 h 1.2 v 1.2 h -1.2 Z M 15.0 3.0 h 1.2 v 1.2 h -1.2 Z M 17.4 3.0 h 1.2 v 1.2 h -1.2 Z M 19.8 3.0 h 1.2 v 1.2 h -1.2 Z M 22.2 3.0 h 1.2 v 1.2 h -1.2 Z M 0.6 5.4 h 1.2 v 1.2 h -1.2 Z M 3.0 5.4 h 1.2 v 1.2 h -1.2 Z M 5.4 5.4 h 1.2 v 1.2 h -1.2 Z M 7.8 5.4 h 1.2 v 1.2 h -1.2 Z M 10.2 5.4 h 1.2 v 1.2 h -1.2 Z M 12.6 5.4 h 1.2 v 1.2 h -1.2 Z M 15.0 5.4 h 1.2 v 1.2 h -1.2 Z M 17.4 5.4 h 1.2 v 1.2 h -1.2 Z M 19.8 5.4 h 1.2 v 1.2 h -1.2 Z M 22.2 5.4 h 1.2 v 1.2 h -1.2 Z M 0.6 7.8 h 1.2 v 1.2 h -1.2 Z M 3.0 7.8 h 1.2 v 1.2 h -1.2 Z M 5.4 7.8 h 1.2 v 1.2 h -1.2 Z M 7.8 7.8 h 1.2 v 1.2 h -1.2 Z M 10.2 7.8 h 1.2 v 1.2 h -1.2 Z M 12.6 7.8 h 1.2 v 1.2 h -1.2 Z M 15.0 7.8 h 1.2 v 1.2 h -1.2 Z M 17.4 7.8 h 1.2 v 1.2 h -1.2 Z M 19.8 7.8 h 1.2 v 1.2 h -1.2 Z M 22.2 7.8 h 1.2 v 1.2 h -1.2 Z M 0.6 10.2 h 1.2 v 1.2 h -1.2 Z M 3.0 10.2 h 1.2 v 1.2 h -1.2 Z M 5.4 10.2 h 1.2 v 1.2 h -1.2 Z M 7.8 10.2 h 1.2 v 1.2 h -1.2 Z M 10.2 10.2 h 1.2 v 1.2 h -1.2 Z M 12.6 10.2 h 1.2 v 1.2 h -1.2 Z M 15.0 10.2 h 1.2 v 1.2 h -1.2 Z M 17.4 10.2 h 1.2 v 1.2 h -1.2 Z M 19.8 10.2 h 1.2 v 1.2 h -1.2 Z M 22.2 10.2 h 1.2 v 1.2 h -1.2 Z M 0.6 12.6 h 1.2 v 1.2 h -1.2 Z M 3.0 12.6 h 1.2 v 1.2 h -1.2 Z M 5.4 12.6 h 1.2 v 1.2 h -1.2 Z M 7.8 12.6 h 1.2 v 1.2 h -1.2 Z M 10.2 12.6 h 1.2 v 1.2 h -1.2 Z M 12.6 12.6 h 1.2 v 1.2 h -1.2 Z M 15.0 12.6 h 1.2 v 1.2 h -1.2 Z M 17.4 12.6 h 1.2 v 1.2 h -1.2 Z M 19.8 12.6 h 1.2 v 1.2 h -1.2 Z M 22.2 12.6 h 1.2 v 1.2 h -1.2 Z M 0.6 15.0 h 1.2 v 1.2 h -1.2 Z M 3.0 15.0 h 1.2 v 1.2 h -1.2 Z M 5.4 15.0 h 1.2 v 1.2 h -1.2 Z M 7.8 15.0 h 1.2 v 1.2 h -1.2 Z M 10.2 15.0 h 1.2 v 1.2 h -1.2 Z M 12.6 15.0 h 1.2 v 1.2 h -1.2 Z M 15.0 15.0 h 1.2 v 1.2 h -1.2 Z M 17.4 15.0 h 1.2 v 1.2 h -1.2 Z M 19.8 15.0 h 1.2 v 1.2 h -1.2 Z M 22.2 15.0 h 1.2 v 1.2 h -1.2 Z M 0.6 17.4 h 1.2 v 1.2 h -1.2 Z M 3.0 17.4 h 1.2 v 1.2 h -1.2 Z M 5.4 17.4 h 1.2 v 1.2 h -1.2 Z M 7.8 17.4 h 1.2 v 1.2 h -1.2 Z M 10.2 17.4 h 1.2 v 1.2 h -1.2 Z M 12.6 17.4 h 1.2 v 1.2 h -1.2 Z M 15.0 17.4 h 1.2 v 1.2 h -1.2 Z M 17.4 17.4 h 1.2 v 1.2 h -1.2 Z M 19.8 17.4 h 1.2 v 1.2 h -1.2 Z M 22.2 17.4 h 1.2 v 1.2 h -1.2 Z M 0.6 19.8 h 1.2 v 1.2 h -1.2 Z M 3.0 19.8 h 1.2 v 1.2 h -1.2 Z M 5.4 19.8 h 1.2 v 1.2 h -1.2 Z M 7.8 19.8 h 1.2 v 1.2 h -1.2 Z M 10.2 19.8 h 1.2 v 1.2 h -1.2 Z M 12.6 19.8 h 1.2 v 1.2 h -1.2 Z M 15.0 19.8 h 1.2 v 1.2 h -1.2 Z M 17.4 19.8 h 1.2 v 1.2 h -1.2 Z M 19.8 19.8 h 1.2 v 1.2 h -1.2 Z M 22.2 19.8 h 1.2 v 1.2 h -1.2 Z M 0.6 22.2 h 1.2 v 1.2 h -1.2 Z M 3.0 22.2 h 1.2 v 1.2 h -1.2 Z M 5.4 22.2 h 1.2 v 1.2 h -1.2 Z M 7.8 22.2 h 1.2 v 1.2 h -1.2 Z M 10.2 22.2 h 1.2 v 1.2 h -1.2 Z M 12.6 22.2 h 1.2 v 1.2 h -1.2 Z M 15.0 22.2 h 1.2 v 1.2 h -1.2 Z M 17.4 22.2 h 1.2 v 1.2 h -1.2 Z M 19.8 22.2 h 1.2 v 1.2 h -1.2 Z M 22.2 22.2 h 1.2 v 1.2 h -1.2 Z. A chess board needs its
+// chequer or a reader cannot see a diagonal, and a two-level panel has no grey
+// to fill one with. So the dark squares are screened with a grid of small ink
+// dots at a quarter coverage, which is what a printed chess diagram in a
+// newspaper is and what this panel can actually draw at speed.
+//
+// EVERY TEXT IS BOUNDED, which tests/41-slint-text-bounds.sh walks this file
+// for.
+
+import { AppHeader } from "app-header.slint";
+import { Theme, Appearance } from "theme.slint";
+export { Appearance }
+import { LightSheet } from "chrome.slint";
+import { KeyCaps, KeyCap } from "keyboard.slint";
+import "../fonts/NotoSansSymbols2-Regular.ttf";
+
+// One square of the board, as src/chess/layout.rs lays it out and
+// src/chess/view.rs fills it in.
+//
+// TWO RECTANGLES, for `KeyCap`'s own reason: `x,y,w,h` is the cell that is
+// drawn and `hx,hy,hw,hh` is the target, which is the cell grown onto the
+// bezel wherever the board is against one.
+export struct BoardSquare {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    hx: length,
+    hy: length,
+    hw: length,
+    hh: length,
+    // The one character the piece on it is drawn with, or nothing.
+    piece: string,
+    // The chequer.
+    dark: bool,
+    // Picked up by a finger.
+    selected: bool,
+    // A square the picked-up piece may go to.
+    target: bool,
+    // One of the two squares of the move that was just played.
+    marked: bool,
+}
+
+// The screen behind a dark square: a grid of small ink dots at a quarter
+// coverage, generated on the set's own 24 grid. Solid rather than stroked,
+// because a stroke width is in device pixels and does not scale with the
+// element (ui/icons.slint's own measurement), and these squares are 145 px on
+// one surface and 113 on the other.
+component Stipple inherits Path {
+    in property <color> tone: Theme.ink;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: root.tone;
+    commands: "M 0.6 0.6 h 1.2 v 1.2 h -1.2 Z M 3.0 0.6 h 1.2 v 1.2 h -1.2 Z M 5.4 0.6 h 1.2 v 1.2 h -1.2 Z M 7.8 0.6 h 1.2 v 1.2 h -1.2 Z M 10.2 0.6 h 1.2 v 1.2 h -1.2 Z M 12.6 0.6 h 1.2 v 1.2 h -1.2 Z M 15.0 0.6 h 1.2 v 1.2 h -1.2 Z M 17.4 0.6 h 1.2 v 1.2 h -1.2 Z M 19.8 0.6 h 1.2 v 1.2 h -1.2 Z M 22.2 0.6 h 1.2 v 1.2 h -1.2 Z M 0.6 3.0 h 1.2 v 1.2 h -1.2 Z M 3.0 3.0 h 1.2 v 1.2 h -1.2 Z M 5.4 3.0 h 1.2 v 1.2 h -1.2 Z M 7.8 3.0 h 1.2 v 1.2 h -1.2 Z M 10.2 3.0 h 1.2 v 1.2 h -1.2 Z M 12.6 3.0 h 1.2 v 1.2 h -1.2 Z M 15.0 3.0 h 1.2 v 1.2 h -1.2 Z M 17.4 3.0 h 1.2 v 1.2 h -1.2 Z M 19.8 3.0 h 1.2 v 1.2 h -1.2 Z M 22.2 3.0 h 1.2 v 1.2 h -1.2 Z M 0.6 5.4 h 1.2 v 1.2 h -1.2 Z M 3.0 5.4 h 1.2 v 1.2 h -1.2 Z M 5.4 5.4 h 1.2 v 1.2 h -1.2 Z M 7.8 5.4 h 1.2 v 1.2 h -1.2 Z M 10.2 5.4 h 1.2 v 1.2 h -1.2 Z M 12.6 5.4 h 1.2 v 1.2 h -1.2 Z M 15.0 5.4 h 1.2 v 1.2 h -1.2 Z M 17.4 5.4 h 1.2 v 1.2 h -1.2 Z M 19.8 5.4 h 1.2 v 1.2 h -1.2 Z M 22.2 5.4 h 1.2 v 1.2 h -1.2 Z M 0.6 7.8 h 1.2 v 1.2 h -1.2 Z M 3.0 7.8 h 1.2 v 1.2 h -1.2 Z M 5.4 7.8 h 1.2 v 1.2 h -1.2 Z M 7.8 7.8 h 1.2 v 1.2 h -1.2 Z M 10.2 7.8 h 1.2 v 1.2 h -1.2 Z M 12.6 7.8 h 1.2 v 1.2 h -1.2 Z M 15.0 7.8 h 1.2 v 1.2 h -1.2 Z M 17.4 7.8 h 1.2 v 1.2 h -1.2 Z M 19.8 7.8 h 1.2 v 1.2 h -1.2 Z M 22.2 7.8 h 1.2 v 1.2 h -1.2 Z M 0.6 10.2 h 1.2 v 1.2 h -1.2 Z M 3.0 10.2 h 1.2 v 1.2 h -1.2 Z M 5.4 10.2 h 1.2 v 1.2 h -1.2 Z M 7.8 10.2 h 1.2 v 1.2 h -1.2 Z M 10.2 10.2 h 1.2 v 1.2 h -1.2 Z M 12.6 10.2 h 1.2 v 1.2 h -1.2 Z M 15.0 10.2 h 1.2 v 1.2 h -1.2 Z M 17.4 10.2 h 1.2 v 1.2 h -1.2 Z M 19.8 10.2 h 1.2 v 1.2 h -1.2 Z M 22.2 10.2 h 1.2 v 1.2 h -1.2 Z M 0.6 12.6 h 1.2 v 1.2 h -1.2 Z M 3.0 12.6 h 1.2 v 1.2 h -1.2 Z M 5.4 12.6 h 1.2 v 1.2 h -1.2 Z M 7.8 12.6 h 1.2 v 1.2 h -1.2 Z M 10.2 12.6 h 1.2 v 1.2 h -1.2 Z M 12.6 12.6 h 1.2 v 1.2 h -1.2 Z M 15.0 12.6 h 1.2 v 1.2 h -1.2 Z M 17.4 12.6 h 1.2 v 1.2 h -1.2 Z M 19.8 12.6 h 1.2 v 1.2 h -1.2 Z M 22.2 12.6 h 1.2 v 1.2 h -1.2 Z M 0.6 15.0 h 1.2 v 1.2 h -1.2 Z M 3.0 15.0 h 1.2 v 1.2 h -1.2 Z M 5.4 15.0 h 1.2 v 1.2 h -1.2 Z M 7.8 15.0 h 1.2 v 1.2 h -1.2 Z M 10.2 15.0 h 1.2 v 1.2 h -1.2 Z M 12.6 15.0 h 1.2 v 1.2 h -1.2 Z M 15.0 15.0 h 1.2 v 1.2 h -1.2 Z M 17.4 15.0 h 1.2 v 1.2 h -1.2 Z M 19.8 15.0 h 1.2 v 1.2 h -1.2 Z M 22.2 15.0 h 1.2 v 1.2 h -1.2 Z M 0.6 17.4 h 1.2 v 1.2 h -1.2 Z M 3.0 17.4 h 1.2 v 1.2 h -1.2 Z M 5.4 17.4 h 1.2 v 1.2 h -1.2 Z M 7.8 17.4 h 1.2 v 1.2 h -1.2 Z M 10.2 17.4 h 1.2 v 1.2 h -1.2 Z M 12.6 17.4 h 1.2 v 1.2 h -1.2 Z M 15.0 17.4 h 1.2 v 1.2 h -1.2 Z M 17.4 17.4 h 1.2 v 1.2 h -1.2 Z M 19.8 17.4 h 1.2 v 1.2 h -1.2 Z M 22.2 17.4 h 1.2 v 1.2 h -1.2 Z M 0.6 19.8 h 1.2 v 1.2 h -1.2 Z M 3.0 19.8 h 1.2 v 1.2 h -1.2 Z M 5.4 19.8 h 1.2 v 1.2 h -1.2 Z M 7.8 19.8 h 1.2 v 1.2 h -1.2 Z M 10.2 19.8 h 1.2 v 1.2 h -1.2 Z M 12.6 19.8 h 1.2 v 1.2 h -1.2 Z M 15.0 19.8 h 1.2 v 1.2 h -1.2 Z M 17.4 19.8 h 1.2 v 1.2 h -1.2 Z M 19.8 19.8 h 1.2 v 1.2 h -1.2 Z M 22.2 19.8 h 1.2 v 1.2 h -1.2 Z M 0.6 22.2 h 1.2 v 1.2 h -1.2 Z M 3.0 22.2 h 1.2 v 1.2 h -1.2 Z M 5.4 22.2 h 1.2 v 1.2 h -1.2 Z M 7.8 22.2 h 1.2 v 1.2 h -1.2 Z M 10.2 22.2 h 1.2 v 1.2 h -1.2 Z M 12.6 22.2 h 1.2 v 1.2 h -1.2 Z M 15.0 22.2 h 1.2 v 1.2 h -1.2 Z M 17.4 22.2 h 1.2 v 1.2 h -1.2 Z M 19.8 22.2 h 1.2 v 1.2 h -1.2 Z M 22.2 22.2 h 1.2 v 1.2 h -1.2 Z";
+}
+
+export component ChessWindow inherits Window {
+    in property <string> back-label: "My Apps";
+    in property <bool> has-frontlight: true;
+    in property <bool> light-open: false;
+    in-out property <float> brightness: 0.0;
+    in-out property <float> warmth: 0.0;
+    in property <bool> warmth-available: false;
+    callback light-pressed();
+    /// The sheet was dismissed, and the level was moved.
+    callback light-dismissed();
+    callback light-changed();
+
+    /// The surface, from src/chess/layout.rs.
+    in property <length> surface-w: Theme.page-w;
+    in property <length> surface-h: Theme.page-h;
+
+    /// The board and its squares, already placed.
+    in property <[BoardSquare]> squares;
+    /// Where the board's own frame goes, so the outer rule is one rectangle
+    /// rather than 64 borders that happen to line up.
+    in property <length> board-x;
+    in property <length> board-y;
+    in property <length> board-side;
+
+    /// The controls, in the board's own cap register.
+    in property <[KeyCap]> controls;
+
+    /// The sentence under the board, and its box.
+    in property <string> message: "";
+    in property <length> message-x;
+    in property <length> message-y;
+    in property <length> message-w;
+    in property <length> message-h;
+
+    /// The moves played, and theirs.
+    in property <string> moves: "";
+    in property <length> moves-x;
+    in property <length> moves-y;
+    in property <length> moves-w;
+    in property <length> moves-h;
+
+    /// Which way the page is arranged. The landscape puts the controls beside
+    /// the board, and its squares are smaller, so the pieces are drawn at the
+    /// size that fits. TWO ELEMENTS AND NOT ONE BINDING, which is round 41a's
+    /// own measurement: the software renderer bakes glyphs at the sizes it can
+    /// FOLD out of a font-size binding, and a size computed from a property
+    /// folds to nothing at all.
+    in property <bool> wide: false;
+
+    callback square-pressed(int);
+    callback control-pressed(int);
+    callback back();
+
+    title: "Chess";
+    width: root.surface-w;
+    height: root.surface-h;
+    background: Theme.paper;
+    default-font-family: Theme.face-serif;
+
+    AppHeader {
+        x: 0; y: 0;
+        heading: "Chess";
+        back-label: root.back-label;
+        action-label: root.has-frontlight ? "Light" : "";
+        back => { root.back(); }
+        action => { root.light-pressed(); }
+    }
+
+    // --- the moves played ----------------------------------------------------
+    //
+    // Small, in the sans, above the board in the portrait and beside it in the
+    // landscape. It is the end of the game rather than the start of it, which
+    // src/chess/paint.rs::moves_line decides.
+    Text {
+        x: root.moves-x;
+        y: root.moves-y;
+        width: root.moves-w;
+        height: root.moves-h;
+        text: root.moves;
+        font-family: Theme.face-sans;
+        font-size: Theme.size-label;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // --- the board -----------------------------------------------------------
+    //
+    // One ink rule round the whole of it. Ink and not the hairline grey the
+    // rest of this UI frames things with, for the waveform reason at the head
+    // of this file.
+    Rectangle {
+        x: root.board-x - 2px;
+        y: root.board-y - 2px;
+        width: root.board-side + 4px;
+        height: root.board-side + 4px;
+        background: transparent;
+        border-color: Theme.ink;
+        border-width: 2px;
+    }
+
+    for s[i] in root.squares: Rectangle {
+        // A zero-size anchor so the square's two rectangles can both be placed
+        // in the page's own coordinates. ui/keyboard.slint's own shape.
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        background: transparent;
+
+        cell := Rectangle {
+            x: s.x;
+            y: s.y;
+            width: s.w;
+            height: s.h;
+            background: Theme.paper;
+            border-color: Theme.ink;
+            border-width: 1px;
+
+            if s.dark: Stipple {
+                x: 1px;
+                y: 1px;
+                width: cell.width - 2px;
+                height: cell.height - 2px;
+                tone: Theme.ink;
+            }
+
+            // AND THE SCREEN IS KNOCKED OUT FROM UNDER A PIECE, which is the
+            // one thing the first render of this board got wrong and the
+            // reason the preview harness measures it.
+            //
+            // The white pieces in this font are outlines with nothing inside
+            // them, so a white piece standing on a screened square had the
+            // screen showing through its own body and read as a BLACK piece.
+            // That is not a small fault: it is a board on which a reader
+            // cannot tell whose pieces are whose, which is the one thing a
+            // chess board has to do.
+            //
+            // So a square that is both dark and occupied gets a paper plate
+            // under its piece, inset far enough to leave a ring of screen
+            // round it. It is what a printed diagram does with a knockout, and
+            // it costs nothing on this panel because it is still two levels.
+            if s.dark && s.piece != "": Rectangle {
+                x: cell.width * 0.14;
+                y: cell.height * 0.14;
+                width: cell.width * 0.72;
+                height: cell.height * 0.72;
+                border-radius: cell.width * 0.12;
+                background: Theme.paper;
+            }
+
+            // The two squares of the move that was just played: a small ink
+            // block in the corner of each. A reader who looked away is told
+            // what moved, and a corner mark is the one thing that can be said
+            // on a square that already has a piece and a screen on it.
+            if s.marked: Rectangle {
+                x: 4px;
+                y: 4px;
+                width: cell.width / 8;
+                height: cell.height / 8;
+                background: Theme.ink;
+            }
+
+            // A square the picked-up piece may go to. An open ring when there
+            // is something on it to take, so the piece stays readable inside
+            // it, and a filled disc when there is not. That is what every
+            // touch chess board draws and it is what a reader already knows.
+            if s.target && s.piece == "": Rectangle {
+                x: (cell.width - cell.width / 4) / 2;
+                y: (cell.height - cell.height / 4) / 2;
+                width: cell.width / 4;
+                height: cell.height / 4;
+                border-radius: cell.width / 8;
+                background: Theme.ink;
+            }
+            if s.target && s.piece != "": Rectangle {
+                x: 6px;
+                y: 6px;
+                width: cell.width - 12px;
+                height: cell.height - 12px;
+                border-radius: (cell.width - 12px) / 2;
+                background: transparent;
+                border-color: Theme.ink;
+                border-width: 5px;
+            }
+
+            // Centre the visible ink, not Noto Symbols 2's asymmetric line box.
+            // Measured by libra2-chess/examples/alignment.rs for all twelve
+            // glyphs at the two embedded sizes. Both colours share outlines.
+            property <bool> king: s.piece == "♔" || s.piece == "♚";
+            property <bool> queen: s.piece == "♕" || s.piece == "♛";
+            property <bool> rook: s.piece == "♖" || s.piece == "♜";
+            property <bool> bishop: s.piece == "♗" || s.piece == "♝";
+            property <bool> knight: s.piece == "♘" || s.piece == "♞";
+            property <length> piece-x: root.wide && cell.knight ? -0.5px : 0px;
+            property <length> piece-y: root.wide
+                ? (cell.king || cell.rook ? 12.5px : cell.queen ? 13px : cell.bishop ? 11.5px : cell.knight ? 14.5px : 14px)
+                : (cell.king || cell.rook ? 15.5px : cell.queen ? 16.5px : cell.bishop ? 14px : cell.knight ? 18.5px : 18px);
+
+            // Keep literal font sizes so the software renderer embeds them.
+            if s.piece != "" && !root.wide: Text {
+                x: cell.piece-x;
+                y: cell.piece-y;
+                width: cell.width;
+                height: cell.height;
+                text: s.piece;
+                font-family: "Noto Sans Symbols 2";
+                font-size: 116px;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if s.piece != "" && root.wide: Text {
+                x: cell.piece-x;
+                y: cell.piece-y;
+                width: cell.width;
+                height: cell.height;
+                text: s.piece;
+                font-family: "Noto Sans Symbols 2";
+                font-size: 90px;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // The square a finger has picked up. A thick ink frame, drawn last
+            // so it is over the piece rather than under it.
+            if s.selected: Rectangle {
+                x: 0;
+                y: 0;
+                width: cell.width;
+                height: cell.height;
+                background: transparent;
+                border-color: Theme.ink;
+                border-width: 6px;
+            }
+        }
+
+        // The target, which is not the cell. Declared after it so it wins.
+        TouchArea {
+            x: s.hx;
+            y: s.hy;
+            width: s.hw;
+            height: s.hh;
+            clicked => { root.square-pressed(i); }
+        }
+    }
+
+    // --- the sentence --------------------------------------------------------
+    //
+    // Whose move it is, or how the game ended, in words. Check and mate are
+    // said rather than marked, which is the brief's own requirement and this
+    // UI's own rule: a code would be a thing to look up.
+    Text {
+        x: root.message-x;
+        y: root.message-y;
+        width: root.message-w;
+        height: root.message-h;
+        text: root.message;
+        font-family: Theme.face-serif;
+        font-size: Theme.size-body;
+        color: Theme.ink;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // --- the controls --------------------------------------------------------
+    KeyCaps {
+        keys: root.controls;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        tapped(i) => { root.control-pressed(i); }
+    }
+
+    // --- glyph coverage --------------------------------------------------------
+    //
+    // Not decoration and not dead code. ui/app.slint's own block says it at
+    // length and this is the same rule on this root: the software renderer
+    // bakes only the characters it can SEE in a string literal in this
+    // compilation unit, plus a fixed set it adds itself. Anything Rust hands
+    // the UI at run time outside that set renders as a blank gap, silently.
+    //
+    // The twelve characters of the Unicode chess block are exactly that case:
+    // they are the whole content of the board and not one of them is ASCII.
+    // They are declared at BOTH sizes a piece is drawn at, because the baked
+    // set is per size as well as per face.
+    //
+    // Round 41a's rule comes with them, and it was learnt the hard way: the
+    // compiler embedding a character and a font having a glyph for it are not
+    // the same thing as ink on a render. src/bin/preview.rs::shoot_chess is
+    // where these twelve are measured rather than assumed.
+    Text {
+        visible: false;
+        text: "♔♕♖♗♘♙♚♛♜♝♞♟";
+        font-family: "Noto Sans Symbols 2";
+        font-size: 116px;
+    }
+    Text {
+        visible: false;
+        text: "♔♕♖♗♘♙♚♛♜♝♞♟";
+        font-family: "Noto Sans Symbols 2";
+        font-size: 90px;
+    }
+
+    // --- the frontlight ------------------------------------------------------
+    //
+    // ui/chrome.slint's sheet, which is the launcher's own card without the two
+    // rows that open launcher pages. Drawn LAST so it is over everything this
+    // app has on the glass, including its own keyboard: while a card is down,
+    // nothing behind it may take a tap.
+    if root.light-open && root.has-frontlight: LightSheet {
+        x: 0;
+        y: 0;
+        surface-w: root.surface-w;
+        surface-h: root.surface-h;
+        brightness <=> root.brightness;
+        warmth <=> root.warmth;
+        warmth-available: root.warmth-available;
+        anchor: root.surface-w - 114px;
+        card-y: 120px;
+        show-natural-auto: false;
+        dismissed => { root.light-dismissed(); }
+        light-changed => { root.light-changed(); }
+    }
+}

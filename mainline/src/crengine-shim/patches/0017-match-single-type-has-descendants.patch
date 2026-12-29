@@ -1,0 +1,118 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0017] Match :has(type) descendants for publisher heading spacing
+
+Standard Ebooks hgroup:has(h3) and hgroup:has(h5) set distinct chapter/article
+spacing. Support one unqualified type argument, with its type specificity and
+completed-DOM checking. Do not cache different arguments under one pseudo-class
+key. Traverse iteratively and ignore synthetic boxing/pseudo elements as matches.
+
+This is not full :has(): selector lists, combinators, namespaces, quoted names,
+escapes, classes, attributes, universal or nested selectors remain unsupported
+and reject the rule intact. No persistent node/style state is added. The
+stylesheet hash includes the type argument and specificity, invalidating earlier
+cached heading styles when these formerly dropped rules become applicable.
+
+Spec: https://www.w3.org/TR/selectors-4/#relational
+      https://www.w3.org/TR/selectors-4/#specificity-rules
+
+--- a/crengine/src/lvstsheet.cpp
++++ b/crengine/src/lvstsheet.cpp
+@@ -296,6 +296,7 @@
+     csspc_only_child,       // :only-child
+     csspc_only_of_type,     // :only-of-type
+     csspc_empty,            // :empty
++    csspc_has_type,         // :has(type), one unqualified type selector only
+ };
+ 
+ static const char* css_pseudo_classes[] = {
+@@ -312,6 +313,7 @@
+     "only-child",
+     "only-of-type",
+     "empty",
++    "has",
+     NULL
+ };
+ 
+@@ -3502,8 +3504,12 @@
+         case cssrt_attrcontains:      // E[foo*="value"]
+         case cssrt_attrcontains_i:    // E[foo*="value" i]
+         case cssrt_class:             // E.class
++            return WEIGHT_SPECIFICITY_ATTRCLS;
+         case cssrt_pseudoclass:       // E:pseudo-class
+-            return WEIGHT_SPECIFICITY_ATTRCLS;
++            // :has() takes its argument's specificity, not a pseudo-class
++            // point. This supported subset has exactly one type argument.
++            return _attrid == csspc_has_type ? WEIGHT_SPECIFICITY_ELEMENT
++                                            : WEIGHT_SPECIFICITY_ATTRCLS;
+             break;
+         case cssrt_parent:      // E > F
+         case cssrt_ancessor:    // E F
+@@ -3787,6 +3793,29 @@
+                     // The '!important' is needed because :root has a higher
+                     // specificity that a simple body {}.
+                 } break;
++                case csspc_has_type: {
++                    // Descendants, not the subject itself. Traverse the DOM
++                    // without recursion or per-node caches: :has(h3) and
++                    // :has(h5) must not share a pseudo-class-only cache entry.
++                    // Boxing nodes are transparent and cannot match a type.
++                    const ldomNode* descendant = node->getFirstChild();
++                    while (descendant) {
++                        if (descendant->isElement()) {
++                            if (!descendant->isBoxingNode(true) && descendant->getNodeId() == _id)
++                                return true;
++                            if (descendant->getFirstChild()) {
++                                descendant = descendant->getFirstChild();
++                                continue;
++                            }
++                        }
++                        while (descendant != node && !descendant->getNextSibling())
++                            descendant = descendant->getParentNode();
++                        if (descendant == node)
++                            break;
++                        descendant = descendant->getNextSibling();
++                    }
++                    return false;
++                } break;
+                 case csspc_empty:
+                     return node->getChildCount() == 0;
+                     break;
+@@ -4079,6 +4108,38 @@
+         if (n == -1) { // not one of out supported pseudo classes
+             str--;     // LVCssSelector::parse() will also check for :before/after with a single ':'
+             return NULL;
++        }
++        if (n == csspc_has_type) {
++            // Deliberately bounded :has() support. Do not accept quoted names,
++            // lists, combinators, namespaces, classes, attributes or nested
++            // selectors as a prefix match: reject the entire unsupported rule.
++            if (*str != '(')
++                return NULL;
++            ++str;
++            skip_spaces(str);
++            if (!css_is_alpha(*str))
++                return NULL;
++            char ident[64];
++            int length = 0;
++            while (css_is_alnum(*str)) {
++                if (length == 63)
++                    return NULL;
++                ident[length++] = *str++;
++            }
++            ident[length] = 0;
++            skip_spaces(str);
++            if (*str != ')')
++                return NULL;
++            ++str;
++            lString32 type(ident);
++            type.lowercase();
++            LVCssSelectorRule* rule = new LVCssSelectorRule(cssrt_pseudoclass);
++            rule->setAttr(n, type);
++            rule->setId(doc->getElementNameIndex(type.c_str()));
++            // Parent styles are first assigned before their children exist.
++            // Recheck with the completed DOM, as for :last-child and :empty.
++            doc->setNodeStylesInvalidIfLoading();
++            return rule;
+         }
+         attrvalue[0] = 0;
+         if (*str == '(') { // parse () content

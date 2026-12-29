@@ -1,0 +1,633 @@
+diff --git a/crengine/include/lvrend.h b/crengine/include/lvrend.h
+index a61d5a7..d28741d 100644
+--- a/crengine/include/lvrend.h
++++ b/crengine/include/lvrend.h
+@@ -207,6 +207,38 @@ void LVRendSetBaseFontWeight(int weight);
+ int LVRendGetBaseFontWeight();
+ 
+ int measureBorder(ldomNode* enode, int border);
++
++// ROUND 44b: inline borders and inline padding, which crengine had neither
++// laid out nor drawn.
++//
++// An inline element has no RenderRectAccessor box, so DrawBorder() above can
++// never be called with one: its border was simply not drawn, and its left and
++// right padding took no space on the line. These three carry that.
++//
++// measureInlineAdvance() is the horizontal space one side of an inline element
++// takes on the line: padding plus border, on the fragment that begins the
++// element (side 3, left) and the one that ends it (side 1, right).
++int measureInlineAdvance(ldomNode* enode, int side, int base_width);
++
++// True when this element is laid out inline and carries a border on any side,
++// so its line fragments have to be drawn round.
++bool hasInlineBorder(ldomNode* enode);
++
++// One line fragment of an inline element, drawn round in the element's own
++// border styles and widths.
++//
++// left and right are the fragment's border box on the page, padding included -
++// lvtextInlineFragmentBox() in lvtextfm.h says where they come from. content_top
++// and content_bottom are the fragment's own em box, from the element's font on
++// that line; the element's vertical padding and border widths are added here,
++// so the bottom rule lands at the fragment's bottom plus its padding-bottom.
++//
++// draw_left and draw_right say whether this fragment begins and ends the
++// element: the left and the right border belong only to those two, the top and
++// the bottom to every fragment.
++void DrawInlineFragmentBorder(ldomNode* enode, LVDrawBuf& drawbuf,
++                              int left, int right, int content_top, int content_bottom,
++                              int base_width, bool draw_left, bool draw_right);
+ int lengthToPx(ldomNode* node, css_length_t val, int base_px, int base_em = -1, bool unspecified_as_em = false);
+ int scaleForRenderDPI(int value);
+ bool getStyledImageSize(ldomNode* enode, int& img_width, int& img_height, int container_width = -1, int container_height = -1, bool enforce_page_constraints = false);
+diff --git a/crengine/include/lvtextfm.h b/crengine/include/lvtextfm.h
+index c8fa07a..0a74829 100644
+--- a/crengine/include/lvtextfm.h
++++ b/crengine/include/lvtextfm.h
+@@ -149,6 +149,31 @@ typedef struct
+ 
+ int getLTextExtraProperty(src_text_fragment_t* srcline, ltext_extra_t extra_property);
+ 
++/* ROUND 44b: where one line fragment of an inline element's border box is.
++ *
++ * An inline element that runs over two lines has two fragments, and CSS gives
++ * each of them the top and the bottom border, the first of them the left
++ * border and the element's left padding, and the last of them the right border
++ * and the element's right padding. That horizontal advance was added to the
++ * line when it was laid out: to the FIRST word's x on the fragment that begins
++ * the element, and to the LAST word's width on the fragment that ends it. So
++ * the box runs from the first word's x, less the lead it carries, to the last
++ * word's right edge.
++ *
++ * The RIGHT advance needs no argument: it is already inside the last word's
++ * width, because it was added to the line there. The LEFT advance does, and
++ * words_in_fragment is why: at one word the lead sits inside that same word's
++ * x and so has to come off the right edge as well. That is the only thing in
++ * this arithmetic that is not obvious, and the reason it is a function of its
++ * own with tests on it.
++ *
++ * Pure: every argument is a number and nothing is read from the document. */
++void lvtextInlineFragmentBox(int first_word_x, int last_word_x, int last_word_width,
++                             int words_in_fragment, int is_first, int is_last,
++                             int adv_left,
++                             int* out_left, int* out_right,
++                             int* out_draw_left, int* out_draw_right);
++
+ /** \brief Formatted word
+ */
+ typedef struct
+diff --git a/crengine/src/lvrend.cpp b/crengine/src/lvrend.cpp
+index 2d2db2b..9bd33f0 100644
+--- a/crengine/src/lvrend.cpp
++++ b/crengine/src/lvrend.cpp
+@@ -8421,6 +8421,158 @@ int renderBlockElement(LVRendPageContext& context, ldomNode* enode, int x, int y
+                               direction, baseline, enode->getDocument()->getRenderBlockRenderingFlags());
+ }
+ 
++/* ROUND 44b: THE ENGINE DRAWS INLINE BORDERS, and counts inline padding on the
++ * line.
++ *
++ * Round 44 found that it did neither: DrawBorder() below is reached only from
++ * the block and final-block arms of DrawDocument(), an inline element has no
++ * RenderRectAccessor box for it to be called with, and lvtextfm.cpp, which
++ * lays a line of inline content out, did not mention a border or a padding at
++ * all. Round 44 worked round it by promoting a bordered inline span to
++ * `display: inline-block`, and an inline block wraps its own text: a span
++ * wider than the line got its WORDS broken, mid-word. This is the CSS
++ * behaviour instead.
++ *
++ * These three are the whole of the element side. lvtextfm.cpp does the line
++ * side: it adds measureInlineAdvance() to the line where the element begins
++ * and where it ends, and calls DrawInlineBorder() once per line fragment.
++ */
++
++// The horizontal space one side of an inline element takes on the line:
++// padding plus border. side is measureBorder()'s: 1 right, 3 left.
++int measureInlineAdvance(ldomNode* enode, int side, int base_width) {
++    if (!enode || !enode->isElement())
++        return 0;
++    css_style_ref_t style = enode->getStyle();
++    if (style.isNull())
++        return 0;
++    // style->padding is [left, right, top, bottom]; measureBorder()'s sides are
++    // [top, right, bottom, left]. Only the two horizontal ones are wanted here.
++    int padding_index = (side == 3) ? 0 : 1;
++    int advance = lengthToPx(enode, style->padding[padding_index], base_width);
++    if (advance < 0)
++        advance = 0;
++    advance += measureBorder(enode, side);
++    return advance;
++}
++
++bool hasInlineBorder(ldomNode* enode) {
++    if (!enode || !enode->isElement())
++        return false;
++    css_style_ref_t style = enode->getStyle();
++    if (style.isNull())
++        return false;
++    if (style->display != css_d_inline)
++        return false;
++    return measureBorder(enode, 0) > 0 || measureBorder(enode, 1) > 0 ||
++           measureBorder(enode, 2) > 0 || measureBorder(enode, 3) > 0;
++}
++
++// One band of a border, from the outer edge inwards. `double` is two bands
++// with a gap, and the split is DrawBorder()'s own below - a third of the
++// width to each band when there is room for three, half otherwise - so an
++// inline rule and a block rule of the same declaration come out the same
++// thickness.
++static void drawInlineBorderBand(LVDrawBuf& drawbuf, int left, int right, int top, int width,
++                                 css_border_style_type_t border_style, lUInt32 color) {
++    if (width <= 0 || right <= left)
++        return;
++    if (border_style == css_border_double) {
++        int band = width > 2 ? (width + 2) / 3 : 1;
++        if (band < 1)
++            band = 1;
++        if (2 * band > width)
++            band = width / 2 > 0 ? width / 2 : 1;
++        drawbuf.FillRect(left, top, right, top + band, color);
++        drawbuf.FillRect(left, top + width - band, right, top + width, color);
++        return;
++    }
++    // Every other style is drawn solid, and that is a decision rather than an
++    // omission: dotted, dashed, groove, ridge, inset and outset are drawn on a
++    // block by DrawBorder() below with a per-row loop over a slanted mitre,
++    // which a line fragment - which has no mitred corners at all, because the
++    // fragment before and after it continue the element - has nothing to slant
++    // against. A reader gets the rule the book asked for, at the width it
++    // asked for.
++    drawbuf.FillRect(left, top, right, top + width, color);
++}
++
++static void drawInlineBorderColumn(LVDrawBuf& drawbuf, int left, int width, int top, int bottom,
++                                   css_border_style_type_t border_style, lUInt32 color) {
++    if (width <= 0 || bottom <= top)
++        return;
++    if (border_style == css_border_double) {
++        int band = width > 2 ? (width + 2) / 3 : 1;
++        if (band < 1)
++            band = 1;
++        if (2 * band > width)
++            band = width / 2 > 0 ? width / 2 : 1;
++        drawbuf.FillRect(left, top, left + band, bottom, color);
++        drawbuf.FillRect(left + width - band, top, left + width, bottom, color);
++        return;
++    }
++    drawbuf.FillRect(left, top, left + width, bottom, color);
++}
++
++// The colour a border side is drawn in. An unset border-color is the element's
++// own text colour, which is what CSS says. The page's own quantiser turns it
++// into one of the greys the panel has; nothing is quantised here, so a border
++// and the text beside it go through exactly the same steps.
++static lUInt32 inlineBorderColor(css_style_ref_t style, int side) {
++    css_length_t bc = style->border_color[side];
++    if (bc.type == css_val_color)
++        return bc.value;
++    return getForegroundColor(style);
++}
++
++void DrawInlineFragmentBorder(ldomNode* enode, LVDrawBuf& drawbuf,
++                              int left, int right, int content_top, int content_bottom,
++                              int base_width, bool draw_left, bool draw_right) {
++    if (!enode || !enode->isElement())
++        return;
++    css_style_ref_t style = enode->getStyle();
++    if (style.isNull())
++        return;
++    int top_width = measureBorder(enode, 0);
++    int right_width = draw_right ? measureBorder(enode, 1) : 0;
++    int bottom_width = measureBorder(enode, 2);
++    int left_width = draw_left ? measureBorder(enode, 3) : 0;
++    if (top_width <= 0 && right_width <= 0 && bottom_width <= 0 && left_width <= 0)
++        return;
++    // The border box, from the fragment's own em box outwards: the element's
++    // vertical padding, then its border. style->padding is [left, right, top,
++    // bottom].
++    int padding_top = lengthToPx(enode, style->padding[2], base_width);
++    int padding_bottom = lengthToPx(enode, style->padding[3], base_width);
++    if (padding_top < 0)
++        padding_top = 0;
++    if (padding_bottom < 0)
++        padding_bottom = 0;
++    lvRect box;
++    box.left = left;
++    box.right = right;
++    box.top = content_top - padding_top - top_width;
++    box.bottom = content_bottom + padding_bottom + bottom_width;
++    if (box.right <= box.left || box.bottom <= box.top)
++        return;
++    // The left and right borders run the whole height of the border box; the
++    // top and bottom run its whole width. A fragment has no mitred corner
++    // where the element continues onto the next line, and the two it does have
++    // are square rather than slanted, which is what a browser draws.
++    if (top_width > 0)
++        drawInlineBorderBand(drawbuf, box.left, box.right, box.top, top_width,
++                             style->border_style_top, inlineBorderColor(style, 0));
++    if (bottom_width > 0)
++        drawInlineBorderBand(drawbuf, box.left, box.right, box.bottom - bottom_width, bottom_width,
++                             style->border_style_bottom, inlineBorderColor(style, 2));
++    if (left_width > 0)
++        drawInlineBorderColumn(drawbuf, box.left, left_width, box.top, box.bottom,
++                               style->border_style_left, inlineBorderColor(style, 3));
++    if (right_width > 0)
++        drawInlineBorderColumn(drawbuf, box.right - right_width, right_width, box.top, box.bottom,
++                               style->border_style_right, inlineBorderColor(style, 1));
++}
++
+ //draw border lines,support color,width,all styles, not support border-collapse
+ void DrawBorder(ldomNode* enode, LVDrawBuf& drawbuf, int x0, int y0, int doc_x, int doc_y, RenderRectAccessor fmt) {
+     css_style_ref_t style = enode->getStyle();
+diff --git a/crengine/src/lvtextfm.cpp b/crengine/src/lvtextfm.cpp
+index a44e23a..04817a4 100644
+--- a/crengine/src/lvtextfm.cpp
++++ b/crengine/src/lvtextfm.cpp
+@@ -45,6 +45,7 @@
+ #include <ldommarkedrange.h>
+ #include <lvrend.h>
+ #include <lvimg.h>
++#include <lvarray.h>
+ 
+ #include "textlang.h"
+ #include "lvtinydom/renderrectaccessor.h"
+@@ -386,6 +387,25 @@ public:
+     src_text_fragment_t** m_srcs;
+     lUInt16* m_charindex;
+     int* m_widths;
++    // ROUND 44b: the inline paddings on this paragraph, in char order.
++    //
++    // An inline element's left and right padding (and its left and right
++    // border) take space on the line, which crengine did not give them: a
++    // <span> with 2.7em of padding each side was measured as its text alone,
++    // so it never broke where CSS says it breaks. `before` is the space an
++    // element starting at this char takes ahead of it, `after` the space an
++    // element ending at this char takes behind it; both are folded into
++    // m_widths, which is what line breaking reads, by applyInlinePaddings().
++    //
++    // Sparse and tiny: nearly every paragraph of nearly every book has none of
++    // these and pays one walk of its source fragments.
++    struct inline_pad_t
++    {
++        int pos;
++        int before;
++        int after;
++    };
++    LVArray<inline_pad_t> m_inline_pads;
+     int m_y;
+     int m_max_img_height;
+     bool m_has_images;
+@@ -1688,6 +1708,134 @@ public:
+     }
+ 
+     /// measure text of current paragraph
++    // ROUND 44b: the space one inline element takes ahead of this char.
++    //
++    // Read at word creation in addLine(): the lead was folded into m_widths so
++    // the line breaks in the right place, and the word's glyphs have to start
++    // past it rather than on it.
++    int inlinePadBefore(int pos) {
++        for (int k = 0; k < m_inline_pads.length(); k++) {
++            if (m_inline_pads[k].pos == pos)
++                return m_inline_pads[k].before;
++            if (m_inline_pads[k].pos > pos)
++                break;
++        }
++        return 0;
++    }
++
++    // ROUND 44b: fold every inline element's horizontal padding and border into
++    // the measured widths.
++    //
++    // The chars of one inline element are a contiguous run - the element's own
++    // text nodes, and nothing else is between them - so the element's left
++    // advance belongs to its first char and its right advance to its last, and
++    // both fall on a WORD boundary already: the char before an element's first
++    // and the char after its last come from a different source fragment, and
++    // addLine() splits a word at every source fragment change. So nothing here
++    // has to split anything.
++    //
++    // Collapsed spaces and chars flagged to be ignored are skipped when
++    // choosing those two chars, because addLine() walks a word's start past
++    // them and would leave the lead on the wrong side of the word.
++    void applyInlinePaddings() {
++        m_inline_pads.clear();
++        if (m_length <= 0)
++            return;
++        // Which elements, and where they start and end. Two arrays rather than
++        // one array of structs so this stays one allocation each and nothing
++        // needs a constructor.
++        LVArray<ldomNode*> nodes;
++        LVArray<int> firsts;
++        LVArray<int> lasts;
++        for (int i = 0; i < m_length; i++) {
++            if (m_flags[i] & (LCHAR_IS_COLLAPSED_SPACE | LCHAR_IS_TO_IGNORE))
++                continue;
++            // An object - an image, a float, an inline box - takes its width
++            // from its own render box and not from m_widths, so a lead folded
++            // in ahead of one would be measured and never drawn. An inline
++            // element whose first or last thing is an image therefore gets no
++            // horizontal padding on the line, and that is a limitation said out
++            // loud rather than a silent half-measure.
++            if (m_flags[i] & LCHAR_IS_OBJECT)
++                continue;
++            src_text_fragment_t* src = m_srcs[i];
++            if (src == NULL || (src->flags & LTEXT_SRC_IS_FLOAT))
++                continue;
++            ldomNode* node = (ldomNode*)src->object;
++            if (node == NULL)
++                continue;
++            // A text source carries its text node; an object or an inline box
++            // carries the element itself, and an element can carry a padding of
++            // its own, so the walk starts AT it.
++            ldomNode* n = node->isText() ? node->getParentNode() : node;
++            while (n != NULL && n->isElement()) {
++                css_style_ref_t style = n->getStyle();
++                if (style.isNull() || style->display != css_d_inline)
++                    break; // the final block, or a box: this element's line is not ours
++                int found = -1;
++                for (int k = 0; k < nodes.length(); k++) {
++                    if (nodes[k] == n) {
++                        found = k;
++                        break;
++                    }
++                }
++                if (found < 0) {
++                    int adv_left = measureInlineAdvance(n, 3, m_pbuffer->width);
++                    int adv_right = measureInlineAdvance(n, 1, m_pbuffer->width);
++                    if (adv_left > 0 || adv_right > 0) {
++                        nodes.add(n);
++                        firsts.add(i);
++                        lasts.add(i);
++                    }
++                } else {
++                    lasts[found] = i;
++                }
++                n = n->getParentNode();
++            }
++        }
++        if (nodes.length() == 0)
++            return;
++        // One entry per char that carries something, in char order. Nested
++        // elements can share a char, so the entries add up rather than replace.
++        for (int k = 0; k < nodes.length(); k++) {
++            int adv_left = measureInlineAdvance(nodes[k], 3, m_pbuffer->width);
++            int adv_right = measureInlineAdvance(nodes[k], 1, m_pbuffer->width);
++            addInlinePad(firsts[k], adv_left, 0);
++            addInlinePad(lasts[k], 0, adv_right);
++        }
++        // And into the measured widths, which are cumulative: everything from
++        // this char on moves right by what this char carries.
++        int delta = 0;
++        int k = 0;
++        for (int i = 0; i < m_length; i++) {
++            while (k < m_inline_pads.length() && m_inline_pads[k].pos == i) {
++                delta += m_inline_pads[k].before + m_inline_pads[k].after;
++                k++;
++            }
++            m_widths[i] += delta;
++        }
++    }
++
++    // One entry per char, kept in char order by insertion: there are a handful
++    // of these in a paragraph that has any at all.
++    void addInlinePad(int pos, int before, int after) {
++        if (before == 0 && after == 0)
++            return;
++        int at = 0;
++        while (at < m_inline_pads.length() && m_inline_pads[at].pos < pos)
++            at++;
++        if (at < m_inline_pads.length() && m_inline_pads[at].pos == pos) {
++            m_inline_pads[at].before += before;
++            m_inline_pads[at].after += after;
++            return;
++        }
++        inline_pad_t entry;
++        entry.pos = pos;
++        entry.before = before;
++        entry.after = after;
++        m_inline_pads.insert(at, entry);
++    }
++
+     void measureText() {
+         int i;
+         src_text_fragment_t* lastSrc = NULL;
+@@ -3249,7 +3397,11 @@ public:
+ 
+                     // Word x position on line: for now, we just stack words after each other.
+                     // They will be adjusted if needed in alignLine()
+-                    word->x = frmline->width;
++                    // ROUND 44b: past the lead of any inline element that starts
++                    // here. The lead is already inside this word's width, because
++                    // applyInlinePaddings() folded it into m_widths, so the next
++                    // word still stacks where it should; only the glyphs move.
++                    word->x = frmline->width + inlinePadBefore(wstart);
+ 
+                     // Set and adjust word natural width (and min_width which might be used in alignLine())
+                     word->width = m_widths[i > 0 ? i - 1 : 0] - (wstart > 0 ? m_widths[wstart - 1] : 0);
+@@ -3722,6 +3874,9 @@ public:
+         copyText(start, end);
+         // measure paragraph text
+         measureText();
++        // ROUND 44b: and give every inline element's horizontal padding and
++        // border its space on the line, before anything decides where to break.
++        applyInlinePaddings();
+ 
+         // We keep as 'para' the first source text, as it carries
+         // the text alignment to use with all added lines.
+@@ -3805,6 +3960,15 @@ public:
+             // Find candidates where end of line is possible
+             bool seen_non_collapsed_space = false;
+             bool seen_first_rendered_char = false;
++            // ROUND 44b: an inline element's leading padding, when it is the
++            // first thing ON this line, does not count against the fit test
++            // below. A padding is blank space and it is not a word: when the
++            // line has nowhere to break, what a browser does is let the
++            // padding overflow, and what the fit test would otherwise do is
++            // break the word after it in half, which is the very thing this
++            // round exists to stop. It is excused only at the start of a line:
++            // padding in the middle of one is measured like anything else.
++            int line_lead = 0;
+             int i;
+             for (i = pos; i < m_length; i++) {
+                 if (m_text[i] == '\n') { // might happen in <pre>formatted only (?)
+@@ -3853,6 +4017,7 @@ public:
+                 }
+                 if (!seen_first_rendered_char) {
+                     seen_first_rendered_char = true;
++                    line_lead = inlinePadBefore(i); // ROUND 44b, see above
+                     // First real non ignoreable char (collapsed spaces skipped):
+                     // it might be a wide image or inlineBox. Check that we have
+                     // enough current width to have it on this line, otherwise,
+@@ -3870,7 +4035,7 @@ public:
+                 }
+ 
+                 bool grabbedExceedingSpace = false;
+-                if (x + m_widths[i] - w0 > maxWidth + spaceReduceWidth) {
++                if (x + m_widths[i] - w0 - line_lead > maxWidth + spaceReduceWidth) {
+                     // It's possible the char at i is a space whose width exceeds maxWidth,
+                     // but it should be a candidate for lastNormalWrap (otherwise, the
+                     // previous word will be hyphenated and we will get spaces widen for
+@@ -4658,6 +4823,28 @@ static void getAbsMarksFromMarks(ldomMarkedRangeList* marks, ldomMarkedRangeList
+     }
+ }
+ 
++/* ROUND 44b: the fragment rule, pure. lvtextfm.h says what it is for. */
++void lvtextInlineFragmentBox(int first_word_x, int last_word_x, int last_word_width,
++                             int words_in_fragment, int is_first, int is_last,
++                             int adv_left,
++                             int* out_left, int* out_right,
++                             int* out_draw_left, int* out_draw_right) {
++    int lead = is_first ? adv_left : 0;
++    if (out_left)
++        *out_left = first_word_x - lead;
++    if (out_right) {
++        /* The lead moved the FIRST word's glyphs right and is inside that
++         * word's own width. When the fragment is one word, that word is also
++         * the last one, so the lead has to come off its right edge as well or
++         * the box would run one lead past where the element ends. */
++        *out_right = last_word_x + last_word_width - (words_in_fragment <= 1 ? lead : 0);
++    }
++    if (out_draw_left)
++        *out_draw_left = is_first ? 1 : 0;
++    if (out_draw_right)
++        *out_draw_right = is_last ? 1 : 0;
++}
++
+ void LFormattedText::Draw(LVDrawBuf* buf, int x, int y, ldomMarkedRangeList* marks, ldomMarkedRangeList* bookmarks) {
+     int i, j;
+     formatted_line_t* frmline;
+@@ -4680,6 +4867,73 @@ void LFormattedText::Draw(LVDrawBuf* buf, int x, int y, ldomMarkedRangeList* mar
+             ignore_clip = true;
+     }
+ 
++    // ROUND 44b: WHICH INLINE ELEMENTS ON THESE LINES CARRY A BORDER.
++    //
++    // The engine drew none: DrawBorder() is reached only from the block and
++    // final-block arms of DrawDocument(), and an inline element has no render
++    // box for it to be called with. Round 44 promoted such a span to an inline
++    // block, which wraps its own text and so broke the book's words mid-word;
++    // this draws the border the element really has, once per line fragment.
++    //
++    // One pass over the source fragments finds the nearest bordered inline
++    // ancestor of each - nearly always none, which is the whole cost for
++    // nearly every book - and one pass over the lines finds the first and the
++    // last line each of them appears on, which is what decides where the left
++    // and the right border go.
++    ldomNode** inline_border_owner = NULL;
++    LVArray<ldomNode*> inline_border_nodes;
++    LVArray<int> inline_border_first_line;
++    LVArray<int> inline_border_last_line;
++    if (m_pbuffer->srctextlen > 0) {
++        int found = 0;
++        inline_border_owner = new ldomNode*[m_pbuffer->srctextlen];
++        for (int s = 0; s < m_pbuffer->srctextlen; s++) {
++            inline_border_owner[s] = NULL;
++            ldomNode* node = (ldomNode*)m_pbuffer->srctext[s].object;
++            if (node == NULL)
++                continue;
++            ldomNode* n = node->isText() ? node->getParentNode() : node;
++            while (n != NULL && n->isElement()) {
++                css_style_ref_t st = n->getStyle();
++                if (st.isNull() || st->display != css_d_inline)
++                    break;
++                if (hasInlineBorder(n)) {
++                    inline_border_owner[s] = n;
++                    found++;
++                    break;
++                }
++                n = n->getParentNode();
++            }
++        }
++        if (found == 0) {
++            delete[] inline_border_owner;
++            inline_border_owner = NULL;
++        } else {
++            for (int l = 0; l < m_pbuffer->frmlinecount; l++) {
++                formatted_line_t* line = m_pbuffer->frmlines[l];
++                for (int w = 0; w < line->word_count; w++) {
++                    ldomNode* owner = inline_border_owner[line->words[w].src_text_index];
++                    if (owner == NULL)
++                        continue;
++                    int at = -1;
++                    for (int k = 0; k < inline_border_nodes.length(); k++) {
++                        if (inline_border_nodes[k] == owner) {
++                            at = k;
++                            break;
++                        }
++                    }
++                    if (at < 0) {
++                        inline_border_nodes.add(owner);
++                        inline_border_first_line.add(l);
++                        inline_border_last_line.add(l);
++                    } else if (inline_border_last_line[at] < l) {
++                        inline_border_last_line[at] = l;
++                    }
++                }
++            }
++        }
++    }
++
+     // We might need to translate "marks" (native highlights) from relative
+     // coordinates to absolute coordinates if we have to draw floats or
+     // inlineBoxes: we'll do that when dealing with the first of these if any.
+@@ -4943,6 +5197,49 @@ void LFormattedText::Draw(LVDrawBuf* buf, int x, int y, ldomMarkedRangeList* mar
+                 lastWordEnd = word->x + word->width;
+             }
+ 
++            // ROUND 44b: and the inline borders of this line, after its words,
++            // so a rule sits over the paper and not under a glyph.
++            for (int b = 0; b < inline_border_nodes.length(); b++) {
++                if (i < inline_border_first_line[b] || i > inline_border_last_line[b])
++                    continue;
++                ldomNode* owner = inline_border_nodes[b];
++                int first = -1, last = -1, count = 0;
++                for (j = 0; j < frmline->word_count; j++) {
++                    if (inline_border_owner[frmline->words[j].src_text_index] != owner)
++                        continue;
++                    if (first < 0)
++                        first = j;
++                    last = j;
++                    count++;
++                }
++                if (first < 0)
++                    continue;
++                LVFontRef owner_font = owner->getFont();
++                if (owner_font.isNull())
++                    continue;
++                int adv_left = measureInlineAdvance(owner, 3, m_pbuffer->width);
++                int box_left = 0, box_right = 0, draw_left = 0, draw_right = 0;
++                lvtextInlineFragmentBox(frmline->words[first].x,
++                                        frmline->words[last].x,
++                                        frmline->words[last].width,
++                                        count,
++                                        i == inline_border_first_line[b],
++                                        i == inline_border_last_line[b],
++                                        adv_left,
++                                        &box_left, &box_right, &draw_left, &draw_right);
++                // The fragment's own em box on this line, from the element's
++                // own font, which is where its glyphs were drawn from above.
++                int content_top = line_y + (frmline->baseline - owner_font->getBaseline()) +
++                                  frmline->words[first].y;
++                int content_bottom = content_top + owner_font->getHeight();
++                DrawInlineFragmentBorder(owner, *buf,
++                                         x + frmline->x + box_left,
++                                         x + frmline->x + box_right,
++                                         content_top, content_bottom,
++                                         m_pbuffer->width,
++                                         draw_left != 0, draw_right != 0);
++            }
++
+ #ifdef CR_USE_INVERT_FOR_SELECTION_MARKS
+             // process marks
+             if (marks != NULL && marks->length() > 0) {
+@@ -4998,6 +5295,8 @@ void LFormattedText::Draw(LVDrawBuf* buf, int x, int y, ldomMarkedRangeList* mar
+         }
+     }
+     delete absmarks;
++    if (inline_border_owner != NULL)
++        delete[] inline_border_owner;
+ }
+ 
+ #endif

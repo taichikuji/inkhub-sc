@@ -1,0 +1,727 @@
+// THE LIST REGISTER, which is My Library's and is now My Apps' as well.
+//
+// Round 40d. Ruled on 6 September 2026: "best to reuse the design language
+// layout and tabs from My Library instead for My Apps". So the pieces My
+// Library was built out of in round 23 and after - the tab strip, the chip,
+// the menu box, the ellipsis, the row - moved out of ui/library.slint into
+// this file, and both screens draw them.
+//
+// MOVED AND NOT COPIED, which is the whole point of the file. Two screens in
+// one register with two sets of numbers is two screens that drift apart the
+// first time one of them is measured again; there is one `ListingRow` here and
+// the two screens hand it different words and a different plate.
+//
+// EVERY COORDINATE IS STILL ui/theme.slint's `lib-` BLOCK, measured to the
+// pixel off stock's own framebuffer captures. Nothing here chose a number.
+//
+// THE HOUSE RULE HOLDS. Everything drawn is at full ink weight and everything
+// drawn can be tapped. The only grey in this file is typography - a row
+// separator, a plate's frame, a count beside a name - and never state.
+
+import { Theme } from "theme.slint";
+import {
+    IcChevronDown, IcChevronUp, IcTick, IcBook, IcText, IcFolder, IcTerminal,
+    IcCalculator, IcChess, IcSudoku, IcMinesweeper, IcSolitaire, IcTiles, IcNotes, IcBlocks, IcFiveLetters,
+    IcWeekBars, IcListen, IcTransfer, IcClock,
+} from "icons.slint";
+
+/// One row of a list, whichever screen it is on.
+///
+/// A book row carries a title, an author, a state, a format line, a plate and
+/// an ellipsis. An author, a series or a collection row carries a name and a
+/// count, and nothing else. One struct rather than three, because the paging,
+/// the empty states and the tab strip above them are identical and a screen
+/// with three row models in it would be three screens.
+export struct LibraryRow {
+    /// The book's title, or the author's, series' or collection's name.
+    title: string,
+    /// The author under a book's title. Empty on a name row.
+    sub: string,
+    /// `Unread`, `21% Read`, `Finished` on a book; `3 books` on a name row.
+    state: string,
+    /// `EPUB . 5.1 MB`. Empty on a name row.
+    meta: string,
+    cover: image,
+    has-cover: bool,
+    /// How wide this book's plate is in the GRID, from `home::plate_w`
+    /// (round 39b).
+    ///
+    /// The frame hugs the jacket and only Rust has the picture, so
+    /// `src/library.rs` reads the size off the decoded image and hands the
+    /// number over. The grid's slot does not move; the plate is centred in it.
+    /// The list's own small plate and the details sheet's are unaffected and
+    /// keep their measured boxes.
+    cover-w: length,
+    /// True for a book, which is what decides whether the row draws a plate
+    /// and an ellipsis or a name and a count.
+    ///
+    /// Get books reads it as the same question one step further out: a
+    /// catalogue on the shelf has an ellipsis because there are two things to
+    /// do to one, and a row of a feed has none because there is only ever one.
+    is-book: bool,
+    /// The Add books sheet only: is this book on the shelf?
+    ticked: bool,
+}
+
+/// One row of a menu.
+export struct MenuRow {
+    label: string,
+    /// The number stock puts at the right of a Filter row, or empty.
+    count: string,
+    ticked: bool,
+}
+
+// --- the pieces ------------------------------------------------------------
+
+// The ellipsis, drawn as three discs rather than as a glyph path.
+//
+// Stock's are three 6 px dots on a 10 px pitch (screen_002, x 1091, 1101 and
+// 1111 at rows 472 to 477), and a disc that small is its AREA rather than its
+// outline: a 1.9 px pen round a 6 px circle is most of the circle. So this is
+// what ui/icons.slint's `Solid` is for, done with rectangles because a
+// rectangle with a radius of half its width is exactly a disc and needs no
+// path at all.
+export component Dots inherits Rectangle {
+    in property <color> tone: Theme.ink;
+    width: 2 * Theme.lib-dot-pitch + Theme.lib-dot;
+    height: Theme.lib-dot;
+    background: transparent;
+    for i in 3: Rectangle {
+        x: i * Theme.lib-dot-pitch;
+        y: 0;
+        width: Theme.lib-dot;
+        height: Theme.lib-dot;
+        border-radius: Theme.lib-dot / 2;
+        background: root.tone;
+    }
+}
+
+// `Filter: All` with its chevron, in a box that inverts while its menu is
+// open.
+//
+// The inversion is stock's and it is the whole reason this is a box rather
+// than a run of text: fb-113542 shows the Filter chip as a black fill with
+// white ink and the menu hanging off its bottom edge, and fb-113721 shows the
+// same for Sort. It also means the chip is one target, label and chevron
+// together, which on this panel is what a finger needs.
+export component LibChip inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> open: false;
+    callback pressed();
+
+    height: Theme.lib-chip-h;
+    // THE BOX IS ITS WORDS PLUS STOCK'S OWN PAPER (round 26), which is why
+    // there is no column here and nothing on this row to collide with. The
+    // caller hands the chip its x and reads this width back for whatever
+    // stands to the right of it.
+    width: Theme.lib-chip-pad + text.preferred-width + Theme.lib-chip-gap
+        + Theme.lib-chev-w + Theme.lib-chip-tail;
+    // NO FILL WHEN IT IS CLOSED, which is not a style note: the hairline
+    // under the tab row runs behind this box, and a paper background would
+    // paint it out - which is exactly what it did the first time this was
+    // built. Stock's own rule runs the full width in screen_002 with both
+    // chips over it.
+    background: root.open ? Theme.ink : transparent;
+
+    text := Text {
+        x: Theme.lib-chip-pad;
+        y: Theme.lib-chip-text-y - Theme.lib-chip-y;
+        height: Theme.lib-chip-text-h;
+        // A LABEL bounded by the words themselves, and that is the whole of
+        // this round's change to the row: the box is measured from the text
+        // rather than the text cut to fit a box, so `no-wrap` rather than an
+        // elide - an elide clips the element to its own box, and the box here
+        // is the words'. Same rule the tab labels above are drawn by.
+        width: self.preferred-width;
+        text: root.label + ": " + root.value;
+        font-family: Theme.face-serif-italic;
+        font-size: Theme.size-italic;
+        color: root.open ? Theme.paper : Theme.ink;
+        wrap: no-wrap;
+    }
+
+    // The chevron turns over when the menu is open, which is stock's own
+    // signal that the box below belongs to this chip. It sits `lib-chip-gap`
+    // after the last letter, which is where stock's sits, and the glyph box is
+    // placed `lib-chev-inset` early so that the MARK lands there rather than
+    // the box.
+    property <length> chev-x: Theme.lib-chip-pad + text.preferred-width
+        + Theme.lib-chip-gap - Theme.lib-chev-inset;
+    if !root.open: IcChevronDown {
+        x: root.chev-x;
+        y: Theme.lib-chev-y;
+        size: Theme.lib-chev-box;
+        tone: Theme.ink;
+    }
+    if root.open: IcChevronUp {
+        x: root.chev-x;
+        y: Theme.lib-chev-y;
+        size: Theme.lib-chev-box;
+        tone: Theme.paper;
+    }
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+// One menu box, for all of stock's.
+//
+// The Filter menu, the Sort menu, the overflow and a row's own are one thing
+// with four widths and four notch positions: a 3 px ink border, 6 px of
+// padding, rows on a 91 px pitch, a one pixel grey separator between them inset
+// 15 px from both borders. `notch` says which edge the pointer is on - 0 none,
+// 1 top, 2 left, 3 right - and `notch-at` how far along that edge, both decided
+// in Rust so that a box can never open with its pointer aimed at nothing.
+export component LibMenu inherits Rectangle {
+    in property <[MenuRow]> rows;
+    in property <bool> ticks: false;
+    in property <int> notch: 0;
+    in property <length> notch-at: 0px;
+    callback chosen(int);
+
+    height: 2 * Theme.menu-border + 2 * Theme.menu-pad
+        + root.rows.length * Theme.menu-row-h;
+    background: Theme.paper;
+    border-color: Theme.ink;
+    border-width: Theme.menu-border;
+
+    for row[i] in root.rows: Rectangle {
+        x: 0;
+        y: Theme.menu-border + Theme.menu-pad + i * Theme.menu-row-h;
+        width: parent.width;
+        height: Theme.menu-row-h;
+        background: transparent;
+
+        if root.ticks && row.ticked: IcTick {
+            x: Theme.lib-menu-tick-x;
+            y: (parent.height - Theme.lib-menu-tick) / 2;
+            size: Theme.lib-menu-tick;
+            tone: Theme.ink;
+        }
+
+        Text {
+            x: root.ticks ? Theme.lib-menu-ticked-label-x : Theme.menu-label-x;
+            // FOUR ROWS DOWN from the middle of the row, measured off
+            // fb-113542 and fb-113749: our italic serif is a little larger at
+            // the same nominal size than stock's, so a label centred in the
+            // row sits four rows above stock's.
+            y: Theme.lib-menu-label-dy;
+            width: parent.width - self.x - Theme.lib-menu-count-inset - count.width;
+            height: parent.height;
+            text: row.label;
+            font-family: Theme.face-serif-italic;
+            font-size: Theme.size-italic;
+            color: Theme.ink;
+            vertical-alignment: center;
+            // A LABEL bounded by design: four words at most on the widest of
+            // the menus.
+            overflow: elide;
+        }
+
+        count := Text {
+            width: min(self.preferred-width, 200px);
+            x: parent.width - Theme.lib-menu-count-inset - self.width;
+            y: Theme.lib-menu-label-dy;
+            height: parent.height;
+            text: row.count;
+            font-family: Theme.face-serif-italic;
+            font-size: Theme.size-italic;
+            // Grey because it is a count beside a name and not a state: stock
+            // draws it at 150 or so, which is this token, and the row itself
+            // is full ink.
+            color: Theme.grey-soft;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+
+        // ON THE ROW'S OWN FIRST LINE, not on the last line of the row above
+        // it, which is the list's rule and for the list's reason: stock draws
+        // its separators on the boundary, and a rule at `height - 1` lands a
+        // pixel above it.
+        if i > 0: Rectangle {
+            x: Theme.menu-sep-inset;
+            y: 0;
+            width: parent.width - 2 * Theme.menu-sep-inset;
+            height: Theme.hairline;
+            background: Theme.grey-mid;
+        }
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.chosen(i); }
+        }
+    }
+
+    // The pointer. It is a hole in the border rather than a triangle outside
+    // it, which is what stock draws: the chip above is a black fill and the
+    // notch is the box's own paper poking up into it.
+    if root.notch == 1: Rectangle {
+        x: root.notch-at - Theme.menu-notch-h / 2;
+        y: -Theme.menu-notch-w;
+        width: Theme.menu-notch-h;
+        height: Theme.menu-notch-w + Theme.menu-border;
+        background: Theme.paper;
+    }
+    if root.notch == 2: Rectangle {
+        x: -Theme.menu-notch-w;
+        y: root.notch-at - Theme.menu-notch-h / 2;
+        width: Theme.menu-notch-w + Theme.menu-border;
+        height: Theme.menu-notch-h;
+        background: Theme.paper;
+    }
+    if root.notch == 3: Rectangle {
+        x: parent.width - Theme.menu-border;
+        y: root.notch-at - Theme.menu-notch-h / 2;
+        width: Theme.menu-notch-w + Theme.menu-border;
+        height: Theme.menu-notch-h;
+        background: Theme.paper;
+    }
+}
+
+// THE TAB STRIP, where stock's My Books puts Books, Authors, Series and
+// Collections and where My Apps puts All and its categories.
+//
+// The current tab is bold with a 6 px ink rule under it reaching `lib-tab-pad`
+// past the word on either side, and a hairline runs under the whole strip -
+// which is the caller's, because on My Library it also runs behind the chips
+// and a component that drew it could not know that.
+//
+// THE COLUMNS ARE HANDED IN, one per tab, and that is this component's one
+// parameter. My Library's four are stock's own measured columns (80, 221, 391
+// and 532 off screen_002); My Apps' are worked out in ui/app.slint by setting
+// the same five words in the same face, because the tabs a device shows depend
+// on which categories have an app in them and Rust has no font metrics. Either
+// way the strip is handed a column per tab and lays nothing out itself, so
+// `src/bin/hittest.rs` can tap a tab by a number the launcher believes in.
+//
+// A TAB WITH NO WORD IS NOT DRAWN AT ALL, which is how My Apps says a category
+// has nothing in it: an empty label takes no ink and no target, and the tabs
+// after it keep their own columns. My Library never hands one in.
+export component TabStrip inherits Rectangle {
+    in property <[string]> tabs;
+    in property <[length]> columns;
+    in property <int> tab: 0;
+    callback picked(int);
+
+    x: 0;
+    y: 0;
+    width: 0;
+    height: 0;
+    background: transparent;
+
+    for label[i] in root.tabs: Rectangle {
+        x: root.columns[i];
+        y: Theme.lib-tab-y;
+        width: word.width;
+        height: Theme.lib-tab-h;
+        background: transparent;
+        visible: label != "";
+        word := Text {
+            x: 0;
+            y: 0;
+            height: parent.height;
+            text: label;
+            font-family: i == root.tab ? Theme.face-sans-bold : Theme.face-sans;
+            font-size: Theme.lib-tab-size;
+            color: Theme.ink;
+            vertical-alignment: center;
+            // A LABEL bounded by design, and by the word rather than by a
+            // column: these are known words on measured columns, and the box
+            // is as wide as the word. `no-wrap` rather than an elide, because
+            // an elide clips the element to its own box and the box here is
+            // the word's own.
+            wrap: no-wrap;
+        }
+        // The target is the word plus the paper either side of it, so the gap
+        // between two tabs belongs to one of them rather than to nothing, and
+        // it reaches well above and below the row because a tab strip is a
+        // thin thing to hit.
+        if label != "": TouchArea {
+            x: -Theme.lib-tab-gap / 2;
+            y: -Theme.lib-tab-h / 2;
+            width: parent.width + Theme.lib-tab-gap;
+            height: 2 * Theme.lib-tab-h;
+            clicked => { root.picked(i); }
+        }
+        if i == root.tab: Rectangle {
+            x: -Theme.lib-tab-pad;
+            y: Theme.lib-tab-mark-y - Theme.lib-tab-y;
+            width: parent.width + 2 * Theme.lib-tab-pad;
+            height: Theme.lib-tab-mark-h;
+            background: Theme.ink;
+        }
+    }
+}
+
+// AN APP'S PLATE, in whichever of round 35's four treatments the reader chose.
+//
+// Ruled on 5 September 2026: four mocks of the My Apps tile are options a
+// reader picks between, with the ink plate at the icon set's own line weight as
+// the default. Only the plate's FILL and the glyph's PEN change between them;
+// the box, the frame and the glyph's proportion do not, which is why there is
+// one component here and not four.
+//
+// NO BORDER BEYOND THE HAIRLINE, NO RADIUS, NO BOX. What says a plate has been
+// pressed - or that the page keys have landed on it - is a full inversion, and
+// it is the same mark for both: the page keys are this device's recovery path
+// for a dead touchscreen, so what they land on has to be as loud as a finger.
+//
+// THE GLYPH IS 85 PER CENT OF THE PLATE'S WIDTH, whatever the plate's width is.
+// Round 24 chose 224 on a 264 px plate, which puts the widest of the four marks
+// at about 62 per cent of the plate - a mark that holds the plate the way a
+// cover does rather than floating in it. This is that proportion said as
+// arithmetic rather than as a token, so the list row's 124 px plate and the
+// details sheet's 285 px one are the same tile at two sizes.
+// `apps::glyph_box` is the same arithmetic in Rust, for the harnesses.
+export component AppPlate inherits Rectangle {
+    /// Which of the four tile glyphs, as `apps::icon_index` numbers them.
+    in property <int> icon: 0;
+    /// `ink`, `ink-bold`, `bold` or `line`, as `app-tiles=` in home.conf
+    /// spells it. The key arrives from Rust, which owns the file and the list
+    /// of names.
+    ///
+    /// A KEY THIS FILE DOES NOT KNOW DRAWS THE DEFAULT, which is the same ink
+    /// plate at the line weight an untouched device draws. It cannot happen
+    /// from the page - the chooser hands its own word back to Rust and Rust
+    /// hands a key back - and it is what the two branches below fall through
+    /// to rather than a state of their own.
+    in property <string> tile-style: "ink";
+    /// The press, and the page keys' ring, which are the same mark.
+    in property <bool> inverted: false;
+
+    /// Is this style's plate ink at rest? Two of the four are, and the press
+    /// inverts whichever it is.
+    property <bool> ink-at-rest: root.tile-style == "ink" || root.tile-style == "ink-bold";
+    /// THE PLATE AS IT IS ACTUALLY DRAWN, which is the one place the press and
+    /// the style meet. An ink plate pressed is paper with an ink glyph and a
+    /// paper plate pressed is ink with a paper glyph, so the inversion is the
+    /// same mark in every style rather than four rules.
+    property <bool> plate-ink: root.ink-at-rest != root.inverted;
+    /// The pen the glyph is drawn with, in device pixels. Theme.icon-pen and
+    /// two multiples of it; the styles that do not name one draw the set's own
+    /// weight, which is what makes `ink` and `line` the same glyph on two
+    /// different plates.
+    property <length> pen:
+        root.tile-style == "ink-bold" ? Theme.apps-glyph-pen-bold
+        : root.tile-style == "bold" ? Theme.apps-glyph-pen-heavy
+        : Theme.apps-glyph-pen;
+    property <length> glyph: Math.round(root.width * 224 / 264 / 1px) * 1px;
+
+    background: root.plate-ink ? Theme.ink : Theme.paper;
+    // An ink plate's edge is ink, which is what the plate under a finger has
+    // always drawn; a paper plate keeps the grey hairline the library's
+    // thumbnails carry. There is no third treatment in any of the four styles.
+    border-color: root.plate-ink ? Theme.ink : Theme.lib-plate-frame;
+    border-width: Theme.hairline;
+
+    if root.icon == 0: IcBook {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 1: IcText {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 2: IcFolder {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 3: IcTerminal {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    // Round 41a. A fifth glyph, and the first that is not about the card or
+    // the device: the Calculator is the first app on this machine that is not
+    // about books, and a tile drawing a book for it would be a tile that lies.
+    if root.icon == 4: IcCalculator {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    // Round 41b. Three more, and the first three in this set that are about
+    // neither the card, the device nor a piece of stationery: a game is a
+    // thing a reader opens for its own sake.
+    if root.icon == 5: IcChess {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 6: IcSudoku {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 7: IcTiles {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    // Round 41c. A ninth, and the first mark in this set for a thing the
+    // reader MAKES rather than a thing the device holds.
+    if root.icon == 8: IcNotes {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    // Round 41d. Two more games, and the Games tab of My Apps now has five
+    // rows in it.
+    if root.icon == 9: IcBlocks {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 10: IcFiveLetters {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    // Round 63. The twelfth, and it is not a new drawing: it is the mark the
+    // Reading stats card at the foot of Home draws for its week form, because
+    // the app and the card are the same records read the same way.
+    //
+    // TWO THINGS ARE DIFFERENT ABOUT IT AND BOTH ARE PROPERTIES OF THE MARK
+    // rather than of this tile. It takes no `pen`: it is a mark whose weight
+    // is its AREA, like the dot at the foot of the Wi Fi fan, so the three
+    // tile styles that vary the stroke leave it alone (ui/icons.slint says
+    // why at length). And the seven heights are SPELLED HERE: everywhere else
+    // in this UI a bar height is a measurement published from Rust, and a tile
+    // glyph is a mark - the same seven bars whichever device it is on, and a
+    // tile that drew this reader's week would be a measurement nobody had
+    // asked to see from My Apps.
+    if root.icon == 16: IcClock {
+        x: (parent.width - root.glyph) / 2; y: (parent.height - root.glyph) / 2;
+        size: root.glyph; pen: root.pen; tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 15: IcSolitaire {
+        x: (parent.width - root.glyph) / 2; y: (parent.height - root.glyph) / 2;
+        size: root.glyph; pen: root.pen; tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 14: IcMinesweeper {
+        x: (parent.width - root.glyph) / 2; y: (parent.height - root.glyph) / 2;
+        size: root.glyph; pen: root.pen; tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 13: IcTransfer {
+        x: (parent.width - root.glyph) / 2; y: (parent.height - root.glyph) / 2;
+        size: root.glyph; pen: root.pen; tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 12: IcListen {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        pen: root.pen;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+    }
+    if root.icon == 11: IcWeekBars {
+        x: (parent.width - root.glyph) / 2;
+        y: (parent.height - root.glyph) / 2;
+        size: root.glyph;
+        tone: root.plate-ink ? Theme.paper : Theme.ink;
+        bars: [0.30, 0.55, 0.40, 0.75, 0.50, 0.85, 1.00];
+    }
+}
+
+// ONE ROW OF THE LIST: the plate's box, the two lines of words at the left,
+// the two at the right, the ellipsis and the separator.
+//
+// EVERYTHING BUT THE PLATE, and the plate arrives as this component's child.
+// My Library's is a book's jacket in stock's hairline frame; My Apps' is the
+// app's glyph on the reader's chosen plate (round 35). They are different
+// pictures in the same box, and a row that drew both would be a row that knows
+// which screen it is on.
+//
+// The child is placed at `lib-plate-x` and at `plate-dy`, which is this row's
+// own rounding of `lib-plate-dy` and is published for exactly that.
+export component ListingRow inherits Rectangle {
+    in property <string> title;
+    in property <string> sub;
+    in property <string> state;
+    in property <string> meta;
+    /// The first row of a page draws no separator above it, which is stock's
+    /// own arrangement: the rule under the tab row is the top of the list.
+    in property <bool> first: false;
+    /// Which row of the page this is, which is what `at` needs.
+    in property <int> index: 0;
+
+    /// THE SURFACE THIS ROW IS DRAWN ON (round 41c), and it is a property
+    /// rather than Theme's own page for one caller: the Notes app lays its
+    /// list out for whichever way up the device is held, so its rows are 1264
+    /// wide on one surface and 1680 on the other. Every other caller in this
+    /// tree draws on the fixed portrait and passes nothing, which is what this
+    /// default is - the same arrangement round 41a gave the status strip, the
+    /// page head and the key band.
+    ///
+    /// Only the right-hand end moves with it: the value column, the ellipsis
+    /// and both touch targets are anchored to the page's right edge, and the
+    /// two lines of words at the left are where they always were.
+    in property <length> surface-w: Theme.page-w;
+    /// Where this list's first row sits. Theme's own on the two screens that
+    /// hang a list off a tab strip; lower on the Notes app, whose page begins
+    /// with a page head instead.
+    in property <length> list-top: Theme.lib-list-top;
+
+    /// WHERE THE ROW'S TWO LINES OF WORDS BEGIN (round 41c-2), and it is a
+    /// property for the same one caller `surface-w` is one for.
+    ///
+    /// Theme's own 232 is where a BOOK's title sits, and it sits there because
+    /// there is a 124 px plate at 88 in front of it. A note has no plate -
+    /// round 41c hands this row no child at all - so a note's row was setting
+    /// its words in a column reserved for a picture that was not there, with
+    /// 165 px of paper down the left of every row. Notes passes its page's own
+    /// margin; every other caller in this tree draws a plate and passes
+    /// nothing.
+    in property <length> text-x: Theme.lib-row-text-x;
+
+    callback opened();
+    callback menu();
+
+    background: Theme.paper;
+
+    /// The right-hand end of the row's content, on whatever surface it is on.
+    property <length> content-right:
+        root.surface-w - (Theme.page-w - Theme.lib-content-right);
+
+    /// The row's own top before it is rounded to a pixel.
+    property <length> base: root.list-top + root.index * Theme.lib-list-row;
+
+    /// Where something in this row goes, rounded the way stock rounds it.
+    ///
+    /// THE PITCH IS 242 AND TWO THIRDS, so the row's top and everything in it
+    /// land on different sides of a pixel boundary in different rows. Stock
+    /// rounds every element at its own absolute position, which puts its
+    /// plates on 363, 606, 848, 1091 and 1333 - not on a fixed offset from a
+    /// rounded row top, which would give 363, 606, 849, 1091 and 1334. So this
+    /// rounds the element and the row separately and returns the difference,
+    /// and the five rows come out on stock's own pixels.
+    pure function at(off: length) -> length {
+        return Math.round((root.base + off) / 1px) * 1px
+            - Math.round(root.base / 1px) * 1px;
+    }
+
+    /// Where this row's plate goes, for the child that draws one.
+    out property <length> plate-dy: root.at(Theme.lib-plate-dy);
+
+    @children
+
+    Text {
+        x: root.text-x;
+        y: root.at(Theme.lib-row-title-y);
+        width: root.content-right - root.text-x - 360px;
+        height: 56px;
+        text: root.title;
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-title-size;
+        color: Theme.ink;
+        // A LABEL: a title is as long as somebody made it and the column it
+        // sits in stops well short of the state at the other end.
+        overflow: elide;
+    }
+
+    Text {
+        x: root.text-x;
+        y: root.at(Theme.lib-row-author-y);
+        width: root.content-right - root.text-x - 360px;
+        height: 44px;
+        text: root.sub;
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-author-size;
+        color: Theme.ink;
+        overflow: elide;
+    }
+
+    // The state, right-aligned on the column stock right-aligns it on.
+    Text {
+        width: min(self.preferred-width, 340px);
+        x: root.content-right - Theme.lib-value-inset - self.width;
+        y: root.at(Theme.lib-row-state-y);
+        height: 48px;
+        text: root.state;
+        font-family: Theme.face-serif;
+        font-size: Theme.lib-state-size;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        // A VALUE that stays on one line, in the fixed box above.
+        overflow: elide;
+    }
+
+    Text {
+        width: min(self.preferred-width, 340px);
+        x: root.content-right - Theme.lib-value-inset - self.width;
+        y: root.at(Theme.lib-row-format-y);
+        height: 40px;
+        text: root.meta;
+        font-family: Theme.face-sans;
+        font-size: Theme.lib-format-size;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    Dots {
+        x: root.content-right - Theme.lib-value-inset - 32px;
+        y: root.at(Theme.lib-row-dots-y);
+        tone: Theme.ink;
+    }
+
+    // The row opens what it is about; it stops short of the ellipsis, which
+    // does not.
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: root.content-right - 150px;
+        height: parent.height;
+        clicked => { root.opened(); }
+    }
+    // The ellipsis, with a target sized for the edge it sits near.
+    TouchArea {
+        x: root.content-right - 150px;
+        y: 0;
+        width: 150px;
+        height: parent.height;
+        clicked => { root.menu(); }
+    }
+
+    // THE SEPARATOR IS ON THE ROW'S OWN FIRST LINE, not on the last line of
+    // the row above it, and that is what puts ours on stock's rows: the pitch
+    // is 242 and two thirds, so "the bottom of row 2" and "the top of row 3"
+    // are a pixel apart, and stock draws its four rules on 562, 805, 1047 and
+    // 1290 - which are the tops.
+    if !root.first: Rectangle {
+        x: Theme.lib-edge;
+        y: 0;
+        width: root.content-right - Theme.lib-edge;
+        height: Theme.hairline;
+        background: Theme.grey-mid;
+    }
+}

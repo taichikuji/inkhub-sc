@@ -1,0 +1,40 @@
+video: mxc: link the shipped eink_processing2 object the way kbuild expects
+
+CONFIG_FB_MXC_EINK_V2_PANEL builds mxc_epdc_eink.o out of two pieces:
+
+	mxc_epdc_eink-objs := mxc_epdc_eink_module.o lib.a_shipped-imx6sl-noaa
+
+The second name is a static archive, not an object, and kbuild has no rule that
+turns an entry in a -objs list into one. It is silently dropped, and vmlinux
+then fails to link:
+
+	drivers/built-in.o: in function `fetch_Epdc_Pmic_Voltages':
+	(.text+0x282cc): undefined reference to `mxc_epdc_fb_fetch_vc_data'
+	... and eight more EPDC symbols
+
+The archive holds exactly one member, eink_processing2.o, which defines all of
+them. There is no eink_processing2.c anywhere in this drop - only the header -
+so it is a prebuilt binary object, the "noaa" (no anti-aliasing) build of NXP's
+E-Ink processing library. It is disclosed as such in the README.
+
+kbuild's supported mechanism for a prebuilt object is the _shipped suffix
+(scripts/Makefile.lib: "$(obj)/%:: $(src)/%_shipped"), so name the object
+plainly and let that rule copy it in. scripts/in-container/build-kernel.sh
+extracts eink_processing2.o from the archive already in the tree and drops it
+next to the Makefile as eink_processing2.o_shipped, which is why no binary
+needs to be committed to this repository.
+
+Applies to Kobo's Linux 4.1.15 drop for the i.MX6SLL boards
+(github.com/kobolabs/Kobo-Reader, hw/imx6sll-libra2/kernel.tar.bz2).
+
+--- a/drivers/video/fbdev/mxc/Makefile
++++ b/drivers/video/fbdev/mxc/Makefile
+@@ -9,7 +9,7 @@
+ obj-$(CONFIG_FB_MXC_SYNC_PANEL) += mxc_dispdrv.o mxc_lcdif.o mxc_ipuv3_fb.o
+ obj-$(CONFIG_FB_MXC_EINK_PANEL)			+= mxc_epdc_fb.o
+ obj-$(CONFIG_FB_MXC_EINK_V2_PANEL)		+= mxc_epdc_v2_fb.o mxc_epdc_eink.o fake_s1d13522.o epdfb_dc.o
+-mxc_epdc_eink-objs				:= mxc_epdc_eink_module.o lib.a_shipped-imx6sl-noaa
++mxc_epdc_eink-objs				:= mxc_epdc_eink_module.o eink_processing2.o
+ obj-$(CONFIG_FB_MXS_SII902X) += mxsfb_sii902x.o
+ obj-$(CONFIG_FB_MXC_DCIC) += mxc_dcic.o
+ obj-$(CONFIG_HANNSTAR_CABC) += hannstar_cabc.o

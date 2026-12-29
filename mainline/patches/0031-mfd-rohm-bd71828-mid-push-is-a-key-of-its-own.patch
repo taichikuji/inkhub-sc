@@ -1,0 +1,218 @@
+mfd: rohm-bd71828: the chip's mid push is a key of its own
+
+The power key does not switch this device off. Press it and hold it for
+two seconds, five, ten, and nothing happens until the PMIC itself cuts
+the rails. The owner's report on build 294, and it has been true since
+round 5c-1 gave the key to userspace.
+
+THE HOLD IT WAITS FOR DOES NOT EXIST. S46libra2-powerkey runs
+"libra2-input powerwait DEV 2000", which blocks until KEY_POWER has been
+down for two seconds. On this device KEY_POWER is never down for two
+seconds, or for two milliseconds. The key is bd71828-pwrkey, a gpio-keys
+cell this driver creates with .gpio = -1 and an IRQ for its only source,
+and an IRQ-only gpio_keys button with no debounce_interval reports the
+press and the release in the same instant: gpio_keys_irq_isr takes the
+!bdata->release_delay branch and sends value 1 and value 0 back to back
+inside one handler (drivers/input/keyboard/gpio_keys.c).
+
+MEASURED, dev unit, build 294, 2026-09-02, a raw evdev capture of the
+power-key node while the owner pressed the button:
+
+    short press   KEY_POWER value 1   1788387083.844139
+                  KEY_POWER value 0   1788387083.844169
+
+Thirty microseconds. There is no hold in that stream for anybody to
+time, and no threshold userspace can pick that the hardware will ever
+cross.
+
+AND A LONG PRESS SENDS NOTHING AT ALL, which is the other half of it. In
+the same capture a four-second hold delivered NO KEY_POWER event
+whatsoever. The chip had decided the press was a MID push, and this
+driver has never asked to hear about those:
+
+    BD71828_REG_INT_DCIN2   0xe2   read 0x28 after the hold
+                                   MIDPUSH 0x08 and PUSH 0x20, latched
+    BD71828_REG_INT_MASK_DCIN2
+                            0xd5   0x10, SHORTPUSH and nothing else
+
+So the chip has three push interrupts, it measures the hold itself, it
+had already answered "that was a mid push", and the answer went into a
+status register nobody was reading. SHORTPUSH fires only for a press
+shorter than the chip's mid threshold, which is why the short press is
+the only one that reaches userspace today.
+
+WHAT THIS IMPLEMENTS. The BD71828's gpio-keys cell gets a SECOND button,
+KEY_POWER2 (0x164), IRQ-only like the first, bound to the virq of
+BD71828_INT_MIDPUSH the same way the first is bound to
+BD71828_INT_SHORTPUSH. Same cell, so same evdev node, so every existing
+opener sees it without being told where to look. Asking regmap for the
+virq is also what unmasks the interrupt, so after this 0xd5 carries 0x18
+and a press past the chip's threshold arrives in userspace as a key
+press instead of sitting in 0xe2.
+
+KEY_POWER ON SHORTPUSH IS UNTOUCHED. Same code, same .wakeup = 1, same
+IRQ. A press shorter than the mid threshold behaves exactly as it did,
+which is what libra2-powerd's sleep is built on.
+
+WHAT THIS DOES NOT DO.
+
+  - It does not touch LONGPUSH. The chip's long push is the hardware
+    cut: on this unit a ten-second hold made the PMIC drop the rails
+    with the charger attached and the device came back up. That is the
+    last resort and it stays a hardware behaviour, not an interrupt we
+    intercept and then have to be trusted to act on.
+  - It does not give the mid push .wakeup. Waking the device in order to
+    switch it off is not a gesture anybody makes, and the short push
+    already wakes it.
+  - It does not add a debounce_interval to either button, so both still
+    report press and release together. The mid push does not need a
+    hold measured; it IS the hold, already measured, by the chip.
+  - It does not decide what a mid push MEANS. That is
+    S46libra2-powerkey's, in userspace, where every other policy on this
+    device lives.
+  - It does not rename bd71828_powerkey_data, which after this change
+    serves the BD72720 cell alone and keeps the BD71828 name upstream
+    gave it. Renaming a structure for a chip we do not have would buy
+    tidiness and cost a rebase.
+
+The BD71815 and BD72720 paths are byte-identical: midpush_irq is 0 for
+both and shortpush_button is &button, so the one existing assignment
+happens to the one existing struct exactly as before.
+
+MEASURED: the kernel builds, and tests/56-mainline-kernel.sh pins the
+shape. What only the bench can answer is the number - how long the
+chip's mid threshold actually is - and it can only be asked once this
+patch is on the unit, because until now there was nothing to observe.
+The four-second hold that produced 0x28 says only that it is under four
+seconds. docs/power/sleep.md 13 carries the placeholder that run fills
+in.
+
+Signed-off-by: justinian <juicecultus@gmail.com>
+--- a/drivers/mfd/rohm-bd71828.c
++++ b/drivers/mfd/rohm-bd71828.c
+@@ -50,6 +50,63 @@
+ 	.name = "bd71828-pwrkey",
+ };
+ 
++/*
++ * libra2 round 14g: the BD71828's power key reports TWO keys.
++ *
++ * The one above is the chip's SHORT push and it is unchanged. This pair adds
++ * the chip's MID push as KEY_POWER2, on the same cell and therefore on the
++ * same evdev node, because userspace on this device cannot measure a hold and
++ * the PMIC already has.
++ *
++ * WHY IT CANNOT MEASURE ONE. Both buttons are IRQ-only - .gpio is -1, there
++ * is no line to read a level from - and an IRQ-only gpio_keys button with no
++ * debounce_interval reports the press and the release in the same instant
++ * (gpio_keys_irq_isr, the !bdata->release_delay branch in
++ * drivers/input/keyboard/gpio_keys.c). Measured on the dev unit, build 294,
++ * on a short press: KEY_POWER value 1 at 1788387083.844139 and value 0 at
++ * .844169, thirty microseconds apart. There is no hold in that stream for
++ * anybody to time.
++ *
++ * AND THE CHIP DOES NOT EVEN SEND ONE FOR A LONG PRESS. On the same unit a
++ * four-second hold delivered NO KEY_POWER at all, and the DCIN2 interrupt
++ * status register (BD71828_REG_INT_DCIN2, 0xe2) read 0x28 afterwards: MIDPUSH
++ * (0x08) and PUSH (0x20) latched, with the mask register (0xd5) still 0x10, so
++ * SHORTPUSH was the only push interrupt this driver had ever unmasked. The
++ * chip decides which of its three push interrupts a press was, and it had
++ * decided that one was a mid push.
++ *
++ * SO THE THRESHOLD IS THE CHIP'S AND THE KEY IS ITS ANSWER. KEY_POWER stays on
++ * SHORTPUSH, exactly as it was. KEY_POWER2 is MIDPUSH. LONGPUSH is left alone:
++ * that one is the hardware cut - a ten-second hold on this unit cut the rails
++ * and the device restarted - and it is not ours to intercept.
++ *
++ * .wakeup is 0 here, unlike the short push. Waking on a mid push would mean
++ * waking the device in order to switch it off.
++ */
++#define BD71828_PWRKEY_SHORT 0
++#define BD71828_PWRKEY_MID 1
++
++static struct gpio_keys_button bd71828_two_buttons[] = {
++	[BD71828_PWRKEY_SHORT] = {
++		.code = KEY_POWER,
++		.gpio = -1,
++		.type = EV_KEY,
++		.wakeup = 1,
++	},
++	[BD71828_PWRKEY_MID] = {
++		.code = KEY_POWER2,
++		.gpio = -1,
++		.type = EV_KEY,
++		.wakeup = 0,
++	},
++};
++
++static const struct gpio_keys_platform_data bd71828_two_key_data = {
++	.buttons = bd71828_two_buttons,
++	.nbuttons = ARRAY_SIZE(bd71828_two_buttons),
++	.name = "bd71828-pwrkey",
++};
++
+ static const struct resource bd71815_rtc_irqs[] = {
+ 	DEFINE_RES_IRQ_NAMED(BD71815_INT_RTC0, "bd70528-rtc-alm-0"),
+ 	DEFINE_RES_IRQ_NAMED(BD71815_INT_RTC1, "bd70528-rtc-alm-1"),
+@@ -176,8 +233,8 @@
+ 		.num_resources = ARRAY_SIZE(bd71828_rtc_irqs),
+ 	}, {
+ 		.name = "gpio-keys",
+-		.platform_data = &bd71828_powerkey_data,
+-		.pdata_size = sizeof(bd71828_powerkey_data),
++		.platform_data = &bd71828_two_key_data,
++		.pdata_size = sizeof(bd71828_two_key_data),
+ 	},
+ };
+ 
+@@ -937,6 +994,13 @@
+ 	const struct mfd_cell *mfd;
+ 	int cells;
+ 	int button_irq;
++	/*
++	 * libra2 round 14g: the second push interrupt, and the button struct
++	 * the first one belongs to. Zero and &button leave every chip but the
++	 * BD71828 exactly where it was.
++	 */
++	int midpush_irq = 0;
++	struct gpio_keys_button *shortpush_button = &button;
+ 	int clkmode_reg;
+ 	int main_lvl_mask_reg = 0, main_lvl_val = 0;
+ 
+@@ -955,6 +1019,8 @@
+ 		irqchip = &bd71828_irq_chip;
+ 		clkmode_reg = BD71828_REG_OUT32K;
+ 		button_irq = BD71828_INT_SHORTPUSH;
++		midpush_irq = BD71828_INT_MIDPUSH;
++		shortpush_button = &bd71828_two_buttons[BD71828_PWRKEY_SHORT];
+ 		break;
+ 	case ROHM_CHIP_TYPE_BD71815:
+ 		mfd = bd71815_mfd_cells;
+@@ -1028,9 +1094,26 @@
+ 			return dev_err_probe(&i2c->dev, ret,
+ 					     "Failed to get the power-key IRQ\n");
+ 
+-		button.irq = ret;
++		shortpush_button->irq = ret;
+ 	}
+ 
++	/*
++	 * libra2 round 14g: the mid push, bound the same way the short push
++	 * above is. Asking for the virq is also what unmasks the interrupt, so
++	 * after this the DCIN2 mask register carries MIDPUSH as well as
++	 * SHORTPUSH and the chip's own threshold reaches userspace as a key.
++	 * A failure here is fatal, like the short push's: a device that cannot
++	 * be switched off is not a degraded device, it is a broken one.
++	 */
++	if (midpush_irq) {
++		ret = regmap_irq_get_virq(irq_data, midpush_irq);
++		if (ret < 0)
++			return dev_err_probe(&i2c->dev, ret,
++					     "Failed to get the mid-push IRQ\n");
++
++		bd71828_two_buttons[BD71828_PWRKEY_MID].irq = ret;
++	}
++
+ 	ret = set_clk_mode(&i2c->dev, regmap, clkmode_reg);
+ 	if (ret)
+ 		return ret;

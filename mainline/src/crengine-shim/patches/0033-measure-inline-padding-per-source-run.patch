@@ -1,0 +1,59 @@
+From: Justinian <juicecultus@gmail.com>
+Subject: [PATCH 0033] Measure inline padding ancestry once per source run
+
+--- a/crengine/src/lvtextfm.cpp
++++ b/crengine/src/lvtextfm.cpp
+@@ -1747,19 +1747,25 @@
+         LVArray<ldomNode*> nodes;
+         LVArray<int> firsts;
+         LVArray<int> lasts;
+-        for (int i = 0; i < m_length; i++) {
+-            if (m_flags[i] & (LCHAR_IS_COLLAPSED_SPACE | LCHAR_IS_TO_IGNORE))
+-                continue;
+-            // An object - an image, a float, an inline box - takes its width
+-            // from its own render box and not from m_widths, so a lead folded
+-            // in ahead of one would be measured and never drawn. An inline
+-            // element whose first or last thing is an image therefore gets no
+-            // horizontal padding on the line, and that is a limitation said out
+-            // loud rather than a silent half-measure.
+-            if (m_flags[i] & LCHAR_IS_OBJECT)
+-                continue;
+-            src_text_fragment_t* src = m_srcs[i];
+-            if (src == NULL || (src->flags & LTEXT_SRC_IS_FLOAT))
++        for (int run_start = 0; run_start < m_length;) {
++            src_text_fragment_t* src = m_srcs[run_start];
++            int run_end = run_start + 1;
++            while (run_end < m_length && m_srcs[run_end] == src)
++                run_end++;
++            // Every character in this run has the same element ancestry.
++            // Walk it once, retaining the first and last eligible characters
++            // so collapsed whitespace and objects keep their previous behavior.
++            int first = -1;
++            int last = -1;
++            for (int i = run_start; i < run_end; i++) {
++                if (m_flags[i] & (LCHAR_IS_COLLAPSED_SPACE | LCHAR_IS_TO_IGNORE | LCHAR_IS_OBJECT))
++                    continue;
++                if (first < 0)
++                    first = i;
++                last = i;
++            }
++            run_start = run_end;
++            if (first < 0 || src == NULL || (src->flags & LTEXT_SRC_IS_FLOAT))
+                 continue;
+             ldomNode* node = (ldomNode*)src->object;
+             if (node == NULL)
+@@ -1784,11 +1790,11 @@
+                     int adv_right = measureInlineAdvance(n, 1, m_pbuffer->width);
+                     if (adv_left > 0 || adv_right > 0) {
+                         nodes.add(n);
+-                        firsts.add(i);
+-                        lasts.add(i);
++                        firsts.add(first);
++                        lasts.add(last);
+                     }
+                 } else {
+-                    lasts[found] = i;
++                    lasts[found] = last;
+                 }
+                 n = n->getParentNode();
+             }

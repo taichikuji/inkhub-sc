@@ -1,0 +1,7 @@
+libra2-update: Checked that this release is genuine. (the signature matches primary.pub)
+libra2-update: Downloading build 201, 2.1 MB. (inkhub-0.8.0-b201.tar, 2201600 bytes, from file:///tmp/rec/fake-release/inkhub-0.8.0-b201.tar)
+libra2-update: Checked the download. (sha256 matched for inkhub-0.8.0-b201.tar)
+libra2-update: Checked the system. (p1.ext4.xz matches the signed manifest)
+libra2-update: Checked the kernel. (kernel-slot.img matches the signed manifest)
+libra2-update: Checked the device tree. (dtb.bin matches the signed manifest)
+libra2-update: Checked the device tree header. (dtb-hdr.bin matches the signed manifest)

@@ -1,0 +1,147 @@
+Add a buf_fmt module parameter to override the P4N/P5N selection.
+
+Round 3b's instrument, not a fix. Round 3 first light (docs/
+kernel-boot-experiments.md section 17) left grayscale broken in measured
+ways: a 16-step ramp renders compressed, dark and non-monotonic, "white"
+settles at mid-gray, a ~5-6 px column stripe overlays everything, and
+the stock-screen ghost never clears. The suspect is a disagreement
+between the two drivers that have read this panel's waveform header.
+
+Our waveform has luts = 0x04 (out/phase3/epdc-fw-report.txt:9). This
+driver reads (luts & 0xC) == 0x4 as "5-bit working buffer", selects P5N
+(epdc_waveform.c:176-177 before this patch — the "EPDC pix format: 500"
+line section 17 recorded), programs EPDC_WB_FIELD2/1 = 0xc554/0xa004
+instead of the P4N 0xc443/0xa003 (epdc_hw.c:213-220), and converts the
+framebuffer with (gray >> 2) | 0xC0, self-described as "found by
+experimentation, reduced number of levels of gray" (epdc_update.c:385,
+selected at :851-858). The vendor driver that shipped with this panel
+(vendor/src/kernel/drivers/video/fbdev/mxc/mxc_epdc_v2_fb.c) reads the
+same bits as WAVEFORM_HDR_LUT_ADVANCED_ALGO_MASK (:518): luts & 0xC
+nonzero means "the waveform carries the advance-waveform vcd/acd tail"
+(:7806-7818, the tail DEVIATIONS item 100 found at bytes 2123712+), and
+says nothing about buffer width. The vendor hardcodes P4N in
+EPDC_FORMAT for every waveform (:2422); nothing in the vendor tree ever
+programs P5N (its only P5N mentions read the format back out of the
+register to shrink the LUT pool, :2127-2129 and :2213-2215). If the
+vendor is right about this panel, the mainline P5N scan misindexes a
+4-bit LUT set — consistent with every section 17 artifact at once.
+
+The vendor's full recipe, for the record, against mainline's (all
+vendor cites mxc_epdc_v2_fb.c; EPDC_STANDARD_MODE is defined, :152):
+
+  register        vendor (P4N, shipped)          mainline P4N    mainline P5N
+  EPDC_CTRL       UPD_DATA_SWIZZLE_ALL_BYTES_    NO_SWAP         NO_SWAP
+                  SWAP (:2409)                   (epdc_hw.c:199)
+  EPDC_FORMAT     TFT_2BIT | WB_TYPE_WB_         TFT_2BIT |      TFT_2BIT |
+                  EXTERNAL16 | P4N (:2418-2425)  P4N (:205-209)  P5N
+  EPDC_WB_FIELD1  never written                  0xa003 (:220)   0xa004 (:215)
+  EPDC_WB_FIELD2  never written                  0xc443 (:218)   0xc554 (:213)
+  EPDC_WB_FIELD3  0, or PTS config iff the       never written   never written
+                  advanced tail parsed
+                  (:2427-2441)
+
+The WB_TYPE difference is architectural: the shipped vendor pipeline
+has the PXP WFE engine build a 16-bit external working buffer
+(pxp_wfe_a_process per update, :3859) and the EPDC only scans it, so
+the vendor's WB_FIELD silence does not transplant to mainline's
+internal-WB path and is not evidence against the 0xc443/0xa003 values.
+The proprietary eink_processing2 blob is NOT in that per-update loop:
+plain GC16/DU updates run WFE-A with reagl_en = 0 (:3846-3856; REAGL/
+REAGL-D/ECLIPSE modes only, keyed off the acd tail), and the blob's
+do_aa_processing* entry points are exported (mxc_epdc_eink_module.c:
+32-40) but called nowhere in the vendor kernel tree — in-kernel use of
+the blob is limited to vcd/xwi/acd data fetch helpers (:1756, :7751).
+Correct 16-level GC16 without the blob is therefore a reasonable goal;
+what we lose without it is REAGL-class processing, not grayscale.
+
+What P4N update-buffer bytes look like, per the vendor's own code: the
+PXP conversion outputs full-range 8-bit Y (PXP_PIX_FMT_GREY, :3318,
+from RGB32 s0, :3298-3299), and the vendor's Y8-to-Y4 quantizer writes
+the 4-bit level into the high nibble, low nibble zero
+("*y8buf++ = gcPix & 0xf0", :10275). The previous-generation vendor
+driver in the same directory ties that to the EPDC-internal-WB P4N path
+mainline uses: mxc_epdc_fb.c programs TFT_2BIT | P4N with no WB_TYPE
+bits (:1033-1037, internal WB), feeds it PXP_PIX_FMT_GREY (:1607), and
+quantizes with the same & 0xf0 (:5568). That is exactly mainline's
+epdc_from_rgb_clear_lower_nibble ("gray & 0xF0", epdc_update.c:361),
+already selected whenever buf_pix_fmt is P4N (:851-855, Kemnade's own
+2023 fix 91187cc52a0 "epdc: fix 4 bit waveforms in combination with
+6(u/s)ll") — so forcing P4N needs no conversion-function change and
+this patch makes none. Which panel validated the P5N reading could not
+be established: the fork's history is squashed and the only provenance
+is the "found by experimentation" comment (epdc_update.c:367).
+
+The knob: buf_fmt on mxc_epdc_drm, 0 = the driver's unmodified
+luts-field selection (default; the switch below is a no-op and
+behaviour is identical to today's driver), 4 = force P4N, 5 = force
+P5N, anything else warns and keeps the default. It overrides
+priv->buf_pix_fmt at the single point the raw luts field is consumed,
+before the "EPDC pix format" print, so the dmesg line reports what the
+hardware will actually be programmed with. Verified downstream: every
+other format-dependent site keys off priv->buf_pix_fmt (epdc_hw.c:206,
+:211; epdc_update.c:851) or reads EPDC_FORMAT back out of the register
+(epdc_update.c:472-474, the 16-LUT restriction) — nothing else touches
+wdh.luts. The parameter is probe-time only (mxc_epdc_prepare_waveform
+runs once per probe, mxc_epdc_drv.c:341): switching formats means
+rmmod + modprobe, not a live flip. That cycle starts from freshly
+allocated update and working buffers and a mode0 INIT pass that never
+reads them (EPDC_UPD_FIXED with FIXNP = 0xFF, epdc_update.c:827-828
+and :397-404), so no stale bytes in the old format survive into the
+new one; reboot-per-format remains the conservative fallback and the
+field call is Fable's.
+
+Making the right format the default (keyed off the compatible or the
+waveform) is round 3c's business, once the field data says which
+format this panel wants.
+
+--- a/drivers/gpu/drm/mxc-epdc/epdc_waveform.c
++++ b/drivers/gpu/drm/mxc-epdc/epdc_waveform.c
+@@ -10,6 +10,21 @@
+ #define DEFAULT_TEMP_INDEX      0
+ #define DEFAULT_TEMP            20 /* room temp in deg Celsius */
+ 
++/*
++ * Working-buffer pixel format override (libra2 grayscale experiment).
++ * 0 = keep the waveform header's luts-field selection below (the driver's
++ * unmodified behaviour), 4 = force P4N, 5 = force P5N. Everything downstream
++ * keys off priv->buf_pix_fmt: EPDC_FORMAT and the WB_FIELD1/2 recipe
++ * (epdc_hw.c), the fb-to-update-buffer conversion choice, and the 16-LUT
++ * restriction, which reads P5N back out of the EPDC_FORMAT register
++ * (epdc_update.c). The assignment below is the only consumer of the raw
++ * luts field, so overriding it here covers the whole driver.
++ */
++static int buf_fmt;
++module_param(buf_fmt, int, 0444);
++MODULE_PARM_DESC(buf_fmt,
++		 "EPDC working buffer pixel format: 0=from waveform header (default), 4=force P4N, 5=force P5N");
++
+ struct waveform_data_header {
+ 	unsigned int wi0;
+ 	unsigned int wi1;
+@@ -178,6 +193,26 @@
+ 	else
+ 		priv->buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N;
+ 
++	switch (buf_fmt) {
++	case 0:
++		break;
++	case 4:
++		dev_info(priv->drm.dev,
++			 "buf_fmt=4: forcing P4N over the header's selection\n");
++		priv->buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N;
++		break;
++	case 5:
++		dev_info(priv->drm.dev,
++			 "buf_fmt=5: forcing P5N over the header's selection\n");
++		priv->buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P5N;
++		break;
++	default:
++		dev_warn(priv->drm.dev,
++			 "buf_fmt=%d is not 0/4/5; keeping the header's selection\n",
++			 buf_fmt);
++		break;
++	}
++
+ 	dev_info(priv->drm.dev, "EPDC pix format: %x\n",
+ 		 priv->buf_pix_fmt);
+ 

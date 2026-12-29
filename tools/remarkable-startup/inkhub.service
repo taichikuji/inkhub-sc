@@ -1,0 +1,17 @@
+[Unit]
+Description=InkHub
+Requires=inkhub-select.service
+After=inkhub-select.service dbus.socket
+ConditionPathExists=/run/inkhub-startup/inkhub
+OnFailure=inkhub-stock-recovery.service
+
+[Service]
+ExecStartPre=/home/root/inkhub-dev/bin/remarkable-display-init
+ExecStart=/bin/sh /home/root/inkhub-dev/startup/session.sh
+InaccessiblePaths=-/usr/lib/libfontconfig.so.1 -/lib/libfontconfig.so.1
+TimeoutStopSec=5
+# A crash recovers stock instead of repeatedly restarting a broken interface.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

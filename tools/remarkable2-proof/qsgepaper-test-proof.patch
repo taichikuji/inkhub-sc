@@ -1,0 +1,290 @@
+diff -ruN a/libs/swtcon/include/swtcon.h b/libs/swtcon/include/swtcon.h
+--- a/libs/swtcon/include/swtcon.h	2026-09-16 12:56:13
++++ b/libs/swtcon/include/swtcon.h	2026-09-16 14:01:48
+@@ -125,6 +125,25 @@
+ uintptr_t
+ swtcon_runtime_offset();
+ 
++// InkHub display proof (tools/remarkable2-proof/qsgepaper-test-proof.patch).
++// The raw sy7636a hwmon reading behind the cached temperature, in whole
++// degrees C as the sensor printed it, or -1000 before a successful read;
++// and the offset value (raw minus 2.0) every update drives with. The
++// sy7636a reads 0 while its rails are off, so a run is only trusted when
++// the raw value read with the rails up sits inside the proof window, 1 to
++// 50 C. swtcon_init refuses (prints the reading, leaves the panel blanked,
++// returns nullptr) when the reading after its priming unblank is outside
++// the window; swtcon_temperature_in_proof_window is the same test for a
++// caller to repeat before each case.
++int
++swtcon_last_raw_temperature();
++float
++swtcon_current_temperature();
++constexpr int kProofTemperatureMinC = 1;
++constexpr int kProofTemperatureMaxC = 50;
++bool
++swtcon_temperature_in_proof_window(int raw);
++
+ // Debug: dump the loaded waveform LUTs (metadata + data checksum).
+ void
+ swtcon_dump_waveform();
+diff -ruN a/libs/swtcon/init.cpp b/libs/swtcon/init.cpp
+--- a/libs/swtcon/init.cpp	2026-09-16 12:56:13
++++ b/libs/swtcon/init.cpp	2026-09-16 14:01:48
+@@ -691,13 +691,27 @@
+   return true;
+ }
+ 
++// InkHub display proof: the last raw reading, under the temperature mutex.
++static int g_last_raw_temperature = kProofTemperatureUnread;
++
++int
++last_raw_temperature() {
++  std::lock_guard<std::mutex> lock(*temperature_mutex());
++  return g_last_raw_temperature;
++}
++
+ void
+ refresh_temperature_cache() {
+   int raw_value;
+-  if (!read_temperature_raw(swtcon_state()->hwmonTempPath.c_str(), &raw_value))
++  if (!read_temperature_raw(swtcon_state()->hwmonTempPath.c_str(),
++                            &raw_value)) {
++    std::lock_guard<std::mutex> lock(*temperature_mutex());
++    g_last_raw_temperature = kProofTemperatureUnread;
+     return;
++  }
+ 
+   std::lock_guard<std::mutex> lock(*temperature_mutex());
++  g_last_raw_temperature = raw_value;
+   *cached_temperature_ptr() = (float)raw_value - 2.0f;
+ }
+ 
+diff -ruN a/libs/swtcon/init.h b/libs/swtcon/init.h
+--- a/libs/swtcon/init.h	2026-09-16 12:56:13
++++ b/libs/swtcon/init.h	2026-09-16 14:01:48
+@@ -154,6 +154,15 @@
+ void
+ refresh_temperature_cache();
+ 
++// InkHub display proof (tools/remarkable2-proof/qsgepaper-test-proof.patch):
++// the raw hwmon value behind the cache, as read by the last
++// refresh_temperature_cache, or kProofTemperatureUnread when that read
++// failed or has not happened. The sy7636a reports 0 with its rails off, so
++// the proof gates on this value, not on the offset one.
++constexpr int kProofTemperatureUnread = -1000;
++int
++last_raw_temperature();
++
+ // Mirrors frame_buffer_addr (0x53fd0): address of frame slot `frame_idx`
+ // within the mmap'd framebuffer (each slot is framebuffer_globals()->nFbSizeX
+ // bytes).
+diff -ruN a/libs/swtcon/swtcon.cpp b/libs/swtcon/swtcon.cpp
+--- a/libs/swtcon/swtcon.cpp	2026-09-16 12:56:13
++++ b/libs/swtcon/swtcon.cpp	2026-09-16 14:02:28
+@@ -253,6 +253,31 @@
+ 
+   prime_display();
+ 
++  // InkHub display proof: prime_display has just unblanked slot 16 (rails
++  // up, nothing driven), read the hwmon and blanked again. Print what it
++  // read and what the updates will drive with, and refuse to go on when
++  // the reading is 0 (the sy7636a asleep) or outside 1 to 50 C: the
++  // worker's startup flash below and every case would otherwise drive
++  // the coldest tables silently. Nothing has touched the glass yet; the
++  // panel is blanked; the caller's process exit releases the lock.
++  {
++    int raw = swtcon_last_raw_temperature();
++    std::cout << "temperature: raw " << raw << " C from "
++              << swtcon_state()->hwmonTempPath
++              << " read with the rails up after the prime; driving with "
++              << swtcon_current_temperature() << " C" << std::endl;
++    if (!swtcon_temperature_in_proof_window(raw)) {
++      std::cerr << "swtcon_init: REFUSED: temperature " << raw
++                << " C is 0 or outside " << kProofTemperatureMinC << " to "
++                << kProofTemperatureMaxC
++                << " C (the sy7636a reads 0 when asleep); nothing driven, "
++                   "panel blanked"
++                << std::endl;
++      blank_fb();
++      return nullptr;
++    }
++  }
++
+   if (params.startThreads) {
+     std::cout << "Starting threads natively..." << std::endl;
+ 
+@@ -445,4 +470,20 @@
+   queue->waveform.clear();
+ 
+   std::cout << "swtcon_shutdown: complete." << std::endl;
++}
++
++// InkHub display proof: see the declarations in include/swtcon.h.
++int
++swtcon_last_raw_temperature() {
++  return last_raw_temperature();
++}
++
++float
++swtcon_current_temperature() {
++  return get_current_temperature();
++}
++
++bool
++swtcon_temperature_in_proof_window(int raw) {
++  return raw >= kProofTemperatureMinC && raw <= kProofTemperatureMaxC;
+ }
+diff -ruN a/tools/swtcon-test/main.cpp b/tools/swtcon-test/main.cpp
+--- a/tools/swtcon-test/main.cpp	2026-09-16 12:56:13
++++ b/tools/swtcon-test/main.cpp	2026-09-16 14:02:39
+@@ -1,13 +1,96 @@
+ #include "swtcon.h"
++#include <cerrno>
+ #include <chrono>
+ #include <csignal>
+ #include <cstdio>
+ #include <cstring>
+ #include <initializer_list>
+ #include <iostream>
++#include <string>
++#include <sys/select.h>
+ #include <ucontext.h>
+ #include <unistd.h>
+ 
++// InkHub display proof (tools/remarkable2-proof/qsgepaper-test-proof.patch).
++//
++// This build of the test program runs unattended on the tablet under a
++// device-side supervisor (tools/remarkable2-proof/run-stage.sh) with its
++// stdout in a log file and its stdin on a FIFO the supervisor feeds, so:
++//   - SIGTERM, SIGHUP, SIGINT and SIGPIPE set g_stop; every wait between
++//     cases polls stdin and g_stop instead of blocking in getchar, and the
++//     program then exits through swtcon_shutdown, which blanks (rails off)
++//     and returns 130. A stop request during a Sync update is honoured as
++//     soon as swtcon_wait returns; a hung update is the supervisor's
++//     watchdog's business (SIGKILL, then the neutral helper);
++//   - the temperature the library drives with is printed after init (raw
++//     hwmon reading with the rails up after the prime, and the offset
++//     value) and again before every case; no case runs while the raw
++//     reading is 0 or outside 1 to 50 C (swtcon_init already refuses on
++//     the same window before its startup flash);
++//   - stdout is unbuffered so the log carries every line up to a kill.
++static volatile sig_atomic_t g_stop = 0;
++
++static void
++stop_handler(int) {
++  g_stop = 1;
++}
++
++static void
++install_stop_handlers() {
++  struct sigaction sa;
++  memset(&sa, 0, sizeof(sa));
++  sa.sa_handler = stop_handler;
++  sigemptyset(&sa.sa_mask);
++  sa.sa_flags = 0; // no SA_RESTART: a blocking read returns EINTR
++  for (int sig : { SIGTERM, SIGHUP, SIGINT, SIGPIPE })
++    sigaction(sig, &sa, nullptr);
++}
++
++// Replaces getchar between cases: returns when a byte arrives on stdin, on
++// end of file, or when a stop signal has been seen (checked every 200 ms).
++static int
++proof_wait_for_enter() {
++  for (;;) {
++    if (g_stop)
++      return EOF;
++    fd_set fds;
++    FD_ZERO(&fds);
++    FD_SET(STDIN_FILENO, &fds);
++    struct timeval tv = { 0, 200000 };
++    int n = select(STDIN_FILENO + 1, &fds, nullptr, nullptr, &tv);
++    if (n > 0) {
++      char c;
++      ssize_t r = read(STDIN_FILENO, &c, 1);
++      if (r == 1)
++        return c;
++      if (r == 0)
++        return EOF; // end of file: nobody will answer, treat as stop
++      if (r < 0 && errno != EINTR)
++        return EOF;
++    }
++  }
++}
++#undef getchar
++#define getchar() proof_wait_for_enter()
++
++// Prints the temperature the next case would drive with; false (and the
++// case is skipped) when the raw reading is outside the proof window.
++static bool
++proof_temperature_ok(const char* when) {
++  int raw = swtcon_last_raw_temperature();
++  float drive = swtcon_current_temperature();
++  std::cout << "proof: temperature " << when << ": raw " << raw
++            << " C, driving with " << drive << " C" << std::endl;
++  if (!swtcon_temperature_in_proof_window(raw)) {
++    std::cerr << "proof: REFUSED " << when << ": raw temperature " << raw
++              << " C is 0 or outside " << kProofTemperatureMinC << " to "
++              << kProofTemperatureMaxC << " C; the case does not run"
++              << std::endl;
++    return false;
++  }
++  return true;
++}
++
+ // Report the faulting PC as a libqsgepaper Ghidra address so crashes inside the
+ // black-box library can be located during the native-init bring-up.
+ static void
+@@ -91,6 +174,9 @@
+ int
+ main(int argc, char** argv) {
+   install_segv_handler();
++  install_stop_handlers();
++  std::cout.setf(std::ios::unitbuf);
++  std::cerr.setf(std::ios::unitbuf);
+ 
+   // No argument: run every test case (unchanged default behavior). "0":
+   // init only, skip the whole update block (same as the old
+@@ -102,12 +188,31 @@
+   // real-time interleaving noise.
+   bool has_test_arg = argc > 1;
+   int selected_test = has_test_arg ? atoi(argv[1]) : -1;
+-  auto should_run = [&](int n) { return !has_test_arg || selected_test == n; };
++  // A case runs only when selected, no stop signal has arrived and the
++  // temperature (re-read by the worker's 60 s reprime) is still inside
++  // the proof window; each refusal is printed.
++  auto should_run = [&](int n) {
++    if (has_test_arg && selected_test != n)
++      return false;
++    if (g_stop) {
++      std::cout << "proof: stop requested; case " << n << " does not run"
++                << std::endl;
++      return false;
++    }
++    std::string when = "before case " + std::to_string(n);
++    return proof_temperature_ok(when.c_str());
++  };
+ 
+   uint16_t* image = swtcon_init();
+   if (!image) {
+-    return 1;
++    std::cerr << "proof: swtcon_init refused or failed; nothing driven"
++              << std::endl;
++    return 3;
+   }
++  if (!proof_temperature_ok("after init")) {
++    swtcon_shutdown(0);
++    return 3;
++  }
+ 
+   std::cout << "Buffer: " << (void*)image << std::endl;
+ 
+@@ -615,5 +720,9 @@
+   std::cout << "Shutting down..." << std::endl;
+   swtcon_shutdown(0);
+ 
++  if (g_stop) {
++    std::cout << "proof: stopped by a signal; panel blanked" << std::endl;
++    return 130;
++  }
+   return 0;
+ }

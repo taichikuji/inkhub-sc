@@ -1,0 +1,208 @@
+# libra2-linux reader engine source lock (reader round 1).
+#
+# The reading engine is crengine-ng, https://gitlab.com/coolreader-ng/crengine-ng,
+# GPL-2.0-or-later, which sits cleanly beside the launcher's GPL-2.0-or-later.
+# docs/reader-survey/engines.md section 1 and docs/plans/reader-parity-survey.md
+# section 2.4 are why it and not the KOReader fork or MuPDF.
+#
+# TWO KINDS OF PIN, and the reason for each.
+#
+#   git  crengine-ng itself is pinned by COMMIT ID, not by a tarball hash.
+#        GitLab, like GitHub, generates source tarballs on demand and does not
+#        guarantee them byte for byte, so a SHA-256 over one is a weaker pin
+#        than it looks. A git commit id is a hash over the tree and its whole
+#        history. This is the same reasoning mainline/sources.lock records for
+#        the kernel. The version field says which release tag that commit is,
+#        and fetch.sh checks BOTH: it fetches the commit and then fails unless
+#        "git rev-parse HEAD" comes back equal to it. The tag 0.9.13 is a
+#        lightweight tag pointing straight at this commit (verified with
+#        "git ls-remote": no "^{}" peel entry exists for it), so the tag and
+#        the commit are the same object and the tag can still be moved by the
+#        maintainer while the commit cannot.
+#
+#   tar  Every dependency is a RELEASE TARBALL from that project's own host,
+#        pinned by SHA-256. These are uploaded release artefacts rather than
+#        generated archives, so their bytes are fixed, and a hash is the
+#        stronger pin. fetch.sh verifies every one and fails loud.
+#
+#        Two of them come from SourceForge rather than from a project's own
+#        web page, and both are that project's own official download host:
+#        libpng has published there since 1998, and freetype.org lists
+#        SourceForge beside Savannah. Savannah was tried first for FreeType
+#        and answered 502 to every request after the first, three times out of
+#        three from inside the build container; SourceForge served the same
+#        bytes (the SHA-256 below) every time.
+#
+# Versions are the current stable releases as of 3 September 2026, each chosen
+# by reading the project's own tag list. docs/reader/round-1-engine.md records
+# what each one is for and what was switched off.
+#
+# ONE RECORD IS NOT A LIBRARY. Reader round 6 pins WordNet 3.1, which is a
+# database and not code: Princeton's own release of the dictionary the reader
+# looks words up in. It is here rather than in a lock of its own because this
+# is the reader's lock and fetch.sh is the reader's fetch, and a second pair
+# for one tarball would be two more files saying the same thing.
+#
+#   The tarball is the database files on their own, wn3.1.dict.tar.gz, not the
+#   full source release: the reader needs index.* and data.*, and the C
+#   library, the browser and the grinder that come with the source are things
+#   nothing here builds. Princeton has served the same
+#   bytes from wordnetcode.princeton.edu since February 2012, which is what
+#   the Last-Modified header says, and the SHA-256 below is over them.
+#
+#   3.1 is the current release. WordNet's own page has offered it since 2011
+#   and there has been no 3.2; the "2020" and later dumps that circulate are
+#   the Open English WordNet fork, which is a different project with a
+#   different licence. docs/reader/round-6-dictionary.md says why this one.
+#
+#   Nothing links against it. scripts/in-container/build-p1-image.sh converts
+#   it with tools/wordnet-to-stardict.py at image build time and installs the
+#   result at /usr/share/dict/wordnet/, so build-crengine.sh ignores it.
+#
+# What is deliberately NOT here: libwebp, libjxl and zstd (crengine-ng builds
+# without all three, and 0.9.13 has no libjxl option at all), and Fontconfig
+# (USE_FONTCONFIG=OFF: the reader is handed a font directory, it does not
+# enumerate a system that has no fontconfig on it). crengine-ng's own
+# thirdparty/ carries chmlib, antiword, nanosvg, qimagescale and md4c, so
+# those are pinned by the engine's commit and need no record of their own.
+#
+# A THIRD KIND, AND SIX FAMILIES. Reader round 10 pins the reading faces:
+# open substitutes for stock's Georgia, Gill Sans, Avenir Next, Caecilia,
+# Amasis and Malabar. docs/reader/round-10-fonts.md says which face stands in
+# for which and why; this says how they are pinned and why that way.
+#
+#   font  ONE FILE, by SHA-256 over its bytes, fetched to
+#         /build/reader/fonts/<Family>/<filename> and installed from there to
+#         /usr/share/fonts/reader/<Family>/ by scripts/in-container/
+#         build-p1-image.sh. Nothing is unpacked and nothing is built: the
+#         file that is fetched is the file that ships.
+#
+# WHY A FILE AND NOT AN ARCHIVE. The round's brief asks for release archives.
+# Two of the six have one (Literata publishes 3.103.zip, Adobe publishes
+# source-serif-4.005_Desktop.zip) and four do not: SorkinType/Gelasio,
+# impallari/Cabin, Fonthausen/CrimsonPro and mozilla/zilla-slab have no release
+# with a font in it at all, and google/fonts has no releases whatsoever. A
+# generated /archive/<sha>.tar.gz is not an option for the reason at the top of
+# this file: GitHub does not promise those bytes. What IS byte-stable, for all
+# six alike, is a blob at an immutable commit on raw.githubusercontent.com, and
+# a SHA-256 over the exact .ttf that ships is a tighter pin than a hash over a
+# 17 MB zip of which four files are used. DEVIATIONS 416 records the swap.
+#
+# Four faces a family, and NO MORE: regular, italic, bold and bold italic, the
+# four crengine asks a font manager for. Every one of the six publishes all
+# four as a static TTF, which matters: the variable font that google/fonts
+# ships for five of them renders at its default instance, so a bold would be a
+# synthesised bold and an italic would be an oblique. Nothing is subsetted;
+# these are the upstream files whole.
+#
+# THE LICENCE RIDES WITH THE FAMILY. Every family's fifth record is its own
+# licence file, installed beside its faces, because the OFL's condition is that
+# the notice travel with the fonts. All six are SIL OFL 1.1: Adobe's is in a
+# LICENSE.md and the other five are in an OFL.txt, and the name each project
+# gives it is the name it keeps. NOTICE carries the same six.
+#
+#   Gelasio       1.008   SorkinType/Gelasio        621,419 bytes
+#   Literata      3.103   googlefonts/literata    1,278,649
+#   Cabin         3.001   impallari/Cabin           396,785
+#   Zilla Slab    1.1     google/fonts            1,105,458
+#   Source Serif 4 4.005  adobe-fonts/source-serif  917,568
+#   Crimson Pro   1.004   Fonthausen/CrimsonPro     602,105
+#                                                 ---------
+#                                                 4,921,984 bytes, 4.7 MiB
+#
+# Zilla Slab is the one taken from google/fonts rather than from the project:
+# Mozilla's repository carries UFO sources and a LICENSE and no built font, and
+# its only release is a 2017 zip. google/fonts carries Mozilla's own build of
+# 1.1 as four static TTFs with the OFL beside them, which is what is wanted.
+#
+# Format, one record per line, whitespace separated, five fields:
+#   <kind>  <name>  <version>  <commit-or-sha256>  <url>
+
+git  crengine-ng     0.9.13   ef51353d6afecc924b639ed9c8c57c5b5faa6e5d                          https://gitlab.com/coolreader-ng/crengine-ng.git
+tar  zlib            1.3.2    d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3  https://zlib.net/zlib-1.3.2.tar.xz
+tar  libpng          1.6.58   28eb403f51f0f7405249132cecfe82ea5c0ef97f1b32c5a65828814ae0d34775  https://downloads.sourceforge.net/project/libpng/libpng16/1.6.58/libpng-1.6.58.tar.xz
+tar  libjpeg-turbo   3.2.0    6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e  https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.0/libjpeg-turbo-3.2.0.tar.gz
+tar  freetype        2.14.3   36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f  https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3/freetype-2.14.3.tar.xz
+tar  harfbuzz        14.4.0   2357ed966c6ced7bfa720b0640c0231065af01158fbea215093ffa15aed44371  https://github.com/harfbuzz/harfbuzz/releases/download/14.4.0/harfbuzz-14.4.0.tar.xz
+tar  fribidi         1.0.16   1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c  https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz
+tar  libunibreak     7.0      8c9a6e121736cd0d5c890ae3ae96f3f4010a19aa040f1dbded833a62a87717d3  https://github.com/adah1972/libunibreak/releases/download/libunibreak_7_0/libunibreak-7.0.tar.gz
+tar  utf8proc        2.11.3   415189fd2c85cd6ee5ff26af500fa387de9ada1e3e316e93f7338551481d557d  https://github.com/JuliaStrings/utf8proc/releases/download/v2.11.3/utf8proc-2.11.3.tar.gz
+tar  wordnet         3.1      3f7d8be8ef6ecc7167d39b10d66954ec734280b5bdcd57f7d9eafe429d11c22a  https://wordnetcode.princeton.edu/wn3.1.dict.tar.gz
+
+font Gelasio          1.008    48c797fbe0e07c48a18cb962e7bdfa23f19618327dddf54093265328dc9eb39d  https://raw.githubusercontent.com/SorkinType/Gelasio/2c0540285e823e996a5276223807e2175515daae/fonts/ttf/Gelasio-Regular.ttf
+font Gelasio          1.008    1d8bda4ff258bb8251eae4f7d7500c8d97d084136192bb264bc2305168765d1b  https://raw.githubusercontent.com/SorkinType/Gelasio/2c0540285e823e996a5276223807e2175515daae/fonts/ttf/Gelasio-Italic.ttf
+font Gelasio          1.008    e0ef3addf1acf35f5c6aef2be00d0a2c01363bf70a5950e16650976051a0c462  https://raw.githubusercontent.com/SorkinType/Gelasio/2c0540285e823e996a5276223807e2175515daae/fonts/ttf/Gelasio-Bold.ttf
+font Gelasio          1.008    aa87e21b46aef3dcb50a68dc6e1946f0c0a9819d067e4be6a98a6daa8f5b3c16  https://raw.githubusercontent.com/SorkinType/Gelasio/2c0540285e823e996a5276223807e2175515daae/fonts/ttf/Gelasio-BoldItalic.ttf
+font Gelasio          1.008    b393cb01867c919b44381512120dc3e4c954c7b47e2035c405f3a324799a4d29  https://raw.githubusercontent.com/SorkinType/Gelasio/2c0540285e823e996a5276223807e2175515daae/OFL.txt
+font Literata         3.103    0390890de9bb9d5862a6ba4125b82c61792ccc3d66b63e73eee75c1a16fcd208  https://raw.githubusercontent.com/googlefonts/literata/0c2761b727a1b3a7cffd313c37f0f5163dfc7a63/fonts/ttf/Literata-Regular.ttf
+font Literata         3.103    198f70cc9a17bab578553fa274b81984d58c440efe26bc06f1d841c194b6691a  https://raw.githubusercontent.com/googlefonts/literata/0c2761b727a1b3a7cffd313c37f0f5163dfc7a63/fonts/ttf/Literata-Italic.ttf
+font Literata         3.103    b6af95b3b443cdbce964aa06741596987f2f5c3ede46a2bc846e5addd99d061f  https://raw.githubusercontent.com/googlefonts/literata/0c2761b727a1b3a7cffd313c37f0f5163dfc7a63/fonts/ttf/Literata-Bold.ttf
+font Literata         3.103    1dade59381ad02f4679d7e993a7a406472e587ac332af7a6168d3ad9214a99dc  https://raw.githubusercontent.com/googlefonts/literata/0c2761b727a1b3a7cffd313c37f0f5163dfc7a63/fonts/ttf/Literata-BoldItalic.ttf
+font Literata         3.103    8742963604cd89dc81437811a850018fc03b2bfad686d7422c8235967c87614e  https://raw.githubusercontent.com/googlefonts/literata/0c2761b727a1b3a7cffd313c37f0f5163dfc7a63/OFL.txt
+font Cabin            3.001    000cb4e6208ed687cc7f8a2ed6cdda5f9e2dcb84ac3eeba4818e1b985516fe6f  https://raw.githubusercontent.com/impallari/Cabin/29e4fd717ea0e4ddfe9d66a8020136bf1542bc23/fonts/TTF/Cabin-Regular.ttf
+font Cabin            3.001    24970990a2cc8cdb1a75660cab910383afdacfef8daf0563f328d7f034911d2c  https://raw.githubusercontent.com/impallari/Cabin/29e4fd717ea0e4ddfe9d66a8020136bf1542bc23/fonts/TTF/Cabin-Italic.ttf
+font Cabin            3.001    6a88be627ca9fd44fa011aada32f5207c3149f026fcaef04bf3ebce2e9798fd9  https://raw.githubusercontent.com/impallari/Cabin/29e4fd717ea0e4ddfe9d66a8020136bf1542bc23/fonts/TTF/Cabin-Bold.ttf
+font Cabin            3.001    9d069ae506f21f0eb7b8856886c951fc9ef26f45413cde93b26791cc3475582f  https://raw.githubusercontent.com/impallari/Cabin/29e4fd717ea0e4ddfe9d66a8020136bf1542bc23/fonts/TTF/Cabin-BoldItalic.ttf
+font Cabin            3.001    965bf33673aec648a3b399185639e502b58e52693d004fc03f6bbdf21b1a0094  https://raw.githubusercontent.com/impallari/Cabin/29e4fd717ea0e4ddfe9d66a8020136bf1542bc23/OFL.txt
+font ZillaSlab        1.1      41a4626844da9216b031308d4423045c765fe4231d99862d85d7d74509d37703  https://raw.githubusercontent.com/google/fonts/f473a26ceba660d85cf223ff121dea1fe91cfcb6/ofl/zillaslab/ZillaSlab-Regular.ttf
+font ZillaSlab        1.1      ff0cd7a2f0db59d017d51b4ed9003f58bf21ae218ab2a965aa3bc1dd894c152b  https://raw.githubusercontent.com/google/fonts/f473a26ceba660d85cf223ff121dea1fe91cfcb6/ofl/zillaslab/ZillaSlab-Italic.ttf
+font ZillaSlab        1.1      4ec3a04a4eef37074b42ef542e4d874e13646668cfe65256e0bf100441cf8719  https://raw.githubusercontent.com/google/fonts/f473a26ceba660d85cf223ff121dea1fe91cfcb6/ofl/zillaslab/ZillaSlab-Bold.ttf
+font ZillaSlab        1.1      7951036c92de71e3c88ea01abe031d5bdaddf4639022a3e1cb92322f2e88d2cf  https://raw.githubusercontent.com/google/fonts/f473a26ceba660d85cf223ff121dea1fe91cfcb6/ofl/zillaslab/ZillaSlab-BoldItalic.ttf
+font ZillaSlab        1.1      240b385d3ec8c8d5c1d4af2bbba6ac72bac0309a80c1a8ff112c168643cc6811  https://raw.githubusercontent.com/google/fonts/f473a26ceba660d85cf223ff121dea1fe91cfcb6/ofl/zillaslab/OFL.txt
+font SourceSerif4     4.005    e5a4ee6a3d87bb9024796be390c6771e2a0eb1883dae25effaf57ca01668e24b  https://raw.githubusercontent.com/adobe-fonts/source-serif/2823e993c53fca27c5c8749f529b56a5a7c77b6b/TTF/SourceSerif4-Regular.ttf
+font SourceSerif4     4.005    9d2950a8f1da66e21502c35d646a1d2148e79f9ea43fd2158cf02f5232e7f430  https://raw.githubusercontent.com/adobe-fonts/source-serif/2823e993c53fca27c5c8749f529b56a5a7c77b6b/TTF/SourceSerif4-It.ttf
+font SourceSerif4     4.005    7cf4f4e1ad74f45058d5bc61716b82560442fbdcd9d3654d2dea96bf6c683d86  https://raw.githubusercontent.com/adobe-fonts/source-serif/2823e993c53fca27c5c8749f529b56a5a7c77b6b/TTF/SourceSerif4-Bold.ttf
+font SourceSerif4     4.005    7b215b37f8873f5579f3f8d2ded3ca7c588e2f435cd996605ebfc5befe2cd5eb  https://raw.githubusercontent.com/adobe-fonts/source-serif/2823e993c53fca27c5c8749f529b56a5a7c77b6b/TTF/SourceSerif4-BoldIt.ttf
+font SourceSerif4     4.005    75784a295293a8992f5a8d99210566e0064a012e6dab6731305e3787f15896c7  https://raw.githubusercontent.com/adobe-fonts/source-serif/2823e993c53fca27c5c8749f529b56a5a7c77b6b/LICENSE.md
+font CrimsonPro       1.004    ec2f9d7566d3473a76e4aec620501a4f90813dfd206d257b178d32b6da25fc01  https://raw.githubusercontent.com/Fonthausen/CrimsonPro/d62b55c5ff022849140e6217b100e64c9573ac02/fonts/ttf/CrimsonPro-Regular.ttf
+font CrimsonPro       1.004    336b662eff5e020d491504bb5e0cd1acb1da501506b4cd92102387e429bae3a0  https://raw.githubusercontent.com/Fonthausen/CrimsonPro/d62b55c5ff022849140e6217b100e64c9573ac02/fonts/ttf/CrimsonPro-Italic.ttf
+font CrimsonPro       1.004    8d172452d4aeebc490aba91217d4b322d94ac86b27d6f7a0d70e9a949013cfc9  https://raw.githubusercontent.com/Fonthausen/CrimsonPro/d62b55c5ff022849140e6217b100e64c9573ac02/fonts/ttf/CrimsonPro-Bold.ttf
+font CrimsonPro       1.004    156549e87f2e607c9d8d60d12fefb8405ccdc34937765789a0459b85159dd605  https://raw.githubusercontent.com/Fonthausen/CrimsonPro/d62b55c5ff022849140e6217b100e64c9573ac02/fonts/ttf/CrimsonPro-BoldItalic.ttf
+font CrimsonPro       1.004    1820869bd5baa1c2d88fa87c89eea532cf9442d841008acab720654b7f82823d  https://raw.githubusercontent.com/Fonthausen/CrimsonPro/d62b55c5ff022849140e6217b100e64c9573ac02/OFL.txt
+
+# ROUND 78: THE FALLBACK SET. One directory, not a family: the engine's chain
+# for the scripts no reading face carries (Hebrew, Arabic, Devanagari, Bengali,
+# Tamil, Thai, Armenian, Georgian), a serif and a sans each, one variable file
+# per face from google/fonts at commit 5e35378e6bda, SIL OFL. The reader
+# never offers these as a choice; fetch.sh excepts the name from the four-faces
+# rule; build-p1-image.sh stages them under /usr/share/fonts/reader/fallback/
+# like any family. docs/plans/round-78-scripts-the-reader-cannot-show.md.
+font fallback         gf-5e35378 67b5a525a661b607971fbd3f96a81b89d3a768e74534fca84f18ac97e6fab72f  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf
+font fallback         gf-5e35378 63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosansarabic/NotoSansArabic%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 0870908d8318435a5daf1cd280ae15063f990cd9ad60f3e94c734ce9e1ffef71  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosansarmenian/NotoSansArmenian%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 dcd42978094e584a849c84a51450eeac40c8826057d566ea6d4b9627a403a05a  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosansbengali/NotoSansBengali%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 9ce7b04f60e363d8870e5997744cf85cf69d38a4d7d129d364d92a3b14b461d7  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosansdevanagari/NotoSansDevanagari%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 dc591156f36842d38996c4a7a17fee9bb58e45da3e2cac7a31b7d33de700adb9  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosansgeorgian/NotoSansGeorgian%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 7ef36a2c3593758cdb622e1bdef4f84523e92fbc3ccc667438dd80ff54c2de88  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosanshebrew/NotoSansHebrew%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 aa3a9b321f4b0bb2c40203ffbde9af89713227866e0e13f76e5b9eeea727cf88  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosanstamil/NotoSansTamil%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 5a1c559bb539583c8a1fd99d1c5b9491e5e14478c9cd2bd0970d5c3096cc9ef8  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosansthai/NotoSansThai%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 9354b74384d093d59f9a4ad958e188808d58b6f15debeaab18e07bc432f8ce0c  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserifarmenian/NotoSerifArmenian%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 083180a7b47cf3b101ed55a8724aa1b38869daa9baf23b7cf198f9d225365aba  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserifbengali/NotoSerifBengali%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 1191e07bfeb062d80e252eb85b0eafdfbda1e350707a2a60628668e8f677dbbb  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserifdevanagari/NotoSerifDevanagari%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 a13a90c44a612ab80f79032d3edbbc7f6757f0c6b1613dba1a92f38077cccc57  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserifgeorgian/NotoSerifGeorgian%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 93caef921360788dc3b0e32136bb26f16bc57717ec482d48fc7fd43820617165  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserifhebrew/NotoSerifHebrew%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 4b10fe56ee22907a80136c16dbe386ee20f3bf116332b35128bb35eeb775d91e  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoseriftamil/NotoSerifTamil%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 34a7ad11647c845303aabdde639059806c56b84719e5d2ceb28eb038711bdf53  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserifthai/NotoSerifThai%5Bwdth%2Cwght%5D.ttf
+font fallback         gf-5e35378 9b9fe028b5ba74d231659a1bbaf0ed09b11e759d1ca6a070999e16d151616b47  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserifhebrew/OFL.txt
+# Standard Ebooks backlinks use U+21A9. At this pin neither Symbols nor
+# Symbols 2 carries it; Math covers the entire U+2190..U+21FF Arrows block.
+# Its distinct copyright notice is kept in reader/NotoSansMath-OFL.txt
+# (SHA256 403a95275b469061b7d4371c328e0ada3bc7d63328abe2e88aad5cd243b2fe21)
+# and installed beside the face by build-p1-image.sh.
+font fallback         gf-5e35378 3f495fe933c06786e4d5f6d86b8ee70b6753a68ee3b9d87528726de0f6e2c47d  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosansmath/NotoSansMath-Regular.ttf
+
+# Broad text fallback: Noto Serif 2.015 covers polytonic Greek, superscript and
+# subscript digits, and uncommon fractions present in The Wealth of Nations.
+# The six reading families plus script/Math fallbacks leave those text gaps.
+# This variable font covers 60 of the 61 audited visible characters; Math
+# supplies U+21A9. Its 1,887,192 bytes ship unchanged from this same Google pin.
+# Its distinct notice is reader/NotoSerif-OFL.txt, fetched from
+# https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserif/OFL.txt
+# (SHA256 cee9892f9f0cc8fe882c9e9537ee6a89621d86ee7ceaf70b02e2b2b1c25c061a)
+# and installed beside the face by build-p1-image.sh.
+font fallback         gf-5e35378 4d8e6761424656867019081a1a01336f3cb086982682698714054fc33f782713  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notoserif/NotoSerif%5Bwdth%2Cwght%5D.ttf
+
+# Editorial scissors and other dingbats absent from the text and Math faces.
+# License: reader/NotoSansSymbols2-OFL.txt, SHA256
+# b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0.
+font fallback         gf-5e35378 7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21  https://raw.githubusercontent.com/google/fonts/5e35378e6bda803962ee6fd257e444a7d459660d/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf
