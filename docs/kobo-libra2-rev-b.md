@@ -144,6 +144,14 @@ The battery reported Discharging, capacity 99, voltage 4,156,200 µV, temperatur
 
 Agreed with the owner on 2026-12-31. The goal is a complete, stable port, not merely a booting image. Keep the existing BD71828 variant supported and implement the E70K10B variant separately. Reuse InkHub's existing mechanisms where they fit; do not build a parallel OS or installer unnecessarily.
 
+### Project scope and artifact efficiency
+
+For now this is a personal, independent compatibility port of InkHub 1.0.1 for the owner's Kobo Libra 2 revision B. There is no commercial release goal or change to the original project beyond the fork. Respect the original licenses and notices, preserve supported hardware, and do not trade safety or usability for new features. Further Kobo models can be considered after this port works; other device families (for example Kindle) are separate hardware/boot/recovery investigations, not guaranteed compatibility.
+
+Apply the same measured resource discipline used in Flip: distribution images, RAM test artifacts, and stock backups should be as small as possible **without losing information needed for boot or restoration**. Choose reproducible lossless compression, compare size/build/boot costs and document the result. In new images, avoid shipping transient swap contents or large preallocated empty regions; if swap is genuinely needed, initialize it at runtime or via the existing image layout. Use sparse/zero-filled regions only when demonstrably disposable and only on newly generated artifacts. On stock backups, do not assume free space contains zeroes, zero the user's storage, or omit any device-specific boot/recovery region to save space. A compact stock-system backup and separately saved personal data need not be a full 32 GB disk image. Losslessly verify stored/decompressed sizes and hashes before claiming savings.
+
+The documentation and investigation phase is complete for now; no firmware or application code is changed by this roadmap.
+
 ### 1. Local, reversible test path
 
 Provide a documented local **Try** path (for macOS/Linux) that builds and boots the correct kernel, DTB and initramfs into RAM using the existing fastboot-based live payload. Distinguish it from **Install** and from any diagnostic kernel that boots an already-installed InkHub root. The latter is not a safe way to test on a stock Kobo.
