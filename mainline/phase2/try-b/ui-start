@@ -8,6 +8,15 @@ busybox chown 1000:1000 /dev/fb0 /var/lib/libra2 /tmp/inkhub /run
 busybox chmod 0600 /dev/fb0
 busybox chmod 0444 "$1"
 export LIBRA2_FB_ROTATE=90 LIBRA2_TOUCH_MIRROR_X=1 LIBRA2_TOUCH_MIRROR_Y=0
+if [ -c /dev/inkhub-light ]; then
+    busybox chown 1000:1000 /dev/inkhub-light
+    for node in /sys/class/input/event*; do
+        [ "$(cat "$node/device/name")" = gpio-keys ] || continue
+        busybox chmod 0444 "/dev/input/${node##*/}"
+        echo 'Page buttons available'
+    done
+    export INKHUB_LIBRA_B_LIGHT=1
+fi
 export HOME=/tmp/inkhub
 # No stock mounts, update tools, init services or privileged launcher.
 busybox start-stop-daemon -S -b -m -p /tmp/ui.pid -c 1000:1000 -O /tmp/launcher.log -x /usr/bin/libra2-launcher2

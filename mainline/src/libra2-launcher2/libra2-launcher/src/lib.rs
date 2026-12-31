@@ -6787,7 +6787,19 @@ fn new_salt() -> String {
     libra2_ui::lock::salt_from(&bytes)
 }
 
+mod libra_b_light;
+
 fn adopt_frontlight(ui: &MainWindow) {
+    if libra_b_light::selected() {
+        let bound = libra_b_light::bind();
+        ui.set_warmth_available(bound);
+        // The switch starts OFF. First explicit ON uses Nickel's 20% cold point.
+        ui.set_brightness(0.2);
+        ui.set_warmth(0.0);
+        ui.set_frontlight_on(false);
+        say!("libra2-launcher2: LM3630A calibrated interface bound={bound}");
+        return;
+    }
     let fl = sysfs::frontlight(Path::new(sysfs::BACKLIGHT));
 
     // Warmth is one channel balanced against the other. With fewer than two it
@@ -6911,6 +6923,12 @@ fn apply_frontlight(ui: &MainWindow) {
 /// once per frame. The first occurrence always prints, which is what "never
 /// swallowed" has to mean on a path that can run once per frame.
 fn drive_frontlight(total: f32, warmth: f32, live: bool) {
+    if libra_b_light::selected() {
+        if let Err(e) = libra_b_light::drive(total, warmth) {
+            say!("libra2-launcher2: LM3630A refused: {e}");
+        }
+        return;
+    }
     let pct = (total * 100.0).round() as i64;
     let warm_pct = (warmth * 100.0).round() as i64;
 
@@ -12835,6 +12853,13 @@ pub fn main() -> Result<(), String> {
             // Touch is already turned by the same rotation inside
             // to_logical, which is the pattern this follows.
             let ev = orient::through(ev, framebuffer.rotation);
+            if libra_b_light::selected() {
+                match &ev {
+                    input::Event::PageUp { long: false } => say!("libra-b: page up"),
+                    input::Event::PageDown { long: false } => say!("libra-b: page down"),
+                    _ => {}
+                }
+            }
             match ev {
                 // Short press moves the focus; the page keys are how this
                 // device stays operable if the touchscreen ever stops

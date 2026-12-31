@@ -11,9 +11,9 @@ grep -qx '# CONFIG_DRM is not set' .config
 make -j"${JOBS:-3}" zImage
 make -j"${JOBS:-3}" modules_prepare drivers/i2c/busses/i2c-imx.ko
 dir=arch/arm/boot/dts/nxp/imx
-cp "$repo/mainline/dts/imx6sll-kobo-libra2-b-"{panel,ui}.dts "$dir/"
-make nxp/imx/imx6sll-kobo-libra2-b-{panel,ui}.dtb
+cp "$repo/mainline/dts/imx6sll-kobo-libra2-b-"{panel,ui,light}.dts "$dir/"
+make nxp/imx/imx6sll-kobo-libra2-b-{panel,ui,light}.dtb
 mkdir -p libra-panel
-cp "$here"/{Kbuild,sy7636-b.c,libra_panel.c,cycle.h,ui-fb.h} libra-panel/
+cp "$here"/{Kbuild,sy7636-b.c,libra_panel.c,cycle.h,ui-fb.h,libra_light.c,lm3630-b.h} libra-panel/
 python3 "$here/settings.py" >libra-panel/settings.h
 make M="$PWD/libra-panel" modules

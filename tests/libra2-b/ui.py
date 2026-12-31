@@ -33,6 +33,16 @@ def exercise(path, ram, kernel, module):
     assert log.count(b'UI FRAME dark=') >= 3
     assert b'Launcher running' in log and b'busy=0 stopped=1 fault=0' in log
     assert b'portrait 1264x1680' in log and b'touch axes x 0..1700 y 0..1300' in log
-    for stage in (b'setup: step 1 of 7, welcome', b'setup: skipped', b'home: the page',
-                  b'settings: the page', b'home: the page', b'stopped /usr/bin/libra2-launcher2'):
+    stages = [b'setup: step 1 of 7, welcome', b'setup: skipped', b'home: the page',
+              b'settings: the page']
+    if (path/'light.cpio.gz').exists():
+        assert b'LM3630A calibrated interface bound=true' in log
+        assert b'libra-b: page up' in log and b'libra-b: page down' in log
+        for expected in [b'LIGHT request 20 0', b'LIGHT request 20 100',
+                         b'LIGHT request 50 100', b'LIGHT request 50 50', b'LIGHT request 50 0', b'LIGHT request 0 0']:
+            assert expected in log, expected
+        stages.append(b'frontlight: the page')
+    else:
+        stages.append(b'home: the page')
+    for stage in stages + [b'stopped /usr/bin/libra2-launcher2']:
         log = log[log.index(stage) + len(stage):]

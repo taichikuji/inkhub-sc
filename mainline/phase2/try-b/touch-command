@@ -1,10 +1,12 @@
 #!/bin/sh
 set -eu
 state=/sys/class/misc/fb0/state
+lamp=/sys/bus/i2c/devices/0-0036/state
 case "${SSH_ORIGINAL_COMMAND:-}" in
     ui) [ -x /bin/ui-start ] || exit 1 ;;
     ui-status)
         cat "$state"
+        if [ -e "$lamp" ]; then cat "$lamp"; fi
         [ -s /tmp/ui.pid ] && kill -0 "$(cat /tmp/ui.pid)" && echo 'Launcher running'
         exit ;;
     stop) [ -e "$state" ] || exit 1 ;;
@@ -21,6 +23,10 @@ mkdir /tmp/panel-busy || { echo "Command in progress" >&2; exit 1; }
 trap 'busybox rmdir /tmp/panel-busy' EXIT
 case "$SSH_ORIGINAL_COMMAND" in
     stop|reboot)
+        if [ -e "$lamp" ]; then
+            echo stop >"$lamp"
+            cat "$lamp"
+        fi
         if [ -e "$state" ]; then
             echo stop >"$state"
             cat "$state"
@@ -46,7 +52,9 @@ match 1024 2 /etc/hw
 match 1030 256 /etc/catalogue
 match 14335 20481 /etc/wave
 if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
-    dd if=/dev/mmcblk0 bs=512 skip=1286 count=250 2>/dev/null | check-stock
+    check=
+    if [ -x /bin/light-table ]; then check=light; fi
+    dd if=/dev/mmcblk0 bs=512 skip=1286 count=250 2>/dev/null | check-stock $check
     path=/sys/bus/platform/drivers/libra-panel/20f4000.epdc/refresh
     if [ "$SSH_ORIGINAL_COMMAND" = refresh ]; then
         [ -f /tmp/power-ok ] && [ -e "$path" ] || { echo 'Run power first' >&2; exit 1; }
@@ -63,6 +71,12 @@ if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
         digest=$(sha256sum "/lib/firmware/b-$part")
         [ "${digest%% *}" = "$(cat "/etc/$part")" ]
     done
+    if [ "$check" = light ]; then
+        dd if=/dev/mmcblk0 bs=512 skip=1030 count=256 of=/lib/firmware/b-catalogue 2>/dev/null
+        digest=$(sha256sum /lib/firmware/b-catalogue)
+        [ "${digest%% *}" = "$(cat /etc/catalogue)" ]
+        light-table >/lib/firmware/b-light
+    fi
 fi
 if [ ! -d /sys/module/i2c_imx ]; then
     busybox insmod /i2c-imx.ko
@@ -84,6 +98,14 @@ while [ "$n" -lt 8 ]; do
                 [ "$(cat "$node/device/id/vendor")" = 04f3 ] || continue
                 if [ "$SSH_ORIGINAL_COMMAND" = ui ]; then
                     busybox insmod /libra_panel.ko
+                    if [ -x /bin/light-table ]; then
+                        busybox insmod /libra_light.ko
+                        [ -c /dev/inkhub-light ] && [ -e "$lamp" ] || {
+                            echo 'Light probe failed, collect logs and reboot' >&2
+                            exit 1
+                        }
+                        cat "$lamp"
+                    fi
                     /bin/ui-start "/dev/input/${node##*/}"
                     echo 'UI started. Wait for Welcome, then check ui-status.'
                 else

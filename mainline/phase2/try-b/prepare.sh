@@ -14,7 +14,7 @@ dtb=imx6sll-kobo-libra2-b.dtb
 : >"$work/extra"
 case "${2:-try}" in
     try) ;;
-    touch|panel|ui)
+    touch|panel|ui|light)
         test "$#" -eq 3
         python3 -B profile_b.py load "$3" "$work/key" "$work"
         kernel=zImage.touch

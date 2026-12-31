@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|light] [light binary directory]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -7,7 +7,9 @@ kernel=$(realpath "$1")
 mkdir "$2"
 out=$(realpath "$2")
 touch_tree=
+light=
 if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
+if [ "${5:-}" = light ]; then light=$(realpath "$6"); fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cache=${3:-$work}
@@ -88,7 +90,7 @@ bin/touch-events file mode=0755 src=touch-events
 i2c-imx.ko file mode=0400 src=$touch_tree/drivers/i2c/busses/i2c-imx.ko
 SPEC
     python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/touch.cpio.gz"
-    if [ "${5:-}" = panel ] || [ "${5:-}" = ui ]; then
+    if [ "${5:-}" = panel ] || [ "${5:-}" = ui ] || [ "${5:-}" = light ]; then
         cp "$touch_tree/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b-panel.dtb" "$out/"
         fdt=$touch_tree/scripts/dtc/libfdt
         "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -static-libgcc -s \
@@ -102,9 +104,9 @@ libra_panel.ko file mode=0400 src=$touch_tree/libra-panel/libra_panel.ko
 bin/check-stock file mode=0755 src=check-stock
 SPEC
         python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/panel.cpio.gz"
-        if [ "$5" = ui ]; then
-            cp "$touch_tree/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b-ui.dtb" "$out/"
-            bash "$here/launcher.sh" "$cache" "$out" "$repo"
+        if [ "$5" = ui ] || [ "$5" = light ]; then
+            cp "$touch_tree/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b-$5.dtb" "$out/"
+            bash "$here/launcher.sh" "$cache" "$out" "$repo" "${light:-}"
             echo 'inkhub:x:1000:1000:InkHub:/tmp/inkhub:/bin/false' >>passwd
             echo 'inkhub:x:1000:' >>group
             printf 'usr\netc\n' >>dirs
@@ -116,7 +118,13 @@ usr/bin dir mode=0755
 usr/bin/libra2-launcher2 file mode=0755 src=launcher
 bin/ui-start file mode=0755 src=$here/ui-start
 SPEC
-            python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/ui.cpio.gz"
+            if [ "$5" = light ]; then
+                cat >>extra <<SPEC
+libra_light.ko file mode=0400 src=$touch_tree/libra-panel/libra_light.ko
+bin/light-table file mode=0700 src=$light/light-table
+SPEC
+            fi
+            python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/$5.cpio.gz"
         fi
     fi
 fi

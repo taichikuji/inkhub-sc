@@ -1,7 +1,7 @@
 #!/bin/sh
 # Start this before connecting the powered-off reader. No fastboot writes.
 set -eu
-case "${1:-}" in system|personal|touch|panel|ui|try) ;; *) exit 2 ;; esac
+case "${1:-}" in system|personal|touch|panel|ui|light|try) ;; *) exit 2 ;; esac
 image=$1.img
 test -s "$image"
 PATH="$PATH:$HOME/Documents/projects/inkhub-testing/platform-tools"

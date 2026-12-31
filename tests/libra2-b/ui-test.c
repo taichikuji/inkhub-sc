@@ -13,6 +13,40 @@ static struct device *root;
 static struct ui_fb test;
 static struct input_dev *touch;
 
+static struct input_dev *keys;
+
+static ssize_t test_write(struct file *file, const char __user *data,
+			  size_t count, loff_t *offset)
+{
+	u8 v[2];
+
+	if (count != 2 || copy_from_user(v, data, 2) || v[0] > 100 || v[1] > 100)
+		return -EINVAL;
+	pr_info("LIGHT request %u %u\n", v[0], v[1]);
+	return count;
+}
+
+static const struct file_operations light_ops = {
+	.owner = THIS_MODULE, .write = test_write,
+};
+static struct miscdevice light = {
+	.name = "inkhub-light", .minor = MISC_DYNAMIC_MINOR,
+	.mode = 0600, .fops = &light_ops,
+};
+
+static ssize_t page_store(struct device *d, struct device_attribute *a, const char *s, size_t n)
+{
+	int code = s[0] == 'u' ? KEY_F23 : KEY_F24;
+
+	input_report_key(keys, code, 1);
+	input_sync(keys);
+	msleep(80);
+	input_report_key(keys, code, 0);
+	input_sync(keys);
+	return n;
+}
+static DEVICE_ATTR_WO(page);
+
 static int render(struct ui_fb *fb)
 {
 	int i, dark = 0, light = 0;
@@ -58,6 +92,15 @@ static int __init test_start(void)
 	input_set_abs_params(touch, ABS_MT_POSITION_Y, 0, 1300, 0, 0);
 	if (input_mt_init_slots(touch, 2, INPUT_MT_DIRECT) ||
 	    input_register_device(touch) || device_create_file(root, &dev_attr_tap))
+		return -EIO;
+	keys = devm_input_allocate_device(root);
+	if (!keys)
+		return -ENOMEM;
+	keys->name = "gpio-keys";
+	input_set_capability(keys, EV_KEY, KEY_F23);
+	input_set_capability(keys, EV_KEY, KEY_F24);
+	if (input_register_device(keys) || device_create_file(root, &dev_attr_page) ||
+	    misc_register(&light))
 		return -EIO;
 	return ui_register(root, &test, render);
 }

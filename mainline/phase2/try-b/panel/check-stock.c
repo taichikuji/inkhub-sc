@@ -48,7 +48,26 @@ static void active_pad(int bus)
 	require(found == 1, "unique PGOOD pad");
 }
 
-int main(void)
+static void light_pins(void)
+{
+	int n = fdt_node_offset_by_compatible(dt, -1, "ti,lm3630a_bl");
+	const fdt32_t *g;
+
+	require(n > 0 && fdt32_to_cpu(*cells(n, "reg", 1)) == 0x36 &&
+		fdt32_to_cpu(*cells(fdt_parent_offset(dt, n), "reg", 2)) == 0x21a0000,
+		"LM3630A address");
+	g = cells(n, "gpios", 3);
+	require(fdt32_to_cpu(*cells(fdt_node_offset_by_phandle(dt, fdt32_to_cpu(g[0])),
+				    "reg", 2)) == 0x20a0000 &&
+		fdt32_to_cpu(g[1]) == 10 && !g[2], "HWEN");
+	g = cells(n, "pwron", 3);
+	require(fdt32_to_cpu(*cells(fdt_node_offset_by_phandle(dt, fdt32_to_cpu(g[0])),
+				    "reg", 2)) == 0x20ac000 &&
+		fdt32_to_cpu(g[1]) == 13 && !g[2], "FL_POWER_ON");
+	puts("Stock LM3630A bus and pins verified");
+}
+
+int main(int argc, char **argv)
 {
 	static const struct { const char *name; unsigned int value; } fields[] = {
 		{"on_delay1", 2}, {"on_delay2", 2}, {"on_delay3", 2}, {"on_delay4", 2},
@@ -62,6 +81,8 @@ int main(void)
 
 	require(fread(dt, 1, sizeof(dt), stdin) == sizeof(dt) && !fdt_check_header(dt)
 		&& fdt_totalsize(dt) <= sizeof(dt), "DT slot");
+	if (argc == 2 && !strcmp(argv[1], "light"))
+		light_pins();
 	sy = fdt_node_offset_by_compatible(dt, -1, "Silergy,sy7636");
 	require(sy > 0 && fdt32_to_cpu(*cells(sy, "reg", 1)) == 0x62, "SY7636");
 	bus = fdt_parent_offset(dt, sy);

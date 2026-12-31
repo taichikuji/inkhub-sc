@@ -35,7 +35,9 @@ with tempfile.TemporaryDirectory() as tmp:
     rec = path/'record'
     rec.write_text(json.dumps([SCHEMA, values, sig.decode()]))
     rec.chmod(0o600)
-    mode = 'ui' if len(sys.argv) == 5 else 'panel'
+    mode = 'panel'
+    if len(sys.argv) == 5:
+        mode = 'light' if (bundle/'light.cpio.gz').exists() else 'ui'
     cmd = ['sh', 'prepare.sh', './owner.pub', mode, 'record']
     sp.run(cmd, check=True, cwd=tmp)
     image = (path/f'{mode}.img').read_bytes()
@@ -48,7 +50,19 @@ with tempfile.TemporaryDirectory() as tmp:
     epdc = next(v for n, v in nodes.items() if n.endswith('/epdc@20f4000'))
     assert epdc['compatible'] == b'inkhub,libra2-b-panel-test\0'
     assert epdc['status'] == b'okay\0'
-    for name in ['pmic@62', 'pmic@32', 'backlight@36', 'regulator-epd-in', 'regulator-light']:
+    if mode == 'light':
+        lm = next(v for n, v in nodes.items() if n.endswith('/backlight@36'))
+        assert lm['compatible'] == b'inkhub,libra2-b-light\0' and lm['status'] == b'okay\0'
+        assert lm['power-gpios'][4:] == struct.pack('>II', 13, 0)
+        assert lm['enable-gpios'][4:] == struct.pack('>II', 10, 0)
+        assert nodes['/gpio-keys']['status'] == b'okay\0'
+        assert {k for k in nodes if k.startswith('/gpio-keys/')} == {
+            '/gpio-keys/key-pageup', '/gpio-keys/key-pagedown'}
+        for key, code in [('pageup', 193), ('pagedown', 194)]:
+            assert nodes['/gpio-keys/key-'+key]['linux,code'] == struct.pack('>I', code)
+    else:
+        assert next(v for n, v in nodes.items() if n.endswith('/backlight@36'))['status'] == b'disabled\0'
+    for name in ['pmic@62', 'pmic@32', 'regulator-epd-in', 'regulator-light']:
         assert next(v for n, v in nodes.items() if n.endswith('/'+name))['status'] == b'disabled\0'
     refs = {v['phandle']: v for v in nodes.values() if 'phandle' in v}
     for key, pin in [('pgood', 13), ('pwrall', 14), ('enable', 8), ('vcom', 3)]:
@@ -69,11 +83,20 @@ with tempfile.TemporaryDirectory() as tmp:
                  ('gpio_pmic_powerup = <&gpio2 8', 'gpio_pmic_powerup = <&gpio2 7')]:
         result = sp.run(['qemu-arm', '-L', sys.argv[2], arm], input=stock(fixture.replace(a, b)))
         assert result.returncode == (1 if a else 0)
-    assert ('inkhub,ram-ui' in epdc) == (mode == 'ui')
-    if mode == 'ui':
+    assert ('inkhub,ram-ui' in epdc) == (mode != 'panel')
+    if mode == 'light':
+        assert b'depends=\0' in files['libra_light.ko']
+        for a, b in [('', ''), ('gpio2 10 0', 'gpio2 11 0'), ('gpio5 13 0', 'gpio5 13 1')]:
+            result = sp.run(['qemu-arm', '-L', sys.argv[2], arm, 'light'],
+                            input=stock(fixture.replace(a, b)))
+            assert result.returncode == (1 if a else 0)
+        from light import check
+        check(path, files['bin/light-table'])
+    if mode != 'panel':
         from ui import exercise
         assert 'bin/ui-start' in files
-        assert hashlib.sha256(files['usr/bin/libra2-launcher2']).hexdigest() == (
-            '88798623a5542d9618bf5010236a3d2b70c54e799e0d285905bd10ba6fbad612')
+        if mode == 'ui':
+            assert hashlib.sha256(files['usr/bin/libra2-launcher2']).hexdigest() == (
+                '88798623a5542d9618bf5010236a3d2b70c54e799e0d285905bd10ba6fbad612')
         exercise(path, image[start:start+r], *sys.argv[3:])
     print(mode, 'image and ARM guard OK:', len(image), 'bytes')
