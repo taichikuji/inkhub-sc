@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** stock hardware characterized; implementation and physical acceptance pending.  
+**Status:** USB-only RAM candidate built. No physical acceptance or installation.
 **Evidence date:** 2026-12-31.  
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -8,7 +8,7 @@
 
 Build a complete, stable, independent personal port of InkHub for **E70K10B0x00**, retaining all available InkHub features and the original supported hardware profile. No commercial release is planned. Respect upstream licenses and notices, work in the fork, and reuse existing mechanisms where they fit. Further Kobo models can be considered after this port works; different device families such as Kindle require their own hardware, boot and recovery investigation.
 
-This document is the current implementation specification, not an installation guide. No firmware or application code is changed by it. A previous RAM experiment demonstrated display and touch only; it does not establish acceptance of the revised kernel or remaining features.
+The local procedure below is for temporary RAM boot only. A previous RAM experiment demonstrated display and touch only; it does not establish acceptance of the revised kernel or remaining features.
 
 ## Hardware identity and evidence
 
@@ -153,7 +153,20 @@ Maintain the existing supported BD71828/AW99703/JD9930 hardware configuration an
 - [Kernel config](../mainline/config/libra2.fragment)
 - [Launcher sysfs access](../mainline/src/libra2-launcher2/libra2-ui/src/sysfs.rs)
 
-Prepare reproducible builds and offline regression tests for existing and new profiles. Report measurements, unsupported functionality and physical-test requirements honestly. QEMU/host checks complement but do not replace device testing.
+Build on Linux with ARM hard-float GCC 14, binutils, bc, flex, bison, m4, dtc, libssl-dev, make, xz, dpkg-deb, Python 3, OpenSSH and curl. Use fresh output directories. The scripts use the pinned Git archive, its embedded commit, the project patch series except 0062 (references the suspend-only gSleep_Mode_Suspend from gpio_keys_shutdown), and SHA-256 locked Debian armhf packages. The original build retains 0062. The USB kernel keeps the boot clock and omits suspend, mass storage, graphics and radios. Its two board DTBs are compared offline. Only B is bundled.
+
+```sh
+pin=$(awk '$1=="kernel" {print $2}' mainline/sources.lock)
+curl -fL "https://codeload.github.com/akemnade/linux/tar.gz/$pin" -o linux.tar.gz
+bash mainline/phase2/try-b/kernel.sh linux.tar.gz /tmp/ink-kernel
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-usb
+python3 tests/libra2-b/images.py /tmp/libra2-b-usb
+python3 tests/libra2-b/stock.py
+python3 tests/libra2-b/probe.py
+```
+
+The optional integration test runs with QEMU 10 and host dropbearconvert. Pass `python3 tests/libra2-b/qemu.py ROOT BUNDLE` an extracted Debian trixie armhf root with linux-image-6.12.117+deb13-armmp, iproute2, dropbear-bin and dependencies. A separate test init runs the gate fixtures, S05, dummy_hcd, cdc_ether and a client in another network namespace. It retrieves logs twice across UDC unbind/rebind. This exercises the packaged ARM userspace with a different kernel, simulated host controller and synthetic identity. It cannot verify the production init, MMC path, ci_hdrc or Kobo bootloader.
+ Report measurements, unsupported functionality and physical-test requirements honestly. QEMU/host checks complement but do not replace device testing.
 
 ### Local, reversible test path (Try)
 
@@ -165,7 +178,48 @@ Provide a documented local **Try** path for macOS/Linux using the existing fastb
 - Use the existing [USB gadget script](../mainline/rootfs/etc/init.d/S05libra2-usbgadget) and [RAM boot gate](../mainline/phase2/backup/ram-boot-gate). The existing [backup init](../mainline/phase2/backup/init) documents the intended sequence: RAM gate, board gate, USB lifeline, display, then backup. Test behavior, not just scripts or fake configfs.
 - Only then validate display, touch, brightness/warmth (including off and the stock mapping above), all inputs, battery/charging, RTC, suspend/resume and shutdown, Wi-Fi, Bluetooth, USB storage where appropriate, plus all existing InkHub apps and workflows. Record concrete real-hardware outcomes and regressions.
 
-Keep repeatable launch workflows local, without depending on the upstream web installation service.
+#### Owner procedure (macOS or Linux)
+
+Use only the USB candidate on the characterized E70K10B. Do not use the installed-root ramboot tool, upstream installer, bootenv patches or any flash command. Charge in Nickel first. Use a direct data cable, no hub, with other fastboot devices disconnected. Check that the host has no competing route for 192.168.2.0/24. Install Android platform-tools, Python 3 and OpenSSH. Verify the archive SHA-256 against the handoff before extracting it. In a fresh private directory run
+
+```sh
+tar -xzf libra2-b-usb.tar.gz
+cd libra2-b-usb
+shasum -a 256 -c SHA256SUMS     # Linux can use sha256sum -c SHA256SUMS
+umask 077
+ssh-keygen -t ed25519 -f ./owner
+sh prepare.sh ./owner.pub
+```
+
+Only the public key enters the RAM image. Stop on any error. Fully power off, hold the **top page button**, tap power briefly and release power immediately. Keep holding only the page button for the first seconds. **Never hold power and a page key together** (factory reset). Release the page key before testing.
+
+```sh
+fastboot devices
+fastboot getvar max-download-size
+# Proceed only for one reader and 0x19000000
+fastboot boot try.img
+```
+
+If absent after 40 seconds, disconnect and return to normal boot. After Booting OKAY expect a static screen and USB 1d6b:0104, ECM only. No disk should appear. Use `ip -br link` on Linux or `networksetup -listallhardwareports` on macOS to identify the new interface (host address de:ad:be:ef:04:17). Replace IFACE below with its name. Run only the matching line.
+
+```sh
+sudo ip address replace 192.168.2.1/24 dev IFACE && sudo ip link set IFACE up  # Linux
+sudo ifconfig IFACE inet 192.168.2.1 netmask 255.255.255.0 up                  # macOS
+```
+
+The host key is generated in RAM. Trust first use only on this direct link. Keep try.hosts through reconnect. For another cold RAM boot use a fresh known-hosts file. No password, forwarding or interactive shell.
+
+```sh
+kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=./try.hosts -i ./owner root@192.168.2.2 "$@"; }
+kobo status
+kobo logs > boot-private.log
+# Unplug, reconnect, identify the interface and reapply its address.
+kobo status
+kobo logs > reconnect-private.log
+kobo reboot
+```
+
+Require configured UDC, ro=1 on disk and all partitions, both gates passed and no card mount. Keep logs private. Disconnect after reboot and verify Nickel, books and annotations. On timeout, unexpected storage or errors, stop, disconnect and hold **power alone** until off, then start normally. A failed gate requests reboot. Report phase, host OS, USB enumeration, SSH/reconnect and Nickel result without identifiers. This build cannot demonstrate charging, battery safety, display or radio operation.
 
 ### Stock backup, restore and installation gate
 
@@ -179,7 +233,18 @@ Our requirements:
 - Provide simple local **Backup** and **Restore stock** workflows that work independently of an installed InkHub boot. Keep a second copy off the Kobo, a manifest/checksums and verified recovery instructions. Validate backup completeness, restore compatibility for the same device, and a synthetic restore test before using any real target. Keep the original backup immutable and private. Do not label image restoration as complete until recovery and personal-data expectations are clear.
 - Full real-device compatibility and backup/restore acceptance must both pass before any destructive installer action. Installation and restoration write to the real device only with separate explicit owner approval; no unattended flashing or installation. A test failure returns to Nickel.
 
+#### Host copy and recovery rehearsal
+
+After USB acceptance only, use the same local flow with `sh prepare.sh owner.pub system` and `fastboot boot system.img`. Confirm the fresh SSH host key with status, then run `python3 stock.py system PRIVATE_OS --key owner` and reboot. Repeat separately with `personal`, `personal.img` and `python3 stock.py personal PRIVATE_DATA --key owner` for the whole FAT partition, including unused bytes. This can require card-sized free space. Neither export is enabled in try.img.
+
+Copy the entire private folder to a second independent drive. Keep both copies encrypted and offline. Verify each with `python3 stock.py verify FOLDER`. Preserve the manifest separately against tampering. The host checks upstream geometry, source SHA-256 from a second read, decompressed length and hash. The system head contains private device data. P1 retains the original Bluetooth files untouched. Audit them separately with the upstream installer/harvest-bt-firmware.sh on a private decompressed P1 before considering installation. An unknown firmware hash requires investigation.
+
+For a disposable same-unit regular image, run `python3 stock.py restore-image PRIVATE_OS --source card.img --output restored.img`. This creates a new file, checks the serial sector fingerprint, HWCONFIG and layout, verifies all restored regions and compares the entire tail starting at P3. Requires the source image to retain its original identity and partition table. No block-device writer is provided. If the partition table or identity is damaged, stop for supervised recovery. The existing factory reset erases personal data and the on-card backup. It does not restore this archive. There is no approved B installer.
+
 ### Artifact efficiency
+
+The USB candidate uses a 3,931,672-byte LZMA zImage, 21,405-byte DTB and gzip initramfs (2,591,545 bytes from 4,438,996 before adding a key). The resulting Android image is 6,549,504 bytes with an Ed25519 key. No filesystem image or swap is included. Physical boot time remains unmeasured.
+
 
 Apply the same measured resource discipline used in Flip: distribution images, RAM test artifacts, and stock backups should be as small as possible **without losing information needed for boot or restoration**. Choose reproducible lossless compression, compare size/build/boot costs and document the result. In new images, avoid shipping transient swap contents or large preallocated empty regions; if swap is genuinely needed, initialize it at runtime or via the existing image layout. Use sparse/zero-filled regions only when demonstrably disposable and only on newly generated artifacts. On stock backups, do not assume free space contains zeroes, zero the user's storage, or omit any device-specific boot/recovery region to save space. A compact system backup with separate personal data need not be a full 32 GB disk image.
 
@@ -192,6 +257,16 @@ Add a small, production-quality, read-only hardware discovery script: one docume
 - Include a short optional frontlight sampling procedure with the stock UI (off, low/mid/high brightness at cool/warm, approximate neutral) instead of writing raw hardware registers. Record channel warmth and actual observed brightness; distinguish driver readings from measured optical output.
 - Produce a compact report and optional private raw DTB archive. Validate against captured fixtures and handle absent sysfs paths gracefully.
 - Support stock Kobo variants, such as a future Clara, only after the device owner's consent. Do not assume the same SoC, bootloader, storage layout or PMIC. New support should be an evidence-backed profile, using existing board guards and per-device configuration, not a variant guessed from its marketing name. Document binding translation and tests still requiring an actual device. A probe reduces discovery work; it cannot guarantee a one-shot port to new silicon or prove safe charging, suspend, or display power sequencing.
+
+#### Nickel owner workflow
+
+Preview with `sh /mnt/onboard/.adds/kobo-probe.sh`. With consent, place the script there and add only this line to a temporary NickelMenu file under .adds/nm/
+
+```text
+menu_item :main :Hardware report :cmd_output :60 :/bin/sh /mnt/onboard/.adds/kobo-probe.sh --collect /mnt/onboard/.adds/probe-01
+```
+
+Use a new directory per run. Success creates report.tsv (schema inkhub.kobo/1, tab-separated path and value) and nodes.txt when available. Inspect both locally. Missing fields are unavailable. Only for a known Libra 2 replace --collect with --libra2 to allow a gated NTX sector read. For light samples use e.g. `--sample /mnt/onboard/.adds/light-01 centre` after adjusting Nickel, recording off and 20/50/100 at cold, warm and approximate centre. Associate each folder with its UI percentage. Readings are driver codes. Optional --private-tree attempts a private FDT copy and refuses known sensitive property names. It is not a sanitizer. Never publish binary trees or unattended reports. Keep any necessary private material offline, remove only these output folders, the script and the temporary menu file, then restart Nickel.
 
 ## Acceptance checklist (execution order)
 
