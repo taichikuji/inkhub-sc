@@ -56,6 +56,10 @@ with tempfile.TemporaryDirectory() as tmp:
             fw.extend(body)
         f.seek(1030*512)
         f.write(fw)
+        if '--bundle' in sys.argv:
+            from touch import fixture
+            f.seek(1286*512)
+            f.write(fixture())
         f.seek(14336*512-16)
         f.write(bytes.fromhex('fff5afff78563412')+struct.pack('<II', 512, 0))
         f.write(b'fixture waveform')
@@ -94,6 +98,18 @@ with open({str(disk)!r},'rb') as f:
         assert r.returncode != 0 and 'centre observations match' in r.stdout, r
         assert 'does not carry the Realtek blobs' in r.stderr, r
         print('VCOM, waveform, LM3630A passed, missing Bluetooth rejected')
+    copy = path/'verified-copy'
+    stock.copy_archive(archive, copy)
+    assert (archive/'manifest.json').read_bytes() == (copy/'manifest.json').read_bytes()
+    refuse(stock.copy_archive, archive, copy)
+    if '--bundle' in sys.argv:
+        from touch import verify_image
+        verify_image(Path(sys.argv[sys.argv.index('--bundle')+1]), archive, copy)
+    copy.chmod(0o700)
+    (copy/'p1.gz').chmod(0o600)
+    with (copy/'p1.gz').open('ab') as extra:
+        extra.write(bytes(10))
+    refuse(stock.check, copy)
     stock.backup(user, 'personal', ssh)
     assert set(stock.check(user)['parts']) == {'p3'}
     refuse(stock.restore, user, disk, out)

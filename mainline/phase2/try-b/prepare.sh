@@ -9,8 +9,21 @@ awk 'NR!=1 || $1!="ssh-ed25519" || NF<2 {exit 1} {print $1,$2}' "$1" >"$work/key
 test -s "$work/key"
 printf 'root\nroot/.ssh\n' >"$work/dirs"
 echo "root/.ssh/authorized_keys file mode=0600 src=$work/key" >"$work/spec"
+kernel=zImage
+dtb=imx6sll-kobo-libra2-b.dtb
+: >"$work/extra"
 case "${2:-try}" in
     try) ;;
+    touch)
+        test "$#" -eq 4
+        python3 -B inspect_stock.py "$3" "$4" "$work"
+        kernel=zImage.touch
+        dtb=imx6sll-kobo-libra2-b-touch.dtb
+        cp touch.cpio.gz "$work/extra"
+        echo etc >>"$work/dirs"
+        for name in unit stock-dtb; do
+            echo "etc/$name file mode=0400 src=$work/$name" >>"$work/spec"
+        done ;;
     system|personal)
         echo "$2" >"$work/mode"
         echo etc >>"$work/dirs"
@@ -18,14 +31,13 @@ case "${2:-try}" in
     *) exit 1 ;;
 esac
 python3 mkcpio.py from-spec "$work/spec" --provided "$work/dirs" -o "$work/key.cpio.gz"
-cat base.cpio.gz "$work/key.cpio.gz" >"$work/ram.gz"
+cat base.cpio.gz "$work/extra" "$work/key.cpio.gz" >"$work/ram.gz"
 . ./fastboot.conf
 . ./backup.conf
-dtb=imx6sll-kobo-libra2-b.dtb
-test $((FASTBOOT_KERNEL_ADDR + $(wc -c <zImage))) -lt $((FASTBOOT_SECOND_ADDR))
+test $((FASTBOOT_KERNEL_ADDR + $(wc -c <"$kernel"))) -lt $((FASTBOOT_SECOND_ADDR))
 test $((FASTBOOT_SECOND_ADDR + $(wc -c <"$dtb"))) -lt $((BACKUP_RAMDISK_ADDR))
 test $((BACKUP_RAMDISK_ADDR + $(wc -c <"$work/ram.gz"))) -lt $((BACKUP_CEILING))
-python3 mkbootimg.py --kernel zImage --ramdisk "$work/ram.gz" --second "$dtb" \
+python3 mkbootimg.py --kernel "$kernel" --ramdisk "$work/ram.gz" --second "$dtb" \
     --cmdline "$BACKUP_CMDLINE" --name libra2-b-try --page-size "$FASTBOOT_PAGE_SIZE" \
     --kernel-addr "$FASTBOOT_KERNEL_ADDR" --ramdisk-addr "$BACKUP_RAMDISK_ADDR" \
     --second-addr "$FASTBOOT_SECOND_ADDR" --tags-addr "$FASTBOOT_TAGS_ADDR" -o "$work/try.img"

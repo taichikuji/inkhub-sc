@@ -1,0 +1,38 @@
+"""Simulate fastboot responses. The only possible operation is RAM boot."""
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+script = Path(__file__).resolve().parents[2]/'mainline/phase2/try-b/boot-ram.sh'
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    (path/'system.img').write_bytes(b'test')
+    fastboot = path/'fastboot'
+    fastboot.write_text('''#!/bin/sh
+echo "$*" >>calls
+case "$*" in
+    "getvar max-download-size") echo "max-download-size: $LIMIT" >&2 ;;
+    devices) printf '%s\\n' "$DEVICES" ;;
+    "-s fixture boot system.img") exit 0 ;;
+    *) exit 99 ;;
+esac
+''')
+    fastboot.chmod(0o700)
+    for mode, devices, limit, ok in [
+        ('system', 'fixture fastboot', '0x19000000', True),
+        ('system', 'fixture fastboot', '0x19000001', False),
+        ('system', 'fixture fastboot\nextra fastboot', '0x19000000', False),
+        ('system', '', '0x19000000', False),
+        ('install', 'fixture fastboot', '0x19000000', False),
+    ]:
+        (path/'calls').write_text('')
+        result = subprocess.run(['sh', script, mode], cwd=tmp, capture_output=True,
+                                env=dict(os.environ, PATH=tmp+':/usr/bin:/bin',
+                                         LIMIT=limit, DEVICES=devices))
+        assert (result.returncode == 0) == ok
+        calls = (path/'calls').read_text().splitlines()
+        assert all(c in ['getvar max-download-size', 'devices'] for c in (calls[:-1] if ok else calls))
+        if ok:
+            assert calls[-1] == '-s fixture boot system.img'
+print('fastboot command guard OK')

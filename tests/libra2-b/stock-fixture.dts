@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-2.0
+// Synthetic subset of the published B00 bindings. No per-unit data.
+/dts-v1/;
+/ {
+	compatible = "fsl,imx6sll";
+	#address-cells = <1>;
+	#size-cells = <1>;
+	gpio2: gpio@20a0000 { reg = <0x20a0000 0x4000>; gpio-controller; #gpio-cells = <2>; };
+	gpio3: gpio@20a4000 { reg = <0x20a4000 0x4000>; gpio-controller; #gpio-cells = <2>; };
+	gpio4: gpio@20a8000 { reg = <0x20a8000 0x4000>; gpio-controller; #gpio-cells = <2>; };
+	gpio5: gpio@20ac000 { reg = <0x20ac000 0x4000>; gpio-controller; #gpio-cells = <2>; };
+	cpu { device_type = "cpu"; arm-supply = <&dc5>; soc-supply = <&dc2>; };
+	i2c@21a0000 {
+		reg = <0x21a0000 0x4000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		lm@36 {
+			reg = <0x36>;
+			compatible = "ti,lm3630a_bl";
+			gpios = <&gpio2 10 0>;
+			pwron = <&gpio5 13 0>;
+		};
+	};
+	i2c@21a4000 {
+		reg = <0x21a4000 0x4000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		touch@10 {
+			reg = <0x10>;
+			compatible = "elan,ekth3500";
+			gpio_intr = <&gpio4 24 0>;
+			gpio_elan_rst = <&gpio4 18 0>;
+		};
+		sy@62 {
+			reg = <0x62>;
+			compatible = "Silergy,sy7636";
+			gpio_pmic_pwrgood = <&gpio2 13 0>;
+			gpio_pmic_vcom_ctrl = <&gpio2 3 0>;
+			gpio_pmic_powerup = <&gpio2 8 0>;
+			gpio_pmic_pwrall = <&gpio2 14 0>;
+		};
+	};
+	i2c@21a8000 {
+		reg = <0x21a8000 0x4000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pmic@32 {
+			reg = <0x32>;
+			compatible = "ricoh,ricoh619";
+			gpios = <&gpio4 19 1>;
+			gpio_chg = <&gpio4 20 1>;
+			gpio_bat_low = <&gpio3 28 1>;
+			dc2: dcdc2 { regulator-name = "DC2"; };
+			dc5: dcdc5 { regulator-name = "DC5"; };
+		};
+	};
+};

@@ -9,6 +9,8 @@ fn main() -> io::Result<()> {
     io::stdin().read_exact(&mut prefix)?;
     let table = libra2_b::Calibration::parse(&prefix)
         .ok_or_else(|| io::Error::other("unrecognized E70K10B light calibration"))?;
+    let (rows, current, cutoff) = table.mainline_differences();
+    println!("{rows} rows. Bank samples differing from fixed current: {current}, below cutoff: {cutoff}");
     // Emit no firmware, hardware IDs or per-unit current selectors.
     for warmth in [0, 100] {
         for percent in [0, 20, 50, 100] {

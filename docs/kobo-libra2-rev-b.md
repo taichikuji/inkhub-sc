@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** USB-only RAM candidate built. No physical acceptance or installation.
+**Status:** USB RAM lifeline accepted on one E70K10B0x00. Stock recovery and touch Try pending physical acceptance. No installation.
 **Evidence date:** 2026-12-31.  
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -134,7 +134,7 @@ The stock DT describes **both** `ti,tps6518x` at `0x68` and `Silergy,sy7636` at 
 
 The pinned kernel includes `MFD_SY7636A` and `REGULATOR_SY7636A`. Validate the vendor-to-mainline binding, EPDC supply links, power sequencing and per-device calibration rather than assuming it is safe because SY7636A support is present.
 
-The SY7636A driver in this pin provides get_voltage and ONOFF on a single VCOM regulator. Patch 0019 requires a programmable linear regulator plus DISPLAY and V3P3. The vendor SY7636_SET_VCOM_MV macro places selector bit 8 in bit 7 of the high register. The pinned reader shifts that register left eight and masks to nine bits, effectively taking bit 0. Check the actual silicon and register semantics before adding a setter. Never use a global fallback or alias three supplies onto one output.
+The SY7636A driver in this pin provides get_voltage and ONOFF on a single VCOM regulator. Patch 0019 requires a programmable linear regulator plus DISPLAY and V3P3. The vendor SY7636_SET_VCOM_MV macro places selector bit 8 in bit 7 of the high register. The pinned reader shifts that register left eight and masks to nine bits, effectively taking bit 0. Kobo's sy7636.h assigns bits 0–4 to VDDH_EXT. With this unit's measured selector 147, the decoders agree only if the low bit of VDDH_EXT is clear. The offline check compares both interpretations without register access. Even agreement at one point cannot validate the encoding. The pinned driver also writes zero to the power-on delay register where the B00 source has four delay selectors. Check the actual silicon and register semantics before adding a setter. Never use a global fallback or alias three supplies onto one output.
 
 ## Other observed hardware and software
 
@@ -169,9 +169,13 @@ Build on Linux with ARM hard-float GCC 14, binutils, bc, flex, bison, m4, dtc, l
 pin=$(awk '$1=="kernel" {print $2}' mainline/sources.lock)
 curl -fL "https://codeload.github.com/akemnade/linux/tar.gz/$pin" -o linux.tar.gz
 bash mainline/phase2/try-b/kernel.sh linux.tar.gz /tmp/ink-kernel
-bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-usb
-python3 tests/libra2-b/images.py /tmp/libra2-b-usb
-python3 tests/libra2-b/stock.py
+cp -a /tmp/ink-kernel /tmp/ink-touch
+bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
+mkdir /tmp/ink-debs
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-checkpoint /tmp/ink-debs /tmp/ink-touch
+python3 tests/libra2-b/touch.py /tmp/libra2-b-checkpoint
+python3 tests/libra2-b/stock.py --bundle /tmp/libra2-b-checkpoint
+python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
 ```
 
@@ -188,48 +192,43 @@ Provide a documented local **Try** path for macOS/Linux using the existing fastb
 - Use the existing [USB gadget script](../mainline/rootfs/etc/init.d/S05libra2-usbgadget) and [RAM boot gate](../mainline/phase2/backup/ram-boot-gate). The existing [backup init](../mainline/phase2/backup/init) documents the intended sequence: RAM gate, board gate, USB lifeline, display, then backup. Test behavior, not just scripts or fake configfs.
 - Only then validate display, touch, brightness/warmth (including off and the stock mapping above), all inputs, battery/charging, RTC, suspend/resume and shutdown, Wi-Fi, Bluetooth, USB storage where appropriate, plus all existing InkHub apps and workflows. Record concrete real-hardware outcomes and regressions.
 
+#### Physical USB result and entry sequence
+
+Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb4035d253daff2078607f76a176e8889cb) on E70K10B0x00. The package digest and all file checksums passed. Fastboot reported 0x19000000 and booted the 6,549,504-byte image. Both gates passed (101:10:0:1:1), rootfs ran in RAM and the disk and p1/p2/p3 reported ro=1. macOS enumerated InkHub USB Try on en20, with configured UDC and authenticated SSH. After unplug/replug ECM returned and SSH accepted the same host key once the manual IP was restored. All four read-only flags persisted. The reboot command returned to Nickel. Logs stay private. This verifies the observed flags and boot path. No before/after forensic comparison of the whole card was performed.
+
+**For every RAM boot on this unit**, fully power off the Kobo and disconnect USB. Start the indicated boot-ram.sh command on the computer first. Hold the **top page-turn button** and plug the data cable directly into the computer while holding the button. Release it once fastboot is detected. **Do not press power.** The generic power-button method failed here and a long simultaneous hold risks a factory reset. The [owner's confirmed method](https://github.com/juicecultus/inkhub-releases/issues/2#issuecomment-7084946546) has a short detection window. The helper waits on getvar, requires the measured limit and one device, and only issues a RAM boot. Disconnect other fastboot devices first. Cancel with Ctrl-C after 40 seconds without enumeration.
+
 #### Owner procedure (macOS or Linux)
 
-Use only the USB candidate on the characterized E70K10B. Do not use the installed-root ramboot tool, upstream installer, bootenv patches or any flash command. Charge in Nickel first. Use a direct data cable, no hub, with other fastboot devices disconnected. Check that the host has no competing route for 192.168.2.0/24. Install Android platform-tools, Python 3 and OpenSSH. Verify the archive SHA-256 against the handoff before extracting it. In a fresh private directory run
+Use the new bundle in a fresh private directory. Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Install Android platform-tools, Python 3 and OpenSSH. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
-tar -xzf libra2-b-usb.tar.gz
-cd libra2-b-usb
-shasum -a 256 -c SHA256SUMS     # Linux can use sha256sum -c SHA256SUMS
 umask 077
+shasum -a 256 libra2-b-checkpoint.tar.gz
+tar -xzf libra2-b-checkpoint.tar.gz
+cd libra2-b-checkpoint
+shasum -a 256 -c SHA256SUMS     # Linux can use sha256sum -c SHA256SUMS
 ssh-keygen -t ed25519 -f ./owner
-sh prepare.sh ./owner.pub
+ssh-add ./owner                 # needed for a passphrase in batch mode
+sh prepare.sh ./owner.pub system
+sh boot-ram.sh system
 ```
 
-Only the public key enters the RAM image. Stop on any error. Fully power off, hold the **top page button**, tap power briefly and release power immediately. Keep holding only the page button for the first seconds. **Never hold power and a page key together** (factory reset). Release the page key before testing.
+Only the public key enters the image. Expect a static screen and ECM only, no disk. Identify the interface with `networksetup -listallhardwareports` (macOS) or `ip -br link` (Linux). Replace IFACE with the current name. Run only the matching line.
 
 ```sh
-fastboot devices
-fastboot getvar max-download-size
-# Proceed only for one reader and 0x19000000
-fastboot boot try.img
-```
-
-If absent after 40 seconds, disconnect and return to normal boot. After Booting OKAY expect a static screen and USB 1d6b:0104, ECM only. No disk should appear. Use `ip -br link` on Linux or `networksetup -listallhardwareports` on macOS to identify the new interface (host address de:ad:be:ef:04:17). Replace IFACE below with its name. Run only the matching line.
-
-```sh
-sudo ip address replace 192.168.2.1/24 dev IFACE && sudo ip link set IFACE up  # Linux
 sudo ifconfig IFACE inet 192.168.2.1 netmask 255.255.255.0 up                  # macOS
+sudo ip address replace 192.168.2.1/24 dev IFACE && sudo ip link set IFACE up  # Linux
 ```
 
-The host key is generated in RAM. Trust first use only on this direct link. Keep try.hosts through reconnect. For another cold RAM boot use a fresh known-hosts file. No password, forwarding or interactive shell.
+On macOS **reapply the address after every reconnect**. The interface number may change. Keep try.hosts through cable reconnection. A cold RAM boot generates a fresh host key. Archive the old try.hosts before the next boot. Accept first use only on this direct link. No password, forwarding or interactive shell.
 
 ```sh
 kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=./try.hosts -i ./owner root@192.168.2.2 "$@"; }
 kobo status
-kobo logs > boot-private.log
-# Unplug, reconnect, identify the interface and reapply its address.
-kobo status
-kobo logs > reconnect-private.log
-kobo reboot
 ```
 
-Require configured UDC, ro=1 on disk and all partitions, both gates passed and no card mount. Keep logs private. Disconnect after reboot and verify Nickel, books and annotations. On timeout, unexpected storage or errors, stop, disconnect and hold **power alone** until off, then start normally. A failed gate requests reboot. Report phase, host OS, USB enumeration, SSH/reconnect and Nickel result without identifiers. This build cannot demonstrate charging, battery safety, display or radio operation.
+Require configured UDC and ro=1 on the disk and all three partitions before proceeding. Use `kobo logs > boot-private.log` for diagnosis. There is no need to repeat the USB acceptance sweep. At the end of each session issue `kobo reboot`, disconnect and verify Nickel, battery, books and annotations. If the interface is gone, its temporary address is gone too. If still present, first verify it is the same ECM interface and remove only the manual address with `sudo ifconfig IFACE inet 192.168.2.1 -alias` on macOS or `sudo ip addr del 192.168.2.1/24 dev IFACE` on Linux. Do not remove it before the SSH reboot. On timeout, unexpected storage or errors, stop, disconnect and hold **power alone** until off, then start normally. A failed gate requests reboot.
 
 ### Stock backup, restore and installation gate
 
@@ -245,15 +244,46 @@ Our requirements:
 
 #### Host copy and recovery rehearsal
 
-After USB acceptance only, use the same local flow with `sh prepare.sh owner.pub system` and `fastboot boot system.img`. Confirm the fresh SSH host key with status, then run `python3 stock.py system PRIVATE_OS --key owner` and reboot. Repeat separately with `personal`, `personal.img` and `python3 stock.py personal PRIVATE_DATA --key owner` for the whole FAT partition, including unused bytes. This can require card-sized free space. Neither export is enabled in try.img.
+Use the system session above. Reserve at least 1 GiB per OS copy. Keep both copies private and encrypted. The head includes unit data. All compression, manifest creation and readback happen on the host. The helper reads each region twice, compares source SHA-256, rechecks geometry and unit fingerprint, and verifies both compressed and decompressed data before publishing manifest.json. A partial folder without that file is unusable. Retry in a new directory. No writable disk or on-reader backup is involved.
 
-Copy the entire private folder to a second independent drive. Keep both copies encrypted and offline. Verify each with `python3 stock.py verify FOLDER`. Preserve the manifest separately against tampering. The host checks upstream geometry, source SHA-256 from a second read, decompressed length and hash. The system head contains private device data. P1 retains the original Bluetooth files untouched. From the source checkout run `sh tools/audit-libra2-b.sh PRIVATE_OS` (Linux, Rust 1.85, debugfs and space for temporary decompression). This checks the verified archive with the upstream VCOM and waveform decoders, the LM3630A table reader and the upstream Bluetooth allowlist. The script keeps temporary files private and removes them on exit. Keep diagnostic output local. A failed component check blocks acceptance, even if archive integrity passes. The host test `python3 tests/libra2-b/stock.py --audit` exercises the calibration path and requires rejection of missing firmware. An unknown firmware hash requires investigation.
+```sh
+python3 -B stock.py system PRIVATE_OS --key ./owner
+kobo reboot
+# Back in Nickel, disconnect. Use a different encrypted drive for COPY.
+COPY=/Volumes/SECOND/libra2-os
+python3 -B stock.py copy PRIVATE_OS --output "$COPY"
+python3 -B inspect_stock.py PRIVATE_OS
+```
+
+Replace SECOND with the real volume name. The copy command verifies both archives. For later readback use `python3 -B stock.py verify FOLDER`. Keep a separate trusted copy of the manifest. Do not upload head.gz, raw device trees, keys, fingerprints, logs or backups. The inspection runs locally, checks the waveform header and per-unit VCOM, resolves GPIO phandles from the stock FDT slot at sector 1286, compares the SY7636 fields with Kobo B00 and checks CPU supplies against observed Ricoh constraints. If the slot differs from the active tree, stop. A matching name alone cannot establish electrical equivalence.
+
+For an optional local LM3630A audit with Rust 1.85+ run `rustc --edition 2021 libra2-b-light.rs -o light-check` then `gzip -dc PRIVATE_OS/head.gz | ./light-check`. This prints brightness comparisons and aggregate counts without dumping firmware or individual current selectors. P1 retains the original Bluetooth files. From the source checkout run `sh tools/audit-libra2-b.sh PRIVATE_OS` (Linux, Rust, debugfs and space for temporary decompression) for the complete component checks including the upstream firmware allowlist. Archive integrity alone cannot establish firmware compatibility. Unknown firmware, unmatched calibration or power constraints block use of the corresponding hardware.
+
+The optional personal copy uses a separate cold boot with `sh prepare.sh owner.pub personal`, `sh boot-ram.sh personal` and `python3 -B stock.py personal PRIVATE_DATA --key ./owner`. Re-establish SSH as above first. This includes the whole FAT partition, even unused bytes, and may require card-sized space. Neither export is enabled in try.img or touch.img.
 
 For a disposable same-unit regular image, run `python3 stock.py restore-image PRIVATE_OS --source card.img --output restored.img`. This creates a new file, checks the serial sector fingerprint, HWCONFIG and layout, verifies all restored regions and compares the entire tail starting at P3. Requires the source image to retain its original identity and partition table. No block-device writer is provided. If the partition table or identity is damaged, stop for supervised recovery. The existing factory reset erases personal data and the on-card backup. It does not restore this archive. There is no approved B installer.
 
+#### Touch-only Try after two verified OS copies
+
+The [touch DT](../mainline/dts/imx6sll-kobo-libra2-b-touch.dts) changes only the status of I²C2 and its Elan client. The sole kernel configuration difference is CONFIG_I2C_IMX=m. No module loader runs at boot. Only the authenticated touch command loads i2c-imx.ko, after repeating the RAM and identity gates and comparing the serial-sector and stock DTB hashes with the checked backup. The panel PMIC on the same bus stays disabled. The other buses, light, Ricoh, CPU frequency changes and sleep remain disabled. No I²C scan is performed.
+
+Proceed only if both archives verified, Nickel returned normally and inspect_stock.py confirmed the Elan IRQ and reset. The driver uses the observed GPIOs and the original Libra 2 HID timing as a candidate. It toggles touch reset and communicates with the controller. No external rail is programmed. A failed probe requires investigation, never a higher voltage.
+
+```sh
+mv try.hosts system.hosts
+sh prepare.sh ./owner.pub touch PRIVATE_OS "$COPY" && sh boot-ram.sh touch
+# Repeat the documented cable entry and host IP assignment. Accept the new RAM key.
+kobo status
+kobo touch
+kobo logs > touch-private.log
+kobo reboot
+```
+
+Wait for the Elan ranges, then touch four corners and centre, one finger at a time, during the 20-second observation. No display update is expected. Check coordinate changes, axis direction, extremes and frame count. A missing input, no frames or a dropped stream is a failure. Return to Nickel even on failure. Remove the temporary agent key with `ssh-add -d ./owner` after the last session if added. Keep touch.img private because it contains fingerprints. Share only the pass/fail stage and redacted component results.
+
 ### Artifact efficiency
 
-The USB candidate uses a 3,931,672-byte LZMA zImage, 21,405-byte DTB and gzip initramfs (2,591,545 bytes from 4,438,996 before adding a key). The resulting Android image is 6,549,504 bytes with an Ed25519 key. No filesystem image or swap is included. Recompression on this Cloud host took 0.09 s at gzip level 1 (2,669,949 bytes), 0.36 s at level 9 and 1.73 s for XZ level 6 (1,935,964 bytes). The current kernel only unpacks gzip initramfs. Physical boot time remains unmeasured.
+The USB candidate uses a 3,931,672-byte LZMA zImage, 21,405-byte DTB and gzip initramfs (2,591,545 bytes from 4,438,996 before adding a key). The system export uses these same three components and the validated image size. The separate touch build produced 6,561,792 bytes with a synthetic Ed25519 key. No filesystem image or swap is included. Recompression on this Cloud host took 0.09 s at gzip level 1 (2,669,949 bytes), 0.36 s at level 9 and 1.73 s for XZ level 6 (1,935,964 bytes). The current kernel only unpacks gzip initramfs. Physical boot time remains unmeasured.
 
 
 Apply the same measured resource discipline used in Flip: distribution images, RAM test artifacts, and stock backups should be as small as possible **without losing information needed for boot or restoration**. Choose reproducible lossless compression, compare size/build/boot costs and document the result. In new images, avoid shipping transient swap contents or large preallocated empty regions; if swap is genuinely needed, initialize it at runtime or via the existing image layout. Use sparse/zero-filled regions only when demonstrably disposable and only on newly generated artifacts. On stock backups, do not assume free space contains zeroes, zero the user's storage, or omit any device-specific boot/recovery region to save space. A compact system backup with separate personal data need not be a full 32 GB disk image.
@@ -285,7 +315,7 @@ Use a new directory per run. Success creates report.tsv (schema inkhub.kobo/1, t
 - [x] Candidate driver families identified in the pinned kernel; stock light channel mapping and representative brightness points measured.
 - [ ] Translate regulator constraints, GPIOs, pinctrl, calibration and boot/suspend semantics to mainline; implement separate profile without weakening board gate or modifying original supported hardware behavior.
 - [ ] Build and validate DTB, kernel configuration, relevant init code, device-independent tests and existing-profile regression tests.
-- [ ] RAM-only boot: verify storage untouched, USB lifeline and safe return to Nickel.
+- [x] RAM boot, observed read-only storage, USB lifeline, reconnect and safe reboot to Nickel on the tested unit.
 - [ ] Physical acceptance: display, touch, light, controls, battery/charging, RTC, sleep/wake, shutdown, connectivity, applications and peripherals; regression acceptance of both profiles.
 - [ ] Verified stock backup and recovery path with independent off-device copy, compact artifact measurements, and documented restore procedure.
 - [ ] Only consider local installation or an installable release after the preceding gates and owner approval.

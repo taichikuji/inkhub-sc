@@ -114,6 +114,20 @@ impl Calibration {
         Some(Self { rows })
     }
 
+    /// Compare all stock points with the pinned driver's fixed 0x1f
+    /// selectors and its cutoff below code four. No raw calibration output.
+    pub fn mainline_differences(&self) -> (usize, usize, usize) {
+        let mut current = 0;
+        let mut cutoff = 0;
+        for light in self.rows.iter().flatten() {
+            for bank in [light.warm, light.cool] {
+                current += usize::from(bank.current != Some(31));
+                cutoff += usize::from(bank.current.is_some() && bank.brightness < 4);
+            }
+        }
+        (self.rows.len(), current, cutoff)
+    }
+
     /// Nearest discrete stock colour. No interpolation of current or codes.
     pub fn lookup(&self, percent: u8, warmth: u8) -> Option<Light> {
         if percent > 100 || warmth > 100 {
@@ -179,6 +193,7 @@ mod tests {
     fn both_directions_and_noncentral_neutral() {
         for reversed in [false, true] {
             let c = Calibration::parse(&fixture(reversed)).unwrap();
+            assert_eq!(c.mainline_differences(), (5, 1000, 990));
             assert_eq!(c.lookup(0, 50), Some(Light::default()));
             assert_eq!(c.lookup(20, 0).unwrap().codes(), (0, 149));
             assert_eq!(c.lookup(20, 100).unwrap().codes(), (148, 0));

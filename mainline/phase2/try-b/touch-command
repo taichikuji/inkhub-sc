@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+[ "${SSH_ORIGINAL_COMMAND:-}" = touch ] || exec /bin/rescue
+[ ! -e /etc/export-mode ]
+[ "$(blockdev --getro /dev/mmcblk0)" = 1 ]
+[ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+ram-boot-gate >/dev/null
+hwcfg-gate >/dev/null
+match() {
+    sum=$(dd if=/dev/mmcblk0 bs=512 skip="$1" count="$2" 2>/dev/null | sha256sum)
+    [ "${sum%% *}" = "$(cat "$3")" ] || { echo "Stock mismatch" >&2; exit 1; }
+}
+match 1 1 /etc/unit
+match 1286 250 /etc/stock-dtb
+if [ ! -d /sys/module/i2c_imx ]; then
+    busybox insmod /i2c-imx.ko
+fi
+n=0
+while [ "$n" -lt 8 ]; do
+    for node in /sys/class/input/event*; do
+        case "$(readlink -f "$node")" in
+            */1-0010/*)
+                [ "$(cat "$node/device/id/vendor")" = 04f3 ] || continue
+                exec /bin/touch-events "/dev/input/${node##*/}" ;;
+        esac
+    done
+    n=$((n+1))
+    sleep 1
+done
+echo 'Elan input unavailable. Collect logs and reboot.' >&2
+exit 1

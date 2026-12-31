@@ -65,14 +65,25 @@ def transfer(source, length, dest=None):
     return digest.hexdigest()
 
 
-def check(folder, target=None):
-    manifest = json.loads((folder/'manifest.json').read_text())
+def checksum(path):
+    with path.open('rb') as f:
+        return transfer(f, os.fstat(f.fileno()).st_size)
+
+
+def check(folder, target=None, *, pending=False):
+    name = 'manifest.pending' if pending else 'manifest.json'
+    manifest = json.loads((folder/name).read_text())
     require(manifest['schema'] == 1, 'unknown version')
     geometry = manifest['sectors']
     bounds = regions(geometry)
     parts = manifest['parts']
     require(set(parts) in ({'head', 'p1', 'p2'}, {'p3'}), 'incomplete backup')
+    require(re.fullmatch('[a-f0-9]{64}', manifest['unit']), 'invalid unit fingerprint')
     for part, info in parts.items():
+        path = folder/(part+'.gz')
+        require(stat.S_ISREG(path.lstat().st_mode), 'expected a regular archive')
+        if 'compressed_sha256' in info:
+            require(checksum(path) == info['compressed_sha256'], 'compressed checksum '+part)
         offset, size = bounds[part]
         require(info['bytes'] == size, 'wrong length')
         if target:
@@ -91,27 +102,61 @@ def backup(folder, mode, ssh):
     require(len(words) == 9 and re.fullmatch('[0-9a-f]{64}', words[7]), 'geometry failed')
     geometry = list(map(int, words[:7]))
     bounds = regions(geometry)
+    require(mode in ('system', 'personal'), 'invalid mode')
+    selected = ['p3'] if mode == 'personal' else ['head', 'p1', 'p2']
     folder.mkdir(mode=0o700)
     parts = {}
-    for part in (['p3'] if mode == 'personal' else ['head', 'p1', 'p2']):
+    for part in selected:
         size = bounds[part][1]
+        print(f'{part}: reading {size} bytes', flush=True)
         with (folder/(part+'.gz')).open('xb') as f, gzip.GzipFile(
                 filename='', fileobj=f, mode='wb', compresslevel=6, mtime=0) as out:
             with subprocess.Popen(ssh+[part], stdout=subprocess.PIPE) as proc:
                 digest = transfer(proc.stdout, size, out)
                 require(not proc.stdout.read(1) and proc.wait() == 0, 'stream failed')
+            out.close()
+            f.flush()
+            os.fsync(f.fileno())
+        print(f'{part}: comparing source SHA-256', flush=True)
         actual = subprocess.check_output(ssh+['sha-'+part]).decode().split()[0]
         require(actual == digest, 'source changed')
-        parts[part] = dict(bytes=size, sha256=digest)
+        parts[part] = dict(bytes=size, sha256=digest,
+                           compressed_sha256=checksum(folder/(part+'.gz')))
         if part == 'head':
             with gzip.open(folder/'head.gz') as head:
                 require(identity(head, geometry) == words[7], 'wrong device')
     manifest = dict(schema=1, sectors=geometry, unit=words[7], parts=parts)
-    (folder/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
-    check(folder)
-    for f in folder.iterdir():
-        f.chmod(0o400)
+    require(subprocess.check_output(ssh+['geometry']).decode().split() == words,
+            'device or layout changed')
+    publish(folder, manifest)
+
+
+def publish(folder, manifest):
+    # A failed or interrupted readback must never yield a complete manifest.
+    draft = folder/'manifest.pending'
+    with draft.open('x') as output:
+        json.dump(manifest, output, indent=2)
+        output.write('\n')
+        output.flush()
+        os.fsync(output.fileno())
+    check(folder, pending=True)
+    for part in manifest['parts']:
+        (folder/(part+'.gz')).chmod(0o400)
+    draft.chmod(0o400)
+    draft.rename(folder/'manifest.json')
     folder.chmod(0o500)
+
+
+def copy_archive(folder, output):
+    manifest = check(folder)
+    output.mkdir(mode=0o700)
+    for part in manifest['parts']:
+        name = part+'.gz'
+        with (folder/name).open('rb') as src, (output/name).open('xb') as dst:
+            shutil.copyfileobj(src, dst, CHUNK)
+            dst.flush()
+            os.fsync(dst.fileno())
+    publish(output, manifest)
 
 
 def restore(folder, source, output):
@@ -145,7 +190,7 @@ def restore(folder, source, output):
 if __name__ == '__main__':
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['system', 'personal', 'verify', 'restore-image'])
+    parser.add_argument('action', choices=['system', 'personal', 'verify', 'copy', 'restore-image'])
     parser.add_argument('folder', type=Path)
     parser.add_argument('--key', type=Path)
     parser.add_argument('--source', type=Path)
@@ -153,6 +198,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.action == 'verify':
         check(args.folder)
+    elif args.action == 'copy':
+        if not args.output:
+            parser.error('specify --output on an independent drive')
+        copy_archive(args.folder, args.output)
     elif args.action == 'restore-image':
         if not (args.source and args.output):
             parser.error('specify --source and --output')
@@ -162,6 +211,6 @@ if __name__ == '__main__':
             parser.error('specify --key')
         backup(args.folder, args.action, [
             'ssh', '-T', '-oBatchMode=yes', '-oIdentitiesOnly=yes',
-            '-oStrictHostKeyChecking=yes', '-oUserKnownHostsFile=./try.hosts',
+            '-oConnectTimeout=10', '-oServerAliveInterval=15', '-oStrictHostKeyChecking=yes', '-oUserKnownHostsFile=./try.hosts',
             '-i', args.key, 'root@192.168.2.2'])
     print(args.action, 'verified')

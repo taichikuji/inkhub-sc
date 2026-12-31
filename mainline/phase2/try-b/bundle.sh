@@ -1,11 +1,13 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 kernel=$(realpath "$1")
 mkdir "$2"
 out=$(realpath "$2")
+touch_tree=
+if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cache=${3:-$work}
@@ -17,7 +19,9 @@ while read -r sha name url; do
     dpkg-deb -x "$deb" "$work/root"
     cp "$work/root/usr/share/doc/$name/copyright" "$out/notices/$name"
 done < "$here/armhf.lock"
-cp "$repo"/{NOTICE,LICENSE} "$here"/{armhf.lock,prepare.sh,stock.py} "$repo"/tools/mk{bootimg,cpio}.py "$out/"
+cp "$repo/mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs" "$out/"
+sed '/^#\[path = /d' "$repo/tools/libra2-b-light.rs" >"$out/libra2-b-light.rs"
+cp "$repo"/{NOTICE,LICENSE} "$here"/{armhf.lock,prepare.sh,stock.py,inspect_stock.py,boot-ram.sh} "$repo"/tools/mk{bootimg,cpio}.py "$out/"
 cp "$kernel/arch/arm/boot/zImage" "$kernel/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b.dtb" "$out/"
 cp "$kernel/.config" "$out/kernel.config"
 cp "$repo/mainline/phase2/"{backup,fastboot}.conf "$out/"
@@ -68,5 +72,22 @@ for lib in ld-linux-armhf.so.3 libtomcrypt.so.1 libtommath.so.1 libz.so.1 libcry
     echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>spec
 done
 python3 "$out/mkcpio.py" from-spec spec -o "$out/base.cpio.gz"
+if [ -n "$touch_tree" ]; then
+    grep -qx CONFIG_I2C_IMX=m "$touch_tree/.config"
+    cp "$touch_tree/arch/arm/boot/zImage" "$out/zImage.touch"
+    cp "$touch_tree/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b-touch.dtb" "$out/"
+    cp "$touch_tree/.config" "$out/touch.config"
+    "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s         "$here/touch-events.c" -o touch-events
+    sed 's@-c /bin/rescue@-c /bin/touch-command@' "$here/init" >touch-init
+    grep -q ' -c /bin/touch-command$' touch-init
+    printf 'bin\n' >dirs
+    cat >extra <<SPEC
+init file mode=0755 src=touch-init
+bin/touch-command file mode=0755 src=$here/touch-command
+bin/touch-events file mode=0755 src=touch-events
+i2c-imx.ko file mode=0400 src=$touch_tree/drivers/i2c/busses/i2c-imx.ko
+SPEC
+    python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/touch.cpio.gz"
+fi
 cd "$out"
 sha256sum *.* LICENSE NOTICE zImage notices/* >SHA256SUMS

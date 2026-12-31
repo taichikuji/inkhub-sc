@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+// Only the touch build has the modular i.MX I2C controller. Load it via
+// the authenticated SSH command, after the RAM, identity and backup checks.
+#include "imx6sll-kobo-libra2-b.dts"
+
+&i2c2 {
+	status = "okay";
+
+	touchscreen@10 {
+		status = "okay";
+	};
+};
