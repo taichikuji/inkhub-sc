@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -88,6 +88,21 @@ bin/touch-events file mode=0755 src=touch-events
 i2c-imx.ko file mode=0400 src=$touch_tree/drivers/i2c/busses/i2c-imx.ko
 SPEC
     python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/touch.cpio.gz"
+    if [ "${5:-}" = panel ]; then
+        cp "$touch_tree/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b-panel.dtb" "$out/"
+        fdt=$touch_tree/scripts/dtc/libfdt
+        "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -static-libgcc -s \
+            -I"$fdt" "$here/panel/check-stock.c" "$fdt"/{fdt,fdt_ro}.c -o check-stock
+        cp "$fdt"/{fdt,fdt_ro}.c "$out/notices/"
+        cp "$touch_tree/LICENSES/preferred/GPL-2.0" "$out/notices/kernel-GPL-2.0"
+        echo lib >>dirs
+        cat >>extra <<SPEC
+lib/firmware dir mode=0700
+libra_panel.ko file mode=0400 src=$touch_tree/libra-panel/libra_panel.ko
+bin/check-stock file mode=0755 src=check-stock
+SPEC
+        python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/panel.cpio.gz"
+    fi
 fi
 cd "$out"
 sha256sum *.* LICENSE NOTICE zImage notices/* >SHA256SUMS

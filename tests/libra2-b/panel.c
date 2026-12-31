@@ -32,17 +32,34 @@ static int regmap_read(struct regmap *map, unsigned int reg, unsigned int *val)
 	return 0;
 }
 
+#ifdef TEST_REFRESH
+static struct gpio_desc input, en;
+static unsigned long jiffies;
+#endif
 static int gpiod_get_value_cansleep(struct gpio_desc *pin) { return pin->value; }
 static int gpiod_set_value_cansleep(struct gpio_desc *pin, int val)
 {
+#ifdef TEST_REFRESH
+	if (pin == &input)
+		assert(!en.value && !bias.value);
+	else if (pin == &en)
+		assert(input.value && !bias.value);
+	else
+#endif
 	assert(pin == &bias && (!val || (pg.value && !fault)));
 	pin->value = val;
 	return 0;
 }
 
-static void msleep(int ms) { assert(ms == 10); ticks++; }
+static void msleep(int ms) { assert(ms == 10 || ms == 20); ticks++; }
 static void usleep_range(int min, int max)
 {
+#ifdef TEST_REFRESH
+	if (min != 500) {
+		jiffies++;
+		return;
+	}
+#endif
 	assert(min == 500 && max == 700);
 	if (drop)
 		pg.value = 0;
@@ -50,6 +67,7 @@ static void usleep_range(int min, int max)
 
 #include "../../mainline/phase2/try-b/panel/sy7636-b.c"
 
+#ifndef TEST_REFRESH
 int main(void)
 {
 	struct regmap map = { .bytes = { [VHIGH] = 0x60 } };
@@ -99,3 +117,4 @@ int main(void)
 	assert(!display_off(&b));
 	puts("SY7636 selector, sequence and injected errors OK");
 }
+#endif

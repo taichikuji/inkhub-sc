@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// Compile-only Libra B regulator core. No probe or boot-time I/O.
+// Libra B regulator core. No probe or boot-time I/O.
 // Kobo GPL sy7636-core.c, sy7636-regulator.c and imx6sll-e70k14b00.dts.
 // VCOM bit layout and PG before VCOM_EN: Pablo Mazzini, LKML 2026-10-26
 // patches 3/7 and 4/7 (https://lists.openwall.net/linux-kernel/2026/10/26/49).
@@ -167,7 +167,7 @@ static int bias_on(struct sy_b *b)
 	return ret;
 }
 
-#ifdef __KERNEL__
+#if defined(__KERNEL__) && !defined(ONESHOT)
 static int get_sel(struct regulator_dev *r)
 {
 	return read_selector(rdev_get_drvdata(r));

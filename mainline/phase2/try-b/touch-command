@@ -1,6 +1,17 @@
 #!/bin/sh
 set -eu
-[ "${SSH_ORIGINAL_COMMAND:-}" = touch ] || exec /bin/rescue
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    power|refresh)
+        [ -f /libra_panel.ko ] || exit 1 ;;
+    touch|reboot) ;;
+    *) exec /bin/rescue ;;
+esac
+mkdir /tmp/panel-busy || { echo "Command in progress" >&2; exit 1; }
+trap 'busybox rmdir /tmp/panel-busy' EXIT
+if [ "$SSH_ORIGINAL_COMMAND" = reboot ]; then
+    /bin/rescue
+    exit
+fi
 [ ! -e /etc/export-mode ]
 for dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3; do
     [ "$(blockdev --getro "$dev")" = 1 ]
@@ -17,8 +28,36 @@ match 1286 250 /etc/stock-dtb
 match 1024 2 /etc/hw
 match 1030 256 /etc/catalogue
 match 14335 20481 /etc/wave
+if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
+    dd if=/dev/mmcblk0 bs=512 skip=1286 count=250 2>/dev/null | check-stock
+    path=/sys/bus/platform/drivers/libra-panel/20f4000.epdc/refresh
+    if [ "$SSH_ORIGINAL_COMMAND" = refresh ]; then
+        [ -f /tmp/power-ok ] && [ -e "$path" ] || { echo 'Run power first' >&2; exit 1; }
+        mkdir /tmp/refresh-attempt
+        echo GC16 >"$path"
+        [ "$(cat "$path")" = 2 ]
+        echo 'INIT and full GC16 complete, panel power off'
+        exit
+    fi
+    mkdir /tmp/power-attempt
+    dd if=/dev/mmcblk0 bs=512 skip=1024 count=2 of=/lib/firmware/b-hw 2>/dev/null
+    dd if=/dev/mmcblk0 bs=512 skip=14335 count=20481 of=/lib/firmware/b-wave 2>/dev/null
+    for part in hw wave; do
+        digest=$(sha256sum "/lib/firmware/b-$part")
+        [ "${digest%% *}" = "$(cat "/etc/$part")" ]
+    done
+fi
 if [ ! -d /sys/module/i2c_imx ]; then
     busybox insmod /i2c-imx.ko
+fi
+if [ "$SSH_ORIGINAL_COMMAND" = power ]; then
+    busybox insmod /libra_panel.ko
+    [ -e "$path" ]
+    [ "$(cat "$path")" = 0 ]
+    sleep 1
+    : >/tmp/power-ok
+    echo 'Power check PASS, PG low, panel power off'
+    exit
 fi
 n=0
 while [ "$n" -lt 8 ]; do
@@ -26,7 +65,8 @@ while [ "$n" -lt 8 ]; do
         case "$(readlink -f "$node")" in
             */1-0010/*)
                 [ "$(cat "$node/device/id/vendor")" = 04f3 ] || continue
-                exec /bin/touch-events "/dev/input/${node##*/}" ;;
+                /bin/touch-events "/dev/input/${node##*/}"
+                exit ;;
         esac
     done
     n=$((n+1))

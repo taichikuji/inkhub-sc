@@ -1,0 +1,71 @@
+"""Pack a disposable signed fixture, inspect resulting RAM image and run its ARM DT gate."""
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess as sp
+import sys
+import tempfile
+
+repo = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(repo/'tools'), str(repo/'mainline/phase2/try-b')]
+from mkcpio import walk
+from profile_b import SCHEMA, FIELDS
+from touch import tree
+
+
+def stock(src):
+    dt = sp.check_output(['dtc', '-I', 'dts', '-O', 'dtb'], input=src.encode())
+    return dt.ljust(250*512, b'\0')
+
+
+bundle = Path(sys.argv[1]).resolve()
+fixture = Path(__file__).with_name('stock-fixture.dts').read_text()
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    for f in bundle.iterdir():
+        if f.is_file() and f.suffix != '.img':
+            (path/f.name).symlink_to(f)
+    sp.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', 'owner'], cwd=tmp, check=True)
+    values = {k: hashlib.sha256(k.encode()).hexdigest() for k in FIELDS}
+    values['stock-dtb'] = hashlib.sha256(stock(fixture)).hexdigest()
+    sig = sp.check_output(['ssh-keygen', '-Y', 'sign', '-n', SCHEMA, '-f', 'owner'],
+                          input=json.dumps(values, sort_keys=True).encode(), cwd=tmp)
+    rec = path/'record'
+    rec.write_text(json.dumps([SCHEMA, values, sig.decode()]))
+    rec.chmod(0o600)
+    cmd = ['sh', 'prepare.sh', './owner.pub', 'panel', 'record']
+    sp.run(cmd, check=True, cwd=tmp)
+    image = (path/'panel.img').read_bytes()
+    k, ka, r, ra, d, da = struct.unpack_from('<6I', image, 8)
+    start = 2048 + (k+2047)//2048*2048
+    dt = start + (r+2047)//2048*2048
+    assert (ka, ra, da) == (0x82000000, 0x84000000, 0x83000000)
+    assert image[2048:2048+k] == (bundle/'zImage.touch').read_bytes()
+    nodes = tree(image[dt:dt+d])
+    epdc = next(v for n, v in nodes.items() if n.endswith('/epdc@20f4000'))
+    assert epdc['compatible'] == b'inkhub,libra2-b-panel-test\0'
+    assert epdc['status'] == b'okay\0'
+    for name in ['pmic@62', 'pmic@32', 'backlight@36', 'regulator-epd-in', 'regulator-light']:
+        assert next(v for n, v in nodes.items() if n.endswith('/'+name))['status'] == b'disabled\0'
+    refs = {v['phandle']: v for v in nodes.values() if 'phandle' in v}
+    for key, pin in [('pgood', 13), ('pwrall', 14), ('enable', 8), ('vcom', 3)]:
+        prop = epdc[key+'-gpios']
+        assert prop[4:] == struct.pack('>II', pin, 0)
+        assert refs[prop[:4]]['reg'][:4] == struct.pack('>I', 0x20a0000)
+    assert struct.pack('>6I', 0xfc, 0x3c4, 0, 5, 0, 0x17059) in refs[epdc['pinctrl-0'][4:]]['fsl,pins']
+    files = {n: b for n, _, _, _, _, b in walk(gzip.decompress(image[start:start+r]), 'panel')}
+    assert 'etc/export-mode' not in files and b'insmod' not in files['init']
+    for name in FIELDS - {'manifest'}:
+        assert files['etc/'+name] == values[name].encode()
+    for module in ['libra_panel.ko', 'i2c-imx.ko']:
+        assert b'depends=\0' in files[module] and b'vermagic=7.1.10 ' in files[module]
+    arm = path/'check-stock'
+    arm.write_bytes(files['bin/check-stock'])
+    arm.chmod(0o700)
+    for a, b in [('', ''), ('0x17059', '0x13059'), ('on_delay2 = <2>', 'on_delay2 = <0>'),
+                 ('gpio_pmic_powerup = <&gpio2 8', 'gpio_pmic_powerup = <&gpio2 7')]:
+        result = sp.run(['qemu-arm', '-L', sys.argv[2], arm], input=stock(fixture.replace(a, b)))
+        assert result.returncode == (1 if a else 0)
+    print('Panel image and ARM guard OK:', len(image), 'bytes')

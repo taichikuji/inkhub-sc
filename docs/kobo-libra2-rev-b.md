@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** USB RAM lifeline, verified stock backup and Elan touch accepted on one E70K10B0x00. Physical recovery and panel bring-up remain open. No installation.
+**Status:** USB RAM lifeline, verified stock backup and Elan touch accepted on one E70K10B0x00. One-shot E-Ink Try ready for physical evaluation. Physical recovery remains open. No installation.
 **Evidence date:** 2026-12-31.  
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -75,7 +75,7 @@ All attach to the RICOH619 battery platform driver. Do not select the charger al
 
 ### Mainline implementation
 
-The [B tree](../mainline/dts/imx6sll-kobo-libra2-b.dts) describes the devices separately. The three I²C controllers and clients, external power switches and GPIO keys are disabled. The kernel probes hardware before userspace can validate HWCONFIG. No external regulator constraints, CPU supplies or suspend states are applied in this stage. Kobo's GPL imx6sll-e70k14b00-base.dts points ARM at DCDC5 and SOC at DCDC2. The cb8bd0d inspection could not confirm either supply. Its name and minimum-voltage tests do not match ricoh619_mx6sll_RICOH1145.dtsi. Check the CPU phandles against regulator@4 and regulator@1 under this PMIC, their reg indices and regulator-compatible strings ricoh619_dc5 and ricoh619_dc2. The source declares 710000–1100000 and 660000–1000000 µV. With the pinned rn5t618-regulator.c base of 600000 and step of 12500 µV, the first available selectors yield the observed minima of 712500 and 662500 µV. This explains a possible false negative. Confirm the new report against the private DT before inferring the wiring. A suspend declaration alone does not establish a safe sleep state or authorize DVFS. The original board's values do not apply.
+The [B tree](../mainline/dts/imx6sll-kobo-libra2-b.dts) describes the devices separately. The three I²C controllers and clients, external power switches and GPIO keys are disabled. The kernel probes hardware before userspace can validate HWCONFIG. No external regulator constraints, CPU supplies or suspend states are applied in this stage. Kobo's GPL imx6sll-e70k14b00-base.dts points ARM at DCDC5 and SOC at DCDC2. With 96269a0 the owner verified the CPU phandles, reg indices, regulator-compatible strings, B00 constraints and sleep declarations for both supplies against the stock DT. The source declares 710000–1100000 and 660000–1000000 µV. With the pinned rn5t618-regulator.c base of 600000 and step of 12500 µV, the first available selectors yield the observed minima of 712500 and 662500 µV. A suspend declaration alone does not establish a safe sleep state or authorize DVFS. The original board's values do not apply.
 
 The pinned kernel has candidate Kconfig support: `MFD_RN5T618` (includes RC5T619), `REGULATOR_RN5T618`, `RN5T618_POWER` (requires ADC/IIO support) and `RTC_DRV_RC5T619`. Translate the stock regulator constraints, GPIO/pinctrl, power key, RTC, charging and suspend semantics through the correct mainline bindings. Do not reuse the BD71828 battery curve. Driver presence is not proof of correct binding, power sequencing or battery behavior.
 
@@ -134,13 +134,15 @@ The stock DT describes **both** `ti,tps6518x` at `0x68` and `Silergy,sy7636` at 
 
 The pinned kernel includes `MFD_SY7636A` and `REGULATOR_SY7636A`. Validate the vendor-to-mainline binding, EPDC supply links, power sequencing and per-device calibration rather than assuming it is safe because SY7636A support is present.
 
-[Issue #1](https://github.com/juicecultus/inkhub-releases/issues/1) reports successful power-good, fault-free shutdown, a clean full GC16 refresh and later UI updates in an earlier modified image. The final patch and DTS are unavailable. The active I²C2 default group uses EPDC_PWR_STAT as GPIO2_13 with pad 0x17059. Sleep uses 0x13059. The inspector follows pinctrl-0 references and rejects a sleep-only match as evidence for active use. The B DT already has 0x17059 in its disabled SY group.
+[Issue #1](https://github.com/juicecultus/inkhub-releases/issues/1) reports successful power-good, fault-free shutdown, a clean full GC16 refresh and later UI updates in an earlier modified image. The final patch and DTS are unavailable. The active I²C2 default group uses EPDC_PWR_STAT as GPIO2_13 with pad 0x17059. Sleep uses 0x13059. The inspector follows pinctrl-0 references and rejects a sleep-only match as evidence for active use. The owner confirmed this active pad and the B00 delay byte on 96269a0.
 
 On cb8bd0d the owner verified the waveform header and per-unit VCOM window, the four SY pins and all ten B00 fields. Selector bit 8 was clear. The two decoders agreed only for that input. The [LKML VCOM proposal](https://lists.openwall.net/linux-kernel/2026/10/26/49) and Kobo's sy7636.h agree on bit 7 of register 0x02. Bits 0–4 are VDDH_EXT. The pinned getter instead takes bit 0. Applying the proposal alone would leave regulator_get_linear_step() returning zero because the pin reads desc->uV_step directly, while the proposal describes ranges. InkHub patch 0019 would reject that regulator. The pinned probe also writes a zero delay byte instead of the four observed 2 ms codes (0xaa).
 
-The [isolated regulator core](../mainline/phase2/try-b/panel/sy7636-b.c) compiles against the pinned kernel. It implements a 10000 µV linear step, exact per-unit selector matching, B00 field readback, separate DISPLAY and VCOM operations, a bounded wait for GPIO and status PG, fault rejection and day-mode shutdown. See Kobo GPL sy7636-core.c, sy7636-regulator.c, imx6sll-e70k14b00.dts and the [PG proposal](https://lists.openwall.net/linux-kernel/2026/10/26/50). Only memory-backed tests exercise these operations. There is no probe, binding or deployment in Try.
+The [one-shot module](../mainline/phase2/try-b/panel/libra_panel.c) uses the [B00 sequence](../mainline/phase2/try-b/panel/cycle.h) and [SY7636 core](../mainline/phase2/try-b/panel/sy7636-b.c). The [panel DT](../mainline/dts/imx6sll-kobo-libra2-b-panel.dts) gives it exclusive ownership of the EPDC pins and the four SY signals. The generic SY client and fixed regulator remain disabled. The module claims only I²C2 address 0x62, after the signed fingerprints and a second B00 check against the live stock slot. Its code is absent from the touch-only image. No driver autoload, generic DRM client, battery, light or storage writer is involved.
 
-Before hardware use, resolve exclusive ownership of PWRALL, EN and VCOM_EN, serialize operations and reinitialize after each power cycle. Stock waits 2 ms after PWRALL and 4 ms on EN wake before register setup. The vendor V3P3 callback changes a software flag. Confirm the physical input supply lifetime separately. Never alias all three EPDC supplies. Verify temperatures with rails up (the [temperature proposal](https://lists.openwall.net/linux-kernel/2026/10/26/51) returns ENODATA otherwise), abort updates on power errors, check shutdown and fault recovery. First exercise a controlled power cycle over USB, then a single full GC16 pattern with the unit's own waveform, then UI only after physical acceptance.
+Kobo GPL sy7636-core.c waits 2 ms after PWRALL, then asserts EN. This test waits the full 20 ms wake interval, exceeding the 4 ms stock minimum before setup. It repeats initialization at every wake, using the signed big-endian HWCONFIG field in 10 mV units, with no default. Configuration follows sy7636_regs_init and verifies each register. Stock V3P3 is a software flag. The module controls the physical input separately. It checks PG at both the GPIO and register 7, rejects fault bits and waits at most 20 polls of 10 ms plus I²C time. It reads temperature from register 8 with the rails on and requires 15–30 °C and a waveform bracket. This narrow range is a trial guard. VCOM_EN follows PG only for the refresh ([PG proposal](https://lists.openwall.net/linux-kernel/2026/10/26/50)). Day-mode shutdown lowers VCOM_EN, clears VPDD length, switches off rails, checks PG low, drops EN and then PWRALL. No automatic power retry.
+
+The driver reuses the hash-checked register setup from the patched epdc_hw.c with bounded reset waits, caller-owned clocks and masked interrupts. It checks EPDC major 3 and 120 MHz, uses the ED070KH3 native timing and external 16-bit working buffer, and polls raw LUT completion for INIT and full GC16 separately. Each has a four-second deadline and checks PG, faults, VCOM enable, underrun, collision and bus error. Failure returns through power-down. The waveform comes from the signed stock window in RAM. The driver accepts the observed 14 temperature entries, and sends no scan until the live index is selected. This path does not validate general DRM, UI rendering or repeated updates.
 
 ## Other observed hardware and software
 
@@ -177,12 +179,14 @@ curl -fL "https://codeload.github.com/akemnade/linux/tar.gz/$pin" -o linux.tar.g
 bash mainline/phase2/try-b/kernel.sh linux.tar.gz /tmp/ink-kernel
 cp -a /tmp/ink-kernel /tmp/ink-touch
 bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
+bash mainline/phase2/try-b/panel/configure.sh /tmp/ink-touch
 mkdir /tmp/ink-debs
-bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-offline /tmp/ink-debs /tmp/ink-touch
-python3 tests/libra2-b/touch.py /tmp/libra2-b-offline
-python3 -B tests/libra2-b/stock.py --fat --bundle /tmp/libra2-b-offline
-# --fat requires dosfstools. Compile the panel core separately, never load it.
-make -C /tmp/ink-touch ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- M="$PWD/mainline/phase2/try-b/panel" MO=/tmp/sy-build sy7636-b.o
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-panel /tmp/ink-debs /tmp/ink-touch panel
+python3 tests/libra2-b/touch.py /tmp/libra2-b-panel
+python3 -B tests/libra2-b/stock.py --fat --bundle /tmp/libra2-b-panel
+# --fat requires dosfstools. ROOT is the armhf sysroot for qemu-arm.
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-panel ROOT
+cc -Wall -Wextra -Werror -I/tmp/ink-touch/drivers/gpu/drm/mxc-epdc tests/libra2-b/refresh.c -o /tmp/refresh-test && /tmp/refresh-test
 cc -Wall -Wextra -Werror tests/libra2-b/panel.c -o /tmp/panel-test && /tmp/panel-test
 python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
@@ -209,13 +213,13 @@ Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb
 
 #### Owner procedure (macOS or Linux)
 
-Use the new bundle in a fresh private directory. **Existing owners with verified backups skip the system boot and go to [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
+Use the new bundle in a fresh private directory. **With a signed record skip directly to [Panel Try](#panel-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-offline.tar.gz
-tar -xzf libra2-b-offline.tar.gz
-cd libra2-b-offline
+shasum -a 256 libra2-b-panel.tar.gz
+tar -xzf libra2-b-panel.tar.gz
+cd libra2-b-panel
 shasum -a 256 -c SHA256SUMS     # Linux can use sha256sum -c SHA256SUMS
 ssh-keygen -t ed25519 -f ./owner  # first setup only
 ssh-add ./owner                 # needed for a passphrase in batch mode
@@ -305,7 +309,41 @@ sh prepare.sh "$KEY.pub" touch "$RECORD"
 
 Registration reads and verifies both complete archives once, refuses shared files, compares manifests and inspects the head. It signs the schema-bound fingerprints for the manifest, serial sector, HWCONFIG, stock FDT, NTX catalogue and waveform window. The record is owner-only and contains no raw identifiers, backup paths, firmware or keys. Keep the key and record private outside Git. The signature authenticates the owner's verification record. It cannot prove continued archive availability. Reverify before recovery. Never fabricate a record from manifest files alone.
 
-Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. The receipt does not authorize panel or power operations.
+Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. On macOS Iván validated registration and generated the 6,561,792-byte touch image on 96269a0 with the encrypted copy unmounted. No Kobo boot was needed. Physical operations require separate explicit SSH commands.
+
+#### Panel Try with an existing signed record
+
+Use the verified panel package in a new directory. No backup, mounted DMG, key generation, registration or touch retest is needed. Use the same key that signed the record and substitute its real path below. Have a charged battery and a direct USB connection. Keep the reader at room temperature. The experiment changes volatile PMIC registers and physically drives the glass. It has not yet been validated on hardware. If any step fails, skip all remaining panel commands, save private logs and reboot.
+
+```sh
+umask 077
+shasum -a 256 libra2-b-panel.tar.gz     # compare with the handoff first
+tar -xzf libra2-b-panel.tar.gz
+cd libra2-b-panel
+shasum -a 256 -c SHA256SUMS
+KEY=../libra2-b-checkpoint/owner
+RECORD="$HOME/.inkhub/libra2-b.json"
+sh prepare.sh "$KEY.pub" panel "$RECORD" && sh boot-ram.sh panel
+```
+
+Follow the [button sequence](#physical-usb-result-and-entry-sequence) printed by the helper. The Nickel image should persist at boot. Identify the ECM interface and assign the [temporary IP](#owner-procedure-macos-or-linux). Accept the new SSH host key only on this direct link.
+
+```sh
+kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=./try.hosts -i "$KEY" root@192.168.2.2 "$@"; }
+kobo status
+```
+
+Require configured UDC and ro=1 on the disk and all three partitions. Run `kobo power` separately. This first operation **energizes the display rails** with external VCOM held low. It performs no scan. Expect `Power check PASS, PG low, panel power off`. Inspect `kobo logs > power-private.log` locally for PG high, a live temperature, PG low and power cycle result 0. Stop on any unexpected screen change, errors or missing confirmation.
+
+Only after that pass, run `kobo refresh` once. Expect an initialization flash, then a 1680 × 1264 pattern with a black border, 16 gray bands and a white inset at the dark end. Orientation is native to the panel. Require `INIT and full GC16 complete, panel power off` and check visually for remnants, stripes, cropped edges and repeated flashes. LUT completion alone cannot prove optical success. No UI, light or continuous redraw is expected.
+
+```sh
+kobo logs > panel-private.log
+kobo status
+kobo reboot
+```
+
+Do not unplug or reboot while a command is in flight. If a command fails, do not retry. If SSH becomes unavailable, use the USB recovery procedure above. Verify the return to Nickel, including normal screen operation. Remove the manual IP if still present on the same ECM interface. Keep images, logs, fingerprints and keys private. Report only the stage, result, temperature range index if available and visual observations.
 
 #### Touch-only Try
 

@@ -14,12 +14,12 @@ dtb=imx6sll-kobo-libra2-b.dtb
 : >"$work/extra"
 case "${2:-try}" in
     try) ;;
-    touch)
+    touch|panel)
         test "$#" -eq 3
         python3 -B profile_b.py load "$3" "$work/key" "$work"
         kernel=zImage.touch
-        dtb=imx6sll-kobo-libra2-b-touch.dtb
-        cp touch.cpio.gz "$work/extra"
+        dtb=imx6sll-kobo-libra2-b-$2.dtb
+        cp "$2.cpio.gz" "$work/extra"
         echo etc >>"$work/dirs"
         for name in unit stock-dtb hw catalogue wave; do
             echo "etc/$name file mode=0400 src=$work/$name" >>"$work/spec"
