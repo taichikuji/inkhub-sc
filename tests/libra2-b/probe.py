@@ -28,6 +28,9 @@ with tempfile.TemporaryDirectory() as tmp:
     put('proc/device-tree/serial-number', b'SECRET')
     put('sys/firmware/fdt', b'\xd0\x0d\xfe\xed\0serial-number\0SECRET')
     put('sys/class/net/wlan0/address', b'SECRET')
+    put('sys/class/power_supply/hid-SECRET-battery/type', b'Battery')
+    put('proc/device-tree/chosen/bootargs', b'SECRET')
+    put('proc/device-tree/i2c@021a8000/pmic@32/reg', bytes([0,0,0,50]))
     put('sys/class/backlight/lm3630a_leda/actual_brightness', b'168')
     put('sys/class/backlight/lm3630a_ledb/actual_brightness', b'169')
     disk = 'sys/devices/2194000.usdhc/mmcblk0'
@@ -40,6 +43,8 @@ with tempfile.TemporaryDirectory() as tmp:
     hw[16], hw[43], hw[58], hw[60] = 101, 10, 1, 1
     put('dev/mmcblk0', bytes(524288)+hw)
     assert '101 10 0 1 1' in run('board', '--libra2')
+    props = (root/'board/bindings.tsv').read_text()
+    assert 'pmic@32/reg\t00000032' in props and b'SECRET'.hex() not in props
     assert 'ntx.pcb' not in run('probe', '--collect')
     assert '168' in run('sample', '--sample', 'centre')
     run('restricted', '--private-tree', ok=False)

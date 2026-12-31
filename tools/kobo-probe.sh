@@ -33,6 +33,28 @@ binding() {
     dest=$(readlink "$1/driver" 2>/dev/null || echo unavailable)
     printf '%s\t%s\n' "${1#"$root"/}" "${dest##*/}"
 }
+# Only hardware properties. In particular skip chosen, aliases, arbitrary
+# strings, network addresses, NVMEM payloads and device identifiers.
+tree() {
+    cd "$dt"
+    find . -type d | sort >"$out/nodes.txt"
+    while IFS= read -r node; do
+        case "$node" in ./chosen*|./aliases*|./__*|./reserved-memory*) continue ;; esac
+        for property in "$node"/*; do
+            case "${property##*/}" in
+                compatible|status|reg|phandle|*-supply|regulator-name|regulator-*-microvolt|\
+                regulator-always-on|regulator-boot-on|regulator-*-in-suspend|\
+                interrupts|interrupt-parent|gpios|*-gpios|gpio_*|pwron|\
+                linux,code|pinctrl-[0-9]|fsl,pins|clock-frequency|bus-width) ;;
+                *) continue ;;
+            esac
+            [ -f "$property" ] && [ -r "$property" ] || continue
+            printf '%s\t' "$property"
+            od -An -v -tx1 "$property" | tr -d ' \n'
+            printf '\n'
+        done
+    done <"$out/nodes.txt" >"$out/bindings.tsv"
+}
 light() {
     found=no
     for dev in "$sys"/class/backlight/*; do
@@ -57,6 +79,9 @@ identity() {
     set -- $(dd if="$root/dev/mmcblk0" bs=512 count=1 skip=1024 2>/dev/null | od -An -v -tu1)
     [ "$#" = 512 ] || return 1
     [ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10} ${11} ${13}" = "72 87 32 67 79 78 70 73 71 32 118 46" ] || return 1
+    for digit in "${12}" "${14}"; do
+        [ "$digit" -ge 48 ] && [ "$digit" -le 57 ] || return 1
+    done
     [ "${16}" -ge 45 ] && [ "${17}" = 101 ] || return 1
     printf 'ntx.pcb.cpu.rev.lvl.pmic\t%s %s %s %s %s\n' "${17}" "${44}" "${58}" "${59}" "${61}"
 }
@@ -91,7 +116,7 @@ report() {
         [ "$1" != --private-tree ] || exit 1
     fi
     if [ -d "$dt" ]; then
-        (cd "$dt" && find . -type d | sort) >"$out/nodes.txt"
+        (tree)
     else
         printf 'live-tree\tunavailable\n'
     fi
@@ -116,6 +141,8 @@ report() {
         found=no
         for dev in "$sys"/class/"$class"/*; do
             [ -d "$dev" ] || continue
+            # Some Bluetooth HID supplies encode the remote MAC in their name.
+            case "${dev##*/}" in *:*|hid-*|*bluetooth*) continue ;; esac
             case "$class:${dev##*/}" in input:input*|net:wlan[0-9]) ;; input:*|net:*) continue ;; esac
             found=yes
             binding "$dev/device"
