@@ -88,7 +88,7 @@ The stock identity is **E70K10B0x00**. The existing InkHub profile expects bPCB 
 
 ### Measured frontlight transfer points
 
-A is the warm channel (`lm3630a_leda`), B is the cool channel (`lm3630a_ledb`). The stock aggregate `lm3630a_led` reports the UI brightness on a 0–100 scale; each raw channel has a 0–255 maximum. All measured actual brightness values matched the respective brightness value. The following nine distinct conditions are backed by eleven captures (two repeats):
+A is the warm channel (`lm3630a_leda`), B is the cool channel (`lm3630a_ledb`). The stock aggregate `lm3630a_led` reports the UI brightness on a 0–100 scale; each raw channel has a 0–255 maximum. All measured actual brightness values matched the respective brightness value. The following nine distinct conditions are backed by eleven captures (two repeats). The owner positioned the centre of the warmth slider by eye, so **Centre denotes approximately neutral**, not a verified exact 50% warmth setting:
 
 | Nickel brightness | Warmth | Raw A (warm) | Raw B (cool) | Captures |
 | ---: | --- | ---: | ---: | --- |
