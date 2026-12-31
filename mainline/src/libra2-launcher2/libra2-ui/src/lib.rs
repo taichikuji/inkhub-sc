@@ -63,6 +63,7 @@ pub mod termdraw;
 
 // --- the device, as files ----------------------------------------------------
 pub mod frontlight_table;
+pub mod libra2_b;
 pub mod prefs;
 pub mod natural;
 pub mod lock;

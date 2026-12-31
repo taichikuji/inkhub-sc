@@ -1,7 +1,7 @@
 """Full upstream sector counts, synthetic unit and private tail."""
-import hashlib
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -35,10 +35,30 @@ with tempfile.TemporaryDirectory() as tmp:
     hw = bytearray(1024)
     hw[:16] = b'HW CONFIG v3.0\0E'
     hw[16], hw[36], hw[43], hw[58], hw[60] = 101, 2, 10, 1, 1
+    hw[55:57] = struct.pack('>h', -147)
     with disk.open('wb') as f:
         f.write(head)
         f.seek(1024*512)
         f.write(hw)
+        # NTX dual-colour header and three complete 32-bit vendor rows.
+        fw = bytearray(52)
+        fw[:10] = b'{NTXFW-->\0'
+        fw[46] = 2
+        rows = bytearray(3*844)
+        for row, percent, a, b in [(0,20,0,149), (2,20,148,0), (0,50,0,194),
+                                   (2,50,194,0), (0,100,0,246), (2,100,246,0),
+                                   (1,50,168,169), (1,100,220,221)]:
+            rows[row*844+35+percent] = a
+            rows[row*844+235+percent] = b
+        for kind, body in [(6, struct.pack('<IBB10x', 3, 5, 6)), (7, rows)]:
+            fw.extend(struct.pack('<8sIHHI36x', bytes.fromhex('fffc5cc55cc5cfff'),
+                                  0x12345678, kind, 0, len(body)))
+            fw.extend(body)
+        f.seek(1030*512)
+        f.write(fw)
+        f.seek(14336*512-16)
+        f.write(bytes.fromhex('fff5afff78563412')+struct.pack('<II', 512, 0))
+        f.write(b'fixture waveform')
         for part, (offset, size) in bounds.items():
             f.seek(offset+size-1024)
             f.write(os.urandom(1024))
@@ -68,6 +88,12 @@ with open({str(disk)!r},'rb') as f:
 ''')
     ssh = [sys.executable, helper]
     stock.backup(archive, 'system', ssh)
+    if '--audit' in sys.argv:
+        audit = Path(__file__).resolve().parents[2]/'tools/audit-libra2-b.sh'
+        r = subprocess.run(['sh', audit, archive], text=True, capture_output=True)
+        assert r.returncode != 0 and 'centre observations match' in r.stdout, r
+        assert 'does not carry the Realtek blobs' in r.stderr, r
+        print('VCOM, waveform, LM3630A passed, missing Bluetooth rejected')
     stock.backup(user, 'personal', ssh)
     assert set(stock.check(user)['parts']) == {'p3'}
     refuse(stock.restore, user, disk, out)

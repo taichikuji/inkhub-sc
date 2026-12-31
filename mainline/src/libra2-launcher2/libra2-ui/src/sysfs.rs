@@ -161,7 +161,8 @@ pub fn find_battery(root: &Path) -> Option<(PathBuf, Battery)> {
 /// the build machine has under /proc.
 pub fn find_battery_with_curve(root: &Path, curve: &Path) -> Option<(PathBuf, Battery)> {
     for dir in sorted_entries(root) {
-        if attr(&dir, "type").as_deref() != Some("Battery") {
+        // Nickel advertises its charger alias as another Battery.
+        if dir.ends_with("mc13892_charger") || attr(&dir, "type").as_deref() != Some("Battery") {
             continue;
         }
         let voltage_now = attr_i64(&dir, "voltage_now");
@@ -170,6 +171,11 @@ pub fn find_battery_with_curve(root: &Path, curve: &Path) -> Option<(PathBuf, Ba
         // exists because on this device it never does - see ocv_capacity.
         let (capacity, derived) = match reported {
             Some(c) => (Some(c), false),
+            None if dir.ends_with("rn5t618-battery") || dir.ends_with("mc13892_bat") => {
+                // Both Ricoh drivers supply a gauge. Never infer a missing
+                // reading from the BD71828 board's discharge curve.
+                (None, false)
+            }
             None => match (voltage_now, read_ocv_table(curve)) {
                 (Some(uv), Some(table)) => (ocv_capacity(&table, uv), true),
                 _ => (None, false),
@@ -1437,6 +1443,19 @@ mod tests {
         let (_, b) = find_battery_with_curve(&s.0, &curve).expect("a battery");
         assert_eq!(b.capacity, None);
         assert!(!b.derived);
+    }
+
+    #[test]
+    fn ricoh_uses_its_own_gauge_and_skips_the_charger_alias() {
+        let s = Scratch::new("ricoh");
+        let curve = s.0.join("curve");
+        std::fs::write(&curve, pack_ocv(&real_ocv_table())).unwrap();
+        s.node("mc13892_charger", &[("type", "Battery"), ("capacity", "99")]);
+        assert!(find_battery_with_curve(&s.0, &curve).is_none());
+        let pack = s.node("rn5t618-battery", &[("type", "Battery"), ("voltage_now", "4152600")]);
+        assert_eq!(find_battery_with_curve(&s.0, &curve).unwrap().1.capacity, None);
+        std::fs::write(pack.join("capacity"), "98").unwrap();
+        assert_eq!(find_battery_with_curve(&s.0, &curve).unwrap().1.capacity, Some(98));
     }
 
     #[test]

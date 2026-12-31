@@ -75,7 +75,11 @@ All attach to the RICOH619 battery platform driver. Do not select the charger al
 
 ### Mainline implementation
 
+The [B tree](../mainline/dts/imx6sll-kobo-libra2-b.dts) describes the devices separately. The three I²C controllers and clients, external power switches and GPIO keys are disabled. The kernel probes hardware before userspace can validate HWCONFIG. No external regulator constraints, CPU supplies or suspend states are applied in this stage. Kobo's GPL imx6sll-e70k14b00-base.dts points ARM at DCDC5 and SOC at DCDC2. Confirm these references and suspend states against the actual unit before enabling DVFS. The original board's values do not apply.
+
 The pinned kernel has candidate Kconfig support: `MFD_RN5T618` (includes RC5T619), `REGULATOR_RN5T618`, `RN5T618_POWER` (requires ADC/IIO support) and `RTC_DRV_RC5T619`. Translate the stock regulator constraints, GPIO/pinctrl, power key, RTC, charging and suspend semantics through the correct mainline bindings. Do not reuse the BD71828 battery curve. Driver presence is not proof of correct binding, power sequencing or battery behavior.
+
+The RC5T619 MFD creates regulator, watchdog, power, ADC and RTC children. The power driver requests IIO vusb/vadp and may enable a stopped fuel gauge during probe. It warns of inaccurate readings after a stock shutdown that disabled the gauge. Keep the USB test brief, then check battery level back in Nickel. The launcher skips mc13892_charger and uses the Ricoh gauge without BD71828 OCV fallback. The regulator, RTC, IRQ and power-off callbacks have not run on B.
 
 ## Frontlight
 
@@ -112,6 +116,10 @@ These are stock driver/sysfs codes observed during normal UI operation, **not** 
 
 The pinned kernel includes `BACKLIGHT_LM3630A`. Its [mainline binding](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd6673d971e8ae325e9835fe6/Documentation/devicetree/bindings/leds/backlight/lm3630a-backlight.yaml) uses `ti,lm3630a` with LED-bank child nodes, unlike the vendor compatible. Prefer the device's stock, revision-appropriate calibration data and verify mainline's mapping/mode; use the above samples as acceptance reference points, not untested raw hardware commands. The AW99703 lookup table and two-device naming assumptions must not be reused. Mainline light-power sequencing and both brightness channels require hardware acceptance.
 
+The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) reads the system head locally. It checks PCB identity, NTX item chain, types 6/7, 844-byte colour rows and all recorded pairs. It infers direction from the endpoints and requires a common row for the two approximate centre samples. It uses discrete percentages and the nearest stock colour row. Selectors resolve per point, per colour, then per header. Stock selector 255 enables a bank at selector zero. Absent calibration is refused. The expected catalogue location is a hypothesis until validated on the private copy.
+
+Kobo's lm3630a_bl.c, _lm3630a_set_FL, raises FL_POWER_ON then HWEN and waits 50 ms before setup. It lowers HWEN before FL_POWER_ON when off. The pinned driver only requests HWEN, sets both current fields to 0x1f and disables codes below four. A raw brightness write cannot reproduce the vendor sequence or currents. The decoder is available for offline verification. There is no live LM3630A writer in the Try image.
+
 ## E-Ink panel
 
 The stock DT describes **both** `ti,tps6518x` at `0x68` and `Silergy,sy7636` at `0x62`. The static EPDC supply phandles reference TPS6518x regulator nodes; that alone does not establish which device is physically fitted. Live driver binding resolves the ambiguity:
@@ -125,6 +133,8 @@ The stock DT describes **both** `ti,tps6518x` at `0x68` and `Silergy,sy7636` at 
 - Stock logs contained GPIO request failures (-16) for VCOM/powerup. Do not copy those conflicts into the new DTS just because stock continued to boot.
 
 The pinned kernel includes `MFD_SY7636A` and `REGULATOR_SY7636A`. Validate the vendor-to-mainline binding, EPDC supply links, power sequencing and per-device calibration rather than assuming it is safe because SY7636A support is present.
+
+The SY7636A driver in this pin provides get_voltage and ONOFF on a single VCOM regulator. Patch 0019 requires a programmable linear regulator plus DISPLAY and V3P3. The vendor SY7636_SET_VCOM_MV macro places selector bit 8 in bit 7 of the high register. The pinned reader shifts that register left eight and masks to nine bits, effectively taking bit 0. Check the actual silicon and register semantics before adding a setter. Never use a global fallback or alias three supplies onto one output.
 
 ## Other observed hardware and software
 
@@ -237,13 +247,13 @@ Our requirements:
 
 After USB acceptance only, use the same local flow with `sh prepare.sh owner.pub system` and `fastboot boot system.img`. Confirm the fresh SSH host key with status, then run `python3 stock.py system PRIVATE_OS --key owner` and reboot. Repeat separately with `personal`, `personal.img` and `python3 stock.py personal PRIVATE_DATA --key owner` for the whole FAT partition, including unused bytes. This can require card-sized free space. Neither export is enabled in try.img.
 
-Copy the entire private folder to a second independent drive. Keep both copies encrypted and offline. Verify each with `python3 stock.py verify FOLDER`. Preserve the manifest separately against tampering. The host checks upstream geometry, source SHA-256 from a second read, decompressed length and hash. The system head contains private device data. P1 retains the original Bluetooth files untouched. Audit them separately with the upstream installer/harvest-bt-firmware.sh on a private decompressed P1 before considering installation. An unknown firmware hash requires investigation.
+Copy the entire private folder to a second independent drive. Keep both copies encrypted and offline. Verify each with `python3 stock.py verify FOLDER`. Preserve the manifest separately against tampering. The host checks upstream geometry, source SHA-256 from a second read, decompressed length and hash. The system head contains private device data. P1 retains the original Bluetooth files untouched. From the source checkout run `sh tools/audit-libra2-b.sh PRIVATE_OS` (Linux, Rust 1.85, debugfs and space for temporary decompression). This checks the verified archive with the upstream VCOM and waveform decoders, the LM3630A table reader and the upstream Bluetooth allowlist. The script keeps temporary files private and removes them on exit. Keep diagnostic output local. A failed component check blocks acceptance, even if archive integrity passes. The host test `python3 tests/libra2-b/stock.py --audit` exercises the calibration path and requires rejection of missing firmware. An unknown firmware hash requires investigation.
 
 For a disposable same-unit regular image, run `python3 stock.py restore-image PRIVATE_OS --source card.img --output restored.img`. This creates a new file, checks the serial sector fingerprint, HWCONFIG and layout, verifies all restored regions and compares the entire tail starting at P3. Requires the source image to retain its original identity and partition table. No block-device writer is provided. If the partition table or identity is damaged, stop for supervised recovery. The existing factory reset erases personal data and the on-card backup. It does not restore this archive. There is no approved B installer.
 
 ### Artifact efficiency
 
-The USB candidate uses a 3,931,672-byte LZMA zImage, 21,405-byte DTB and gzip initramfs (2,591,545 bytes from 4,438,996 before adding a key). The resulting Android image is 6,549,504 bytes with an Ed25519 key. No filesystem image or swap is included. Physical boot time remains unmeasured.
+The USB candidate uses a 3,931,672-byte LZMA zImage, 21,405-byte DTB and gzip initramfs (2,591,545 bytes from 4,438,996 before adding a key). The resulting Android image is 6,549,504 bytes with an Ed25519 key. No filesystem image or swap is included. Recompression on this Cloud host took 0.09 s at gzip level 1 (2,669,949 bytes), 0.36 s at level 9 and 1.73 s for XZ level 6 (1,935,964 bytes). The current kernel only unpacks gzip initramfs. Physical boot time remains unmeasured.
 
 
 Apply the same measured resource discipline used in Flip: distribution images, RAM test artifacts, and stock backups should be as small as possible **without losing information needed for boot or restoration**. Choose reproducible lossless compression, compare size/build/boot costs and document the result. In new images, avoid shipping transient swap contents or large preallocated empty regions; if swap is genuinely needed, initialize it at runtime or via the existing image layout. Use sparse/zero-filled regions only when demonstrably disposable and only on newly generated artifacts. On stock backups, do not assume free space contains zeroes, zero the user's storage, or omit any device-specific boot/recovery region to save space. A compact system backup with separate personal data need not be a full 32 GB disk image.
