@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -88,7 +88,7 @@ bin/touch-events file mode=0755 src=touch-events
 i2c-imx.ko file mode=0400 src=$touch_tree/drivers/i2c/busses/i2c-imx.ko
 SPEC
     python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/touch.cpio.gz"
-    if [ "${5:-}" = panel ]; then
+    if [ "${5:-}" = panel ] || [ "${5:-}" = ui ]; then
         cp "$touch_tree/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b-panel.dtb" "$out/"
         fdt=$touch_tree/scripts/dtc/libfdt
         "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -static-libgcc -s \
@@ -102,6 +102,22 @@ libra_panel.ko file mode=0400 src=$touch_tree/libra-panel/libra_panel.ko
 bin/check-stock file mode=0755 src=check-stock
 SPEC
         python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/panel.cpio.gz"
+        if [ "$5" = ui ]; then
+            cp "$touch_tree/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b-ui.dtb" "$out/"
+            bash "$here/launcher.sh" "$cache" "$out" "$repo"
+            echo 'inkhub:x:1000:1000:InkHub:/tmp/inkhub:/bin/false' >>passwd
+            echo 'inkhub:x:1000:' >>group
+            printf 'usr\netc\n' >>dirs
+            cat >>extra <<SPEC
+etc/passwd file src=passwd
+etc/group file src=group
+etc/libra2-linux-release file src=release
+usr/bin dir mode=0755
+usr/bin/libra2-launcher2 file mode=0755 src=launcher
+bin/ui-start file mode=0755 src=$here/ui-start
+SPEC
+            python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/ui.cpio.gz"
+        fi
     fi
 fi
 cd "$out"

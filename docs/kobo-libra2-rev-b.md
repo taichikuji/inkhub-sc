@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** USB RAM lifeline, verified stock backup and Elan touch accepted on one E70K10B0x00. One-shot E-Ink Try ready for physical evaluation. Physical recovery remains open. No installation.
+**Status:** USB RAM lifeline, verified stock backup Elan touch and one-shot E-Ink accepted on one E70K10B0x00. RAM UI awaits physical evaluation. Physical recovery remains open. No installation.
 **Evidence date:** 2026-12-31.  
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -138,11 +138,15 @@ The pinned kernel includes `MFD_SY7636A` and `REGULATOR_SY7636A`. Validate the v
 
 On cb8bd0d the owner verified the waveform header and per-unit VCOM window, the four SY pins and all ten B00 fields. Selector bit 8 was clear. The two decoders agreed only for that input. The [LKML VCOM proposal](https://lists.openwall.net/linux-kernel/2026/10/26/49) and Kobo's sy7636.h agree on bit 7 of register 0x02. Bits 0–4 are VDDH_EXT. The pinned getter instead takes bit 0. Applying the proposal alone would leave regulator_get_linear_step() returning zero because the pin reads desc->uV_step directly, while the proposal describes ranges. InkHub patch 0019 would reject that regulator. The pinned probe also writes a zero delay byte instead of the four observed 2 ms codes (0xaa).
 
-The [one-shot module](../mainline/phase2/try-b/panel/libra_panel.c) uses the [B00 sequence](../mainline/phase2/try-b/panel/cycle.h) and [SY7636 core](../mainline/phase2/try-b/panel/sy7636-b.c). The [panel DT](../mainline/dts/imx6sll-kobo-libra2-b-panel.dts) gives it exclusive ownership of the EPDC pins and the four SY signals. The generic SY client and fixed regulator remain disabled. The module claims only I²C2 address 0x62, after the signed fingerprints and a second B00 check against the live stock slot. Its code is absent from the touch-only image. No driver autoload, generic DRM client, battery, light or storage writer is involved.
+The [RAM display module](../mainline/phase2/try-b/panel/libra_panel.c) uses the [B00 sequence](../mainline/phase2/try-b/panel/cycle.h) and [SY7636 core](../mainline/phase2/try-b/panel/sy7636-b.c). The [panel DT](../mainline/dts/imx6sll-kobo-libra2-b-panel.dts) gives it exclusive ownership of the EPDC pins and the four SY signals. The generic SY client and fixed regulator remain disabled. The module claims only I²C2 address 0x62, after the signed fingerprints and a second B00 check against the live stock slot. Its code is absent from the touch-only image. No driver autoload, generic DRM client, battery, light or storage writer is involved.
 
 Kobo GPL sy7636-core.c waits 2 ms after PWRALL, then asserts EN. This test waits the full 20 ms wake interval, exceeding the 4 ms stock minimum before setup. It repeats initialization at every wake, using the signed big-endian HWCONFIG field in 10 mV units, with no default. Configuration follows sy7636_regs_init and verifies each register. Stock V3P3 is a software flag. The module controls the physical input separately. It checks PG at both the GPIO and register 7, rejects fault bits and waits at most 20 polls of 10 ms plus I²C time. It reads temperature from register 8 with the rails on and requires 15–30 °C and a waveform bracket. This narrow range is a trial guard. VCOM_EN follows PG only for the refresh ([PG proposal](https://lists.openwall.net/linux-kernel/2026/10/26/50)). Day-mode shutdown lowers VCOM_EN, clears VPDD length, switches off rails, checks PG low, drops EN and then PWRALL. No automatic power retry.
 
-The driver reuses the hash-checked register setup from the patched epdc_hw.c with bounded reset waits, caller-owned clocks and masked interrupts. It checks EPDC major 3 and 120 MHz, uses the ED070KH3 native timing and external 16-bit working buffer, and polls raw LUT completion for INIT and full GC16 separately. Each has a four-second deadline and checks PG, faults, VCOM enable, underrun, collision and bus error. Failure returns through power-down. The waveform comes from the signed stock window in RAM. The driver accepts the observed 14 temperature entries, and sends no scan until the live index is selected. This path does not validate general DRM, UI rendering or repeated updates.
+The driver reuses the hash-checked register setup from the patched epdc_hw.c with bounded reset waits, caller-owned clocks and masked interrupts. It checks EPDC major 3 and 120 MHz, uses the ED070KH3 native timing and external 16-bit working buffer, and polls raw LUT completion for INIT and full GC16 separately. Each has a four-second deadline and checks PG, faults, VCOM enable, underrun, collision and bus error. Failure returns through power-down. The waveform comes from the signed stock window in RAM. The driver accepts the observed 14 temperature entries, and sends no scan until the live index is selected. On [c70ab0e](https://github.com/taichikuji/inkhub-sc/commit/c70ab0e5a3f76c116e679ff284856783b595bc84) Iván confirmed power-only at 19 °C and INIT plus full GC16 at 20 °C, both in range 6 with cycle result 0. Calibration readback, both LUTs and PG high/low passed. Power was off after each command. With buttons on the right the gray bands were horizontal and the white inset was at bottom left. ECM/SSH remained available, all four devices stayed read-only and Nickel returned with a normal screen.
+
+The [UI DT](../mainline/dts/imx6sll-kobo-libra2-b-ui.dts) retains the B compatible and supplies the product name InkHub expects. Only this DT selects the [RAM framebuffer](../mainline/phase2/try-b/panel/ui-fb.h). Native (0,0) at bottom left implies a clockwise 90° paint transform to 1680 × 1264. Elan corner samples imply logical portrait (x,y) approximately (rawY × 1263/1300, rawX × 1679/1700). These predictions need physical confirmation.
+
+The driver snapshots 8-bit paints into 16 gray levels, merges pending requests and skips identical frames. The first frame uses INIT then full GC16. Each subsequent full GC16 uses the last completed gray as CP and the requested gray as NP. Each update repeats calibration, thermal and PG checks and powers down, with at least one second off between successful cycles. A fault or 32 completed frames ends updates for this boot. No partial waveforms or generic DRM path are enabled.
 
 ## Other observed hardware and software
 
@@ -181,15 +185,27 @@ cp -a /tmp/ink-kernel /tmp/ink-touch
 bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
 bash mainline/phase2/try-b/panel/configure.sh /tmp/ink-touch
 mkdir /tmp/ink-debs
-bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-panel /tmp/ink-debs /tmp/ink-touch panel
-python3 tests/libra2-b/touch.py /tmp/libra2-b-panel
-python3 -B tests/libra2-b/stock.py --fat --bundle /tmp/libra2-b-panel
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-ui /tmp/ink-debs /tmp/ink-touch ui
+python3 tests/libra2-b/touch.py /tmp/libra2-b-ui
+python3 -B tests/libra2-b/stock.py --fat --bundle /tmp/libra2-b-ui
 # --fat requires dosfstools. ROOT is the armhf sysroot for qemu-arm.
-python3 -B tests/libra2-b/panel.py /tmp/libra2-b-panel ROOT
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-ui ROOT
 cc -Wall -Wextra -Werror -I/tmp/ink-touch/drivers/gpu/drm/mxc-epdc tests/libra2-b/refresh.c -o /tmp/refresh-test && /tmp/refresh-test
 cc -Wall -Wextra -Werror tests/libra2-b/panel.c -o /tmp/panel-test && /tmp/panel-test
 python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
+```
+
+For UI builds add gh (with access to upstream assets), e2fsprogs, xz and Debian common licenses. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets, extracts only the original ARM launcher (build 1195) and release metadata using read-only debugfs, and includes upstream notices and the source link. The upstream partition image stays on the build host.
+
+To test the prepared UI filesystem in QEMU use the extracted Debian armmp kernel tree ARMROOT and matching configured headers HEADERS. The test substitutes a guest init, synthetic Elan and a frame counter for the hardware callback. It exercises the packaged launcher, RAM framebuffer, touch navigation and stop command. The VM cannot verify the Kobo bootloader, physical orientation, PG or optical quality.
+
+```sh
+T=$(mktemp -d)
+cp mainline/phase2/try-b/panel/ui-fb.h tests/libra2-b/ui-test.c "$T/"
+echo 'obj-m := ui-test.o' > "$T/Kbuild"
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -C "$HEADERS" M="$T" modules
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-ui ROOT "$ARMROOT" "$T/ui-test.ko"
 ```
 
 The optional integration test runs with QEMU 10 and host dropbearconvert. Pass `python3 tests/libra2-b/qemu.py ROOT BUNDLE` an extracted Debian trixie armhf root with linux-image-6.12.117+deb13-armmp, iproute2, dropbear-bin and dependencies. A separate test init runs the gate fixtures, S05, dummy_hcd, cdc_ether and a client in another network namespace. It retrieves logs twice across UDC unbind/rebind. This exercises the packaged ARM userspace with a different kernel, simulated host controller and synthetic identity. It cannot verify the production init, MMC path, ci_hdrc or Kobo bootloader.
@@ -213,13 +229,13 @@ Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb
 
 #### Owner procedure (macOS or Linux)
 
-Use the new bundle in a fresh private directory. **With a signed record skip directly to [Panel Try](#panel-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
+Use the new bundle in a fresh private directory. **With a signed record skip directly to [UI Try](#ui-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-panel.tar.gz
-tar -xzf libra2-b-panel.tar.gz
-cd libra2-b-panel
+shasum -a 256 libra2-b-ui.tar.gz
+tar -xzf libra2-b-ui.tar.gz
+cd libra2-b-ui
 shasum -a 256 -c SHA256SUMS     # Linux can use sha256sum -c SHA256SUMS
 ssh-keygen -t ed25519 -f ./owner  # first setup only
 ssh-add ./owner                 # needed for a passphrase in batch mode
@@ -311,15 +327,53 @@ Registration reads and verifies both complete archives once, refuses shared file
 
 Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. On macOS Iván validated registration and generated the 6,561,792-byte touch image on 96269a0 with the encrypted copy unmounted. No Kobo boot was needed. Physical operations require separate explicit SSH commands.
 
-#### Panel Try with an existing signed record
+#### UI Try with an existing signed record
 
-Use the verified panel package in a new directory. No backup, mounted DMG, key generation, registration or touch retest is needed. Use the same key that signed the record and substitute its real path below. Have a charged battery and a direct USB connection. Keep the reader at room temperature. The experiment changes volatile PMIC registers and physically drives the glass. It has not yet been validated on hardware. If any step fails, skip all remaining panel commands, save private logs and reboot.
+Use a charged reader, a direct USB cable and room temperature (15–30 °C). Leave the archives offline. Use the existing owner key and private record. Only ui.img is needed. Stop at any unexpected result.
+
+```sh
+cd ~/Documents/projects/inkhub-testing
+umask 077
+shasum -a 256 libra2-b-ui.tar.gz    # compare with the handoff before extraction
+tar -xzf libra2-b-ui.tar.gz
+cd libra2-b-ui
+shasum -a 256 -c SHA256SUMS
+KEY=../libra2-b-checkpoint/owner
+RECORD="$HOME/.inkhub/libra2-b.json"
+sh prepare.sh "$KEY.pub" ui "$RECORD" && sh boot-ram.sh ui
+```
+
+Follow the five [fastboot steps](#physical-usb-result-and-entry-sequence) in English. Use the [temporary IP and SSH host-key procedure](#owner-procedure-macos-or-linux). The previous image should remain until the UI command.
+
+```sh
+kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=./try.hosts -i "$KEY" root@192.168.2.2 "$@"; }
+kobo status
+```
+
+Require configured UDC and four ro=1 flags. Run **`kobo ui` once**. This repeats the live hardware, storage, signed fingerprint and B00 checks, finds Elan at 1-0010 (04f3), loads the display module and starts the original launcher as UID 1000. No manual power, refresh or touch command is available in this mode. State lives in RAM. The books directory is empty. Battery, light, Wi-Fi, Bluetooth, reader apps, sleep and update services are outside this test. Avoid their controls and the power button.
+
+1. With buttons on the right, wait for Welcome. Check upright text, full edges and contrast. Run `kobo ui-status`. Expect Launcher running, frames above zero, busy=0 after settling, stopped=0 and fault=0.
+2. Tap Skip setup once, then Settings from Home, then Home. Wait for each change to finish before the next tap. Check the target matches, previous content clears and the frame count advances. A full-screen flash per change is expected.
+3. On a wrong orientation, incorrect tap, blank screen, stuck update, unexpected flashing, stopped=1 or nonzero fault, stop immediately. Do not retry. End every session over SSH as follows.
+
+```sh
+kobo stop
+kobo logs > ui-private.log
+kobo status
+kobo reboot
+```
+
+Stop cancels queued frames and waits for active power-down before terminating the launcher. Expect busy=0 stopped=1 fault=0 on success. If startup failed before fb0 existed, skip stop. Reboot also drains the display worker. Keep USB connected until reboot. For a lost connection restore the ECM address as above. Verify normal Nickel and remove the temporary address if still present. Keep the image and logs private. Report only the visible transitions, orientation, tap accuracy, final counters, PG and cycle errors if any, read-only flags and Nickel result.
+
+#### Panel Try for regression diagnosis only
+
+Use the verified panel package in a new directory. No backup, mounted DMG, key generation, registration or touch retest is needed. Use the same key that signed the record and substitute its real path below. Have a charged battery and a direct USB connection. Keep the reader at room temperature. The experiment changes volatile PMIC registers and physically drives the glass. Skip this accepted test unless investigating a specific regression. If any step fails, skip all remaining panel commands, save private logs and reboot.
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-panel.tar.gz     # compare with the handoff first
-tar -xzf libra2-b-panel.tar.gz
-cd libra2-b-panel
+shasum -a 256 libra2-b-ui.tar.gz     # compare with the handoff first
+tar -xzf libra2-b-ui.tar.gz
+cd libra2-b-ui
 shasum -a 256 -c SHA256SUMS
 KEY=../libra2-b-checkpoint/owner
 RECORD="$HOME/.inkhub/libra2-b.json"
@@ -400,7 +454,8 @@ Use a new directory per run. Success creates report.tsv (schema inkhub.kobo/1, t
 - [ ] Build and validate DTB, kernel configuration, relevant init code, device-independent tests and existing-profile regression tests.
 - [x] RAM boot, observed read-only storage, USB lifeline, reconnect and safe reboot to Nickel on the tested unit.
 - [x] Elan touch, stock backup, independent encrypted copy and synthetic offline recovery.
-- [ ] Physical acceptance: display, light, controls, battery/charging, RTC, sleep/wake, shutdown, connectivity, applications and peripherals; regression acceptance of both profiles.
+- [x] One-shot SY7636 power cycle, INIT, full GC16 and return to Nickel.
+- [ ] Physical acceptance: repeated display updates, UI navigation, light, controls, battery/charging, RTC, sleep/wake, shutdown, connectivity, applications and peripherals; regression acceptance of both profiles.
 - [ ] Physical recovery on a replacement card, subject to separate explicit approval.
 - [ ] Only consider local installation or an installable release after the preceding gates and owner approval.
 

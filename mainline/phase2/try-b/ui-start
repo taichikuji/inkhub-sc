@@ -1,0 +1,13 @@
+#!/bin/sh
+# Called once, only after gates, exclusive panel probe and Elan selection.
+set -eu
+[ -c /dev/fb0 ] && [ -c "$1" ] && [ -e /sys/class/misc/fb0/state ]
+mkdir -p /run /var/lib/libra2 /tmp/inkhub /mnt/onboard/books
+busybox chmod 1777 /tmp
+busybox chown 1000:1000 /dev/fb0 /var/lib/libra2 /tmp/inkhub /run
+busybox chmod 0600 /dev/fb0
+busybox chmod 0444 "$1"
+export LIBRA2_FB_ROTATE=90 LIBRA2_TOUCH_MIRROR_X=1 LIBRA2_TOUCH_MIRROR_Y=0
+export HOME=/tmp/inkhub
+# No stock mounts, update tools, init services or privileged launcher.
+busybox start-stop-daemon -S -b -m -p /tmp/ui.pid -c 1000:1000 -O /tmp/launcher.log -x /usr/bin/libra2-launcher2

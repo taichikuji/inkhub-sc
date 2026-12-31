@@ -22,7 +22,9 @@ struct mxc_epdc {
 	struct {struct device *dev;} drm;
 	u16 *working_buffer_virt;
 };
+static unsigned char next[WIDTH*HEIGHT], last[WIDTH*HEIGHT];
 struct trial {
+	struct { unsigned int frames; unsigned char *next, *last; } fb;
 	struct sy_b sy;
 	struct gpio_desc *input, *en;
 	struct mxc_epdc ep;
@@ -66,6 +68,19 @@ int main(void)
 	assert(wb[0] == 0x40f && wb[WIDTH*100+100] == 0x4ff);
 	for (int x = 16; x < WIDTH-16; x++)
 		assert(wb[WIDTH*400+x] == (0x40f | ((x * 16 / WIDTH) << 4)));
+	t.fb.next = next;
+	t.fb.last = last;
+	next[0] = 3;
+	submits = 0;
+	assert(!cycle(&t, true) && submits == 2 && wb[0] == 0x43f);
+	assert(!input.value && !en.value && !pg.value && !bias.value);
+	t.fb.frames = 1;
+	last[0] = 3;
+	next[0] = 8;
+	submits = 1; /* expect LUT 1 directly, no INIT */
+	assert(!cycle(&t, true) && submits == 2 && wb[0] == 0x483);
+	assert(!input.value && !en.value && !pg.value && !bias.value);
+	t.fb.frames = 0;
 	for (int scenario = 0; scenario < 7; scenario++) {
 		submits = 0;
 		map.bytes[8] = scenario == 0 ? 0 : 20;
@@ -78,5 +93,5 @@ int main(void)
 		assert(submits == (scenario < 4 ? 0 : scenario == 6 ? 2 : 1));
 		assert(!input.value && !en.value && !pg.value && !bias.value);
 	}
-	puts("Power-only, full GC16, 16 levels and seven aborts OK");
+	puts("Power-only, full GC16, 16 levels, consecutive UI frames and seven aborts OK");
 }

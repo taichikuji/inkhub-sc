@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "imx6sll-kobo-libra2-b-panel.dts"
+
+/ {
+	/* Product name consumed by InkHub 1.0.1. The revision-specific
+	 * compatible and binary HWCONFIG checks still select the board. */
+	model = "Kobo Libra 2";
+};
+
+&epdc {
+	inkhub,ram-ui;
+};

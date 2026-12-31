@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// One authenticated power check, then at most one INIT + full GC16.
+// Gated one-shot diagnostic or bounded RAM UI, selected by the B DT.
 // Timings and external-WB format: InkHub imx6sll-kobo-libra2.dts,
 // mxc-epdc/epdc_hw.c, epdc_update.c (Andreas Kemnade, Freescale, NXP).
 #include <linux/clk.h>
@@ -23,7 +23,10 @@ static const int wb_field1 = -1, wb_field2 = -1;
 #define PIXELS (WIDTH * HEIGHT)
 #define BINS 14
 
+#include "ui-fb.h"
+
 struct trial {
+	struct ui_fb fb;
 	struct sy_b sy;
 	struct gpio_desc *input, *en;
 	struct mxc_epdc ep;
@@ -79,10 +82,9 @@ out:
 
 #include "cycle.h"
 
-static ssize_t refresh_store(struct device *dev, struct device_attribute *attr,
-			     const char *buf, size_t count)
+static int present(struct trial *t)
 {
-	struct trial *t = dev_get_drvdata(dev);
+	struct device *dev = t->ep.drm.dev;
 	struct mxc_epdc *p = &t->ep;
 	struct drm_display_mode mode = {
 		.clock = 120000, .hdisplay = WIDTH, .hsync_start = WIDTH+200,
@@ -93,23 +95,23 @@ static ssize_t refresh_store(struct device *dev, struct device_attribute *attr,
 	u16 *wb;
 	int i, ret;
 
-	if (!sysfs_streq(buf, "GC16") || atomic_cmpxchg(&t->used, 0, 1))
-		return -EPERM;
-	wb = dmam_alloc_coherent(dev, PIXELS * sizeof(*wb), &p->working_buffer_phys,
-				 GFP_KERNEL);
-	if (!wb)
-		return -ENOMEM;
-	for (i = 0; i < PIXELS; i++)
-		wb[i] = EPDC_EXTWB_IDLE_ENTRY;
-	p->working_buffer_virt = (void *)wb;
-	p->wb_external = true;
-	p->epdc_mem_width = WIDTH;
-	p->epdc_mem_height = HEIGHT;
-	p->imx_mode = (struct imx_epdc_fb_mode) {
-		.vscan_holdoff = 4, .sdoed_width = 10, .sdoed_delay = 20,
-		.sdoez_width = 10, .sdoez_delay = 20, .gdclk_hp_offs = 912,
-		.gdsp_offs = 611, .gdclk_offs = 59, .num_ce = 1, .sddo_width = 16,
-	};
+	if (!p->working_buffer_virt) {
+		wb = dmam_alloc_coherent(dev, PIXELS * sizeof(*wb), &p->working_buffer_phys,
+					 GFP_KERNEL);
+		if (!wb)
+			return -ENOMEM;
+		for (i = 0; i < PIXELS; i++)
+			wb[i] = EPDC_EXTWB_IDLE_ENTRY;
+		p->working_buffer_virt = (void *)wb;
+		p->wb_external = true;
+		p->epdc_mem_width = WIDTH;
+		p->epdc_mem_height = HEIGHT;
+		p->imx_mode = (struct imx_epdc_fb_mode) {
+			.vscan_holdoff = 4, .sdoed_width = 10, .sdoed_delay = 20,
+			.sdoez_width = 10, .sdoez_delay = 20, .gdclk_hp_offs = 912,
+			.gdsp_offs = 611, .gdclk_offs = 59, .num_ce = 1, .sddo_width = 16,
+		};
+	}
 	ret = clk_prepare_enable(p->epdc_clk_axi);
 	if (ret)
 		return ret;
@@ -131,6 +133,23 @@ pix:
 	clk_disable_unprepare(p->epdc_clk_pix);
 axi:
 	clk_disable_unprepare(p->epdc_clk_axi);
+	return ret;
+}
+
+static int ui_present(struct ui_fb *fb)
+{
+	return present(container_of(fb, struct trial, fb));
+}
+
+static ssize_t refresh_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct trial *t = dev_get_drvdata(dev);
+	int ret;
+
+	if (!sysfs_streq(buf, "GC16") || atomic_cmpxchg(&t->used, 0, 1))
+		return -EPERM;
+	ret = present(t);
 	if (ret)
 		return ret;
 	atomic_set(&t->used, 2);
@@ -193,18 +212,29 @@ static int trial_probe(struct platform_device *pdev)
 	t->input = devm_gpiod_get(dev, "pwrall", GPIOD_OUT_LOW);
 	if (IS_ERR(t->sy.pg) || IS_ERR(t->sy.vcom) || IS_ERR(t->en) || IS_ERR(t->input))
 		return -EBUSY;
+	if (of_property_read_bool(dev->of_node, "inkhub,ram-ui"))
+		return ui_register(dev, &t->fb, ui_present);
 	ret = cycle(t, false);
 	if (ret)
 		return ret;
 	return device_create_file(dev, &dev_attr_refresh);
 }
 
+static void trial_shutdown(struct platform_device *pdev)
+{
+	struct trial *t = platform_get_drvdata(pdev);
+
+	if (t->fb.present)
+		ui_stop(&t->fb);
+}
+
 static const struct of_device_id ids[] = {
 	{ .compatible = "inkhub,libra2-b-panel-test" }, {}
 };
 static struct platform_driver trial_driver = {
+	.shutdown = trial_shutdown,
 	.driver = { .name = "libra-panel", .of_match_table = ids, .suppress_bind_attrs = true },
 };
 module_platform_driver_probe(trial_driver, trial_probe);
-MODULE_DESCRIPTION("E70K10B one-shot RAM display diagnostic");
+MODULE_DESCRIPTION("E70K10B RAM display diagnostic and UI");
 MODULE_LICENSE("GPL");

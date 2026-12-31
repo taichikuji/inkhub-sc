@@ -1,17 +1,34 @@
 #!/bin/sh
 set -eu
+state=/sys/class/misc/fb0/state
 case "${SSH_ORIGINAL_COMMAND:-}" in
+    ui) [ -x /bin/ui-start ] || exit 1 ;;
+    ui-status)
+        cat "$state"
+        [ -s /tmp/ui.pid ] && kill -0 "$(cat /tmp/ui.pid)" && echo 'Launcher running'
+        exit ;;
+    stop) [ -e "$state" ] || exit 1 ;;
+    logs)
+        if [ -f /tmp/launcher.log ]; then cat /tmp/launcher.log; fi
+        exec /bin/rescue ;;
     power|refresh)
-        [ -f /libra_panel.ko ] || exit 1 ;;
-    touch|reboot) ;;
+        [ ! -x /bin/ui-start ] && [ -f /libra_panel.ko ] || exit 1 ;;
+    touch) [ ! -x /bin/ui-start ] || exit 1 ;;
+    reboot) ;;
     *) exec /bin/rescue ;;
 esac
 mkdir /tmp/panel-busy || { echo "Command in progress" >&2; exit 1; }
 trap 'busybox rmdir /tmp/panel-busy' EXIT
-if [ "$SSH_ORIGINAL_COMMAND" = reboot ]; then
-    /bin/rescue
-    exit
-fi
+case "$SSH_ORIGINAL_COMMAND" in
+    stop|reboot)
+        if [ -e "$state" ]; then
+            echo stop >"$state"
+            cat "$state"
+            busybox start-stop-daemon -K -o -p /tmp/ui.pid -x /usr/bin/libra2-launcher2
+        fi
+        [ "$SSH_ORIGINAL_COMMAND" = stop ] || exec /bin/rescue
+        exit ;;
+esac
 [ ! -e /etc/export-mode ]
 for dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3; do
     [ "$(blockdev --getro "$dev")" = 1 ]
@@ -65,7 +82,13 @@ while [ "$n" -lt 8 ]; do
         case "$(readlink -f "$node")" in
             */1-0010/*)
                 [ "$(cat "$node/device/id/vendor")" = 04f3 ] || continue
-                /bin/touch-events "/dev/input/${node##*/}"
+                if [ "$SSH_ORIGINAL_COMMAND" = ui ]; then
+                    busybox insmod /libra_panel.ko
+                    /bin/ui-start "/dev/input/${node##*/}"
+                    echo 'UI started. Wait for Welcome, then check ui-status.'
+                else
+                    /bin/touch-events "/dev/input/${node##*/}"
+                fi
                 exit ;;
         esac
     done

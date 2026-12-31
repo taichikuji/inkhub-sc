@@ -69,9 +69,19 @@ static int draw(struct trial *t, int index)
 	ret = bias_on(&t->sy);
 	if (ret)
 		return ret;
-	ret = scan(t, true);
-	if (ret)
-		return ret;
+	if (!t->fb.frames) {
+		ret = scan(t, true);
+		if (ret)
+			return ret;
+	}
+	if (t->fb.next) {
+		/* External WB: previous completed gray in CP, requested gray
+		 * in NP, LUT 1. INIT makes the first previous frame white. */
+		for (x = 0; x < WIDTH * HEIGHT; x++)
+			wb[x] = BIT(10) | (t->fb.next[x] << 4) |
+				(t->fb.frames ? t->fb.last[x] : 15);
+		return scan(t, false);
+	}
 	/* White to sixteen gray levels. Black border and asymmetric inset. */
 	for (y = 0; y < HEIGHT; y++)
 		for (x = 0; x < WIDTH; x++) {

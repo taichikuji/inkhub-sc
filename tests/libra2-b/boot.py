@@ -8,18 +8,20 @@ script = Path(__file__).resolve().parents[2]/'mainline/phase2/try-b/boot-ram.sh'
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     (path/'system.img').write_bytes(b'test')
+    (path/'ui.img').write_bytes(b'test')
     fastboot = path/'fastboot'
     fastboot.write_text('''#!/bin/sh
 echo "$*" >>calls
 case "$*" in
     "getvar max-download-size") echo "max-download-size: $LIMIT" >&2 ;;
     devices) printf '%s\\n' "$DEVICES" ;;
-    "-s fixture boot system.img") exit 0 ;;
+    "-s fixture boot system.img" | "-s fixture boot ui.img") exit 0 ;;
     *) exit 99 ;;
 esac
 ''')
     fastboot.chmod(0o700)
     for mode, devices, limit, ok in [
+        ('ui', 'fixture fastboot', '0x19000000', True),
         ('system', 'fixture fastboot', '0x19000000', True),
         ('system', 'fixture fastboot', '0x19000001', False),
         ('system', 'fixture fastboot\nextra fastboot', '0x19000000', False),
@@ -35,7 +37,7 @@ esac
         assert all(c in ['getvar max-download-size', 'devices'] for c in (calls[:-1] if ok else calls))
         if ok:
             lines = result.stdout.decode().splitlines()
-            assert 'NO pulses encendido' in lines[0]
+            assert 'DO NOT press the power button' in lines[0]
             assert [s[:2] for s in lines[1:]] == ['1.', '2.', '3.', '4.', '5.']
-            assert calls[-1] == '-s fixture boot system.img'
+            assert calls[-1] == f'-s fixture boot {mode}.img'
 print('fastboot command guard OK')

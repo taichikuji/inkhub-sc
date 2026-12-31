@@ -35,9 +35,10 @@ with tempfile.TemporaryDirectory() as tmp:
     rec = path/'record'
     rec.write_text(json.dumps([SCHEMA, values, sig.decode()]))
     rec.chmod(0o600)
-    cmd = ['sh', 'prepare.sh', './owner.pub', 'panel', 'record']
+    mode = 'ui' if len(sys.argv) == 5 else 'panel'
+    cmd = ['sh', 'prepare.sh', './owner.pub', mode, 'record']
     sp.run(cmd, check=True, cwd=tmp)
-    image = (path/'panel.img').read_bytes()
+    image = (path/f'{mode}.img').read_bytes()
     k, ka, r, ra, d, da = struct.unpack_from('<6I', image, 8)
     start = 2048 + (k+2047)//2048*2048
     dt = start + (r+2047)//2048*2048
@@ -68,4 +69,11 @@ with tempfile.TemporaryDirectory() as tmp:
                  ('gpio_pmic_powerup = <&gpio2 8', 'gpio_pmic_powerup = <&gpio2 7')]:
         result = sp.run(['qemu-arm', '-L', sys.argv[2], arm], input=stock(fixture.replace(a, b)))
         assert result.returncode == (1 if a else 0)
-    print('Panel image and ARM guard OK:', len(image), 'bytes')
+    assert ('inkhub,ram-ui' in epdc) == (mode == 'ui')
+    if mode == 'ui':
+        from ui import exercise
+        assert 'bin/ui-start' in files
+        assert hashlib.sha256(files['usr/bin/libra2-launcher2']).hexdigest() == (
+            '88798623a5542d9618bf5010236a3d2b70c54e799e0d285905bd10ba6fbad612')
+        exercise(path, image[start:start+r], *sys.argv[3:])
+    print(mode, 'image and ARM guard OK:', len(image), 'bytes')
