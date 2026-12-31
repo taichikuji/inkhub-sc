@@ -140,6 +140,49 @@ The battery reported Discharging, capacity 99, voltage 4,156,200 µV, temperatur
 
 **Conclusion:** stock reconnaissance is sufficient to begin the separate revision-B implementation. It does not replace physical acceptance of the new kernel. The remaining uncertainty is in mainline driver semantics, calibration, GPIO/power sequencing, and actual boot/suspend/charging behavior, not the identities of the three controllers.
 
+## Development roadmap — USB first, reversible testing, reusable hardware profiles
+
+Agreed with the owner on 2026-12-31. The goal is a complete, stable port, not merely a booting image. Keep the existing BD71828 variant supported and implement the E70K10B variant separately. Reuse InkHub's existing mechanisms where they fit; do not build a parallel OS or installer unnecessarily.
+
+### 1. Local, reversible test path
+
+Provide a documented local **Try** path (for macOS/Linux) that builds and boots the correct kernel, DTB and initramfs into RAM using the existing fastboot-based live payload. Distinguish it from **Install** and from any diagnostic kernel that boots an already-installed InkHub root. The latter is not a safe way to test on a stock Kobo.
+
+- The RAM path must not write, repartition, mount stock partitions read-write, replace boot components, or offer writable mass storage backed by the card. Use tmpfs for temporary state; if books or stock firmware data are needed, access read-only where appropriate and avoid exposing private content.
+- Keep the RAM-boot and hardware identity guards. Fail closed if identity, platform or boot mode is unknown; never bring up unfamiliar power rails.
+- **First acceptance milestone: USB lifeline.** After a valid RAM/board check and before display initialization, verify the host can recognize the USB gadget, establish local USB Ethernet and SSH, retrieve kernel/boot logs, and reconnect after unplugging/replugging. No dependence on frontlight/UI or Wi-Fi to diagnose a broken boot. Preserve the existing network-only RAM setup and avoid unauthenticated network exposure. Verify that powering off/rebooting returns to the intact stock OS.
+- Use the existing [USB gadget script](../mainline/rootfs/etc/init.d/S05libra2-usbgadget) and [RAM boot gate](../mainline/phase2/backup/ram-boot-gate). The existing [backup init](../mainline/phase2/backup/init) documents the intended sequence: RAM gate, board gate, USB lifeline, display, then backup. Test behavior, not just scripts or fake configfs.
+- Only then validate display, touch, brightness/warmth (including off and the stock mapping above), all inputs, battery/charging, RTC, suspend/resume and shutdown, Wi-Fi, Bluetooth, USB storage where appropriate, plus all existing InkHub apps and workflows. Record concrete real-hardware outcomes and regressions; QEMU/host checks complement but do not replace device testing.
+- Maintain a simple local launch workflow for repeatable test boots, without depending on the upstream web installation service.
+
+### 2. Stock backup and installation gate
+
+Before an installation is considered, use or adapt the existing stock backup payload under `mainline/phase2/backup/`. The upstream path describes capturing boot/system regions, stock system/recovery partitions and device-owned Bluetooth firmware. Confirm what it actually covers for this revision and explicitly document any user-data backup that is separate.
+
+- Validate partition layout, target device and image sizes; create a backup from a quiescent stock/RAM environment using read-only sources. Keep a second copy off the Kobo, including the owner’s books/configuration as appropriate; never publish private device-specific backup data.
+- Document precise local backup and restore instructions, a manifest/checksums, verification of the off-device copy, and a recovery path independent of a working InkHub boot. Files being present is not sufficient; verify integrity and restoration procedure before allowing install.
+- Real-device compatibility and the backup/restore acceptance gate must both pass before any destructive installer action. An install requires separate owner approval; no unattended flashing or installation. Keep a clear distinction between Try and Install. A test failure returns to Nickel.
+
+### 3. Make the next hardware port less manual
+
+The three diagnostic passes on this Libra 2 establish a practical starting point for a single small, reusable, **read-only hardware reconnaissance script**. Add one documented script, not a generic device driver or speculative abstraction. The same script should accept stock Kobo variants, for example a Clara, after consent from that device's owner. It must not infer that the Clara has the same SoC, bootloader, storage layout or PMIC.
+
+- Collect machine/board identity and exact kernel version; active DTB and live node tree where exposed; platform, I²C/SPI/SDIO and USB device/driver bindings; regulator names and observed constraints; battery/charger, RTC, backlight, display, input devices, wireless drivers, storage topology and power states.
+- Read NTX HWCONFIG identity only after identifying the applicable device/layout and validating its format; the fixed Libra 2 offsets must not be blindly applied to another platform. Don't collect serial numbers, MAC addresses, credentials, books, account data, or full device backups as part of this generic probe. Label unavailable fields explicitly, and keep the raw capture local/private with an owner-reviewed sanitized report for the fork.
+- Include a short optional frontlight sampling procedure with the existing stock UI (off, low/mid/high brightness at cool/warm, approximate neutral) instead of writing raw hardware registers. Record which channel is warm/cool and the exact observed brightness; distinguish driver readings from measured optical output.
+- Produce a compact, versioned report and optional private raw DTB archive. Validate the script against captured fixtures and handle absent sysfs paths gracefully. Provide predictable cleanup of its temporary NickelMenu entry and script.
+- A new device should then be a hardware profile informed by evidence, not a variant guessed from its marketing name. Use the existing board guards and per-device configuration for differences. Document which driver bindings require vendor/mainline translation and which compatibility tests still need an actual device. Collecting a probe can substantially reduce discovery work; it cannot guarantee a one-shot port to new silicon or prove safe charging, suspend, or display power sequencing.
+
+### Milestone order
+
+1. Build the new profile and pass the boot/identity gates; USB log access and safe return to stock.
+2. RAM-based display, input, frontlight and power acceptance.
+3. Full connectivity, peripheral, app and regression acceptance (including the original supported profile).
+4. Verified stock backup and recovery path with independent off-device copy.
+5. Local installation **only after** the above gates and owner approval.
+
+This ordering prioritizes a recovery/diagnostic lifeline before UI polish and never makes a stock install the means of testing hardware compatibility.
+
 ## Acceptance checklist
 
 - [x] Capture active stock FDT and live tree.
