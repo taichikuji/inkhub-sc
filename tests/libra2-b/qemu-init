@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir /dev/pts /run
+mount -t devpts devpts /dev/pts
+ram-boot-gate
+grep -Eq "^rootfs / (rootfs|ramfs|tmpfs) " /proc/mounts
+hwcfg-gate --file /hw
+for i in /mod*; do busybox insmod "$i"; done
+gadget start
+sleep 2
+ip addr
+g=/sys/kernel/config/usb_gadget/libra2
+ip addr add 192.168.2.2/24 dev usb0
+ip link set usb0 up
+dropbear -F -E -R -s -j -k -m -l usb0 -p 192.168.2.2:22 -c /bin/rescue &
+echo booted >/tmp/boot.log
+ip2 netns add host
+for i in 1 2; do
+    ip2 link set usb1 netns host
+    ip2 -n host addr add 192.168.2.1/24 dev usb1
+    ip2 -n host link set usb1 up
+    sleep 1
+    ip2 netns exec host dbclient -y -i /key root@192.168.2.2 logs > /tmp/logs
+    grep booted /tmp/logs
+    echo "PASS: ECM SSH $i"
+    [ "$i" = 2 ] && break
+    echo '' >"$g/UDC"
+    sleep 1
+    echo dummy_udc.0 >"$g/UDC"
+    sleep 2
+done
+busybox poweroff -f

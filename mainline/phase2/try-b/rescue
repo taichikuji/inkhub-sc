@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    logs) cat /tmp/boot.log; cat /proc/mounts; ip addr show usb0; dmesg ;;
+    status)
+        cat /sys/class/udc/ci_hdrc.0/state
+        for d in /dev/mmcblk0 /dev/mmcblk0p*; do
+            echo "$d ro=$(blockdev --getro "$d")"
+        done ;;
+    reboot) reboot -f ;;
+    geometry|head|p1|p2|p3|sha-head|sha-p1|sha-p2|sha-p3)
+        mode=$(cat /etc/export-mode)
+        part=${SSH_ORIGINAL_COMMAND#sha-}
+        case "$mode:$part" in
+            system:p1|system:p2|personal:p3|system:geometry|personal:geometry|system:head) ;;
+            *) exit 1 ;;
+        esac
+        [ "$(blockdev --getro /dev/mmcblk0)" = 1 ]
+        case "$part" in
+            geometry)
+                cat /sys/block/mmcblk0/size
+                for d in /sys/block/mmcblk0/mmcblk0p[123]; do
+                    cat "$d/start" "$d/size"
+                done
+                # Bind both archives to this unit without printing its serial.
+                dd if=/dev/mmcblk0 bs=512 skip=1 count=1 2>/dev/null | sha256sum
+                exit ;;
+            head) set -- if=/dev/mmcblk0 bs=1048576 count=24 ;;
+            *) [ "$(blockdev --getro "/dev/mmcblk0$part")" = 1 ]
+               set -- "if=/dev/mmcblk0$part" bs=1048576 ;;
+        esac
+        case "$SSH_ORIGINAL_COMMAND" in
+            sha-*) dd "$@" 2>/dev/null | sha256sum ;;
+            *) dd "$@" 2>/dev/null ;;
+        esac ;;
+    *) echo "Use status, logs or reboot" >&2; exit 1 ;;
+esac

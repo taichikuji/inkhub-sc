@@ -1,0 +1,72 @@
+#!/bin/bash
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory]
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+kernel=$(realpath "$1")
+mkdir "$2"
+out=$(realpath "$2")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cache=${3:-$work}
+mkdir "$out/notices"
+while read -r sha name url; do
+    deb=$cache/$name.deb
+    [ -f "$deb" ] || curl -fsSL "$url" -o "$deb"
+    echo "$sha  $deb" | sha256sum -c -
+    dpkg-deb -x "$deb" "$work/root"
+    cp "$work/root/usr/share/doc/$name/copyright" "$out/notices/$name"
+done < "$here/armhf.lock"
+cp "$repo"/{NOTICE,LICENSE} "$here"/{armhf.lock,prepare.sh,stock.py} "$repo"/tools/mk{bootimg,cpio}.py "$out/"
+cp "$kernel/arch/arm/boot/zImage" "$kernel/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b.dtb" "$out/"
+cp "$kernel/.config" "$out/kernel.config"
+cp "$repo/mainline/phase2/"{backup,fastboot}.conf "$out/"
+cd "$work"
+echo 'root:x:0:0:RAM:/root:/bin/sh' >passwd
+echo 'root:x:0:' >group
+echo '/bin/sh' >shells
+echo 'InkHub USB Try' >name
+sed 's/^WIFI_TEST_EXPECT_BPMIC=6$/WIFI_TEST_EXPECT_BPMIC=1/' "$here/../wifi-test.conf" >profile
+echo 'WIFI_TEST_PROFILE=libra2-b' >>profile
+cat >spec <<SPEC
+dev dir mode=0755
+dev/console char mode=0600 major=5 minor=1
+bin dir mode=0755
+lib dir mode=0755
+sys dir mode=0755
+proc dir mode=0755
+tmp dir mode=0700
+root dir mode=0700
+root/.ssh dir mode=0700
+etc dir mode=0755
+etc/dropbear dir mode=0700
+etc/libra2-linux dir mode=0755
+etc/libra2-linux/wifi-test.conf file src=profile
+etc/libra2-linux/layout.conf file src=$repo/layout.conf
+etc/libra2-linux/gadget.conf file src=$here/../gadget.conf
+etc/passwd file src=passwd
+etc/group file src=group
+etc/shells file src=shells
+var dir mode=0755
+var/run dir mode=0755
+usr dir mode=0755
+usr/share dir mode=0755
+usr/share/libra2-linux dir mode=0755
+usr/share/libra2-linux/os-name file src=name
+init file mode=0755 src=$here/init
+bin/rescue file mode=0755 src=$here/rescue
+bin/gadget file mode=0755 src=$repo/mainline/rootfs/etc/init.d/S05libra2-usbgadget
+bin/ram-boot-gate file mode=0755 src=$here/../backup/ram-boot-gate
+bin/hwcfg-gate file mode=0755 src=$here/../wifi-test/hwcfg-gate
+bin/dropbear file mode=0755 src=root/usr/sbin/dropbear
+bin/busybox file mode=0755 src=root/usr/bin/busybox
+SPEC
+for app in sh od ip blockdev tr head readlink logger wc rm dmesg usleep grep dd sleep cat ln mkdir reboot mount sed sha256sum; do
+    echo "bin/$app symlink mode=0777 target=busybox" >>spec
+done
+for lib in ld-linux-armhf.so.3 libtomcrypt.so.1 libtommath.so.1 libz.so.1 libcrypt.so.1 libc.so.6 libgmp.so.10; do
+    echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>spec
+done
+python3 "$out/mkcpio.py" from-spec spec -o "$out/base.cpio.gz"
+cd "$out"
+sha256sum *.* LICENSE NOTICE zImage notices/* >SHA256SUMS

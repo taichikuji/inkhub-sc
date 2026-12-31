@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-2.0
+// E70K10B USB rescue stage. Shared pads and USB quirks from InkHub's
+// imx6sll-kobo-libra2.dts. Do not include its board-level power tree.
+/dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/input/input.h>
+#include "imx6sll.dtsi"
+
+/ {
+	model = "Kobo Libra 2 E70K10B USB Try";
+	compatible = "kobo,libra2-b", "fsl,imx6sll";
+
+	aliases {
+		mmc0 = &usdhc2;
+		mmc1 = &usdhc3;
+		mmc2 = &usdhc1;
+	};
+
+	chosen {
+		stdout-path = &uart1;
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x20000000>;
+	};
+};
+
+&iomuxc {
+	pinctrl_uart1: uart1grp {
+		fsl,pins = <
+			MX6SLL_PAD_UART1_TXD__UART1_DCE_TX	0x1b0b1
+			MX6SLL_PAD_UART1_RXD__UART1_DCE_RX	0x1b0b1
+		>;
+	};
+	pinctrl_usdhc2: usdhc2grp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_CMD__SD2_CMD		0x1f079
+			MX6SLL_PAD_SD2_CLK__SD2_CLK		0x13079
+			MX6SLL_PAD_SD2_DATA0__SD2_DATA0		0x1f079
+			MX6SLL_PAD_SD2_DATA1__SD2_DATA1		0x1f079
+			MX6SLL_PAD_SD2_DATA2__SD2_DATA2		0x1f079
+			MX6SLL_PAD_SD2_DATA3__SD2_DATA3		0x1f079
+		>;
+	};
+};
+&uart1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart1>;
+	status = "okay";
+};
+&usbotg1 {
+	dr_mode = "peripheral";
+	disable-over-current;
+	srp-disable;
+	hnp-disable;
+	adp-disable;
+	status = "okay";
+};
+
+&usdhc2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_usdhc2>;
+	no-1-8-v;
+	non-removable;
+	status = "okay";
+};
+
+/*
+ * Inert until the USB milestone and board validation. See
+ * docs/kobo-libra2-rev-b.md. Pad provenance: Kobo GPL kernel
+ * imx6sll-e70k14b00-base.dts, cross-checked against the stock observations
+ * where available. Do not copy e70k02.dtsi regulator constraints.
+ */
+/ {
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&keys_b>;
+		status = "disabled";
+
+		key-power {
+			gpios = <&gpio4 25 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_POWER>;
+			wakeup-source;
+		};
+		key-cover {
+			gpios = <&gpio4 23 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			wakeup-source;
+		};
+		key-pageup {
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_F23>;
+			wakeup-source;
+			gpio-key,do-not-wakeup-hibernation;
+		};
+		key-pagedown {
+			gpios = <&gpio4 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_F24>;
+			wakeup-source;
+			gpio-key,do-not-wakeup-hibernation;
+		};
+	};
+
+	epd_in_b: regulator-epd-in {
+		compatible = "regulator-fixed";
+		regulator-name = "epd-in";
+		gpio = <&gpio2 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		status = "disabled";
+	};
+
+	regulator-light {
+		compatible = "regulator-fixed";
+		regulator-name = "fl-power";
+		gpio = <&gpio5 13 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		status = "disabled";
+	};
+};
+
+&iomuxc {
+	keys_b: keysgrp {
+		fsl,pins = <
+			MX6SLL_PAD_GPIO4_IO25__GPIO4_IO25 0x17059
+			MX6SLL_PAD_GPIO4_IO23__GPIO4_IO23 0x17059
+			MX6SLL_PAD_KEY_COL4__GPIO4_IO00 0x17059
+			MX6SLL_PAD_KEY_COL5__GPIO4_IO02 0x17059
+		>;
+	};
+	i2c1_b: i2c1grp {
+		fsl,pins = <
+			MX6SLL_PAD_I2C1_SCL__I2C1_SCL 0x4001f8b1
+			MX6SLL_PAD_I2C1_SDA__I2C1_SDA 0x4001f8b1
+		>;
+	};
+	i2c2_b: i2c2grp {
+		fsl,pins = <
+			MX6SLL_PAD_I2C2_SCL__I2C2_SCL 0x4001f8b1
+			MX6SLL_PAD_I2C2_SDA__I2C2_SDA 0x4001f8b1
+		>;
+	};
+	i2c3_b: i2c3grp {
+		fsl,pins = <
+			MX6SLL_PAD_REF_CLK_24M__I2C3_SCL 0x4001f8b1
+			MX6SLL_PAD_REF_CLK_32K__I2C3_SDA 0x4001f8b1
+		>;
+	};
+	ricoh_b: ricohgrp {
+		fsl,pins = <MX6SLL_PAD_GPIO4_IO19__GPIO4_IO19 0x1b8b1>;
+	};
+	touch_b: touchgrp {
+		fsl,pins = <
+			MX6SLL_PAD_GPIO4_IO24__GPIO4_IO24 0x17059
+			MX6SLL_PAD_GPIO4_IO18__GPIO4_IO18 0x10059
+		>;
+	};
+	light_b: lightgrp {
+		fsl,pins = <
+			MX6SLL_PAD_EPDC_PWR_CTRL3__GPIO2_IO10 0x10059
+			MX6SLL_PAD_SD1_DATA2__GPIO5_IO13 0x10059
+		>;
+	};
+	sy_b: sygrp {
+		fsl,pins = <
+			MX6SLL_PAD_EPDC_PWR_WAKE__GPIO2_IO14 0x40010059
+			MX6SLL_PAD_EPDC_VCOM0__GPIO2_IO03 0x40010059
+			MX6SLL_PAD_EPDC_PWR_CTRL1__GPIO2_IO08 0x40010059
+			MX6SLL_PAD_EPDC_PWR_STAT__GPIO2_IO13 0x17059
+		>;
+	};
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_b>;
+	clock-frequency = <100000>;
+	status = "disabled";
+
+	backlight@36 {
+		compatible = "ti,lm3630a";
+		reg = <0x36>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&light_b>;
+		enable-gpios = <&gpio2 10 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		led@0 {
+			reg = <0>;
+			led-sources = <0>;
+			default-brightness = <0>;
+			max-brightness = <255>;
+		};
+		led@1 {
+			reg = <1>;
+			led-sources = <1>;
+			default-brightness = <0>;
+			max-brightness = <255>;
+		};
+	};
+
+	accelerometer@1e {
+		compatible = "kionix,kx122", "kionix,kx022a";
+		reg = <0x1e>;
+		status = "disabled";
+	};
+};
+
+&i2c2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2_b>;
+	clock-frequency = <100000>;
+	status = "disabled";
+
+	touchscreen@10 {
+		compatible = "hid-over-i2c";
+		reg = <0x10>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_b>;
+		hid-descr-addr = <1>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <24 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpio4 18 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <5>;
+		post-reset-deassert-delay-ms = <300>;
+		status = "disabled";
+	};
+
+	pmic@62 {
+		compatible = "silergy,sy7636a";
+		reg = <0x62>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sy_b>;
+		vin-supply = <&epd_in_b>;
+		enable-gpios = <&gpio2 8 GPIO_ACTIVE_HIGH>;
+		vcom-en-gpios = <&gpio2 3 GPIO_ACTIVE_HIGH>;
+		epd-pwr-good-gpios = <&gpio2 13 GPIO_ACTIVE_HIGH>;
+		#thermal-sensor-cells = <0>;
+		status = "disabled";
+
+		regulators {
+			vcom {
+				regulator-name = "vcom";
+			};
+		};
+	};
+};
+
+&i2c3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_b>;
+	clock-frequency = <100000>;
+	status = "disabled";
+
+	pmic@32 {
+		compatible = "ricoh,rc5t619";
+		reg = <0x32>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ricoh_b>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <19 IRQ_TYPE_LEVEL_LOW>;
+		system-power-controller;
+		status = "disabled";
+	};
+};

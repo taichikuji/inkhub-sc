@@ -135,6 +135,24 @@ bpmic="$(byte_at "${WIFI_TEST_HWCFG_BPMIC_OFFSET}")"
 say "bPCB  (byte ${WIFI_TEST_HWCFG_BPCB_OFFSET}) = ${bpcb}, this payload expects ${WIFI_TEST_EXPECT_BPCB}"
 say "bPMIC (byte ${WIFI_TEST_HWCFG_BPMIC_OFFSET}) = ${bpmic}, this payload expects ${WIFI_TEST_EXPECT_BPMIC}"
 
+# Only the B payload opts into this stricter record format. The existing
+# BD71828 payload retains its original two-field contract.
+if [ "${WIFI_TEST_PROFILE:-}" = libra2-b ]; then
+	[ "$size" -eq 1024 ] || die "short E70K10B record"
+	[ "$(dd if="$tmp" bs=1 count=10 2>/dev/null)" = "HW CONFIG " ] ||
+		die "invalid NTX header"
+	[ "$(byte_at 15)" -ge 45 ] || die "record does not declare bPMIC"
+	case "$(dd if="$tmp" bs=1 skip=10 count=4 2>/dev/null)" in
+	v[0-9].[0-9]) ;;
+	*) die "invalid NTX version" ;;
+	esac
+	id="$bpcb:$(byte_at 43):$(byte_at 57):$(byte_at 58):$bpmic"
+	[ "$id" = 101:10:0:1:1 ] || die "unsupported PCB:CPU:REV:LVL:PMIC $id"
+	say "E70K10B $id"
+elif [ -n "${WIFI_TEST_PROFILE:-}" ]; then
+	die "unknown profile"
+fi
+
 verdict=0
 [ "${bpcb}" = "${WIFI_TEST_EXPECT_BPCB}" ] || verdict=1
 [ "${bpmic}" = "${WIFI_TEST_EXPECT_BPMIC}" ] || verdict=1

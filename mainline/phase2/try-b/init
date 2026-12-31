@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+export PATH=/bin
+# Preserve the console on boot failure and return to stock without a shell.
+stop() {
+    echo "Try stopped. Rebooting." >&2
+    sleep 5
+    reboot -f
+    while :; do sleep 60; done
+}
+trap stop EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+exec >/tmp/boot.log 2>&1
+ram-boot-gate
+grep -q '[^[:space:]]' /proc/cmdline
+grep -Eq '^rootfs / (rootfs|ramfs|tmpfs) ' /proc/mounts
+! grep -q mmcblk /proc/mounts || exit 1
+tr '\000' '\n' </proc/device-tree/compatible | grep -Fxq kobo,libra2-b
+n=0
+until [ -b /dev/mmcblk0 ]; do
+    [ "$n" -lt 15 ] || exit 1
+    n=$((n+1))
+    sleep 1
+done
+case "$(readlink -f /sys/block/mmcblk0)" in
+    */2194000.mmc/mmc_host/mmc0/*) ;;
+    *) exit 1 ;;
+esac
+for dev in /dev/mmcblk0 /dev/mmcblk0p*; do
+    [ -b "$dev" ] || exit 1
+    blockdev --setro "$dev"
+    [ "$(blockdev --getro "$dev")" = 1 ]
+done
+hwcfg-gate
+. /etc/libra2-linux/layout.conf
+. /etc/libra2-linux/gadget.conf
+[ -z "$USB_GADGET_STORAGE_FUNCTION" ]
+gadget start
+g=$USB_GADGET_CONFIGFS/usb_gadget/$USB_GADGET_NAME
+[ "$(cat "$g/UDC")" = "$USB_GADGET_UDC" ]
+[ -L "$g/configs/$USB_GADGET_CONFIG/ecm.usb0" ]
+ip link set lo up
+ip addr add "$USB_NET_ADDR/$USB_NET_PREFIX" dev usb0
+ip link set usb0 up
+# The UDC and address survive a cable detach. Keep the same host key.
+dropbear -F -E -R -s -j -k -m -l usb0 -p "$USB_NET_ADDR:22" -c /bin/rescue
