@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** USB RAM lifeline accepted on one E70K10B0x00. Stock recovery and touch Try pending physical acceptance. No installation.
+**Status:** USB RAM lifeline, verified stock backup and Elan touch accepted on one E70K10B0x00. Physical recovery and panel bring-up remain open. No installation.
 **Evidence date:** 2026-12-31.  
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -75,7 +75,7 @@ All attach to the RICOH619 battery platform driver. Do not select the charger al
 
 ### Mainline implementation
 
-The [B tree](../mainline/dts/imx6sll-kobo-libra2-b.dts) describes the devices separately. The three I²C controllers and clients, external power switches and GPIO keys are disabled. The kernel probes hardware before userspace can validate HWCONFIG. No external regulator constraints, CPU supplies or suspend states are applied in this stage. Kobo's GPL imx6sll-e70k14b00-base.dts points ARM at DCDC5 and SOC at DCDC2. Confirm these references and suspend states against the actual unit before enabling DVFS. The original board's values do not apply.
+The [B tree](../mainline/dts/imx6sll-kobo-libra2-b.dts) describes the devices separately. The three I²C controllers and clients, external power switches and GPIO keys are disabled. The kernel probes hardware before userspace can validate HWCONFIG. No external regulator constraints, CPU supplies or suspend states are applied in this stage. Kobo's GPL imx6sll-e70k14b00-base.dts points ARM at DCDC5 and SOC at DCDC2. The cb8bd0d inspection could not confirm either supply. Its name and minimum-voltage tests do not match ricoh619_mx6sll_RICOH1145.dtsi. Check the CPU phandles against regulator@4 and regulator@1 under this PMIC, their reg indices and regulator-compatible strings ricoh619_dc5 and ricoh619_dc2. The source declares 710000–1100000 and 660000–1000000 µV. With the pinned rn5t618-regulator.c base of 600000 and step of 12500 µV, the first available selectors yield the observed minima of 712500 and 662500 µV. This explains a possible false negative. Confirm the new report against the private DT before inferring the wiring. A suspend declaration alone does not establish a safe sleep state or authorize DVFS. The original board's values do not apply.
 
 The pinned kernel has candidate Kconfig support: `MFD_RN5T618` (includes RC5T619), `REGULATOR_RN5T618`, `RN5T618_POWER` (requires ADC/IIO support) and `RTC_DRV_RC5T619`. Translate the stock regulator constraints, GPIO/pinctrl, power key, RTC, charging and suspend semantics through the correct mainline bindings. Do not reuse the BD71828 battery curve. Driver presence is not proof of correct binding, power sequencing or battery behavior.
 
@@ -116,7 +116,7 @@ These are stock driver/sysfs codes observed during normal UI operation, **not** 
 
 The pinned kernel includes `BACKLIGHT_LM3630A`. Its [mainline binding](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd6673d971e8ae325e9835fe6/Documentation/devicetree/bindings/leds/backlight/lm3630a-backlight.yaml) uses `ti,lm3630a` with LED-bank child nodes, unlike the vendor compatible. Prefer the device's stock, revision-appropriate calibration data and verify mainline's mapping/mode; use the above samples as acceptance reference points, not untested raw hardware commands. The AW99703 lookup table and two-device naming assumptions must not be reused. Mainline light-power sequencing and both brightness channels require hardware acceptance.
 
-The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) reads the system head locally. It checks PCB identity, NTX item chain, types 6/7, 844-byte colour rows and all recorded pairs. It infers direction from the endpoints and requires a common row for the two approximate centre samples. It uses discrete percentages and the nearest stock colour row. Selectors resolve per point, per colour, then per header. Stock selector 255 enables a bank at selector zero. Absent calibration is refused. The expected catalogue location is a hypothesis until validated on the private copy.
+The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) reads the system head locally. It checks PCB identity, NTX item chain, types 6/7, 844-byte colour rows and all recorded pairs. It infers direction from the endpoints and reports the number of common rows for both approximate centre samples. Multiple matches leave the centre ambiguous. The owner confirmed HWEN and power GPIOs against stock on cb8bd0d. It uses discrete percentages and the nearest stock colour row. Selectors resolve per point, per colour, then per header. Stock selector 255 enables a bank at selector zero. Absent calibration is refused. The expected catalogue location is a hypothesis until validated on the private copy.
 
 Kobo's lm3630a_bl.c, _lm3630a_set_FL, raises FL_POWER_ON then HWEN and waits 50 ms before setup. It lowers HWEN before FL_POWER_ON when off. The pinned driver only requests HWEN, sets both current fields to 0x1f and disables codes below four. A raw brightness write cannot reproduce the vendor sequence or currents. The decoder is available for offline verification. There is no live LM3630A writer in the Try image.
 
@@ -134,7 +134,13 @@ The stock DT describes **both** `ti,tps6518x` at `0x68` and `Silergy,sy7636` at 
 
 The pinned kernel includes `MFD_SY7636A` and `REGULATOR_SY7636A`. Validate the vendor-to-mainline binding, EPDC supply links, power sequencing and per-device calibration rather than assuming it is safe because SY7636A support is present.
 
-The SY7636A driver in this pin provides get_voltage and ONOFF on a single VCOM regulator. Patch 0019 requires a programmable linear regulator plus DISPLAY and V3P3. The vendor SY7636_SET_VCOM_MV macro places selector bit 8 in bit 7 of the high register. The pinned reader shifts that register left eight and masks to nine bits, effectively taking bit 0. Kobo's sy7636.h assigns bits 0–4 to VDDH_EXT. With this unit's measured selector 147, the decoders agree only if the low bit of VDDH_EXT is clear. The offline check compares both interpretations without register access. Even agreement at one point cannot validate the encoding. The pinned driver also writes zero to the power-on delay register where the B00 source has four delay selectors. Check the actual silicon and register semantics before adding a setter. Never use a global fallback or alias three supplies onto one output.
+[Issue #1](https://github.com/juicecultus/inkhub-releases/issues/1) reports successful power-good, fault-free shutdown, a clean full GC16 refresh and later UI updates in an earlier modified image. The final patch and DTS are unavailable. The active I²C2 default group uses EPDC_PWR_STAT as GPIO2_13 with pad 0x17059. Sleep uses 0x13059. The inspector follows pinctrl-0 references and rejects a sleep-only match as evidence for active use. The B DT already has 0x17059 in its disabled SY group.
+
+On cb8bd0d the owner verified the waveform header and per-unit VCOM window, the four SY pins and all ten B00 fields. Selector bit 8 was clear. The two decoders agreed only for that input. The [LKML VCOM proposal](https://lists.openwall.net/linux-kernel/2026/10/26/49) and Kobo's sy7636.h agree on bit 7 of register 0x02. Bits 0–4 are VDDH_EXT. The pinned getter instead takes bit 0. Applying the proposal alone would leave regulator_get_linear_step() returning zero because the pin reads desc->uV_step directly, while the proposal describes ranges. InkHub patch 0019 would reject that regulator. The pinned probe also writes a zero delay byte instead of the four observed 2 ms codes (0xaa).
+
+The [isolated regulator core](../mainline/phase2/try-b/panel/sy7636-b.c) compiles against the pinned kernel. It implements a 10000 µV linear step, exact per-unit selector matching, B00 field readback, separate DISPLAY and VCOM operations, a bounded wait for GPIO and status PG, fault rejection and day-mode shutdown. See Kobo GPL sy7636-core.c, sy7636-regulator.c, imx6sll-e70k14b00.dts and the [PG proposal](https://lists.openwall.net/linux-kernel/2026/10/26/50). Only memory-backed tests exercise these operations. There is no probe, binding or deployment in Try.
+
+Before hardware use, resolve exclusive ownership of PWRALL, EN and VCOM_EN, serialize operations and reinitialize after each power cycle. Stock waits 2 ms after PWRALL and 4 ms on EN wake before register setup. The vendor V3P3 callback changes a software flag. Confirm the physical input supply lifetime separately. Never alias all three EPDC supplies. Verify temperatures with rails up (the [temperature proposal](https://lists.openwall.net/linux-kernel/2026/10/26/51) returns ENODATA otherwise), abort updates on power errors, check shutdown and fault recovery. First exercise a controlled power cycle over USB, then a single full GC16 pattern with the unit's own waveform, then UI only after physical acceptance.
 
 ## Other observed hardware and software
 
@@ -172,9 +178,12 @@ bash mainline/phase2/try-b/kernel.sh linux.tar.gz /tmp/ink-kernel
 cp -a /tmp/ink-kernel /tmp/ink-touch
 bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
 mkdir /tmp/ink-debs
-bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-checkpoint /tmp/ink-debs /tmp/ink-touch
-python3 tests/libra2-b/touch.py /tmp/libra2-b-checkpoint
-python3 tests/libra2-b/stock.py --bundle /tmp/libra2-b-checkpoint
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-offline /tmp/ink-debs /tmp/ink-touch
+python3 tests/libra2-b/touch.py /tmp/libra2-b-offline
+python3 -B tests/libra2-b/stock.py --fat --bundle /tmp/libra2-b-offline
+# --fat requires dosfstools. Compile the panel core separately, never load it.
+make -C /tmp/ink-touch ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- M="$PWD/mainline/phase2/try-b/panel" MO=/tmp/sy-build sy7636-b.o
+cc -Wall -Wextra -Werror tests/libra2-b/panel.c -o /tmp/panel-test && /tmp/panel-test
 python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
 ```
@@ -200,15 +209,15 @@ Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb
 
 #### Owner procedure (macOS or Linux)
 
-Use the new bundle in a fresh private directory. Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Install Android platform-tools, Python 3 and OpenSSH. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
+Use the new bundle in a fresh private directory. **Existing owners with verified backups skip the system boot and go to [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-checkpoint.tar.gz
-tar -xzf libra2-b-checkpoint.tar.gz
-cd libra2-b-checkpoint
+shasum -a 256 libra2-b-offline.tar.gz
+tar -xzf libra2-b-offline.tar.gz
+cd libra2-b-offline
 shasum -a 256 -c SHA256SUMS     # Linux can use sha256sum -c SHA256SUMS
-ssh-keygen -t ed25519 -f ./owner
+ssh-keygen -t ed25519 -f ./owner  # first setup only
 ssh-add ./owner                 # needed for a passphrase in batch mode
 sh prepare.sh ./owner.pub system
 sh boot-ram.sh system
@@ -244,7 +253,9 @@ Our requirements:
 
 #### Host copy and recovery rehearsal
 
-Use the system session above. Reserve at least 1 GiB per OS copy. Keep both copies private and encrypted. The head includes unit data. All compression, manifest creation and readback happen on the host. The helper reads each region twice, compares source SHA-256, rechecks geometry and unit fingerprint, and verifies both compressed and decompressed data before publishing manifest.json. A partial folder without that file is unusable. Retry in a new directory. No writable disk or on-reader backup is involved.
+Iván validated cb8bd0d on the target. Head 25,165,824 bytes, P1 268,435,968 bytes and P2 402,653,696 bytes matched their independent source SHA-256 passes. The OS archive occupied 364 MiB compressed. An additional encrypted copy passed verification while mounted. Archives and logs stay private.
+
+For a first backup only, use the system session above. Reserve at least 1 GiB per OS copy. Keep both copies private and encrypted. The head includes unit data. All compression, manifest creation and readback happen on the host. The helper reads each region twice, compares source SHA-256, rechecks geometry and unit fingerprint, and verifies both compressed and decompressed data before publishing manifest.json. A partial folder without that file is unusable. Retry in a new directory. No writable disk or on-reader backup is involved.
 
 ```sh
 python3 -B stock.py system PRIVATE_OS --key ./owner
@@ -252,7 +263,6 @@ kobo reboot
 # Back in Nickel, disconnect. Use a different encrypted drive for COPY.
 COPY=/Volumes/SECOND/libra2-os
 python3 -B stock.py copy PRIVATE_OS --output "$COPY"
-python3 -B inspect_stock.py PRIVATE_OS
 ```
 
 Replace SECOND with the real volume name. The copy command verifies both archives. For later readback use `python3 -B stock.py verify FOLDER`. Keep a separate trusted copy of the manifest. Do not upload head.gz, raw device trees, keys, fingerprints, logs or backups. The inspection runs locally, checks the waveform header and per-unit VCOM, resolves GPIO phandles from the stock FDT slot at sector 1286, compares the SY7636 fields with Kobo B00 and checks CPU supplies against observed Ricoh constraints. If the slot differs from the active tree, stop. A matching name alone cannot establish electrical equivalence.
@@ -261,18 +271,53 @@ For an optional local LM3630A audit with Rust 1.85+ run `rustc --edition 2021 li
 
 The optional personal copy uses a separate cold boot with `sh prepare.sh owner.pub personal`, `sh boot-ram.sh personal` and `python3 -B stock.py personal PRIVATE_DATA --key ./owner`. Re-establish SSH as above first. This includes the whole FAT partition, even unused bytes, and may require card-sized space. Neither export is enabled in try.img or touch.img.
 
-For a disposable same-unit regular image, run `python3 stock.py restore-image PRIVATE_OS --source card.img --output restored.img`. This creates a new file, checks the serial sector fingerprint, HWCONFIG and layout, verifies all restored regions and compares the entire tail starting at P3. Requires the source image to retain its original identity and partition table. No block-device writer is provided. If the partition table or identity is damaged, stop for supervised recovery. The existing factory reset erases personal data and the on-card backup. It does not restore this archive. There is no approved B installer.
+#### Offline recovery with a failed original card
 
-#### Touch-only Try after two verified OS copies
+On a trusted host verify the OS archive against the separately stored manifest and confirm it belongs to this reader. Work on an encrypted filesystem with hard links and free space for the original card size plus a temporary FAT image when creating blank data. Use the original 512-byte logical sectors and a replacement of at least the recorded sector count. Leave excess space unused. A smaller card, another reader's identity or a different layout is unsupported.
 
-The [touch DT](../mainline/dts/imx6sll-kobo-libra2-b-touch.dts) changes only the status of I²C2 and its Elan client. The sole kernel configuration difference is CONFIG_I2C_IMX=m. No module loader runs at boot. Only the authenticated touch command loads i2c-imx.ko, after repeating the RAM and identity gates and comparing the serial-sector and stock DTB hashes with the checked backup. The panel PMIC on the same bus stays disabled. The other buses, light, Ricoh, CPU frequency changes and sleep remain disabled. No I²C scan is performed.
+```sh
+python3 -B stock.py verify PRIVATE_OS
+python3 -c 'import json; print(json.load(open("PRIVATE_OS/manifest.json"))["sectors"][0], "sectors")'
+# Choose ONE. No source card is required.
+python3 -B stock.py rebuild-image PRIVATE_OS --personal PRIVATE_DATA --output recovered.img
+# Or, only if personal data is unavailable, with dosfstools on Linux
+python3 -B stock.py rebuild-image PRIVATE_OS --empty-data --output fresh.img
+```
+
+The tool creates a new regular file, restores MBR, bootloader, calibration, system and recovery at the original offsets, and checks identity and every region by readback before publishing. The separate personal archive must match the unit and geometry. Empty data creates and checks a new FAT32 labelled KOBOeReader. It cannot recover books, settings or annotations. The unarchived tail is zero. Neither path establishes a bootable physical replacement. With separate owner authorization, a recovery operator would identify an unmounted replacement, transfer the complete image from sector zero, compare every image byte by independent readback before initial boot, and check Nickel and personal data. No hardware writer is included.
+
+If an intact same-unit card image exists, `python3 -B stock.py restore-image PRIVATE_OS --source card.img --output restored.img` preserves P3 and the entire tail. Factory reset erases personal data and is not archive recovery.
+
+#### One-time registration
+
+Extract the verified package in its own directory. Reuse the private key from the previous package. Mount both verified OS archives locally for migration from cb8bd0d, which had no signed record. Set the three paths to their actual locations. No Kobo connection is needed.
+
+```sh
+umask 077
+KEY=../libra2-b-checkpoint/owner
+OS=../libra2-b-checkpoint/PRIVATE_OS
+COPY=/Volumes/SECOND/libra2-os
+mkdir -p "$HOME/.inkhub"
+RECORD="$HOME/.inkhub/libra2-b.json"
+python3 -B profile_b.py register "$OS" "$COPY" "$KEY" "$RECORD"
+sh prepare.sh "$KEY.pub" touch "$RECORD"
+```
+
+Registration reads and verifies both complete archives once, refuses shared files, compares manifests and inspects the head. It signs the schema-bound fingerprints for the manifest, serial sector, HWCONFIG, stock FDT, NTX catalogue and waveform window. The record is owner-only and contains no raw identifiers, backup paths, firmware or keys. Keep the key and record private outside Git. The signature authenticates the owner's verification record. It cannot prove continued archive availability. Reverify before recovery. Never fabricate a record from manifest files alone.
+
+Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. The receipt does not authorize panel or power operations.
+
+#### Touch-only Try
+
+On cb8bd0d the two-copy gate passed, the 6,561,792-byte image booted and ECM/SSH remained available with all four read-only flags set. Elan reported X 0–1700, Y 0–1300 and 67 frames. Corner samples were approximately (56,70), (34,1251), (1653,1240), (1660,49), centre (832,661) and (840,653). Nickel reboot and IP/SSH cleanup passed. Do not repeat this test unless the relevant implementation changes.
+
+The [touch DT](../mainline/dts/imx6sll-kobo-libra2-b-touch.dts) changes only the status of I²C2 and its Elan client. The sole kernel configuration difference is CONFIG_I2C_IMX=m. No module loader runs at boot. Only the authenticated touch command loads i2c-imx.ko, after repeating the RAM and identity gates and checking all four read-only flags and matching the five live fingerprints against the verified record. The panel PMIC on the same bus stays disabled. The other buses, light, Ricoh, CPU frequency changes and sleep remain disabled. No I²C scan is performed.
 
 Proceed only if both archives verified, Nickel returned normally and inspect_stock.py confirmed the Elan IRQ and reset. The driver uses the observed GPIOs and the original Libra 2 HID timing as a candidate. It toggles touch reset and communicates with the controller. No external rail is programmed. A failed probe requires investigation, never a higher voltage.
 
 ```sh
-mv try.hosts system.hosts
-sh prepare.sh ./owner.pub touch PRIVATE_OS "$COPY" && sh boot-ram.sh touch
-# Repeat the documented cable entry and host IP assignment. Accept the new RAM key.
+sh prepare.sh "$KEY.pub" touch "$RECORD" && sh boot-ram.sh touch
+# Repeat the documented cable entry and host IP assignment. Accept the new RAM key. Use "$KEY" instead of ./owner in the SSH helper.
 kobo status
 kobo touch
 kobo logs > touch-private.log
@@ -316,8 +361,9 @@ Use a new directory per run. Success creates report.tsv (schema inkhub.kobo/1, t
 - [ ] Translate regulator constraints, GPIOs, pinctrl, calibration and boot/suspend semantics to mainline; implement separate profile without weakening board gate or modifying original supported hardware behavior.
 - [ ] Build and validate DTB, kernel configuration, relevant init code, device-independent tests and existing-profile regression tests.
 - [x] RAM boot, observed read-only storage, USB lifeline, reconnect and safe reboot to Nickel on the tested unit.
-- [ ] Physical acceptance: display, touch, light, controls, battery/charging, RTC, sleep/wake, shutdown, connectivity, applications and peripherals; regression acceptance of both profiles.
-- [ ] Verified stock backup and recovery path with independent off-device copy, compact artifact measurements, and documented restore procedure.
+- [x] Elan touch, stock backup, independent encrypted copy and synthetic offline recovery.
+- [ ] Physical acceptance: display, light, controls, battery/charging, RTC, sleep/wake, shutdown, connectivity, applications and peripherals; regression acceptance of both profiles.
+- [ ] Physical recovery on a replacement card, subject to separate explicit approval.
 - [ ] Only consider local installation or an installable release after the preceding gates and owner approval.
 
 No compatibility release has been produced.

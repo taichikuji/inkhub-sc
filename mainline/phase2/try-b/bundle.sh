@@ -21,7 +21,7 @@ while read -r sha name url; do
 done < "$here/armhf.lock"
 cp "$repo/mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs" "$out/"
 sed '/^#\[path = /d' "$repo/tools/libra2-b-light.rs" >"$out/libra2-b-light.rs"
-cp "$repo"/{NOTICE,LICENSE} "$here"/{armhf.lock,prepare.sh,stock.py,inspect_stock.py,boot-ram.sh} "$repo"/tools/mk{bootimg,cpio}.py "$out/"
+cp "$repo"/{NOTICE,LICENSE} "$here"/{armhf.lock,prepare.sh,stock.py,profile_b.py,inspect_stock.py,boot-ram.sh} "$repo"/tools/mk{bootimg,cpio}.py "$out/"
 cp "$kernel/arch/arm/boot/zImage" "$kernel/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b.dtb" "$out/"
 cp "$kernel/.config" "$out/kernel.config"
 cp "$repo/mainline/phase2/"{backup,fastboot}.conf "$out/"

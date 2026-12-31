@@ -105,16 +105,11 @@ impl Calibration {
                 return None;
             }
         }
-        if !rows
-            .iter()
-            .any(|r| r[49].codes() == (168, 169) && r[99].codes() == (220, 221))
-        {
-            return None;
-        }
-        Some(Self { rows })
+        let table = Self { rows };
+        (table.centre_candidates() > 0).then_some(table)
     }
 
-    /// Compare all stock points with the pinned driver's fixed 0x1f
+    /// Compare all stock points with the pinned driver’s fixed 0x1f
     /// selectors and its cutoff below code four. No raw calibration output.
     pub fn mainline_differences(&self) -> (usize, usize, usize) {
         let mut current = 0;
@@ -126,6 +121,15 @@ impl Calibration {
             }
         }
         (self.rows.len(), current, cutoff)
+    }
+
+    /// Number of catalogue rows consistent with BOTH visual centre samples.
+    /// Do not treat either sample as a measurement of the slider position.
+    pub fn centre_candidates(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r[49].codes() == (168, 169) && r[99].codes() == (220, 221))
+            .count()
     }
 
     /// Nearest discrete stock colour. No interpolation of current or codes.
@@ -193,6 +197,7 @@ mod tests {
     fn both_directions_and_noncentral_neutral() {
         for reversed in [false, true] {
             let c = Calibration::parse(&fixture(reversed)).unwrap();
+            assert_eq!(c.centre_candidates(), 1);
             assert_eq!(c.mainline_differences(), (5, 1000, 990));
             assert_eq!(c.lookup(0, 50), Some(Light::default()));
             assert_eq!(c.lookup(20, 0).unwrap().codes(), (0, 149));

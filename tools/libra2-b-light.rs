@@ -18,6 +18,6 @@ fn main() -> io::Result<()> {
             println!("{percent}% warmth {warmth}% warm/cool {pair:?}");
         }
     }
-    println!("Both approximate centre observations match a shared colour row.");
+    println!("Both approximate centre observations match {} colour row(s).", table.centre_candidates());
     Ok(())
 }

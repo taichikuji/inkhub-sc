@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import struct
+import tempfile
 import subprocess
 from pathlib import Path
 
@@ -187,21 +188,73 @@ def restore(folder, source, output):
             require(transfer(old, size) == transfer(new, size), 'data changed')
 
 
+def rebuild(folder, output, personal=None):
+    """Reconstruct a replacement image without reading the old card."""
+    manifest = check(folder)
+    geometry = manifest['sectors']
+    bounds = regions(geometry)
+    require('head' in manifest['parts'], 'system archive required')
+    offset, length = bounds['p3']
+    if personal:
+        data = check(personal)
+        require(set(data['parts']) == {'p3'} and data['unit'] == manifest['unit']
+                and data['sectors'] == geometry, 'personal archive mismatch')
+        expected = data['parts']['p3']['sha256']
+    # Format a private regular file, never a device or a path supplied to mkfs.
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        fat = Path(tmp)/'data.img'
+        if not personal:
+            with fat.open('xb') as f:
+                f.truncate(length)
+            subprocess.run(['mkfs.fat', '-F', '32', '-S', '512', '-h', str(offset//512),
+                            '-n', 'KOBOeReader', fat], check=True)
+            subprocess.run(['fsck.fat', '-n', fat], check=True)
+            expected = checksum(fat)
+        image = Path(tmp)/'card.img'
+        with image.open('xb') as f:
+            f.truncate(geometry[0]*512)
+            require(check(folder, f) == manifest, 'system archive changed')
+            if personal:
+                require(check(personal, f) == data, 'personal archive changed')
+            else:
+                f.seek(offset)
+                with fat.open('rb') as src:
+                    transfer(src, length, f)
+            f.flush()
+            os.fsync(f.fileno())
+        with image.open('rb') as f:
+            require(identity(f, geometry) == manifest['unit'], 'identity mismatch')
+            for name, (start, size) in bounds.items():
+                f.seek(start)
+                digest = expected if name == 'p3' else manifest['parts'][name]['sha256']
+                require(transfer(f, size) == digest, 'readback failed '+name)
+        image.chmod(0o400)
+        os.link(image, output)  # Atomic, exclusive publication on the same filesystem.
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['system', 'personal', 'verify', 'copy', 'restore-image'])
+    parser.add_argument('action', choices=['system', 'personal', 'verify', 'copy', 'restore-image', 'rebuild-image'])
     parser.add_argument('folder', type=Path)
     parser.add_argument('--key', type=Path)
     parser.add_argument('--source', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--personal', type=Path)
+    parser.add_argument('--empty-data', action='store_true')
     args = parser.parse_args()
+    if args.action != 'rebuild-image' and (args.personal or args.empty_data):
+        parser.error('data options require rebuild-image')
     if args.action == 'verify':
         check(args.folder)
     elif args.action == 'copy':
         if not args.output:
             parser.error('specify --output on an independent drive')
         copy_archive(args.folder, args.output)
+    elif args.action == 'rebuild-image':
+        if not args.output or bool(args.personal) == args.empty_data:
+            parser.error('specify --output and either --personal FOLDER or --empty-data')
+        rebuild(args.folder, args.output, args.personal)
     elif args.action == 'restore-image':
         if not (args.source and args.output):
             parser.error('specify --source and --output')

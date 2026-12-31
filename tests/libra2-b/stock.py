@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'mainline/phase2/try-b'))
 import stock
 
-geometry = [1359890, 49152, 524289, 573441, 786433, 1359874, 12]
+geometry = [1490950, 49152, 524289, 573441, 786433, 1359874, 131072]
 bounds = stock.regions(geometry)
 
 
@@ -112,6 +112,24 @@ with open({str(disk)!r},'rb') as f:
     refuse(stock.check, copy)
     stock.backup(user, 'personal', ssh)
     assert set(stock.check(user)['parts']) == {'p3'}
+    replacement = path/'replacement'
+    disk.rename(path/'dead')
+    stock.rebuild(archive, replacement, user)
+    with replacement.open('rb') as f, (path/'dead').open('rb') as original:
+        for start, size in bounds.values():
+            f.seek(start)
+            original.seek(start)
+            assert stock.transfer(f, size) == stock.transfer(original, size)
+    replacement.unlink()
+    if '--fat' in sys.argv:
+        stock.rebuild(archive, replacement)
+        with replacement.open('rb') as f:
+            f.seek(bounds['p3'][0])
+            fat = f.read(512)
+            assert fat[82:90] == b'FAT32   ' and fat[510:] == b'\x55\xaa'
+            assert struct.unpack_from('<I', fat, 28)[0] == geometry[5]
+        replacement.unlink()
+    (path/'dead').rename(disk)
     refuse(stock.restore, user, disk, out)
     refuse(stock.restore, archive, Path('/dev/null'), out)
     refuse(stock.regions, [geometry[0]-15]+geometry[1:])

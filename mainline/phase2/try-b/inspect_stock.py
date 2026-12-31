@@ -120,16 +120,62 @@ def wiring(nodes, selector=None):
     gpio(pmic, 'gpios', 4, 19, 1)
     gpio(pmic, 'gpio_chg', 4, 20, 1)
     gpio(pmic, 'gpio_bat_low', 3, 28, 1)
-    cpu = next((p for p in nodes.values() if p.get('device_type') == b'cpu\0'), {})
-    for supply, rail in [('arm-supply', 5), ('soc-supply', 2)]:
+    # Resolve the selected CPU supplies under this Ricoh, not names elsewhere.
+    path = next(k for k, v in nodes.items() if v is pmic)
+    cpus = [p for p in nodes.values() if p.get('device_type') == b'cpu\0']
+    cpu = cpus[0] if len(cpus) == 1 else {}
+    for supply, rail, low, high in [('arm-supply', 5, 710000, 1100000),
+                                    ('soc-supply', 2, 660000, 1000000)]:
         target = refs.get(cpu.get(supply), {})
-        name = target.get('regulator-name', b'').rstrip(b'\0').upper()
-        same = name in (f'DC{rail}'.encode(), f'DCDC{rail}'.encode())
-        expected = {5: (712500, 1100000), 2: (662500, 1000000)}
+        child = path + '/regulators/regulator@' + str(rail-1)
+        link = (nodes.get(child) is target and target.get('reg') == struct.pack('>I', rail-1)
+                and target.get('regulator-compatible') == f'ricoh619_dc{rail}\0'.encode())
         limits = tuple(target.get('regulator-'+k+'-microvolt') for k in ('min', 'max'))
-        print('Stock constraints', supply, 'match' if limits == tuple(
-            struct.pack('>I', v) for v in expected[rail]) else 'unconfirmed')
-        print('Ricoh', supply, f'DC{rail}', 'match' if same else 'unconfirmed')
+        declared = limits == tuple(struct.pack('>I', v) for v in (low, high))
+        rounded = 600000 + ((low-600000+12499)//12500)*12500
+        sleep = nodes.get(child+'/regulator-state-mem', {})
+        suspend = ('regulator-on-in-suspend' in sleep and
+                   sleep.get('regulator-suspend-microvolt') == struct.pack('>I', low))
+        print('Ricoh', supply, f'DC{rail}', 'match' if link else 'unconfirmed',
+              'B00 limits', 'match' if link and declared else 'unconfirmed',
+              'first selector (uV)', rounded if link and declared else 'unknown',
+              'sleep declaration', 'match' if link and suspend else 'unconfirmed')
+
+    bus = next(nodes[k.rpartition('/')[0]] for k, v in nodes.items() if v is sy)
+    pad = active_pad(bus, refs)
+    print('I2C2 active GPIO2_13 pad:', '0x17059' if pad else 'unconfirmed')
+    if not different and selector is not None and pad:
+        plan = panel_fields(selector, **{k: u32(sy[k]) for k in fields})
+        print('SY7636 B00 offline delay byte:', hex(plan[-1]), 'pinned driver: 0x00')
+    print('Display power blocked. No PMIC access.')
+
+
+def active_pad(bus, refs):
+    # Only the default state counts. The sleep group has a different pull.
+    if bus.get('pinctrl-names', b'').split(b'\0')[0] != b'default':
+        return False
+    handles = bus.get('pinctrl-0', b'')
+    if len(handles) % 4:
+        return False
+    pads = []
+    for pos in range(0, len(handles), 4):
+        pins = refs.get(handles[pos:pos+4], {}).get('fsl,pins', b'')
+        if not pins or len(pins) % 24:
+            return False
+        pads.extend(row for row in struct.iter_unpack('>6I', pins) if row[0] == 0xfc)
+    return pads == [(0xfc, 0x3c4, 0, 5, 0, 0x17059)]
+
+
+def panel_fields(selector, *, on_delay1, on_delay2, on_delay3, on_delay4,
+                 VLDO, VPDD, vddh_ext, vpdd_len, vp_ext, vee_ext):
+    # Pure model of Kobo sy7636_regs_init order, never a register writer.
+    delays = (on_delay1, on_delay2, on_delay3, on_delay4)
+    require(50 <= selector <= 305 and delays == (2, 2, 2, 2)
+            and (VLDO, VPDD, vddh_ext, vpdd_len, vp_ext, vee_ext) == (3, 2, 0, 5, 1, 1),
+            'unsupported panel profile')
+    return bytes([vpdd_len, vp_ext << 5 | vee_ext, selector & 255,
+                  (selector >> 8) << 7 | vddh_ext, VLDO << 5 | VPDD,
+                  sum(value << (2*i) for i, value in enumerate(delays))])
 
 
 def inspect(folder, manifest):
@@ -150,19 +196,16 @@ def inspect(folder, manifest):
     print('Waveform header and per-unit VCOM in range. Selector bit 8:',
           'set' if vcom & 256 else 'clear')
     wiring(tree(slot), vcom)
-    return hashlib.sha256(slot).hexdigest()
+    with gzip.open(folder/'head.gz') as f:
+        f.seek(1030*512)
+        catalogue = f.read(256*512)
+        f.seek(14335*512)
+        wave = f.read(20481*512)
+    print('Waveform temperature entries:', header[38]+1)
+    return {k: hashlib.sha256(v).hexdigest() for k, v in
+            [('stock-dtb', slot), ('hw', hw), ('catalogue', catalogue), ('wave', wave)]}
 
 
 if __name__ == '__main__':
     folder = Path(sys.argv[1])
-    manifest = check(folder)
-    digest = inspect(folder, manifest)
-    if len(sys.argv) == 4:
-        second, work = map(Path, sys.argv[2:])
-        require(not folder.samefile(second) and manifest == check(second),
-                'two matching verified archives required')
-        for part in manifest['parts']:
-            name = part+'.gz'
-            require(not (folder/name).samefile(second/name), 'shared backup file')
-        (work/'unit').write_text(manifest['unit'])
-        (work/'stock-dtb').write_text(digest)
+    inspect(folder, check(folder))

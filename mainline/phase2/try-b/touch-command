@@ -2,7 +2,9 @@
 set -eu
 [ "${SSH_ORIGINAL_COMMAND:-}" = touch ] || exec /bin/rescue
 [ ! -e /etc/export-mode ]
-[ "$(blockdev --getro /dev/mmcblk0)" = 1 ]
+for dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3; do
+    [ "$(blockdev --getro "$dev")" = 1 ]
+done
 [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
 ram-boot-gate >/dev/null
 hwcfg-gate >/dev/null
@@ -12,6 +14,9 @@ match() {
 }
 match 1 1 /etc/unit
 match 1286 250 /etc/stock-dtb
+match 1024 2 /etc/hw
+match 1030 256 /etc/catalogue
+match 14335 20481 /etc/wave
 if [ ! -d /sys/module/i2c_imx ]; then
     busybox insmod /i2c-imx.ko
 fi

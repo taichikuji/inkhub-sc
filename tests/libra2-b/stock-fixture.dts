@@ -21,7 +21,12 @@
 			pwron = <&gpio5 13 0>;
 		};
 	};
+	active: active { fsl,pins = <0xfc 0x3c4 0 5 0 0x17059>; };
+	sleep: sleep { fsl,pins = <0xfc 0x3c4 0 5 0 0x13059>; };
 	i2c@21a4000 {
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&active>;
+		pinctrl-1 = <&sleep>;
 		reg = <0x21a4000 0x4000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -32,6 +37,16 @@
 			gpio_elan_rst = <&gpio4 18 0>;
 		};
 		sy@62 {
+			on_delay1 = <2>;
+			on_delay2 = <2>;
+			on_delay3 = <2>;
+			on_delay4 = <2>;
+			VLDO = <3>;
+			VPDD = <2>;
+			vddh_ext = <0>;
+			vpdd_len = <5>;
+			vp_ext = <1>;
+			vee_ext = <1>;
 			reg = <0x62>;
 			compatible = "Silergy,sy7636";
 			gpio_pmic_pwrgood = <&gpio2 13 0>;
@@ -50,8 +65,30 @@
 			gpios = <&gpio4 19 1>;
 			gpio_chg = <&gpio4 20 1>;
 			gpio_bat_low = <&gpio3 28 1>;
-			dc2: dcdc2 { regulator-name = "DC2"; };
-			dc5: dcdc5 { regulator-name = "DC5"; };
+			regulators {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				dc2: regulator@1 {
+					reg = <1>;
+					regulator-compatible = "ricoh619_dc2";
+					regulator-min-microvolt = <660000>;
+					regulator-max-microvolt = <1000000>;
+					regulator-state-mem {
+						regulator-on-in-suspend;
+						regulator-suspend-microvolt = <660000>;
+					};
+				};
+				dc5: regulator@4 {
+					reg = <4>;
+					regulator-compatible = "ricoh619_dc5";
+					regulator-min-microvolt = <710000>;
+					regulator-max-microvolt = <1100000>;
+					regulator-state-mem {
+						regulator-on-in-suspend;
+						regulator-suspend-microvolt = <710000>;
+					};
+				};
+			};
 		};
 	};
 };

@@ -34,5 +34,8 @@ esac
         calls = (path/'calls').read_text().splitlines()
         assert all(c in ['getvar max-download-size', 'devices'] for c in (calls[:-1] if ok else calls))
         if ok:
+            lines = result.stdout.decode().splitlines()
+            assert 'NO pulses encendido' in lines[0]
+            assert [s[:2] for s in lines[1:]] == ['1.', '2.', '3.', '4.', '5.']
             assert calls[-1] == '-s fixture boot system.img'
 print('fastboot command guard OK')

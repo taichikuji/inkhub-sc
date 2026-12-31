@@ -1,5 +1,8 @@
 """Offline checks for the touch-only kernel and its gated ARM payload."""
+import contextlib
 import gzip
+import io
+import json
 import struct
 import subprocess as sp
 import sys
@@ -27,8 +30,26 @@ def verify_image(bundle, archive, copy):
         for mode in ('system', 'touch'):
             args = ['sh', 'prepare.sh', 'id.pub', mode]
             if mode == 'touch':
-                args += [archive, copy]
+                record = path/'record'
+                sp.run(['python3', '-B', 'profile_b.py', 'register', archive, copy,
+                        'id', record], cwd=tmp, check=True)
+                args += [record]
+                valid = record.read_bytes()
+                record.chmod(0o600)
+                modified = json.loads(valid)
+                modified[1]['wave'] = '0'*64
+                record.write_text(json.dumps(modified))
+                assert sp.run(args, cwd=tmp, capture_output=True).returncode
+                record.write_bytes(valid)
+                sp.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', 'other'], cwd=tmp, check=True)
+                assert sp.run(['sh','prepare.sh','other.pub',mode,record], cwd=tmp, capture_output=True).returncode
+                # Move both archives out of reach for normal preparation.
+                for folder in (archive, copy):
+                    folder.rename(folder.with_suffix('.offline'))
             sp.run(args, cwd=tmp, check=True)
+            if mode == 'touch':
+                for folder in (archive, copy):
+                    folder.with_suffix('.offline').rename(folder)
             data = (path/(mode+'.img')).read_bytes()
             k, ka, r, ra, d, da = struct.unpack_from('<6I', data, 8)
             assert (ka, ra, da) == (0x82000000, 0x84000000, 0x83000000)
@@ -40,6 +61,8 @@ def verify_image(bundle, archive, copy):
                 assert b'-c /bin/touch-command' in files['init']
                 assert 'etc/export-mode' not in files
                 assert len(files['etc/unit']) == len(files['etc/stock-dtb']) == 64
+                for field in ('hw', 'wave', 'catalogue'):
+                    assert len(files['etc/'+field]) == 64
                 assert b'depends=\0' in files['i2c-imx.ko']
                 assert files['bin/touch-events'].startswith(b'\x7fELF')
                 assert data[2048:2048+k] == (bundle/'zImage.touch').read_bytes()
@@ -71,7 +94,20 @@ if __name__ == '__main__':
             assert vendor == selector
             assert (vendor == pinned) == ((selector >> 8) == (ext & 1))
     stock = tree(fixture())
-    wiring(stock)
+    def report():
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            wiring(stock, 147)
+        return buf.getvalue()
+
+    normal = report()
+    assert '0x17059' in normal and '0xaa' in normal
+    assert 'DC5 match B00 limits match first selector (uV) 712500' in normal
+    assert 'DC2 match B00 limits match first selector (uV) 662500' in normal
+    stock['/cpu']['soc-supply'] = stock['/cpu']['arm-supply']
+    bus = stock['/i2c@21a4000']
+    bus['pinctrl-0'] = bus['pinctrl-1']
+    wrong = report()
+    assert 'DC2 unconfirmed' in wrong and 'pad: unconfirmed' in wrong and '0xaa' not in wrong
     for props in stock.values():
         if compatible(props, b'elan,ekth3500'):
             props['gpio_elan_rst'] = props['gpio_intr']

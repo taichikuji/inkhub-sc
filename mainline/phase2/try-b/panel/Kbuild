@@ -1,0 +1,2 @@
+# Compile-only. No probe, module registration or inclusion in a Try image.
+obj-y := sy7636-b.o
