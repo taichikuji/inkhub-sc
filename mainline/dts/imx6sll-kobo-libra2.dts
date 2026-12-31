@@ -1847,7 +1847,7 @@
 		>;
 	};
 
-	/* Stock imx6sll-e70k14-base.dts uart2grp_sleep: disconnect the UART
+	/* PROVENANCE: read-from-stock, imx6sll-e70k14-base.dts uart2grp_sleep: disconnect the UART
 	 * drivers from an inactive Bluetooth controller. Used on port close
 	 * as well as system suspend. No additional GPIO consumer owns these.
 	 */
@@ -1909,16 +1909,6 @@
 	};
 
 	/*
-	 * PROVENANCE: read-from-stock, stock's own booted device tree, read off this Libra 2's card at sector 1286,
-	 * group usdhc3grp_sleep, identical pad for pad.
-	 * Stock parks the Wi-Fi radio's SDIO pads for every suspend: all six
-	 * muxed away to GPIO at 0x100c1. We left them in SD3 function at
-	 * 0x11059 through the whole sleep, which holds their keepers and pulls
-	 * against a card whose supply is gone. Ruled 22 September 2026 that
-	 * stock is the reference authority and every Libra 2 we use is
-	 * identical hardware, so this is stock's group verbatim, pad for pad.
-	 */
-	/*
 	 * PROVENANCE: read-from-stock, the device's OWN booted device tree.
 	 *
 	 * This group is in NEITHER GPL drop. Both describe a ti,tps6518x for
@@ -1956,6 +1946,16 @@
 		>;
 	};
 
+	/*
+	 * PROVENANCE: read-from-stock, stock's own booted device tree, read off this Libra 2's card at sector 1286,
+	 * group usdhc3grp_sleep, identical pad for pad.
+	 * Stock parks the Wi-Fi radio's SDIO pads for every suspend: all six
+	 * muxed away to GPIO at 0x100c1. We left them in SD3 function at
+	 * 0x11059 through the whole sleep, which holds their keepers and pulls
+	 * against a card whose supply is gone. Ruled 22 September 2026 that
+	 * stock is the reference authority and every Libra 2 we use is
+	 * identical hardware, so this is stock's group verbatim, pad for pad.
+	 */
 	pinctrl_usdhc3_sleep: usdhc3-sleepgrp {
 		fsl,pins = <
 			MX6SLL_PAD_SD3_CMD__GPIO5_IO21		0x100c1

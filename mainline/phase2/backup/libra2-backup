@@ -680,7 +680,7 @@ write_readme() {
 	cat >"${folder}/${BACKUP_README_FILE}" <<README
 This folder is a recovery safety copy, taken by ${OS_NAME} before this
 installation changed the device. It contains the system that was installed
-at that time: Kobo software on a first install, or InkHub on a reinstall.
+at that time: Kobo software on a first install, or ${OS_NAME} on a reinstall.
 Earlier backup folders are kept. Books and documents need a separate backup.
 Every file here came off this device and nothing has been sent anywhere.
 
@@ -706,11 +706,11 @@ is never written by this install. These files are the copy you keep in case
 you want this device back byte for byte, screen calibration and all.
 
 Go back to Kobo in Settings uses Kobo's original recovery partition, NOT this
-folder. After confirmation it performs a factory reset: InkHub, books,
+folder. After confirmation it performs a factory reset: ${OS_NAME}, books,
 settings and this on-card backup folder are erased.
 
-Copy this folder, and your books and documents, to a computer before confirming
-that reset. A backup kept only on this card cannot protect against card failure.
+Copy this folder onto a computer as well. Back up books, annotations and settings
+separately before confirming that reset. A backup kept only on this card cannot protect against card failure.
 README
 }
 
@@ -795,10 +795,10 @@ harvest_fonts() {
 	if [ ! -d "${hk_root}${KOBO_FONTS_STOCK_DIR}" ]; then
 		if [ -f "${hk_root}/usr/share/libra2-linux/os-name" ]; then
 			say "the system partition is already ours, so there are no Kobo fonts on it to take"
-			line "InkHub is already installed; no stock Kobo fonts to copy."
+			line "${OS_NAME} is already installed; no stock Kobo fonts to copy."
 		else
 			say "no ${KOBO_FONTS_STOCK_DIR} under ${hk_root}: this is not a stock Kobo system"
-			line "No stock reading fonts found. InkHub includes reading fonts."
+			line "No stock reading fonts found. ${OS_NAME} includes reading fonts."
 		fi
 		line "Existing fonts on the card are kept. Installation can continue."
 		return 1
@@ -807,7 +807,7 @@ harvest_fonts() {
 	[ -x "${BACKUP_FONT_HARVEST}" ] || {
 		say "${BACKUP_FONT_HARVEST} is missing from this payload"
 		line "The reading fonts that came with this device could not be saved."
-		line "Optional fonts only; InkHub includes fonts. Installation can continue."
+		line "Optional fonts only; ${OS_NAME} includes fonts. Installation can continue."
 		return 1
 	}
 
@@ -815,7 +815,7 @@ harvest_fonts() {
 		--to "${hk_dir}" --layout "${LAYOUT}" >>"${BACKUP_REPORT}" 2>&1; then
 		say "the font harvest refused; its own lines are in this log"
 		line "The reading fonts that came with this device could not be saved."
-		line "Optional fonts only; InkHub includes fonts. Installation can continue."
+		line "Optional fonts only; ${OS_NAME} includes fonts. Installation can continue."
 		return 1
 	fi
 

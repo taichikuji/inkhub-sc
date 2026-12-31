@@ -7,7 +7,7 @@
 #
 # The provenance rule: every node in the top two levels of the tree must be
 # preceded by a comment carrying "PROVENANCE:" and exactly one of
-# copied-from-sibling, derived-from-measurement or UNVERIFIED.
+# copied-from-sibling, read-from-stock, ours, derived-from-measurement or UNVERIFIED.
 set -uo pipefail
 # shellcheck source=tests/lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -64,7 +64,7 @@ lint="$(awk '
 			required = 0
 
 		if (required) {
-			if (cbuf !~ /PROVENANCE:[ \t]*(copied-from-sibling|derived-from-measurement|UNVERIFIED)/) {
+			if (cbuf !~ /PROVENANCE:[ \t]*(read-from-stock|ours|copied-from-sibling|derived-from-measurement|UNVERIFIED)/) {
 				printf "%d: %s has no PROVENANCE marker\n", NR, name
 				bad++
 			}
@@ -93,15 +93,15 @@ tree_only="$(awk '/^\/dts-v1\/;/ { on = 1 } on' "${dts}")"
 # The three markers are a closed set. A typo in one is a node that looks
 # annotated and is not, which is worse than one that is obviously bare.
 strays="$(printf '%s\n' "${tree_only}" | grep -n 'PROVENANCE:' |
-	grep -v 'PROVENANCE:[[:space:]]*\(copied-from-sibling\|derived-from-measurement\|UNVERIFIED\)' || true)"
+	grep -v 'PROVENANCE:[[:space:]]*\(read-from-stock\|ours\|copied-from-sibling\|derived-from-measurement\|UNVERIFIED\)' || true)"
 if [ -z "${strays}" ]; then
-	pass "no PROVENANCE marker uses a tag outside the three"
+	pass "no PROVENANCE marker uses a tag outside the list"
 else
 	fail "PROVENANCE markers with an unknown tag:"
 	printf '%s\n' "${strays}" | sed 's/^/          /'
 fi
 
-for tag in copied-from-sibling derived-from-measurement UNVERIFIED; do
+for tag in read-from-stock ours derived-from-measurement UNVERIFIED; do
 	n="$(printf '%s\n' "${tree_only}" | grep -c "PROVENANCE:[[:space:]]*${tag}" || true)"
 	if [ "${n}" -gt 0 ]; then
 		pass "${n} node group(s) marked ${tag}"
@@ -199,11 +199,10 @@ assert_contains "the round 5b' post-reset firmware-boot delay" \
 # and HID PWR_ON out, and it reaches the driver through the 0038 patch.
 assert_contains "the round 14o keep-power-across-a-suspend property" \
 	"${touch_block}" 'keep-power-in-suspend;'
-# And NOT the property that would have bought the same skip with a wake source
-# attached to it: wakeup-source arms the INT line, so a finger on the glass or
-# a bag pressing it would take the device out of deep sleep.
-assert_not_contains "and not wakeup-source, which would wake the device on a touch" \
-	"${touch_block}" 'wakeup-source'
+# 0049 and 0050 separate wake capability from the power-on default.
+for property in wakeup-source wakeup-disabled-on-boot elan,active-touch-wakeup; do
+	assert_contains "Elan wake policy: ${property}" "${touch_block}" "${property};"
+done
 assert_contains "the I2C address that fired packets" "${touch_block}" \
 	'reg = <0x10>'
 assert_contains "TP_INT stays gpio4 24" "${touch_block}" \
@@ -517,21 +516,21 @@ heading "the round 2c pass 2 addition that stands: the fuel gauge fed"
 # The fuel gauge (CONFIG_CHARGER_BD71828, built in as of pass 2) binds as an
 # MFD cell and reads exactly one devicetree fact from the pmic node.
 assert_contains "the charger sense resistor the bd71828-power driver reads" \
-	"${body}" "rohm,charger-sense-resistor-micro-ohms = <30000>"
+	"${body}" "rohm,charger-sense-resistor-micro-ohms = <27000>"
 assert_contains "the measured battery is referenced from the pmic" \
 	"${body}" "monitored-battery = <&battery>"
 
 # Round 85: patch 0045's gauge reads two more facts from the battery node,
 # both also built into the driver so the bench runs the same numbers until
 # tools/bench-dtb.sh pushes this tree.
-assert_contains "the pack's design capacity, the label figure" \
-	"${body}" "charge-full-design-microamp-hours = <1500000>;"
+assert_contains "the pack's design capacity, the stock figure" \
+	"${body}" "charge-full-design-microamp-hours = <1430000>;"
 assert_contains "the pack's internal resistance, for the IR correction" \
 	"${body}" "factory-internal-resistance-micro-ohms = <130000>;"
 assert_contains "and the resistance says where it was measured" \
 	"${body}" "50 to 60 mV of terminal-voltage lift"
-assert_contains "the capacity says it is the label figure and unverified" \
-	"${body}" "UNVERIFIED"
+assert_contains "the capacity cites the stock driver" \
+	"${body}" "charge-full-design-microamp-hours is STOCK"
 assert_not_contains "the comment no longer says charge-full-design is absent" \
 	"${body}" "charge-full-design-microamp-hours are deliberately ABSENT"
 

@@ -19,6 +19,7 @@ class BackupMessaging(unittest.TestCase):
             marker.parent.mkdir(parents=True)
             marker.write_text('InkHub')
             script = '''
+OS_NAME=InkHub
 dest_root=/unused
 KOBO_FONTS_SUBDIR=fonts
 KOBO_FONTS_DIR=kobo
