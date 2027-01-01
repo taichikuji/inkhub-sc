@@ -26,6 +26,11 @@ SSH_ORIGINAL_COMMAND=radio-check /bin/radio-command >/tmp/air/profile
 grep -qx 'HWCONFIG bWifi=14 bBT=8' /tmp/air/profile
 echo 'Signed B profile and radio wiring OK'
 grep '^Boot flags ' /tmp/air/profile
+if [ "$SSH_ORIGINAL_COMMAND" = audio ]; then
+    stage=target
+    IFS= read -r peer
+    echo "$peer" | grep -Eq '^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
+fi
 stage=wifi-firmware
 sha256sum -c /etc/wifi.sha256
 # Read exactly two known stock files via libext2fs, no mount or journal replay.
@@ -79,8 +84,10 @@ busybox insmod /rtw88_8723ds.ko
 wait_for /sys/class/net/wlan0
 [ "$(readlink -f /sys/class/net/wlan0/device)" = "$(readlink -f "$sd")" ]
 [ "$(readlink -f "$sd/driver/module")" = /sys/module/rtw88_8723ds ]
-ip link set wlan0 up
-echo 'WiFi driver and interface up'
+if [ "$SSH_ORIGINAL_COMMAND" != audio ]; then
+    ip link set wlan0 up
+    echo 'WiFi driver and interface up'
+fi
 if [ "$SSH_ORIGINAL_COMMAND" = link ]; then
     stage=wifi-link
     if busybox timeout -k 2 21 /bin/air-wifi 2>/dev/null; then
@@ -108,10 +115,22 @@ until dmesg | grep 'hci0: RTL: fw version 0x' >/dev/null; do
     usleep 200000
     n=$((n+1))
 done
-echo 'BT H5 firmware version response received'
+# btrtl.c matches RTL8723DS on the UART ROM tuple, not the patched version.
+stage=bt-rom
+dmesg | grep -E 'hci0: RTL: examining hci_ver=08 hci_rev=000d lmp_ver=[0-9a-f]{2} lmp_subver=8723$' >/dev/null
+dmesg | grep -E 'hci0: RTL: rom_version status=0 version=[0-9a-f]+$' >/dev/null
+dmesg | grep -F 'hci0: RTL: loading rtl_bt/rtl8723ds_fw.bin' >/dev/null
+revision=$(dmesg | sed -n 's/^.*hci0: RTL: fw version 0x\([0-9a-f]\{8\}\)$/\1/p')
+[ "${#revision}" = 8 ] && [ "$revision" != 00000000 ] && [ "$revision" != 000d8723 ] || exit 1
+echo "BT UART RTL8723DS ROM 08/000d/8723, patched revision 0x$revision"
 stage=bt-controller
 bt-info
 stage=coexistence
 [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/bluetooth/hci0 ] || exit 1
 echo 'WiFi interface and Bluetooth controller present'
 if [ "$wifi_ok" != 1 ]; then stage=wifi-link; exit 1; fi
+
+if [ "$SSH_ORIGINAL_COMMAND" = audio ]; then
+    stage=audio
+    echo "$peer" | busybox timeout -k 2 32 /bin/air-audio 2>/dev/null
+fi

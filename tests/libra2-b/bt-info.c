@@ -26,8 +26,12 @@ int main(void)
 	memcpy(info+29, "PRIVATE", 7);
 	info[15] = 8;
 	info[16] = 93;
-	info[18] = 128;
-	info[19] = 2;
+	info[18] = 0xff;
+	info[19] = 0xbe;
+	info[20] = 1;
+	info[22] = 0x80;
+	assert(parse(info, sizeof(info)) == REJECT); // ROM version
+	info[15] = 7;
 	assert(parse(info, sizeof(info)) == READY);
 	assert(parse(info, 5) == REJECT);
 	assert(parse(info, 288) == REJECT);

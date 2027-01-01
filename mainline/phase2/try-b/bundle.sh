@@ -20,7 +20,7 @@ mkdir "$out/notices"
 locks=("$here/armhf.lock")
 board=imx6sll-kobo-libra2-b
 if [ "${5:-}" = air ]; then
-    locks+=("$here/air.lock")
+    locks+=("$here/air.lock" "$here/audio.lock")
     board=$board-air
 fi
 while read -r sha name url; do

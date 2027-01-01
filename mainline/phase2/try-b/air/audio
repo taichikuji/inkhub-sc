@@ -1,0 +1,87 @@
+#!/bin/sh
+# One owner-selected Classic sink. Never put discovery output in the report.
+set -eu
+ram-boot-gate >/dev/null
+[ ! -e /etc/machine-id ] && [ ! -e /var/lib/bluetooth ] && [ ! -e /var/lib/bluealsa ] || exit 1
+stage=target
+bus= bt= alsa= player=
+cleanup() {
+    rc=$?
+    trap - EXIT
+    set +e
+    if [ "$rc" != 0 ]; then echo "Audio stopped at $stage"; fi
+    for pid in $player $alsa $bt $bus; do
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    done
+    rm -rf /var/lib/bluetooth /var/lib/bluealsa
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' TERM INT
+IFS= read -r peer
+echo "$peer" | grep -Eq '^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
+stage=dbus
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/air/bus
+mkdir -p /var/lib/bluetooth /var/lib/bluealsa
+tr -d '-' </proc/sys/kernel/random/uuid >/etc/machine-id
+dbus-daemon --nofork --config-file=/etc/audio.conf >/dev/null &
+bus=$!
+n=0
+until [ -S /tmp/air/bus ]; do
+    [ "$n" -lt 20 ] && kill -0 "$bus" || exit 1
+    n=$((n+1))
+    usleep 100000
+done
+stage=controller
+bluetoothd -n >/dev/null &
+bt=$!
+n=0
+until bluetoothctl show >/dev/null; do
+    [ "$n" -lt 20 ] && kill -0 "$bt" || exit 1
+    n=$((n+1))
+    usleep 100000
+done
+bluetoothctl power on >/dev/null
+bluetoothctl discoverable off >/dev/null
+bluetoothctl pairable off >/dev/null
+stage=source
+bluealsa -p a2dp-source --a2dp-force-audio-cd -c -MP3 -c -aptX -c -aptX-HD \
+    -c -FastStream -c -LDAC -c -Opus >/dev/null &
+alsa=$!
+sleep 1
+kill -0 "$alsa"
+bluealsa-cli status >/dev/null
+stage=discovery
+bluetoothctl --timeout 7 scan bredr >/dev/null || :
+bluetoothctl info "$peer" >/dev/null
+echo 'Selected Classic device found'
+stage=pair
+# As in libra2-bt, the kernel masks dedicated bonding without HCI_BONDABLE.
+# Keep the adapter non-discoverable and allow bonding only for this request.
+bluetoothctl pairable on >/dev/null
+bluetoothctl --agent NoInputNoOutput --timeout 10 pair "$peer" >/dev/null
+bluetoothctl pairable off >/dev/null
+bluetoothctl info "$peer" | grep -Eq '^[[:blank:]]*Bonded: yes$'
+echo 'Bluetooth pairing confirmed'
+stage=a2dp
+bluetoothctl info "$peer" | grep -F '0000110b-0000-1000-8000-00805f9b34fb' >/dev/null
+pcm=/org/bluealsa/hci0/dev_$(echo "$peer" | tr : _)/a2dpsrc/sink
+if ! bluealsa-cli info "$pcm" >/dev/null; then
+    bluetoothctl --timeout 6 connect "$peer" 0000110b-0000-1000-8000-00805f9b34fb >/dev/null
+fi
+sleep 1
+info=$(bluealsa-cli info "$pcm")
+for field in 'Selected codec: SBC' 'Format: S16_LE' 'Channels: 2' 'Sampling: 44100 Hz'; do
+    echo "$info" | grep -Fxq "$field" || exit 1
+done
+stage=playback
+bluealsa-cli open "$pcm" </etc/pulse.raw >/dev/null &
+player=$!
+sleep 1
+bluealsa-cli info "$pcm" | grep -Fxq 'Running: true'
+wait "$player"
+player=
+echo 'SBC stereo PCM submitted; confirm two audible pulses'
+stage=disconnect
+bluetoothctl --timeout 3 disconnect "$peer" >/dev/null

@@ -51,3 +51,33 @@ for obj in drivers/net/wireless/realtek/rtw88/rtw88_{core,sdio,8723x,8723d,8723d
     "${CROSS_COMPILE:-arm-linux-gnueabihf-}strip" --strip-debug "$kernel/$obj.ko" -o "${obj##*/}.ko"
     echo "${obj##*/}.ko file mode=0400 src=${obj##*/}.ko" >>extra
 done
+
+# A local D-Bus and SBC-only A2DP source. No service activation or systemd.
+cp "$here/audio.lock" "$out/"
+for app in dbus-daemon bluetoothctl bluealsa bluealsa-cli; do
+    echo "bin/$app file mode=0755 src=root/usr/bin/$app" >>extra
+done
+cat >>extra <<SPEC
+bin/bluetoothd file mode=0755 src=root/usr/libexec/bluetooth/bluetoothd
+bin/air-audio file mode=0755 src=$here/air/audio
+etc/audio.conf file mode=0600 src=$here/air/audio.conf
+etc/pulse.raw file mode=0400 src=pulse.raw
+SPEC
+# Two short low-amplitude 440 Hz test pulses, 44.1 kHz stereo S16_LE.
+python3 - <<'PY'
+import math, struct
+with open('pulse.raw', 'wb') as out:
+    for i in range(88200):
+        j = i % 44100
+        gain = max(0, min(1, (j-13230)/882, (30870-j)/882))
+        sample = round(1024 * gain * math.sin(2*math.pi*440*i/44100))
+        out.write(struct.pack('<hh', sample, sample))
+PY
+for lib in libasound.so.2 libfreeaptx.so.0 libbluetooth.so.3 \
+    libgio-2.0.so.0 libglib-2.0.so.0 libatomic.so.1 libpcre2-8.so.0 libgobject-2.0.so.0 libffi.so.8 libgcc_s.so.1 libgmodule-2.0.so.0 \
+    libmount.so.1 libselinux.so.1 liblc3.so.1 libldacBT_abr.so.2 libldacBT_enc.so.2 libmp3lame.so.0 libmpg123.so.0 libopus.so.0 \
+    libsbc.so.1 libspandsp.so.2 libtiff.so.6 libwebp.so.7 libsharpyuv.so.0 liblzma.so.5 libLerc.so.4 \
+    libstdc++.so.6 libjbig.so.0 libjpeg.so.62 libdeflate.so.0 libapparmor.so.1 libexpat.so.1 \
+    libaudit.so.1 libcap-ng.so.0 libdw.so.1 libelf.so.1 libbz2.so.1.0 libudev.so.1; do
+    echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>extra
+done

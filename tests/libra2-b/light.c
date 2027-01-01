@@ -11,6 +11,9 @@ struct gpio_desc { int high; };
 struct regmap { u8 bytes[81]; };
 static struct gpio_desc enable, power;
 static int elapsed, transfers, fail_at, writes, gpio_writes, stuck, pending;
+// Minimum bus time after the wake write, not a model of the converter.
+enum { READ_US = 36 * 10, WRITE_US = 27 * 10 }; /* B00, 100 kHz */
+static int wake_us;
 static int irq_at, reads, stopped_at, irq, reassert, bad_reg;
 static struct regmap map;
 #define pr_err(...) ((void)0)
@@ -32,13 +35,20 @@ static int gpiod_set_value_cansleep(struct gpio_desc *pin, int v)
 }
 
 static void msleep(int n) { elapsed += n; }
-static void usleep_range(int a, int b) { assert(a == 1000 && b == 2000); }
+static void usleep_range(int a, int b)
+{
+	assert(a == 1000 && b == 2000);
+	if (writes == 10)
+		wake_us += a;
+}
 
 static int regmap_read(struct regmap *m, u8 r, unsigned int *v)
 {
 	assert(enable.high && power.high && elapsed >= 50 && !stopped_at);
 	if (++transfers == fail_at)
 		return -ENXIO;
+	if (writes == 10)
+		wake_us += READ_US;
 	if (!r && m->bytes[0] == 0x46 && pending-- <= 0)
 		m->bytes[0] = 6;
 	if (r == 9 && ++reads == irq_at)
@@ -79,7 +89,7 @@ static struct lamp run(int bus_fault, int flag_at, int flag, int delay, int mism
 	int ret, total;
 
 	map = (struct regmap){.bytes = {0xc0, 0x18, 0x38, 0, 0, 31, 31, [31] = 2}};
-	writes = elapsed = gpio_writes = reads = transfers = stopped_at = 0;
+	wake_us = writes = elapsed = gpio_writes = reads = transfers = stopped_at = 0;
 	fail_at = bus_fault;
 	irq_at = flag_at;
 	irq = flag;
@@ -114,6 +124,13 @@ int main(void)
 	reassert = 1;
 	l = run(0, 4, 2, 0, -1);
 	assert(l.fault && !strcmp(l.stage, "awake-status") && map.bytes[9] == 2);
+	// Mimitchi's synthetic B-only request. The vendor writes A first,
+	// then updates I_A and writes B. An unchanged I_A can skip one write.
+	assert(wake_us == 1720);
+	int a = 1000 + WRITE_US;
+	int b = a + READ_US + WRITE_US;
+	assert(a == 1270 && b == 1900 && b + WRITE_US == 2170);
+	assert(a < wake_us && wake_us < b);
 	l = run(0, 0, 0, 10, -1);
 	assert(l.fault == -ETIMEDOUT && reads == 13 && l.observed == 0x46);
 	stuck = 1;

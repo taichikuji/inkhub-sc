@@ -58,8 +58,9 @@ static enum result parse(const uint8_t *p, size_t n)
 
 	printf("BT READ_INFO complete bytes=%zu hci=%u manufacturer=%u supported=0x%08x current=0x%08x BR/EDR=%d LE=%d\n",
 	       n, version, vendor, caps, le32(rp+13), bredr, le);
-	if (version != 8 || vendor != 93 || !bredr || !le) {
-		printf("BT profile mismatch:%s%s%s%s\n", version != 8 ? " hci(expected 8)" : "",
+	// Post-download version measured on E70K10B. air-cycle checks ROM separately.
+	if (version != 7 || vendor != 93 || !bredr || !le) {
+		printf("BT profile mismatch:%s%s%s%s\n", version != 7 ? " hci(expected 7)" : "",
 		       vendor != 93 ? " manufacturer(expected 93)" : "",
 		       bredr ? "" : " BR/EDR", le ? "" : " LE");
 		return REJECT;
