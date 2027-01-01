@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** USB RAM lifeline, verified stock backup, Elan touch and repeated E-Ink UI updates accepted on one E70K10B0x00. Page events, frontlight calibration and WPA2 association with DHCP ACK passed. Bluetooth H5 and management responded. Pairing and audio await physical confirmation. An OVP event blocks live illumination. All powered light tests are suspended, including zero brightness. Physical recovery remains open. No installation.
+**Status:** USB RAM lifeline, verified stock backup, Elan touch and repeated E-Ink UI updates accepted on one E70K10B0x00. Page events, frontlight calibration and WPA2 association with DHCP ACK passed. Bluetooth pairing and SBC transport passed. Audible output awaits the integrated UI. An OVP event blocks live illumination. All powered light tests are suspended, including zero brightness. Physical recovery remains open. No installation.
 **Evidence date:** 2027-01-01.<br>
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -81,6 +81,14 @@ The pinned kernel has candidate Kconfig support: `MFD_RN5T618` (includes RC5T619
 
 The RC5T619 MFD creates regulator, watchdog, power, ADC and RTC children. The power driver requests IIO vusb/vadp and may enable a stopped fuel gauge during probe. It warns of inaccurate readings after a stock shutdown that disabled the gauge. Keep the USB test brief, then check battery level back in Nickel. The launcher skips mc13892_charger and uses the Ricoh gauge without BD71828 OCV fallback. The regulator, RTC, IRQ and power-off callbacks have not run on B.
 
+### Read-only RAM power observation
+
+The [power DT](../mainline/dts/imx6sll-kobo-libra2-b-power.dts) enables only the I²C3 controller node and removes its client. The modular i2c-imx driver is absent at boot. The [forced command](../mainline/phase2/try-b/power-command) checks RAM, USB, all four RO flags, signed unit/HWCONFIG/DT windows, Ricoh GPIO declarations and both B00 pin tuples including input select, default group and 100 kHz before loading it once. It requires adapter 2 under 21a8000.i2c with no bound client at 0x32 and unloads the module on exit. Neither the MFD nor a power supply driver is attached.
+
+The [reader](../mainline/phase2/try-b/ricoh-read.c) uses only combined transfers to 0x32. The first message selects a register with one byte, the second reads one or two bytes. It never writes register data, selects a bank, starts an ADC conversion, acknowledges an interrupt or enables the gauge. Require bank zero (0xFF) and report raw DC2/DC5 selectors (0x37/0x3A), not rail measurements. Decode 0xBD per Kobo ricoh619_battery.h and pinned rn5t618_power.c. Bits 6 and 7 indicate adapter and USB inputs. States 0/1/2/3/4/5/14 mean off, adapter ready, trickle, rapid, complete, suspended and USB ready. Stop on other states. A cable or input flag does not demonstrate battery charging.
+
+If FG_CTRL bit 0 is clear, skip gauge values. Otherwise report SOC, voltage, signed temperature and signed average current using the pinned driver units and stable register pairs. This is a raw observation, not Nickel's filtered capacity or proof the gauge has settled. Compare BCD seconds at 0xA0 across 1.2 s, including minute wrap. No date or clock time is logged. A ticking RTC does not verify its date, alarm or wake support. A zero result means the observation and adapter cleanup completed. It does not authorize charger, DVFS, suspend or shutdown changes.
+
 ## Frontlight
 
 Stock node `/soc/aips-bus@02100000/i2c@021a0000/lm3630a-i2c@36`, compatible `ti,lm3630a_bl`. Vendor `gpios` resolves to GPIO2_10, `pwron` to GPIO5_13 (active-high in the captured cells); the two signals have distinct roles in the stock driver.
@@ -149,7 +157,7 @@ In _lm3630a_set_FL a cold start requires a nonzero current argument. Two zero ar
 
 **Stock handoff and cold starts.** Iván observed working light in Nickel, kernel `4.1.15-00868-g58a2758be07`. The 226 driver lines contained three FL PWR[ON] events with calibrated nonzero requests from off and ten FL PWR[OFF] events including suspend. No I²C errors were logged. CONFIG_FTRACE is disabled on this unit. These observations constrain the software path but do not expose the boost voltage or a first-awake status sample.
 
-The [Kobo GPL archives](https://github.com/kobolabs/Kobo-Reader/tree/master/hw/imx6sll-libra2) are source references. They do not prove an exact binary match to the running builds. In bootloader.tar.bz2, board/freescale/mx6sll_ntx/mx6sll_ntx.c:753 drives GPIO2_10 high in board_init before Linux. This does not establish the level of GPIO5_13 or the final state at fastboot handoff. On a72ffcc the signed window returned `touch=3 alternate_reset=1 ISD_light=0 active_high=1 FL_PWM=2`. In board/freescale/common/ntx_hw.c:2331 this selects GPIO4_18 for capacitive reset, excluding the GPIO5_13 alias on that path. In ntx_comm.c:1893 bit 0 is clear, so the ISD call to frontLightCtrl is skipped. Bit 2 would select active high in ntx_cmd.c:852 but cannot trigger that call. FL_PWM is a board selector, not evidence that the LM3630A PWM input was active. None of these flags measures the rail at handoff.
+The [Kobo GPL archives](https://github.com/kobolabs/Kobo-Reader/tree/master/hw/imx6sll-libra2) are source references. They do not prove an exact binary match to the running builds. In bootloader.tar.bz2, board/freescale/mx6sll_ntx/mx6sll_ntx.c:753 drives GPIO2_10 high in board_init before Linux. This does not establish the level of GPIO5_13 or the final state at fastboot handoff. On a72ffcc the signed window returned `touch=3 alternate_reset=1 ISD_light=0 active_high=1 FL_PWM=2`. In board/freescale/common/ntx_hw.c:2331 this selects GPIO4_18 for capacitive reset, excluding the GPIO5_13 alias on that path. In ntx_comm.c:1893 bit 0 is clear, so the ISD call to frontLightCtrl is skipped. Bit 2 would select active high in ntx_cmd.c:852 but cannot trigger that call. In lm3630a_bl.c:1943–1992 the GPL defaults disable PWM. FL_PWM=2 bypasses the 5/6/7 dual-chip branch and PCB 101 bypasses the 40/50 ramp override, leaving both initial ramp registers zero. These defaults agree with the retired diagnostic. The power trial additionally compares the signed stock I²C1 bus speed, SCL/SDA pin tuples and both enable pads against B00 without loading an I²C1 driver. A mismatch is reported independently of Ricoh readiness. None of these flags measures the rail at handoff.
 
 In kernel.tar.bz2, drivers/video/backlight/lm3630a_bl.c:1918 drives power and HWEN high at probe. Later _lm3630a_set_FL cold starts (line 1126) explicitly reassert both, wait 50 ms and call chip_init. After clearing sleep the function waits 1–2 ms, programs brightness then current for A and B, and updates the bank mask. The fact that Nickel also works after software power-down weakens an explanation based solely on a pre-asserted HWEN. A GPIO low does not prove complete discharge.
 
@@ -206,7 +214,7 @@ The driver snapshots 8-bit paints into 16 gray levels, merges pending requests a
 | CPU | 198 / 396 / 792 / 996 MHz available; stock interactive governor |
 | Sleep | freeze, standby, mem available (advertised, not exercised by this sweep) |
 
-Bluetooth functionality, charging under cable, suspend/resume and the other runtime capabilities still require acceptance on the new build. Preserve the device-owned Bluetooth firmware using the existing recovery/backup mechanism.
+Audible playback, charging under cable, suspend/resume and the other runtime capabilities still require acceptance on the integrated build. Preserve the device-owned Bluetooth firmware using the existing recovery/backup mechanism.
 
 ### Radio and PMIC evidence
 
@@ -220,11 +228,13 @@ In arch/arm/mach-imx/ntx_hwconfig.h, bWifi and bBT are bytes 20 and 21. In imx_n
 
 On [a72ffcc](https://github.com/taichikuji/inkhub-sc/commit/a72ffcc575359b975ffcf721c0f2d49ef5a0a329) WPA2 association completed and DHCP ACK was verified without installing routes. H5 responded and READ_INFO recovered from transient INVALID_INDEX. The complete 289-byte response reported HCI=7, manufacturer=93, supported=0x0001beff, current=0x80, BR/EDR and LE supported. Only the expected version 8 check failed. Shutdown read back power=0 wlan=0 bt=0 fault=0, storage stayed RO and Nickel returned normally.
 
+On [51253ab](https://github.com/taichikuji/inkhub-sc/commit/51253ab0330075a890a3a6157955ab02d28bd2a9) the same unit reported RTL8723DS UART ROM 08/000d/8723, patched revision 0xeaf475b5, runtime HCI 7, manufacturer 93 and BR/EDR + LE. Controller readiness took one attempt. Xiaomi Buds were found, bonding was confirmed and the stereo SBC path accepted PCM. Cycle result 0, power/wlan/bt=0, fault=0 and Nickel returned normally. The owner was not wearing the earbuds. Accept pairing and transport only. Check audibility in the integrated InkHub UI, without repeating the standalone radio trial.
+
 **READ_INFO interpretation.** [BlueZ management API](https://github.com/bluez/bluez/blob/5.66/doc/mgmt-api.txt#L276) and the pinned Linux include/net/bluetooth/mgmt.h, net/bluetooth/mgmt.c and mgmt_util.c agree on 6 header bytes, 3 completion bytes and 280 packed return bytes. For opcode 0x0004 on index 0 the successful packet is 289 bytes. Version, manufacturer and supported/current masks start at offsets 15, 16, 18 and 22. Check support bits 7 and 9 independently of current power state. Do not log bytes 9–14, names, arbitrary packets or surrounding buffers.
 
 In net/bluetooth/hci_sock.c, hci_mgmt_cmd may return mgmt_cmd_status directly during HCI_SETUP. Successfully queueing INVALID_INDEX can thus yield a zero-byte write result. The old helper exited before reading that status. The transient status is now confirmed, though the original write count on 32c0139 remains unknown. The new helper consumes a queued response, retries only a matching 0x11 index status for at most eight seconds, ignores unrelated asynchronous events and reports framing, syscall errors, timeouts or the exact profile mismatch. A valid reply outside the expected profile is reported separately from transport failure and still fails acceptance.
 
-**ROM and running firmware.** The [pinned btrtl table](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd6673d971e8ae325e9835fe6/drivers/bluetooth/btrtl.c#L175) selects RTL8723DS on UART with ROM HCI 0x08 (4.2), revision 0x000d and LMP subversion 0x8723. The USB variant shares the numeric tuple. During setup btrtl reads the ROM version, selects the epatch, downloads it and reads local version again. Its final log packs HCI revision and LMP subversion, not the HCI version byte. In net/bluetooth/hci_event.c:hci_cc_read_local_version the setup response updates hdev->hci_ver. mgmt.c:read_controller_info returns that field. Require the exact UART ROM match, successful ROM query, approved DS files and a changed nonzero revision before checking **runtime** HCI 0x07 (4.1) measured on this unit. Reject 0x08 at that stage too. The full pre/post tuple has yet to be captured in one physical report. Do not assign this behaviour to every Realtek firmware or infer a specific firmware build from HCI=7.
+**ROM and running firmware.** The [pinned btrtl table](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd6673d971e8ae325e9835fe6/drivers/bluetooth/btrtl.c#L175) selects RTL8723DS on UART with ROM HCI 0x08 (4.2), revision 0x000d and LMP subversion 0x8723. The USB variant shares the numeric tuple. During setup btrtl reads the ROM version, selects the epatch, downloads it and reads local version again. Its final log packs HCI revision and LMP subversion, not the HCI version byte. In net/bluetooth/hci_event.c:hci_cc_read_local_version the setup response updates hdev->hci_ver. mgmt.c:read_controller_info returns that field. Require the exact UART ROM match, successful ROM query, approved DS files and a changed nonzero revision before checking **runtime** HCI 0x07 (4.1) measured on this unit. Reject 0x08 at that stage too. Do not assign this behaviour to every Realtek firmware or infer a specific firmware build from HCI=7.
 
 ### Radio RAM trial
 
@@ -254,8 +264,17 @@ curl -fL "https://codeload.github.com/akemnade/linux/tar.gz/$pin" -o linux.tar.g
 bash mainline/phase2/try-b/kernel.sh linux.tar.gz /tmp/ink-kernel
 cp -a /tmp/ink-kernel /tmp/ink-touch
 bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
-bash mainline/phase2/try-b/panel/configure.sh /tmp/ink-touch
 mkdir /tmp/ink-debs
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-touch /tmp/libra2-b-power /tmp/ink-debs "" power
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-power ROOT
+cc -Wall -Werror tests/libra2-b/ricoh.c -o /tmp/ricoh-test
+for i in 0 1 2 3 4 5 6; do
+    rc=0
+    /tmp/ricoh-test "$i" || rc=$?
+    case "$i:$rc" in 0:0|3:0|[12456]:1) ;; *) exit 1 ;; esac
+done
+# Separate builds only for panel or radio regression
+bash mainline/phase2/try-b/panel/configure.sh /tmp/ink-touch
 cp -a /tmp/ink-kernel /tmp/ink-radio-build
 bash mainline/phase2/try-b/radio-build.sh /tmp/ink-radio-build
 bash mainline/phase2/try-b/bundle.sh /tmp/ink-radio-build /tmp/libra2-b-air /tmp/ink-debs "" air
@@ -306,7 +325,7 @@ Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb
 
 #### Owner procedure (macOS or Linux)
 
-Use the new bundle in a fresh private directory. **With a signed record skip directly to [Radio Try](#radio-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
+Use the new bundle in a fresh private directory. **With a signed record skip directly to [Power Try](#power-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
 umask 077
@@ -404,7 +423,24 @@ Registration reads and verifies both complete archives once, refuses shared file
 
 Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. On macOS Iván validated registration and generated the 6,561,792-byte touch image on 96269a0 with the encrypted copy unmounted. No Kobo boot was needed. Physical operations require separate explicit SSH commands.
 
-#### Radio Try with an existing signed record
+#### Power Try with an existing signed record
+
+Use a charged reader, a direct USB cable and a fresh directory. Compare the archive digest to the handoff before extraction. No mounted backup or new registration is needed.
+
+```sh
+cd ~/Documents/projects/inkhub-testing
+umask 077
+shasum -a 256 libra2-b-power.tar.gz
+tar -xzf libra2-b-power.tar.gz && cd libra2-b-power
+shasum -a 256 -c SHA256SUMS
+KEY=../libra2-b-checkpoint/owner
+RECORD="$HOME/.inkhub/libra2-b.json"
+sh prepare.sh "$KEY.pub" power "$RECORD" && sh boot-ram.sh power
+```
+
+Follow the five fastboot steps, then the [USB host procedure](#owner-procedure-macos-or-linux). The display stays unchanged. After `kobo status` confirms configured USB and four ro=1 flags, run `kobo power` once. The result is cached in RAM. If interrupted restore the host IP and use only `kobo power-result`. Reboot promptly with `kobo reboot`, even on failure. Remove the temporary IP and check Nickel's battery indication. Share only the short report and confirmation of return.
+
+#### Radio Try for regression only
 
 Use a charged reader, a direct USB cable and room temperature (15–30 °C). Leave the archives offline. Use the existing owner key and private record. Only air.img is needed. Stop at any unexpected result.
 

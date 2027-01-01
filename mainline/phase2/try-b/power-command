@@ -1,0 +1,38 @@
+#!/bin/sh
+# No PMIC client. The adapter exists only during this signed RAM observation.
+set -eu
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    status|reboot) exec /bin/rescue ;;
+    power-result) exec cat /tmp/power/report ;;
+    power) ;;
+    *) echo 'Use power, power-result, status or reboot' >&2; exit 1 ;;
+esac
+umask 077
+mkdir /tmp/power || { echo 'Already attempted. Use power-result.' >&2; exit 1; }
+trap '' HUP
+set +e
+(
+    set -e
+    trap 'echo "Power result $?"' EXIT
+    SSH_ORIGINAL_COMMAND=radio-check /bin/radio-command power
+    [ ! -e /dev/i2c-2 ]
+    busybox insmod /i2c-imx.ko
+    cleanup() {
+        rc=$?
+        trap - EXIT
+        busybox rmmod i2c_imx && [ ! -e /dev/i2c-2 ] || rc=1
+        echo "Power result $rc"
+        exit "$rc"
+    }
+    trap cleanup EXIT
+    case "$(readlink -f /sys/bus/i2c/devices/i2c-2)" in
+        */21a8000.i2c/i2c-2) ;;
+        *) echo 'Unexpected I2C3 path'; exit 1 ;;
+    esac
+    [ ! -e /sys/bus/i2c/devices/2-0032 ]
+    [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+    busybox timeout 6 /bin/ricoh-read
+) >/tmp/power/report 2>&1
+rc=$?
+cat /tmp/power/report
+exit "$rc"

@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0
+// Modular i2c-imx only, loaded after signed board and pad checks.
+// No PMIC client: even normal MFD probe can write registers.
+#include "imx6sll-kobo-libra2-b.dts"
+
+&i2c3 {
+	status = "okay";
+	/delete-node/ pmic@32;
+};

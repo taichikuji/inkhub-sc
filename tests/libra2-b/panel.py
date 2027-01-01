@@ -23,9 +23,10 @@ def stock(src):
 bundle = Path(sys.argv[1]).resolve()
 fixture = Path(__file__).with_name('stock-fixture.dts').read_text()
 air = (bundle/'air.cpio.gz').exists()
-radio = air or (bundle/'radio.cpio.gz').exists()
+power = (bundle/'power.cpio.gz').exists()
+radio = power or air or (bundle/'radio.cpio.gz').exists()
 if radio:
-    fixture += Path(__file__).with_name('radio-fixture.dtsi').read_text()
+    fixture += Path(__file__).with_name('power-fixture.dtsi' if power else 'radio-fixture.dtsi').read_text()
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     for f in bundle.iterdir():
@@ -41,8 +42,10 @@ with tempfile.TemporaryDirectory() as tmp:
     rec.chmod(0o600)
     mode = 'panel'
     if radio:
-        mode = 'air' if air else 'radio'
-        for other in ['radio' if air else 'air', 'dark', 'ui', 'touch', 'light', 'panel', 'system', 'personal', 'try']:
+        mode = 'power' if power else 'air' if air else 'radio'
+        for other in ['radio', 'power', 'air', 'dark', 'ui', 'touch', 'light', 'panel', 'system', 'personal', 'try']:
+            if other == mode:
+                continue
             for script in [['prepare.sh', 'owner.pub', other, 'record'], ['boot-ram.sh', other]]:
                 assert sp.run(['sh', *script], cwd=tmp).returncode == 2
         assert sp.run(['sh', 'prepare.sh', 'owner.pub', mode, 'missing'], cwd=tmp,
@@ -68,12 +71,20 @@ with tempfile.TemporaryDirectory() as tmp:
         for key, code in [('pageup', 193), ('pagedown', 194)]:
             assert ui['/gpio-keys/key-'+key]['linux,code'] == struct.pack('>I', code)
     for name in ['pmic@62', 'pmic@32', 'regulator-epd-in', 'regulator-light']:
+        if power and name == 'pmic@32':
+            assert not any(n.endswith('/'+name) for n in nodes)
+            continue
         assert next(v for n, v in nodes.items() if n.endswith('/'+name))['status'] == b'disabled\0'
     files = {n: b for n, _, _, _, _, b in walk(gzip.decompress(image[start:start+r]), 'panel')}
     assert 'etc/export-mode' not in files and b'insmod' not in files['init']
     for name in FIELDS - {'manifest'}:
         assert files['etc/'+name] == values[name].encode()
     assert 'libra_light.ko' not in files
+    if power:
+        from power import exercise
+        exercise(path, files, nodes, sys.argv[2], fixture, stock)
+        print('Power RAM image and gates OK:', len(image), 'bytes')
+        sys.exit(0)
     if air:
         from air import exercise
         exercise(path, files, nodes, sys.argv[2], fixture, stock)

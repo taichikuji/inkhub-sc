@@ -1,0 +1,23 @@
+/ {
+	lamp_bus: lampbus { fsl,pins = <
+		0x19c 0x464 0x67c 0 0 0x4001f8b1
+		0x1a0 0x468 0x680 0 0 0x4001f8b1>; };
+	enable: enable { fsl,pins = <
+		0xf0 0x3b8 0 5 0 0x10059
+		0x1dc 0x4a4 0 5 0 0x10059>; };
+	supply_bus: supplybus { fsl,pins = <
+		0x18 0x2e0 0x68c 1 0 0x4001f8b1
+		0x1c 0x2e4 0x690 1 0 0x4001f8b1>; };
+	i2c@21a0000 {
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&lamp_bus &active &enable>;
+		clock-frequency = <100000>;
+		status = "okay";
+	};
+	i2c@21a8000 {
+		pinctrl-names = "default";
+		pinctrl-0 = <&supply_bus &active &sleep>;
+		clock-frequency = <100000>;
+		status = "okay";
+	};
+};

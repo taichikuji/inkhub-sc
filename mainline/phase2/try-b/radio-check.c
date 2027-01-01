@@ -80,7 +80,31 @@ static int pads(int node, int groups, int index, const unsigned int *mux,
 	return 1;
 }
 
-int main(void)
+static int bus_pads(int bus, int light)
+{
+	static const unsigned int ricoh[] = {
+		0x18, 0x2e0, 0x68c, 1, 0, 0x4001f8b1,
+		0x1c, 0x2e4, 0x690, 1, 0, 0x4001f8b1
+	};
+	static const unsigned int lamp[] = {
+		0x19c, 0x464, 0x67c, 0, 0, 0x4001f8b1,
+		0x1a0, 0x468, 0x680, 0, 0, 0x4001f8b1
+	};
+	const unsigned int *pins = light ? lamp : ricoh;
+	const fdt32_t *refs = cells(bus, "pinctrl-0", 3);
+	if (!refs || !value(bus, "clock-frequency", 100000) ||
+	    fdt_stringlist_search(dt, bus, "status", "okay") != 0 ||
+	    fdt_stringlist_search(dt, bus, "pinctrl-names", "default") != 0)
+		return 0;
+	int group = fdt_node_offset_by_phandle(dt, fdt32_to_cpu(refs[0]));
+	const fdt32_t *p = cells(group, "fsl,pins", 12);
+	for (int i = 0; i < 12; i++)
+		if (!p || fdt32_to_cpu(p[i]) != pins[i])
+			return 0;
+	return 1;
+}
+
+int main(int argc, char **argv)
 {
 	static const unsigned int sd[] = {0x224,0x220,0x228,0x22c,0x230,0x234};
 	static const unsigned int wifi[] = {0x21c,0x214,0x218}, bt[] = {0x1d4,0x1d8};
@@ -95,6 +119,24 @@ int main(void)
 		fputs("Invalid B identity or DT slot\n", stderr);
 		return 1;
 	}
+	int pmic = fdt_node_offset_by_compatible(dt, -1, "ricoh,ricoh619");
+	report("Ricoh IRQ/charge/battery-low", pmic >= 0 && value(pmic, "reg", 0x32) &&
+	       address(fdt_parent_offset(dt, pmic), 0x21a8000) &&
+	       gpio(pmic, "gpios", 4, 19, 1) && gpio(pmic, "gpio_chg", 4, 20, 1) &&
+	       gpio(pmic, "gpio_bat_low", 3, 28, 1));
+	if (argc > 1) {
+		if (argc != 2 || strcmp(argv[1], "power"))
+			return 1;
+		static const unsigned int enable[] = {0xf0, 0x1dc};
+		int lm = fdt_node_offset_by_compatible(dt, -1, "ti,lm3630a_bl");
+		int bus = lm < 0 ? -1 : fdt_parent_offset(dt, lm);
+		int match = bus >= 0 && address(bus, 0x21a0000) && value(lm, "reg", 0x36) &&
+			bus_pads(bus, 1) && pads(bus, 3, 2, enable, 2, 5, 0x10059);
+		printf("LM3630A stock I2C1 and enable pads %s (DT only)\n",
+		       match ? "match" : "unconfirmed");
+		report("Ricoh I2C3 100 kHz", !failed && bus_pads(fdt_parent_offset(dt, pmic), 0));
+		return failed;
+	}
 	printf("HWCONFIG bWifi=%u bBT=%u\n", hw[20], hw[21]);
 	// U-Boot common/ntx_hw.c and ntx_comm.c. Only named branch bits.
 	if (hw[15] >= 64)
@@ -106,7 +148,6 @@ int main(void)
 	int mmc = host("wifi-host", 0x2198000);
 	int serial = host("fsl,bt-port-host", 0x2024000);
 	int rail = fdt_path_offset(dt, "/regulators/wifi_regulator");
-	int pmic = fdt_node_offset_by_compatible(dt, -1, "ricoh,ricoh619");
 
 	report("USDHC3 SDIO", mmc >= 0 && value(mmc, "bus-width", 4) &&
 	       pads(mmc, 3, 0, sd, 6, 0, 0x11059));
@@ -122,10 +163,6 @@ int main(void)
 	       gpio(rail, "btint-gpio", 5, 8, 0) && pads(mmc, 3, 2, bt, 2, 5, 0x10059));
 	report("UART2 RTS/CTS", serial >= 0 && fdt_getprop(dt, serial, "fsl,uart-has-rtscts", NULL) &&
 	       !fdt_getprop(dt, serial, "fsl,dte-mode", NULL) && pads(serial, 1, 0, uart, 4, 4, 0x1b0b1));
-	report("Ricoh IRQ/charge/battery-low", pmic >= 0 && value(pmic, "reg", 0x32) &&
-	       address(fdt_parent_offset(dt, pmic), 0x21a8000) &&
-	       gpio(pmic, "gpios", 4, 19, 1) && gpio(pmic, "gpio_chg", 4, 20, 1) &&
-	       gpio(pmic, "gpio_bat_low", 3, 28, 1));
 	puts("Passive comparison only. No radio or power control.");
 	return failed;
 }

@@ -25,4 +25,4 @@ window() {
 window unit 1 1
 window hw 1024 2
 window stock-dtb 1286 250
-cat "$dir/hw" "$dir/stock-dtb" | radio-check
+cat "$dir/hw" "$dir/stock-dtb" | radio-check "$@"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio|air]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio|air|power]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -9,7 +9,7 @@ out=$(realpath "$2")
 touch_tree=
 if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
 case "${5:-}" in
-    radio|air) test -z "$touch_tree" ;;
+    radio|air|power) test -z "$touch_tree" ;;
     ""|panel|ui) ;;
     *) echo 'Unknown or retired Try mode' >&2; exit 2 ;;
 esac
@@ -22,6 +22,11 @@ board=imx6sll-kobo-libra2-b
 if [ "${5:-}" = air ]; then
     locks+=("$here/air.lock" "$here/audio.lock")
     board=$board-air
+elif [ "${5:-}" = power ]; then
+    board=$board-power
+    for option in I2C_IMX=m I2C_CHARDEV=y MODULE_UNLOAD=y; do
+        grep -qx "CONFIG_$option" "$kernel/.config"
+    done
 fi
 while read -r sha name url; do
     deb=$cache/$name.deb
@@ -83,8 +88,8 @@ for lib in ld-linux-armhf.so.3 libtomcrypt.so.1 libtommath.so.1 libz.so.1 libcry
     echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>spec
 done
 python3 "$out/mkcpio.py" from-spec spec -o "$out/base.cpio.gz"
-if [ "${5:-}" = radio ] || [ "${5:-}" = air ]; then
-    if [ "$5" = radio ]; then
+if [ "${5:-}" = radio ] || [ "${5:-}" = air ] || [ "${5:-}" = power ]; then
+    if [ "$5" != air ]; then
         grep -qx '# CONFIG_WLAN is not set' "$kernel/.config"
         grep -qx '# CONFIG_BT is not set' "$kernel/.config"
     fi
@@ -102,6 +107,16 @@ bin/radio-command file mode=0755 src=$here/radio-command
 bin/radio-check file mode=0755 src=radio-check
 SPEC
     if [ "$5" = air ]; then . "$here/air/pack.sh"; fi
+    if [ "$5" = power ]; then
+        sed -i 's@-c /bin/radio-command@-c /bin/power-command@' radio-init
+        "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
+            "$here/ricoh-read.c" -o ricoh-read
+        cat >>extra <<SPEC
+bin/power-command file mode=0755 src=$here/power-command
+bin/ricoh-read file mode=0755 src=ricoh-read
+i2c-imx.ko file mode=0400 src=$kernel/drivers/i2c/busses/i2c-imx.ko
+SPEC
+    fi
     python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/$5.cpio.gz"
 elif [ -n "$touch_tree" ]; then
     grep -qx CONFIG_I2C_IMX=m "$touch_tree/.config"
