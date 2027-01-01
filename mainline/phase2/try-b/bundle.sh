@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio|air|power]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio|air|power|handoff]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -9,7 +9,7 @@ out=$(realpath "$2")
 touch_tree=
 if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
 case "${5:-}" in
-    radio|air|power) test -z "$touch_tree" ;;
+    radio|air|power|handoff) test -z "$touch_tree" ;;
     ""|panel|ui) ;;
     *) echo 'Unknown or retired Try mode' >&2; exit 2 ;;
 esac
@@ -88,7 +88,7 @@ for lib in ld-linux-armhf.so.3 libtomcrypt.so.1 libtommath.so.1 libz.so.1 libcry
     echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>spec
 done
 python3 "$out/mkcpio.py" from-spec spec -o "$out/base.cpio.gz"
-if [ "${5:-}" = radio ] || [ "${5:-}" = air ] || [ "${5:-}" = power ]; then
+if [ "${5:-}" = radio ] || [ "${5:-}" = air ] || [ "${5:-}" = power ] || [ "${5:-}" = handoff ]; then
     if [ "$5" != air ]; then
         grep -qx '# CONFIG_WLAN is not set' "$kernel/.config"
         grep -qx '# CONFIG_BT is not set' "$kernel/.config"
@@ -107,6 +107,15 @@ bin/radio-command file mode=0755 src=$here/radio-command
 bin/radio-check file mode=0755 src=radio-check
 SPEC
     if [ "$5" = air ]; then . "$here/air/pack.sh"; fi
+    if [ "$5" = handoff ]; then
+        grep -aq 'libra-handoff HWEN mux=' "$kernel/vmlinux"
+        grep -aq 'libra-handoff %s output=' "$kernel/vmlinux"
+        rustc --edition 2021 --target armv7-unknown-linux-gnueabihf \
+            -C linker="${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" \
+            ${CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS:--C target-feature=+crt-static} \
+            -C opt-level=s -C strip=symbols "$here/handoff/audit.rs" -o light-audit
+        echo 'bin/light-audit file mode=0755 src=light-audit' >>extra
+    fi
     if [ "$5" = power ]; then
         sed -i 's@-c /bin/radio-command@-c /bin/power-command@' radio-init
         "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \

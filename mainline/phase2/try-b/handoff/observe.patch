@@ -1,0 +1,41 @@
+--- a/drivers/gpio/gpio-mxc.c
++++ b/drivers/gpio/gpio-mxc.c
+@@ -489,2 +489,20 @@
+-
++
++	/* RAM Try: only observe the two light pins at ordinary probe.
++	 * The controller clock is already on. Never request or drive a line.
++	 */
++	if (of_machine_is_compatible("kobo,libra2-b") &&
++	    of_device_is_compatible(np, "fsl,imx6sll-gpio")) {
++		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++
++		if (res && (res->start == 0x020a0000 || res->start == 0x020ac000)) {
++			bool hwen = res->start == 0x020a0000;
++			u32 mask = hwen ? BIT(10) : BIT(13);
++
++			pr_info("libra-handoff %s output=%u latch=%u sample=%u\n",
++				hwen ? "HWEN" : "POWER", !!(port->gen_gc.sdir & mask),
++				!!(readl(port->base + GPIO_DR) & mask),
++				!!(readl(port->base + GPIO_PSR) & mask));
++		}
++	}
++
+-	port->gen_gc.gc.request = mxc_gpio_request;
++	port->gen_gc.gc.request = mxc_gpio_request;
+--- a/drivers/pinctrl/freescale/pinctrl-imx.c
++++ b/drivers/pinctrl/freescale/pinctrl-imx.c
+@@ -742,2 +742,11 @@
+-
++
++		/* i.MX6SLL EPDC_PWR_CTRL3 and SD1_DATA2 before Linux selects pads. */
++		if (of_machine_is_compatible("kobo,libra2-b") &&
++		    of_device_is_compatible(dev_np, "fsl,imx6sll-iomuxc")) {
++			pr_info("libra-handoff HWEN mux=%x pad=%x\n",
++				readl(ipctl->base + 0xf0), readl(ipctl->base + 0x3b8));
++			pr_info("libra-handoff POWER mux=%x pad=%x\n",
++				readl(ipctl->base + 0x1dc), readl(ipctl->base + 0x4a4));
++		}
++
+-		if (of_property_present(dev_np, "fsl,input-sel")) {
++		if (of_property_present(dev_np, "fsl,input-sel")) {

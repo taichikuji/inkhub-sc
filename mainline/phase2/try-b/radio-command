@@ -2,9 +2,11 @@
 # Passive preflight. Use only signed windows in the reserved head.
 set -eu
 case "${SSH_ORIGINAL_COMMAND:-}" in
-    status|logs|reboot) exec /bin/rescue ;;
-    radio-check) ;;
-    *) echo 'Use radio-check, status, logs or reboot' >&2; exit 1 ;;
+    handoff) [ -x /bin/light-audit ] || exit 1 ;;
+    logs|radio-check) [ ! -x /bin/light-audit ] || exit 1
+        if [ "$SSH_ORIGINAL_COMMAND" = logs ]; then exec /bin/rescue; fi ;;
+    status|reboot) exec /bin/rescue ;;
+    *) echo 'Unsupported command' >&2; exit 1 ;;
 esac
 [ ! -e /etc/export-mode ]
 for dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3; do
@@ -16,7 +18,7 @@ hwcfg-gate >/dev/null
 umask 077
 dir=/tmp/radio-$$
 mkdir "$dir"
-trap 'rm -f "$dir/unit" "$dir/hw" "$dir/stock-dtb"; busybox rmdir "$dir"' EXIT
+trap 'rm -f "$dir/unit" "$dir/hw" "$dir/stock-dtb" "$dir/catalogue"; busybox rmdir "$dir"' EXIT
 window() {
     dd if=/dev/mmcblk0 bs=512 skip="$2" count="$3" of="$dir/$1" 2>/dev/null
     sum=$(sha256sum "$dir/$1")
@@ -25,4 +27,19 @@ window() {
 window unit 1 1
 window hw 1024 2
 window stock-dtb 1286 250
+if [ "$SSH_ORIGINAL_COMMAND" = handoff ]; then
+    window catalogue 1030 256
+    cat "$dir/hw" "$dir/catalogue" | light-audit
+    # Fixed fields only. Never return the kernel log or DT windows.
+    for pin in HWEN POWER; do
+        for pattern in 'mux=[0-9a-f]+ pad=[0-9a-f]+' 'output=[01] latch=[01] sample=[01]'; do
+            line=$(dmesg | grep -Eo "libra-handoff $pin $pattern$") || {
+                echo "Missing $pin probe evidence"; exit 1
+            }
+            [ "$(echo "$line" | wc -l)" = 1 ] || exit 1
+            echo "$line"
+        done
+    done
+    exit 0
+fi
 cat "$dir/hw" "$dir/stock-dtb" | radio-check "$@"

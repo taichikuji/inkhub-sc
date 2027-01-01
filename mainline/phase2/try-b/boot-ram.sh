@@ -4,7 +4,8 @@ set -eu
 if [ -f radio.cpio.gz ]; then [ "${1:-}" = radio ] || exit 2; fi
 if [ -f air.cpio.gz ]; then [ "${1:-}" = air ] || exit 2; fi
 if [ -f power.cpio.gz ]; then [ "${1:-}" = power ] || exit 2; fi
-case "${1:-}" in system|personal|touch|panel|ui|radio|air|power|try) ;; *) exit 2 ;; esac
+if [ -f handoff.cpio.gz ]; then [ "${1:-}" = handoff ] || exit 2; fi
+case "${1:-}" in system|personal|touch|panel|ui|radio|air|handoff|power|try) ;; *) exit 2 ;; esac
 image=$1.img
 test -s "$image"
 PATH="$PATH:$HOME/Documents/projects/inkhub-testing/platform-tools"

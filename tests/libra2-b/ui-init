@@ -10,7 +10,7 @@ export LIBRA2_TOUCH_DEBUG=1
 ui-start /dev/input/event1
 sleep 8
 SSH_ORIGINAL_COMMAND=ui-status touch-command
-if [ -x /bin/light-table ]; then
+if [ -e /vm-light ] || [ -x /bin/light-table ]; then
     echo up >/sys/devices/ui-test/page
     sleep 1
     echo down >/sys/devices/ui-test/page
@@ -25,7 +25,7 @@ for xy do
     sleep 3
     cat /sys/class/misc/fb0/state
 done
-if [ -x /bin/light-table ]; then
+if [ -e /vm-light ] || [ -x /bin/light-table ]; then
     # Fail the next ON, then try the control twice. No second write may arrive.
     echo 1 >/sys/module/ui_test/parameters/fail_light
     for press in 1 2 3; do

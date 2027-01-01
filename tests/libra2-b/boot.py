@@ -13,13 +13,14 @@ with tempfile.TemporaryDirectory() as tmp:
     (path/'dark.img').write_bytes(b'test')
     (path/'radio.img').write_bytes(b'test')
     (path/'air.img').write_bytes(b'test')
+    (path/'handoff.img').write_bytes(b'test')
     fastboot = path/'fastboot'
     fastboot.write_text('''#!/bin/sh
 echo "$*" >>calls
 case "$*" in
     "getvar max-download-size") echo "max-download-size: $LIMIT" >&2 ;;
     devices) printf '%s\\n' "$DEVICES" ;;
-    "-s fixture boot system.img" | "-s fixture boot ui.img" | "-s fixture boot radio.img" | "-s fixture boot air.img") exit 0 ;;
+    "-s fixture boot system.img" | "-s fixture boot ui.img" | "-s fixture boot radio.img" | "-s fixture boot air.img" | "-s fixture boot handoff.img") exit 0 ;;
     *) exit 99 ;;
 esac
 ''')
@@ -28,6 +29,7 @@ esac
         ('light', 'fixture fastboot', '0x19000000', False),
         ('dark', 'fixture fastboot', '0x19000000', False),
         ('air', 'fixture fastboot', '0x19000000', True),
+        ('handoff', 'fixture fastboot', '0x19000000', True),
         ('radio', 'fixture fastboot', '0x19000000', True),
         ('ui', 'fixture fastboot', '0x19000000', True),
         ('system', 'fixture fastboot', '0x19000000', True),

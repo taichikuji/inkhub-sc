@@ -24,7 +24,8 @@ bundle = Path(sys.argv[1]).resolve()
 fixture = Path(__file__).with_name('stock-fixture.dts').read_text()
 air = (bundle/'air.cpio.gz').exists()
 power = (bundle/'power.cpio.gz').exists()
-radio = power or air or (bundle/'radio.cpio.gz').exists()
+handoff = (bundle/'handoff.cpio.gz').exists()
+radio = handoff or power or air or (bundle/'radio.cpio.gz').exists()
 if radio:
     fixture += Path(__file__).with_name('power-fixture.dtsi' if power else 'radio-fixture.dtsi').read_text()
 with tempfile.TemporaryDirectory() as tmp:
@@ -42,8 +43,8 @@ with tempfile.TemporaryDirectory() as tmp:
     rec.chmod(0o600)
     mode = 'panel'
     if radio:
-        mode = 'power' if power else 'air' if air else 'radio'
-        for other in ['radio', 'power', 'air', 'dark', 'ui', 'touch', 'light', 'panel', 'system', 'personal', 'try']:
+        mode = 'handoff' if handoff else 'power' if power else 'air' if air else 'radio'
+        for other in ['radio', 'power', 'air', 'handoff', 'dark', 'ui', 'touch', 'light', 'panel', 'system', 'personal', 'try']:
             if other == mode:
                 continue
             for script in [['prepare.sh', 'owner.pub', other, 'record'], ['boot-ram.sh', other]]:
@@ -93,7 +94,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if radio:
         from radio import exercise
         exercise(path, files, nodes, sys.argv[2], fixture, stock)
-        print('Passive radio image and ARM guard OK:', len(image), 'bytes')
+        print(mode, 'image and ARM guard OK:', len(image), 'bytes')
         sys.exit(0)
     epdc = next(v for n, v in nodes.items() if n.endswith('/epdc@20f4000'))
     assert epdc['compatible'] == b'inkhub,libra2-b-panel-test\0'

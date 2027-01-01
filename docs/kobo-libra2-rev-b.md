@@ -89,6 +89,8 @@ The [reader](../mainline/phase2/try-b/ricoh-read.c) uses only combined transfers
 
 If FG_CTRL bit 0 is clear, skip gauge values. Otherwise report SOC, voltage, signed temperature and signed average current using the pinned driver units and stable register pairs. This is a raw observation, not Nickel's filtered capacity or proof the gauge has settled. Compare BCD seconds at 0xA0 across 1.2 s, including minute wrap. No date or clock time is logged. A ticking RTC does not verify its date, alarm or wake support. A zero result means the observation and adapter cleanup completed. It does not authorize charger, DVFS, suspend or shutdown changes.
 
+**Physical inspection accepted on [23ebcd3](https://github.com/taichikuji/inkhub-sc/commit/23ebcd3f3fb0c07abb3ac8a85ffaf9b812cf0f57).** Ricoh IRQ, charge, battery-low and I²C3 100 kHz declarations matched. DC2 selector 32 and DC5 selector 40 decode to 1,000,000 and 1,100,000 µV, the upper ends of the stock constraints. These RAM settings differ from the earlier Nickel snapshots and do not measure actual voltages. CHGSTATE=0x83 reported ADP=0, USB=1, state 3 (rapid). FG_CTRL=0x10 had enable clear, so there was no gauge sample. RTC advanced one second. Power result 0 and Nickel returned with 100% and the full indicator. These observations occurred at different times under different software. They do not validate charge current, InkHub percentage, suspend or shutdown. Keep a missing gauge unavailable rather than displaying zero, copying Nickel's value or substituting a voltage curve.
+
 ## Frontlight
 
 Stock node `/soc/aips-bus@02100000/i2c@021a0000/lm3630a-i2c@36`, compatible `ti,lm3630a_bl`. Vendor `gpios` resolves to GPIO2_10, `pwron` to GPIO5_13 (active-high in the captured cells); the two signals have distinct roles in the stock driver.
@@ -126,7 +128,7 @@ The pinned [binding](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd667
 
 The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) checks the board identity, NTX item chain, types 6/7, 844-byte rows, direction of the measured endpoints and a common row for the two approximate centre samples. More than one match is possible. The offline-capable [calibration helper](../mainline/phase2/try-b/light-table.rs) uses only the rehashed HWCONFIG and catalogue windows. On [64881d7](https://github.com/taichikuji/inkhub-sc/commit/64881d7c23837a217141cd302d33bca666c75a2b) the owner confirmed the real catalogue at sector 1030, 11 colour rows and exactly one match for both approximate centre samples. The stock bus and pin checks passed and the launcher opened the calibrated interface. Binding does not establish an I²C response because the chip is powered only on demand. A missing table, absent selector, out-of-range current or sample mismatch blocks startup before any light I/O. No need to remount the backup.
 
-The calibrated UI sends brightness and warmth as a pair. It uses whole percentages and the nearest stock colour row. Selectors resolve per point, per colour, then per header. Stock 255 enables a bank at selector zero. The normal AW99703 path remains separate. Live light commands on B are retired pending electrical validation.
+The calibrated UI sends brightness and warmth as a pair. It uses whole percentages and the nearest stock colour row. Selectors resolve per point, per colour, then per header. Stock 255 enables a bank at selector zero. The normal AW99703 path remains separate. The B launcher drops a repeated nonzero percentage pair after a successful write, including a drag followed by release. Changes to either percentage still pass. Explicit off always passes and resets the cached pair. Any I/O failure still closes the descriptor and prevents further attempts. Live light commands on B are retired pending electrical validation.
 
 **Physical evidence.** The first light request on 64881d7 failed with EIO and no light. Both outputs went low and the latch rejected subsequent writes. The display stopped cleanly at 19 frames. On [8315a5d](https://github.com/taichikuji/inkhub-sc/commit/8315a5d486feccd99b1412ed9fd7b0e5d2a76b2c) the same unit again passed calibration, UI and USB, with storage read-only. The first request failed at `pre-enable-status`, bus 0 address 0x36, register 0x09 expected 0 observed 0x02. No light was visible. The launcher stopped sending commands for that boot. The module reported light=0 warmth=0 hwen=0 power=0 stopped=1 fault=−5. This run reached the awake state and passed the brightness and current readbacks. It failed before the final bank-enable write.
 
@@ -157,7 +159,7 @@ In _lm3630a_set_FL a cold start requires a nonzero current argument. Two zero ar
 
 **Stock handoff and cold starts.** Iván observed working light in Nickel, kernel `4.1.15-00868-g58a2758be07`. The 226 driver lines contained three FL PWR[ON] events with calibrated nonzero requests from off and ten FL PWR[OFF] events including suspend. No I²C errors were logged. CONFIG_FTRACE is disabled on this unit. These observations constrain the software path but do not expose the boost voltage or a first-awake status sample.
 
-The [Kobo GPL archives](https://github.com/kobolabs/Kobo-Reader/tree/master/hw/imx6sll-libra2) are source references. They do not prove an exact binary match to the running builds. In bootloader.tar.bz2, board/freescale/mx6sll_ntx/mx6sll_ntx.c:753 drives GPIO2_10 high in board_init before Linux. This does not establish the level of GPIO5_13 or the final state at fastboot handoff. On a72ffcc the signed window returned `touch=3 alternate_reset=1 ISD_light=0 active_high=1 FL_PWM=2`. In board/freescale/common/ntx_hw.c:2331 this selects GPIO4_18 for capacitive reset, excluding the GPIO5_13 alias on that path. In ntx_comm.c:1893 bit 0 is clear, so the ISD call to frontLightCtrl is skipped. Bit 2 would select active high in ntx_cmd.c:852 but cannot trigger that call. In lm3630a_bl.c:1943–1992 the GPL defaults disable PWM. FL_PWM=2 bypasses the 5/6/7 dual-chip branch and PCB 101 bypasses the 40/50 ramp override, leaving both initial ramp registers zero. These defaults agree with the retired diagnostic. The power trial additionally compares the signed stock I²C1 bus speed, SCL/SDA pin tuples and both enable pads against B00 without loading an I²C1 driver. A mismatch is reported independently of Ricoh readiness. None of these flags measures the rail at handoff.
+The [Kobo GPL archives](https://github.com/kobolabs/Kobo-Reader/tree/master/hw/imx6sll-libra2) are source references. They do not prove an exact binary match to the running builds. In bootloader.tar.bz2, board/freescale/mx6sll_ntx/mx6sll_ntx.c:753 drives GPIO2_10 high in board_init before Linux. This does not establish the level of GPIO5_13 or the final state at fastboot handoff. On a72ffcc the signed window returned `touch=3 alternate_reset=1 ISD_light=0 active_high=1 FL_PWM=2`. In board/freescale/common/ntx_hw.c:2331 this selects GPIO4_18 for capacitive reset, excluding the GPIO5_13 alias on that path. In ntx_comm.c:1893 bit 0 is clear, so the ISD call to frontLightCtrl is skipped. Bit 2 would select active high in ntx_cmd.c:852 but cannot trigger that call. In lm3630a_bl.c:1943–1992 the GPL defaults disable PWM. FL_PWM=2 bypasses the 5/6/7 dual-chip branch and PCB 101 bypasses the 40/50 ramp override, leaving both initial ramp registers zero. These defaults agree with the retired diagnostic. On 23ebcd3 the signed stock I²C1 speed, SCL/SDA pin tuples and both enable pads matched B00 (DT only). None of these flags measures the rail at handoff.
 
 In kernel.tar.bz2, drivers/video/backlight/lm3630a_bl.c:1918 drives power and HWEN high at probe. Later _lm3630a_set_FL cold starts (line 1126) explicitly reassert both, wait 50 ms and call chip_init. After clearing sleep the function waits 1–2 ms, programs brightness then current for A and B, and updates the bank mask. The fact that Nickel also works after software power-down weakens an explanation based solely on a pre-asserted HWEN. A GPIO low does not prove complete discharge.
 
@@ -165,7 +167,11 @@ In kernel.tar.bz2, drivers/video/backlight/lm3630a_bl.c:1918 drives power and HW
 
 TI SNVS974B tables 7–8 say brightness registers do not update while SLEEP_STATUS is high. The explicit stock zero writes before wake are therefore not evidence of an effective preload. Section 8.3.1 puts bank control before brightness. Neither trying to preload a nonzero pair in sleep nor racing the first awake alarm is a justified workaround. Section 7.3.3 and table 14 describe INTN gating, while the paragraph after table 13 also mentions status setting. The observed 0x02 despite verified 0x0A=0 must remain a stop condition. The normal stock path does not sample INT_STATUS. Absence of I²C errors or IRQ logs cannot resolve that discrepancy. Before a powered change, resolve the masked flag semantics and startup behaviour with TI or equivalent electrical evidence for the fitted part. No new powered experiment is authorized.
 
-**No further powered light tests.** Both light modes, their DTs and the loadable module are retired. Never boot an earlier light or dark package. Keep the mainline B light node, supply and I²C1 disabled. Restrict work to replaying the host fixture, comparing already saved traces and DT/pad declarations with source, and reviewing board documentation for feedback routing, component population and supply dependencies. Do not query live registers or toggle GPIOs. Any physical inspection would require qualified service with all power isolated and stored energy discharged. No such work is requested. Offline evidence cannot measure the voltage waveform.
+**Passive handoff observation.** The [diagnostic patch](../mainline/phase2/try-b/handoff/observe.patch) is applied only to a separate rescue kernel. At ordinary Linux pinctrl probe it reads the i.MX6SLL IOMUXC mux and pad configuration of EPDC_PWR_CTRL3 (HWEN) and SD1_DATA2 (POWER). At ordinary gpio-mxc probe, with the bank clock already running, it reports the cached direction, output latch and digital sample for GPIO2_10 and GPIO5_13 only. It adds no pin request, clock transition or writes. The two probe sites are not simultaneous. Mux mode 5 selects GPIO. Interpret a latch as a commanded level only with GPIO mux and output direction. A sample is not a rail measurement, and these snapshots cannot show a prior pulse, Nickel's startup path or the converter voltage. GPIO3_29 in U-Boot's adjacent E80K02 comment is not the B00 supply pin.
+
+The [ARM audit](../mainline/phase2/try-b/handoff/audit.rs) consumes rehashed HWCONFIG and catalogue windows after the signed gates. It checks all 101 × 101 slider pairs against the 11-row nearest-row mapping, including off, and counts the first nonzero bank in stock write order across 1,100 non-off points. It separates codes 1–3 below TI's specified minimum from zero. At 20% cold, the predicted I_A update identifies which synthetic B-only timing bound applies if chip_init left the selector at zero. It does not measure transfer timing. No calibration table, identifiers or raw kernel logs leave the device.
+
+**No further powered light tests.** Both light modes, their DTs and the loadable module are retired. Never boot an earlier light or dark package. Keep the mainline B light node, supply and I²C1 disabled. Use only offline analysis and passive SoC evidence. Do not query the LM3630A or toggle GPIOs. Any physical inspection would require qualified service with all power isolated and stored energy discharged. No such work is requested. Offline evidence cannot measure the voltage waveform.
 
 ### Page buttons
 
@@ -262,9 +268,15 @@ Build on Linux with ARM hard-float GCC 14, binutils, bc, flex, bison, m4, dtc, l
 pin=$(awk '$1=="kernel" {print $2}' mainline/sources.lock)
 curl -fL "https://codeload.github.com/akemnade/linux/tar.gz/$pin" -o linux.tar.gz
 bash mainline/phase2/try-b/kernel.sh linux.tar.gz /tmp/ink-kernel
+# Separate passive light build. Requires rustc with armv7-unknown-linux-gnueabihf.
+cp -a /tmp/ink-kernel /tmp/ink-handoff
+bash mainline/phase2/try-b/handoff/build.sh /tmp/ink-handoff
+mkdir /tmp/ink-debs
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-handoff /tmp/libra2-b-handoff /tmp/ink-debs "" handoff
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-handoff ROOT
+# Other modes for regression only
 cp -a /tmp/ink-kernel /tmp/ink-touch
 bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
-mkdir /tmp/ink-debs
 bash mainline/phase2/try-b/bundle.sh /tmp/ink-touch /tmp/libra2-b-power /tmp/ink-debs "" power
 python3 -B tests/libra2-b/panel.py /tmp/libra2-b-power ROOT
 cc -Wall -Werror tests/libra2-b/ricoh.c -o /tmp/ricoh-test
@@ -302,6 +314,10 @@ cp mainline/phase2/try-b/panel/ui-fb.h tests/libra2-b/ui-test.c "$T/"
 echo 'obj-m := ui-test.o' > "$T/Kbuild"
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -C "$HEADERS" M="$T" modules
 python3 -B tests/libra2-b/panel.py /tmp/libra2-b-ui ROOT "$ARMROOT" "$T/ui-test.ko"
+# Rebuilt launcher and virtual lamp in the VM only. No physical light image.
+bash mainline/phase2/try-b/build-light.sh
+PYTHONPATH=tools python3 -B tests/libra2-b/ui.py /tmp/libra2-b-ui "$ARMROOT" "$T/ui-test.ko" \
+  mainline/src/libra2-launcher2/target/armv7-unknown-linux-gnueabihf/release/libra2-launcher2
 ```
 
 The optional integration test runs with QEMU 10 and host dropbearconvert. Pass `python3 tests/libra2-b/qemu.py ROOT BUNDLE` an extracted Debian trixie armhf root with linux-image-6.12.117+deb13-armmp, iproute2, dropbear-bin and dependencies. A separate test init runs the gate fixtures, S05, dummy_hcd, cdc_ether and a client in another network namespace. It retrieves logs twice across UDC unbind/rebind. This exercises the packaged ARM userspace with a different kernel, simulated host controller and synthetic identity. It cannot verify the production init, MMC path, ci_hdrc or Kobo bootloader.
@@ -325,7 +341,7 @@ Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb
 
 #### Owner procedure (macOS or Linux)
 
-Use the new bundle in a fresh private directory. **With a signed record skip directly to [Power Try](#power-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
+Use the new bundle in a fresh private directory. **With a signed record skip directly to [Passive handoff Try](#passive-handoff-try). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
 umask 077
@@ -423,7 +439,24 @@ Registration reads and verifies both complete archives once, refuses shared file
 
 Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. On macOS Iván validated registration and generated the 6,561,792-byte touch image on 96269a0 with the encrypted copy unmounted. No Kobo boot was needed. Physical operations require separate explicit SSH commands.
 
-#### Power Try with an existing signed record
+#### Passive handoff Try
+
+Use the existing signed record and a fresh directory. Compare the archive digest to the handoff before extraction. No mounted backups are needed.
+
+```sh
+cd ~/Documents/projects/inkhub-testing
+umask 077
+shasum -a 256 libra2-b-handoff.tar.gz
+tar -xzf libra2-b-handoff.tar.gz && cd libra2-b-handoff
+shasum -a 256 -c SHA256SUMS
+KEY=../libra2-b-checkpoint/owner
+RECORD="$HOME/.inkhub/libra2-b.json"
+sh prepare.sh "$KEY.pub" handoff "$RECORD" && sh boot-ram.sh handoff
+```
+
+Follow the five fastboot steps, then the [USB host procedure](#owner-procedure-macos-or-linux). The display and light should remain unchanged. After `kobo status` confirms configured USB and four ro=1 flags, run `kobo handoff`. Retain the short text report only. Missing or duplicate probe records invalidate the observation. Return with `kobo reboot` even on failure and remove the temporary address. Do not repeat powered candidates.
+
+#### Power Try for regression only
 
 Use a charged reader, a direct USB cable and a fresh directory. Compare the archive digest to the handoff before extraction. No mounted backup or new registration is needed.
 

@@ -4,6 +4,7 @@ set -eu
 if [ -f radio.cpio.gz ]; then [ "${2:-}" = radio ] || exit 2; fi
 if [ -f air.cpio.gz ]; then [ "${2:-}" = air ] || exit 2; fi
 if [ -f power.cpio.gz ]; then [ "${2:-}" = power ] || exit 2; fi
+if [ -f handoff.cpio.gz ]; then [ "${2:-}" = handoff ] || exit 2; fi
 umask 077
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -17,14 +18,14 @@ dtb=imx6sll-kobo-libra2-b.dtb
 : >"$work/extra"
 case "${2:-try}" in
     try) ;;
-    touch|panel|ui|radio|air|power)
+    touch|panel|ui|radio|air|handoff|power)
         test "$#" -eq 3
         python3 -B profile_b.py load "$3" "$work/key" "$work"
         if [ "$2" = power ]; then
             dtb=imx6sll-kobo-libra2-b-power.dtb
         elif [ "$2" = air ]; then
             dtb=imx6sll-kobo-libra2-b-air.dtb
-        elif [ "$2" != radio ]; then
+        elif [ "$2" != radio ] && [ "$2" != handoff ]; then
             kernel=zImage.touch
             dtb=imx6sll-kobo-libra2-b-$2.dtb
         fi

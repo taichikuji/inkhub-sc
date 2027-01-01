@@ -63,6 +63,48 @@ def exercise(path, files, nodes, root, fixture, stock):
                    SSH_ORIGINAL_COMMAND=cmd, RO=ro)
         return sp.run(['sh', '-ec', script], cwd=path, env=env, capture_output=True)
 
+    if 'bin/light-audit' in files:
+        from light import catalogue
+        hw[61] = 2
+        cat = catalogue(11).ljust(256*512, b'\0')
+        binary = path/'audit'
+        binary.write_bytes(files['bin/light-audit'])
+        binary.chmod(0o700)
+        for data in (hw+cat[:-1], hw+cat+b'x', hw+catalogue(3).ljust(len(cat), b'\0')):
+            bad = sp.run(['qemu-arm', binary], input=data, capture_output=True)
+            assert bad.returncode and not bad.stdout
+        for name, pos, data in [('hw', 1024, hw), ('catalogue', 1030, cat)]:
+            image[pos*512:pos*512+len(data)] = data
+            (path/name).write_text(hashlib.sha256(data).hexdigest())
+        (path/'disk').write_bytes(image)
+        script = script.replace('/bin/light-audit', './light-audit')
+        messages = 'PRIVATE\n' + ''.join(
+            f'[0.1] libra-handoff {pin} mux=5 pad=10059\n'
+            f'[0.2] libra-handoff {pin} output=1 latch=0 sample=0\n'
+            for pin in ('POWER', 'HWEN'))
+        for name, body in [('light-audit', 'exec qemu-arm ./audit'),
+                           ('dmesg', 'cat messages')]:
+            (path/name).write_text('#!/bin/sh\n'+body+'\n')
+            (path/name).chmod(0o700)
+        (path/'messages').write_text(messages)
+        result = invoke('handoff')
+        assert result.returncode == 0 and result.stdout.count(b'libra-handoff ') == 4, result
+        assert b'10201 pairs' in result.stdout and b'PRIVATE' not in result.stdout
+        assert b'A=5 B=3 neither=1092' in result.stdout
+        assert b'I_A update after init=false' in result.stdout
+        for cmd in ('radio-check', 'logs', 'power', 'light', 'ui', 'handoff extra'):
+            assert invoke(cmd).returncode
+        assert invoke('handoff', '0').returncode
+        for bad in (messages*2, messages.replace('HWEN', 'other')):
+            (path/'messages').write_text(bad)
+            assert invoke('handoff').returncode
+        (path/'messages').write_text(messages)
+        (path/'catalogue').write_text('0'*64)
+        failed = invoke('handoff')
+        assert failed.returncode and b'Stock mismatch' in failed.stderr
+        assert (path/'disk').read_bytes() == image
+        return
+
     result = invoke()
     assert result.returncode == 0 and result.stdout.count(b' match\n') == 7, result
     assert invoke(ro='0').returncode
