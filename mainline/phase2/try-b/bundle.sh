@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|dark] [light binary directory]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -7,10 +7,9 @@ kernel=$(realpath "$1")
 mkdir "$2"
 out=$(realpath "$2")
 touch_tree=
-light=
 if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
 case "${5:-}" in
-    dark) light=$(realpath "$6"); test -n "$touch_tree" ;;
+    radio) test -z "$touch_tree" ;;
     ""|panel|ui) ;;
     *) echo 'Unknown or retired Try mode' >&2; exit 2 ;;
 esac
@@ -78,7 +77,24 @@ for lib in ld-linux-armhf.so.3 libtomcrypt.so.1 libtommath.so.1 libz.so.1 libcry
     echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>spec
 done
 python3 "$out/mkcpio.py" from-spec spec -o "$out/base.cpio.gz"
-if [ -n "$touch_tree" ]; then
+if [ "${5:-}" = radio ]; then
+    grep -qx '# CONFIG_WLAN is not set' "$kernel/.config"
+    grep -qx '# CONFIG_BT is not set' "$kernel/.config"
+    fdt=$kernel/scripts/dtc/libfdt
+    "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
+        -I"$fdt" "$here/radio-check.c" "$fdt"/{fdt,fdt_ro}.c -o radio-check
+    cp "$fdt"/{fdt,fdt_ro}.c "$out/notices/"
+    cp "$kernel/LICENSES/preferred/GPL-2.0" "$out/notices/kernel-GPL-2.0"
+    sed 's@-c /bin/rescue@-c /bin/radio-command@' "$here/init" >radio-init
+    grep -q ' -c /bin/radio-command$' radio-init
+    echo bin >dirs
+    cat >extra <<SPEC
+init file mode=0755 src=radio-init
+bin/radio-command file mode=0755 src=$here/radio-command
+bin/radio-check file mode=0755 src=radio-check
+SPEC
+    python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/radio.cpio.gz"
+elif [ -n "$touch_tree" ]; then
     grep -qx CONFIG_I2C_IMX=m "$touch_tree/.config"
     cp "$touch_tree/arch/arm/boot/zImage" "$out/zImage.touch"
     cp "$touch_tree/.config" "$out/touch.config"
@@ -91,13 +107,11 @@ bin/touch-command file mode=0755 src=$here/touch-command
 i2c-imx.ko file mode=0400 src=$touch_tree/drivers/i2c/busses/i2c-imx.ko
 SPEC
     dts=$touch_tree/arch/arm/boot/dts/nxp/imx
-    if [ "${5:-}" != dark ]; then
-        cp "$dts/imx6sll-kobo-libra2-b-touch.dtb" "$out/"
-        "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
-            "$here/touch-events.c" -o touch-events
-        echo 'bin/touch-events file mode=0755 src=touch-events' >>extra
-        python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/touch.cpio.gz"
-    fi
+    cp "$dts/imx6sll-kobo-libra2-b-touch.dtb" "$out/"
+    "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
+        "$here/touch-events.c" -o touch-events
+    echo 'bin/touch-events file mode=0755 src=touch-events' >>extra
+    python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/touch.cpio.gz"
     if [ -n "${5:-}" ]; then
         fdt=$touch_tree/scripts/dtc/libfdt
         "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -static-libgcc -s \
@@ -109,19 +123,9 @@ SPEC
 lib/firmware dir mode=0700
 bin/check-stock file mode=0755 src=check-stock
 SPEC
-        if [ "$5" = dark ]; then
-            cp "$dts/imx6sll-kobo-libra2-b-dark.dtb" "$out/"
-            cp /usr/share/common-licenses/LGPL-2.1 "$out/notices/"
-            cat >>extra <<SPEC
-libra_light.ko file mode=0400 src=$touch_tree/libra-panel/libra_light.ko
-bin/light-table file mode=0700 src=$light/light-table
-SPEC
-            python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/dark.cpio.gz"
-        else
-            cp "$dts/imx6sll-kobo-libra2-b-panel.dtb" "$out/"
-            echo "libra_panel.ko file mode=0400 src=$touch_tree/libra-panel/libra_panel.ko" >>extra
-            python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/panel.cpio.gz"
-        fi
+        cp "$dts/imx6sll-kobo-libra2-b-panel.dtb" "$out/"
+        echo "libra_panel.ko file mode=0400 src=$touch_tree/libra-panel/libra_panel.ko" >>extra
+        python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/panel.cpio.gz"
         if [ "$5" = ui ]; then
             cp "$dts/imx6sll-kobo-libra2-b-ui.dtb" "$out/"
             bash "$here/launcher.sh" "$cache" "$out" "$repo"

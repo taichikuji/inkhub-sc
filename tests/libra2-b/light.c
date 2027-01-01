@@ -71,7 +71,7 @@ static int regmap_write(struct regmap *m, u8 r, u8 v)
 	return 0;
 }
 
-#include "../../mainline/phase2/try-b/panel/lm3630-b.h"
+#include "lm3630-b.h"
 
 static struct lamp run(int bus_fault, int flag_at, int flag, int delay, int mismatch)
 {

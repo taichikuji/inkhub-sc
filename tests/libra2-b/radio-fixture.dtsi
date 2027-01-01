@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0
+// Synthetic subset of Kobo imx6sll-e70k14b00-base.dts.
+/ {
+	regulators {
+		rail: wifi_regulator {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+			wifipwr-gpio = <&gpio4 29 0>;
+			wifidis-gpio = <&gpio5 0 0>;
+			wifiint-gpio = <&gpio4 31 0>;
+			btdis-gpio = <&gpio5 11 0>;
+			btint-gpio = <&gpio5 8 0>;
+			gpio-open-drain;
+		};
+	};
+	sd: sd { fsl,pins = <
+		0x224 0x4ec 0 0 0 0x11059
+		0x220 0x4e8 0 0 0 0x11059
+		0x228 0x4f0 0 0 0 0x11059
+		0x22c 0x4f4 0 0 0 0x11059
+		0x230 0x4f8 0 0 0 0x11059
+		0x234 0x4fc 0 0 0 0x11059>; };
+	wifi: wifi { fsl,pins = <
+		0x21c 0x4e4 0 5 0 0x10059
+		0x214 0x4dc 0 5 0 0x10059
+		0x218 0x4e0 0 5 0 0x10059>; };
+	bt: bt { fsl,pins = <
+		0x1d4 0x49c 0 5 0 0x10059
+		0x1d8 0x4a0 0 5 0 0x10059>; };
+	uart: uart { fsl,pins = <
+		0x108 0x3d0 0 4 0 0x1b0b1
+		0x10c 0x3d4 0 4 0 0x1b0b1
+		0x110 0x3d8 0x748 4 0 0x1b0b1
+		0x114 0x3dc 0 4 0 0x1b0b1>; };
+	mmc@2198000 {
+		reg = <0x2198000 0x4000>;
+		wifi-host;
+		bus-width = <4>;
+		status = "okay";
+		vmmc-supply = <&rail>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sd &wifi &bt>;
+	};
+	serial@2024000 {
+		reg = <0x2024000 0x4000>;
+		fsl,bt-port-host;
+		fsl,uart-has-rtscts;
+		status = "okay";
+		pinctrl-names = "default";
+		pinctrl-0 = <&uart>;
+	};
+};

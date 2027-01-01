@@ -1,0 +1,28 @@
+#!/bin/sh
+# Passive preflight. Use only signed windows in the reserved head.
+set -eu
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    status|logs|reboot) exec /bin/rescue ;;
+    radio-check) ;;
+    *) echo 'Use radio-check, status, logs or reboot' >&2; exit 1 ;;
+esac
+[ ! -e /etc/export-mode ]
+for dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3; do
+    [ "$(blockdev --getro "$dev")" = 1 ]
+done
+[ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+ram-boot-gate >/dev/null
+hwcfg-gate >/dev/null
+umask 077
+dir=/tmp/radio-$$
+mkdir "$dir"
+trap 'rm -f "$dir/unit" "$dir/hw" "$dir/stock-dtb"; busybox rmdir "$dir"' EXIT
+window() {
+    dd if=/dev/mmcblk0 bs=512 skip="$2" count="$3" of="$dir/$1" 2>/dev/null
+    sum=$(sha256sum "$dir/$1")
+    [ "${sum%% *}" = "$(cat "/etc/$1")" ] || { echo 'Stock mismatch' >&2; exit 1; }
+}
+window unit 1 1
+window hw 1024 2
+window stock-dtb 1286 250
+cat "$dir/hw" "$dir/stock-dtb" | radio-check

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run in the verified bundle directory with ONE local Ed25519 public key.
 set -eu
-if [ -f dark.cpio.gz ]; then [ "${2:-}" = dark ] || exit 2; fi
+if [ -f radio.cpio.gz ]; then [ "${2:-}" = radio ] || exit 2; fi
 umask 077
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -15,11 +15,13 @@ dtb=imx6sll-kobo-libra2-b.dtb
 : >"$work/extra"
 case "${2:-try}" in
     try) ;;
-    touch|panel|ui|dark)
+    touch|panel|ui|radio)
         test "$#" -eq 3
         python3 -B profile_b.py load "$3" "$work/key" "$work"
-        kernel=zImage.touch
-        dtb=imx6sll-kobo-libra2-b-$2.dtb
+        if [ "$2" != radio ]; then
+            kernel=zImage.touch
+            dtb=imx6sll-kobo-libra2-b-$2.dtb
+        fi
         cp "$2.cpio.gz" "$work/extra"
         echo etc >>"$work/dirs"
         for name in unit stock-dtb hw catalogue wave; do

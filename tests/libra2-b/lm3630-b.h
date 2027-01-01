@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+/* Host simulation only. Retired after OVP at zero brightness. */
 /* E70K10B. Kobo GPL drivers/video/backlight/lm3630a_bl.c
  * (Texas Instruments, 2012), chip_init and _lm3630a_set_FL.
  * TI SNVS974B tables 3-13,19-20. No default current or PWM. */

@@ -10,3 +10,17 @@
 &epdc {
 	inkhub,ram-ui;
 };
+
+/* E70K14B00 gpio-keys, restricted to the two page switches. */
+&{/gpio-keys} {
+	status = "okay";
+	/delete-node/ key-power;
+	/delete-node/ key-cover;
+};
+
+&keys_b {
+	fsl,pins = <
+		MX6SLL_PAD_KEY_COL4__GPIO4_IO00 0x17059
+		MX6SLL_PAD_KEY_COL5__GPIO4_IO02 0x17059
+	>;
+};

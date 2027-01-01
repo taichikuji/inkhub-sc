@@ -1,3 +1,2 @@
 obj-m := libra_panel.o
 ccflags-y += -I$(srctree)/drivers/gpu/drm/mxc-epdc
-obj-m += libra_light.o

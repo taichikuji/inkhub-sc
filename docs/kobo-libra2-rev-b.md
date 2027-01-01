@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** USB RAM lifeline, verified stock backup, Elan touch and repeated E-Ink UI updates accepted on one E70K10B0x00. Page events and frontlight calibration passed. An OVP event blocks live illumination. Only a zero-brightness diagnostic is available for the light. Physical recovery remains open. No installation.
+**Status:** USB RAM lifeline, verified stock backup, Elan touch and repeated E-Ink UI updates accepted on one E70K10B0x00. Page events and frontlight calibration passed. An OVP event blocks live illumination. All powered light tests are suspended, including zero brightness. Physical recovery remains open. No installation.
 **Evidence date:** 2026-12-31.  
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -114,9 +114,9 @@ These are stock driver/sysfs codes observed during normal UI operation, **not** 
 
 ### LM3630A integration
 
-The pinned [binding](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd6673d971e8ae325e9835fe6/Documentation/devicetree/bindings/leds/backlight/lm3630a-backlight.yaml) and driver use LED-bank children, one enable GPIO, two fixed 0x1f selectors and a low-code cutoff. The [B light DT](../mainline/dts/imx6sll-kobo-libra2-b-light.dts) assigns a dedicated RAM module to I²C1 (Linux bus 0) address 0x36. The separate regulator and mainline LM3630A driver remain inactive. On cb8bd0d the owner verified HWEN and FL_POWER_ON against stock. The ARM guard repeats the address, GPIO and polarity checks against the signed DT slot.
+The pinned [binding](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd6673d971e8ae325e9835fe6/Documentation/devicetree/bindings/leds/backlight/lm3630a-backlight.yaml) and driver use LED-bank children, one enable GPIO, two fixed 0x1f selectors and a low-code cutoff. The retired Try module used I²C1 (Linux bus 0) address 0x36. On cb8bd0d the owner verified HWEN and FL_POWER_ON against stock. The diagnostic guard repeated the address, GPIO and polarity checks against the signed DT slot.
 
-The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) checks the board identity, NTX item chain, types 6/7, 844-byte rows, direction of the measured endpoints and a common row for the two approximate centre samples. More than one match is possible. The [RAM helper](../mainline/phase2/try-b/light-table.rs) uses only the rehashed HWCONFIG and catalogue windows. On [64881d7](https://github.com/taichikuji/inkhub-sc/commit/64881d7c23837a217141cd302d33bca666c75a2b) the owner confirmed the real catalogue at sector 1030, 11 colour rows and exactly one match for both approximate centre samples. The stock bus and pin checks passed and the launcher opened the calibrated interface. Binding does not establish an I²C response because the chip is powered only on demand. A missing table, absent selector, out-of-range current or sample mismatch blocks startup before any light I/O. No need to remount the backup.
+The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) checks the board identity, NTX item chain, types 6/7, 844-byte rows, direction of the measured endpoints and a common row for the two approximate centre samples. More than one match is possible. The offline-capable [calibration helper](../mainline/phase2/try-b/light-table.rs) uses only the rehashed HWCONFIG and catalogue windows. On [64881d7](https://github.com/taichikuji/inkhub-sc/commit/64881d7c23837a217141cd302d33bca666c75a2b) the owner confirmed the real catalogue at sector 1030, 11 colour rows and exactly one match for both approximate centre samples. The stock bus and pin checks passed and the launcher opened the calibrated interface. Binding does not establish an I²C response because the chip is powered only on demand. A missing table, absent selector, out-of-range current or sample mismatch blocks startup before any light I/O. No need to remount the backup.
 
 The calibrated UI sends brightness and warmth as a pair. It uses whole percentages and the nearest stock colour row. Selectors resolve per point, per colour, then per header. Stock 255 enables a bank at selector zero. The normal AW99703 path remains separate. Live light commands on B are retired pending electrical validation.
 
@@ -134,14 +134,24 @@ The calibrated UI sends brightness and warmth as a pair. It uses whole percentag
 
 The previous clear status sample before wake and the failed check bracket an interval with feedback enabled, both banks disabled and a nonzero brightness request. Loss of effective load or feedback in this interval is plausible. The evidence cannot distinguish it from a transient on wake, a hardware issue or another cause. It does not establish an open LED string. Do not repeat that sequence.
 
-**Zero-brightness diagnostic.** The [dark DT](../mainline/dts/imx6sll-kobo-libra2-b-dark.dts) disables the display, touch bus and keys. The [one-shot module](../mainline/phase2/try-b/panel/libra_light.c) has no level interface. Its [sequence](../mainline/phase2/try-b/panel/lm3630-b.h) verifies reset state, revision, GPIOs, interrupt mask and stock settings. It uses the two vendor initialization selectors only. Selector zero is not zero current (TI §7.3.1.11). Brightness registers must both read zero before and after wake and are never written. While asleep, CTRL reads 0xc4 then 0xc6 as A and B are armed. The last write clears SLEEP_CMD with both banks selected. At most ten 1–2 ms waits allow only 0x46 pending and 0x06 awake. The module cuts HWEN then power on completion, timeout, mismatch, bus error or any status bit. It never writes after wake or rereads a flag after an alarm. The cached result preserves the last sampled CTRL and INT_STATUS without performing further bus transactions.
+**Zero-brightness result and stop condition.** On [6b87247](https://github.com/taichikuji/inkhub-sc/commit/6b872479b997f944ea7259c156cbdff8840dba8c) the same reader passed calibration (11 rows, one approximate centre match). With both banks armed in sleep and both brightness registers verified at reset zero, the first awake sample failed. The module cut HWEN and power.
 
-An alarm in a sleep stage precedes the wake request. A pending or awake alarm occurred by the corresponding sample, before any nonzero brightness. A clean run only qualifies this zero-brightness sequence. Nonzero operation still needs separate evidence. If OVP recurs, stop and investigate the supply and feedback with qualified bench measurements before another powered trial.
+```text
+attempted=1 fault=-5 hwen=0 power=0 samples=4
+last CTRL=0x06
+last INT_STATUS=0x02
+stage=awake-status op=mismatch reg=9 expected=0 observed=2
+```
 
+The [retired sequence](../tests/libra2-b/lm3630-b.h) sampled clear status at reset, after setup and after arming. Sample four followed the wake write. The event is bounded by the last sleeping sample and the first awake sample. The module aborted before any post-wake brightness readback. A nonzero request and waking with both banks disabled are therefore **not necessary** for this observation. Neither the earlier ordering hypothesis nor a persistent overvoltage, open string, faulty converter or specific transient has been established. A brightness code of zero does not isolate the boost circuit.
+
+In _lm3630a_set_FL a cold start requires a nonzero current argument. Two zero arguments instead request shutdown if powered. The diagnostic isolated initialization and wake, so it did not reproduce a normal Nickel off request. Kobo's chip_init explicitly writes both initial zero brightness codes after a 1–2 ms wait. The diagnostic only read those codes and added verification transactions. Selector zero is not zero current (TI §7.3.1.11). Kobo's delayed interrupt worker reads 0x09 only on its IRQ path, configured only for a nonzero client IRQ. The B00 light node specifies none. The vendor register dump also reads 0x09 and can consume an event. Stock operation without a logged warning cannot certify a clear first awake sample. There is no evidence that adding zero writes, changing timing or clearing a flag would make a retry safe.
+
+**No further powered light tests.** Both light modes, their DTs and the loadable module are retired. Never boot an earlier light or dark package. Keep the mainline B light node, supply and I²C1 disabled. Restrict work to replaying the host fixture, comparing already saved traces and DT/pad declarations with source, and reviewing board documentation for feedback routing, component population and supply dependencies. Do not query live registers or toggle GPIOs. Any physical inspection would require qualified service with all power isolated and stored energy discharged. No such work is requested. Offline evidence cannot measure the voltage waveform.
 
 ### Page buttons
 
-Kobo's imx6sll-e70k14b00-base.dts defines active-low PageUp on GPIO4_2 (F23) and PageDown on GPIO4_0 (F24). The key nodes take precedence over the reversed pin comments. Only those two inputs are enabled in the light DT. Power and lid remain excluded. InkHub uses its existing orientation and page event handling. The owner confirmed two short presses of each button on 64881d7, logged as page up and page down. Reader navigation still requires a separate app test.
+Kobo's imx6sll-e70k14b00-base.dts defines active-low PageUp on GPIO4_2 (F23) and PageDown on GPIO4_0 (F24). The key nodes take precedence over the reversed pin comments. Only those two inputs are enabled in the UI DT. Power and lid remain excluded. InkHub uses its existing orientation and page event handling. The owner confirmed two short presses of each button on 64881d7, logged as page up and page down. Reader navigation still requires a separate app test.
 
 ## E-Ink panel
 
@@ -167,7 +177,7 @@ Kobo GPL sy7636-core.c waits 2 ms after PWRALL, then asserts EN. This test waits
 
 The driver reuses the hash-checked register setup from the patched epdc_hw.c with bounded reset waits, caller-owned clocks and masked interrupts. It checks EPDC major 3 and 120 MHz, uses the ED070KH3 native timing and external 16-bit working buffer, and polls raw LUT completion for INIT and full GC16 separately. Each has a four-second deadline and checks PG, faults, VCOM enable, underrun, collision and bus error. Failure returns through power-down. The waveform comes from the signed stock window in RAM. The driver accepts the observed 14 temperature entries, and sends no scan until the live index is selected. On [c70ab0e](https://github.com/taichikuji/inkhub-sc/commit/c70ab0e5a3f76c116e679ff284856783b595bc84) Iván confirmed power-only at 19 °C and INIT plus full GC16 at 20 °C, both in range 6 with cycle result 0. Calibration readback, both LUTs and PG high/low passed. Power was off after each command. With buttons on the right the gray bands were horizontal and the white inset was at bottom left. ECM/SSH remained available, all four devices stayed read-only and Nickel returned with a normal screen.
 
-The [UI DT](../mainline/dts/imx6sll-kobo-libra2-b-ui.dts) retains the B compatible and supplies the product name InkHub expects. This DT and its light variant select the [RAM framebuffer](../mainline/phase2/try-b/panel/ui-fb.h). Native (0,0) at bottom left implies a clockwise 90° paint transform to 1680 × 1264. Elan corner samples imply logical portrait (x,y) approximately (rawY × 1263/1300, rawX × 1679/1700). Iván confirmed upright Welcome with buttons on the right and touch navigation through Skip setup → Home → Settings → Home on [a986782](https://github.com/taichikuji/inkhub-sc/commit/a986782601ae087d50715934005fed9816627fa6). The launcher was running with four completed frames and busy=0 stopped=0 fault=0. All four refresh cycles returned 0 at 24–25 °C in waveform range 8 with PG low and no faults. Stop preserved the frame count and set stopped=1 with no error, then terminated the process. All four block devices stayed read-only and reboot returned to Nickel.
+The [UI DT](../mainline/dts/imx6sll-kobo-libra2-b-ui.dts) retains the B compatible and supplies the product name InkHub expects. This DT selects the [RAM framebuffer](../mainline/phase2/try-b/panel/ui-fb.h). Native (0,0) at bottom left implies a clockwise 90° paint transform to 1680 × 1264. Elan corner samples imply logical portrait (x,y) approximately (rawY × 1263/1300, rawX × 1679/1700). Iván confirmed upright Welcome with buttons on the right and touch navigation through Skip setup → Home → Settings → Home on [a986782](https://github.com/taichikuji/inkhub-sc/commit/a986782601ae087d50715934005fed9816627fa6). The launcher was running with four completed frames and busy=0 stopped=0 fault=0. All four refresh cycles returned 0 at 24–25 °C in waveform range 8 with PG low and no faults. Stop preserved the frame count and set stopped=1 with no error, then terminated the process. All four block devices stayed read-only and reboot returned to Nickel.
 
 The driver snapshots 8-bit paints into 16 gray levels, merges pending requests and skips identical frames. The first frame uses INIT then full GC16. Each subsequent full GC16 uses the last completed gray as CP and the requested gray as NP. Each update repeats calibration, thermal and PG checks and powers down, with at least one second off between successful cycles. A fault or 32 completed frames ends updates for this boot. No partial waveforms or generic DRM path are enabled.
 
@@ -187,6 +197,14 @@ The driver snapshots 8-bit paints into 16 gray levels, merges pending requests a
 | Sleep | freeze, standby, mem available (advertised, not exercised by this sweep) |
 
 Bluetooth functionality, charging under cable, suspend/resume and the other runtime capabilities still require acceptance on the new build. Preserve the device-owned Bluetooth firmware using the existing recovery/backup mechanism.
+
+### Passive radio and PMIC checks
+
+Kobo's imx6sll-e70k14b00-base.dts routes four-bit SDIO through USDHC3 and Bluetooth through UART2 with RTS/CTS. The [passive comparator](../mainline/phase2/try-b/radio-check.c) follows the stock host markers and default pinctrl phandles, checks all 15 mux/pad tuples against B00 and the pinned imx6sll-pinfunc.h, and resolves GPIO controllers by address. UART2 is serial@2024000 in the pinned imx6sll.dtsi. Do not infer the address from the original board's comment about 021e8000. The independent Ricoh check compares only the three stock GPIO declarations. It cannot establish battery, charging or RTC operation.
+
+In arch/arm/mach-imx/ntx_hwconfig.h, bWifi and bBT are bytes 20 and 21. In imx_ntx_io.c, ntx_wifi_bt_power_init and _ntx_wifi_bt_power_ctrl use bWifi 11, 12 or 14 for the shared control branch. GPIO4_29 feeds both functions. WiFi uses GPIO5_0 and GPIO4_31, Bluetooth uses GPIO5_11 and GPIO5_8. The vendor raises the common enable before the individual lines, applies a 20 ms WiFi delay and changes card detection on the first user and last release. It drops the supply only after both users release it. The fixed regulator declares 3000000 µV and gpio-open-drain despite the vendor's 3V3 label. Neither is a measurement or permission to program a voltage. Verify polarity, off state, rail ownership, UART sleep mux and clock dependencies before any active DT. Do not assume a WiFi-only regulator consumer will protect Bluetooth.
+
+The pinned rtw88 SDIO driver matches Realtek d723/d724 and requests rtw88/rtw8723d_fw.bin. H5 serdev matches realtek,rtl8723ds-bt. btrtl identifies the controller and may request rtl_bt/rtl8723ds_fw.bin and rtl_bt/rtl8723ds_config.bin. Use the existing device-owned firmware allowlist before any future load. Neither the HWCONFIG branch nor a DTS match proves silicon ID, antenna count or firmware compatibility. ARM objects compile separately. No enumeration, transmission, pairing or power transition is part of this checkpoint.
 
 ## Implementation and delivery requirements
 
@@ -208,11 +226,12 @@ cp -a /tmp/ink-kernel /tmp/ink-touch
 bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
 bash mainline/phase2/try-b/panel/configure.sh /tmp/ink-touch
 mkdir /tmp/ink-debs
-export CARGO_TARGET_DIR=/tmp/ink-cargo
-bash mainline/phase2/try-b/build-light.sh table-only
-bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-dark /tmp/ink-debs /tmp/ink-touch dark "$CARGO_TARGET_DIR/armv7-unknown-linux-gnueabihf/release"
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-radio /tmp/ink-debs "" radio
 # ROOT is the armhf sysroot for qemu-arm.
-python3 -B tests/libra2-b/panel.py /tmp/libra2-b-dark ROOT
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-radio ROOT
+# Compile-only on a separate tree. Do not package this tree.
+cp -a /tmp/ink-kernel /tmp/ink-radio-build
+bash mainline/phase2/try-b/radio-build.sh /tmp/ink-radio-build
 cc -Wall -Wextra -Werror -I/tmp/ink-touch/drivers/gpu/drm/mxc-epdc tests/libra2-b/refresh.c -o /tmp/refresh-test && /tmp/refresh-test
 cc -Wall -Wextra -Werror tests/libra2-b/panel.c -o /tmp/panel-test && /tmp/panel-test
 rustc --edition 2021 --test mainline/src/libra2-launcher2/libra2-launcher/src/libra_b_light.rs -o /tmp/latch-test && /tmp/latch-test
@@ -221,9 +240,9 @@ python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
 ```
 
-The dark build requires Rust with armv7-unknown-linux-gnueabihf (tested on 1.101.0), static armhf libc and Debian common licenses. The guard tests include a synthetic signed record and mutated DT and NTX data. The C fixture models sleep and clear-on-read status, including reassertion and failure at each transfer.
+The passive bundle uses the base kernel and B DTB. It does not need the optional touch and panel builds. The signed fixture tests exercise the ARM parser with altered identities, supply references, hosts, pads and GPIOs. The light fixture runs on the build host only.
 
-For a separate UI-only regression bundle use `bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-ui /tmp/ink-debs /tmp/ink-touch ui`. This requires gh, e2fsprogs and access to upstream assets. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets and extracts the upstream launcher and metadata with read-only debugfs. The upstream partition image stays on the build host. The UI-only package also supports the touch and synthetic stock test suites. The dark package accepts only dark mode.
+For a separate UI-only regression bundle use `bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-ui /tmp/ink-debs /tmp/ink-touch ui`. This requires gh, e2fsprogs and access to upstream assets. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets and extracts the upstream launcher and metadata with read-only debugfs. The upstream partition image stays on the build host. The UI-only package also supports the touch and synthetic stock test suites. The radio package accepts only radio mode.
 
 To test the prepared UI filesystem in QEMU use the extracted Debian armmp kernel tree ARMROOT and matching configured headers HEADERS. The test substitutes a guest init, synthetic Elan and a frame counter for the hardware callback, simulated keys and a percentage sink for the light. It exercises the packaged launcher, RAM framebuffer, touch navigation and stop command. The VM cannot verify the Kobo bootloader, physical orientation, PG or optical quality.
 
@@ -256,7 +275,7 @@ Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb
 
 #### Owner procedure (macOS or Linux)
 
-Use the new bundle in a fresh private directory. **With a signed record skip directly to [Dark Try](#dark-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
+Use the new bundle in a fresh private directory. **With a signed record skip directly to [Passive radio Try](#passive-radio-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
 umask 077
@@ -354,20 +373,20 @@ Registration reads and verifies both complete archives once, refuses shared file
 
 Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. On macOS Iván validated registration and generated the 6,561,792-byte touch image on 96269a0 with the encrypted copy unmounted. No Kobo boot was needed. Physical operations require separate explicit SSH commands.
 
-#### Dark Try with an existing signed record
+#### Passive radio Try with an existing signed record
 
-Use a charged reader, a direct USB cable and room temperature (15–30 °C). Leave the archives offline. Use the existing owner key and private record. Only dark.img is needed. Stop at any unexpected result.
+Use a charged reader, a direct USB cable and room temperature (15–30 °C). Leave the archives offline. Use the existing owner key and private record. Only radio.img is needed. Stop at any unexpected result.
 
 ```sh
 cd ~/Documents/projects/inkhub-testing
 umask 077
-shasum -a 256 libra2-b-dark.tar.gz    # compare with the handoff before extraction
-tar -xzf libra2-b-dark.tar.gz
-cd libra2-b-dark
+shasum -a 256 libra2-b-radio.tar.gz    # compare with the handoff before extraction
+tar -xzf libra2-b-radio.tar.gz
+cd libra2-b-radio
 shasum -a 256 -c SHA256SUMS
 KEY=../libra2-b-checkpoint/owner
 RECORD="$HOME/.inkhub/libra2-b.json"
-sh prepare.sh "$KEY.pub" dark "$RECORD" && sh boot-ram.sh dark
+sh prepare.sh "$KEY.pub" radio "$RECORD" && sh boot-ram.sh radio
 ```
 
 Follow the five [fastboot steps](#physical-usb-result-and-entry-sequence) in English. Use the [temporary IP and SSH host-key procedure](#owner-procedure-macos-or-linux). The screen should remain unchanged.
@@ -377,22 +396,14 @@ kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=./try.hosts -i "$KEY
 kobo status
 ```
 
-Require configured UDC and four ro=1 flags. This diagnostic energizes the LM3630A and briefly wakes it with zero brightness. A static screen and no visible light are expected. Do not use any earlier light image. Run the activation command once.
+Require configured UDC and four ro=1 flags. Run only the passive comparison, then reboot even if it reports an unconfirmed field.
 
 ```sh
-kobo light-dark-once
-```
-
-The command verifies all signed windows, the stock DT and the per-unit table before loading the module. Neither a launcher nor a nonzero light request is available. If it returns an error, do not repeat it, even after reboot. Use the cached result if output was interrupted. If a gate failed before the probe, no result exists.
-
-```sh
-kobo light-result
-kobo logs > dark-private.log
+kobo radio-check
 kobo reboot
 ```
 
-A completed clean cycle reports `attempted=1 fault=0 hwen=0 power=0`, last CTRL=0x06 and last INT_STATUS=0x00. These last samples precede shutdown. GPIO values reflect the state after shutdown. Error details use decimal register numbers and values, with −1 for unavailable fields. On unexpected light or either GPIO still high, prioritize reboot over log collection. Restore the ECM address if disconnected and remove it after reboot as above. Keep the image, keys and logs private. Share only the short result, any visible light and whether Nickel returned normally.
-
+The [forced command](../mainline/phase2/try-b/radio-command) rechecks RAM, identity and RO gates, then verifies the unit, HWCONFIG and stock DT windows against the existing signed hashes in RAM. No partitions are mounted or exported. The image has no radio firmware, loadable modules, launcher or light command. An unconfirmed field stops acceptance. Share only the two HWCONFIG codes and comparison lines. Keep local files private and remove the temporary ECM address as above.
 
 #### Panel Try for regression diagnosis only
 
