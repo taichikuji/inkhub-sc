@@ -10,15 +10,26 @@ struct gpio_desc { int high; };
 struct regmap { u8 bytes[81]; };
 static struct gpio_desc enable, power;
 static int elapsed, transfers, fail_at, writes;
+static int pending, bad_read, stuck_pin, fail_cut, gpio_writes;
+#define pr_err(...) ((void)0)
+#define pr_info(...) ((void)0)
 
-static int gpiod_get_value_cansleep(struct gpio_desc *pin) { return pin->high; }
+static int gpiod_get_value_cansleep(struct gpio_desc *pin)
+{
+	if (pin == &power && stuck_pin && pin->high)
+		return 0;
+	return pin->high;
+}
 static int gpiod_set_value_cansleep(struct gpio_desc *pin, int v)
 {
 	if (pin == &enable && v)
 		assert(power.high);
 	if (pin == &power && !v)
 		assert(!enable.high);
+	gpio_writes++;
 	pin->high = v;
+	if (fail_cut && !v)
+		return -EIO;
 	return 0;
 }
 static void msleep(int n) { elapsed += n; }
@@ -27,7 +38,13 @@ static int regmap_read(struct regmap *m, u8 r, unsigned int *v)
 {
 	assert(enable.high && power.high && elapsed >= 50);
 	*v = m->bytes[r];
-	return ++transfers == fail_at ? -EIO : 0;
+	if (r == 0 && !*v && pending > 0) {
+		*v = 0x40;
+		pending--;
+	}
+	if (r == 0x50 && bad_read)
+		*v = 1;
+	return ++transfers == fail_at ? -ENXIO : 0;
 }
 static int regmap_write(struct regmap *m, u8 r, u8 v)
 {
@@ -36,7 +53,7 @@ static int regmap_write(struct regmap *m, u8 r, u8 v)
 	if (r >= 3 && r <= 6)
 		assert(m->bytes[0] == 0);
 	if (++transfers == fail_at)
-		return -EIO;
+		return -EREMOTEIO;
 	m->bytes[r] = v;
 	return 0;
 }
@@ -66,7 +83,12 @@ int main(void)
 		if (!illuminate(&l, &cold) && !illuminate(&l, &mixed))
 			assert(illuminate(&l, &mixed));
 		assert(l.fault && !power.high && !enable.high);
+		assert(l.stage && l.observed == -1 && l.reg >= 0);
+		assert((!strcmp(l.op, "read") && l.fault == -ENXIO) ||
+		       (!strcmp(l.op, "write") && l.fault == -EREMOTEIO));
+		writes = gpio_writes = 0;
 		assert(illuminate(&l, &cold) && transfers == i);
+		assert(!writes && !gpio_writes);
 	}
 	for (i = 0; i < 3; i++) {
 		struct point bad = cold;
@@ -77,5 +99,30 @@ int main(void)
 		if (i == 2) bad.ib = 32;
 		assert(illuminate(&l, &bad) && !enable.high && !power.high);
 	}
+	map = reset;
+	l.fault = writes = 0;
+	stuck_pin = 1;
+	assert(illuminate(&l, &cold) == -EIO && !strcmp(l.stage, "power-on"));
+	assert(!writes && !power.high && !enable.high);
+	stuck_pin = 0;
+	l.fault = 0;
+	bad_read = fail_cut = 1;
+	assert(illuminate(&l, &cold) == -EIO && !strcmp(l.stage, "filter"));
+	assert(l.reg == 0x50 && l.observed == 1 && l.expected == 3 && writes == 1);
+	bad_read = fail_cut = 0;
+	map = reset;
+	pending = 10;
+	l.fault = writes = 0;
+	assert(illuminate(&l, &cold) == -ETIMEDOUT && !strcmp(l.stage, "wake"));
+	assert(l.observed == 0x40 && writes == 6 && !enable.high && !power.high);
+	map = reset;
+	map.bytes[5] = 0xc0;
+	pending = 1;
+	l.fault = writes = 0;
+	assert(!illuminate(&l, &cold) && writes == 11 && !pending);
+	assert(map.bytes[5] == 0xc0 && map.bytes[4] == 149);
+	map.bytes[9] = 4;
+	assert(illuminate(&l, &cold) == -EIO && !strcmp(l.stage, "repeat-status"));
+	assert(l.reg == 9 && l.observed == 4 && !enable.high && !power.high);
 	printf("LM3630A power, codes, selectors, off and %d bus aborts OK\n", count);
 }

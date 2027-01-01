@@ -36,9 +36,9 @@ static void monitor(struct work_struct *work)
 
 	mutex_lock(&l->lock);
 	if (l->hw.on) {
-		if (verify(&l->hw, 9, 0) || verify(&l->hw, 0, 6))
-			l->hw.fault = -EIO;
-		if (time_after_eq(jiffies, l->deadline) || l->hw.fault)
+		if (verify(&l->hw, "monitor-status", 9, 0) ||
+		    verify(&l->hw, "monitor-control", 0, 6) ||
+		    time_after_eq(jiffies, l->deadline))
 			off(l);
 		else
 			schedule_delayed_work(&l->monitor, HZ);
@@ -49,7 +49,8 @@ static void monitor(struct work_struct *work)
 static void stop(struct light *l)
 {
 	mutex_lock(&l->lock);
-	off(l);
+	if (!l->stopped)
+		off(l);
 	mutex_unlock(&l->lock);
 	cancel_delayed_work_sync(&l->monitor);
 }
@@ -99,7 +100,7 @@ static ssize_t light_write(struct file *file, const char __user *data,
 	if (ret) {
 		l->stopped = true;
 		l->percent = 0;
-		pr_err("libra-light: refused %d, power down requested\n", ret);
+		pr_err("libra-light: stopped after %s, error=%d\n", l->hw.stage, ret);
 		goto out;
 	}
 	l->percent = v[0];
@@ -129,6 +130,9 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 	n = sysfs_emit(buf, "light=%u warmth=%u hwen=%d power=%d stopped=%d fault=%d\n",
 		       l->percent, l->warmth, gpiod_get_value_cansleep(l->hw.enable),
 		       gpiod_get_value_cansleep(l->hw.power), l->stopped, l->hw.fault);
+	if (l->hw.fault)
+		n += sysfs_emit_at(buf, n, "bus=0 addr=0x36 stage=%s op=%s reg=%d expected=%d observed=%d\n",
+				   l->hw.stage, l->hw.op, l->hw.reg, l->hw.expected, l->hw.observed);
 	mutex_unlock(&l->lock);
 	return n;
 }

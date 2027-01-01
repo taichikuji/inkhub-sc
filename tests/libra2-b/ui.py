@@ -41,6 +41,9 @@ def exercise(path, ram, kernel, module):
         for expected in [b'LIGHT request 20 0', b'LIGHT request 20 100',
                          b'LIGHT request 50 100', b'LIGHT request 50 50', b'LIGHT request 50 0', b'LIGHT request 0 0']:
             assert expected in log, expected
+        assert log.count(b'LIGHT injected EIO') == 1
+        assert log.count(b'LM3630A stopped for this boot:') == 1
+        assert log.count(b'Launcher running') == 2
         stages.append(b'frontlight: the page')
     else:
         stages.append(b'home: the page')

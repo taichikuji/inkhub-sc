@@ -15,6 +15,9 @@ static struct input_dev *touch;
 
 static struct input_dev *keys;
 
+static bool fail_light;
+module_param(fail_light, bool, 0600);
+
 static ssize_t test_write(struct file *file, const char __user *data,
 			  size_t count, loff_t *offset)
 {
@@ -22,6 +25,10 @@ static ssize_t test_write(struct file *file, const char __user *data,
 
 	if (count != 2 || copy_from_user(v, data, 2) || v[0] > 100 || v[1] > 100)
 		return -EINVAL;
+	if (fail_light) {
+		pr_info("LIGHT injected EIO\n");
+		return -EIO;
+	}
 	pr_info("LIGHT request %u %u\n", v[0], v[1]);
 	return count;
 }

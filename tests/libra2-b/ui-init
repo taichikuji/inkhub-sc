@@ -25,6 +25,15 @@ for xy do
     sleep 3
     cat /sys/class/misc/fb0/state
 done
+if [ -x /bin/light-table ]; then
+    # Fail the next ON, then try the control twice. No second write may arrive.
+    echo 1 >/sys/module/ui_test/parameters/fail_light
+    for press in 1 2 3; do
+        echo '444 1200' >/sys/devices/ui-test/tap
+        sleep 2
+    done
+    SSH_ORIGINAL_COMMAND=ui-status touch-command
+fi
 cat /tmp/launcher.log
 SSH_ORIGINAL_COMMAND=stop touch-command
 busybox poweroff -f

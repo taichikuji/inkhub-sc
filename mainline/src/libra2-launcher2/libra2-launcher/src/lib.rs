@@ -6925,7 +6925,7 @@ fn apply_frontlight(ui: &MainWindow) {
 fn drive_frontlight(total: f32, warmth: f32, live: bool) {
     if libra_b_light::selected() {
         if let Err(e) = libra_b_light::drive(total, warmth) {
-            say!("libra2-launcher2: LM3630A refused: {e}");
+            say!("libra2-launcher2: LM3630A stopped for this boot: {e}");
         }
         return;
     }
@@ -13902,6 +13902,10 @@ pub fn main() -> Result<(), String> {
         // rather than the panel catching up after the glass has.
         if let Some((brightness, warmth)) = dragging_light.take() {
             drive_frontlight(brightness, warmth, true);
+        }
+        if libra_b_light::selected() && libra_b_light::stopped() && ui.get_frontlight_on() {
+            ui.set_frontlight_on(false);
+            ui.set_warmth_available(false);
         }
 
         // A tab with one page has no rail. On the device, inserting it when

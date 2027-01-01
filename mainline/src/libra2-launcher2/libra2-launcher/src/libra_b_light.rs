@@ -4,8 +4,40 @@ use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 
+enum Session<W> {
+    New,
+    Ready(W),
+    Stopped,
+}
+
+impl<W: Write> Session<W> {
+    fn send(&mut self, total: f32, warmth: f32) -> io::Result<()> {
+        let Self::Ready(device) = self else {
+            return Ok(());
+        };
+        let result = if (0.0..=1.0).contains(&total) && (0.0..=1.0).contains(&warmth) {
+            let pair = [
+                (total * 100.0).round() as u8,
+                (warmth * 100.0).round() as u8,
+            ];
+            // Each pair is one command. Never retry EINTR or a short transfer.
+            match device.write(&pair) {
+                Ok(2) => Ok(()),
+                Ok(_) => Err(io::Error::other("short LM3630A command")),
+                Err(e) => Err(e),
+            }
+        } else {
+            Err(io::ErrorKind::InvalidInput.into())
+        };
+        if result.is_err() {
+            *self = Self::Stopped; // close once, never reopen during this Try
+        }
+        result
+    }
+}
+
 thread_local! {
-    static LAMP: RefCell<Option<File>> = const { RefCell::new(None) };
+    static LAMP: RefCell<Session<File>> = const { RefCell::new(Session::New) };
 }
 
 pub fn selected() -> bool {
@@ -18,28 +50,55 @@ pub fn selected() -> bool {
 
 pub fn bind() -> bool {
     LAMP.with(|lamp| {
-        if lamp.borrow().is_none() {
-            *lamp.borrow_mut() = OpenOptions::new()
-                .write(true)
-                .open("/dev/inkhub-light")
-                .ok();
+        let mut session = lamp.borrow_mut();
+        if matches!(*session, Session::New) {
+            *session = match OpenOptions::new().write(true).open("/dev/inkhub-light") {
+                Ok(f) => Session::Ready(f),
+                Err(_) => Session::Stopped,
+            };
         }
-        lamp.borrow().is_some()
+        matches!(*session, Session::Ready(_))
     })
 }
 
+pub fn stopped() -> bool {
+    LAMP.with(|lamp| matches!(*lamp.borrow(), Session::Stopped))
+}
+
 pub fn drive(total: f32, warmth: f32) -> io::Result<()> {
-    if !(0.0..=1.0).contains(&total) || !(0.0..=1.0).contains(&warmth) {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    LAMP.with(|lamp| lamp.borrow_mut().send(total, warmth))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Fake<'a>(&'a mut usize, i32);
+    impl Write for Fake<'_> {
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert_eq!(bytes, [20, 0]);
+            *self.0 += 1;
+            if self.1 == 0 {
+                Ok(1)
+            } else {
+                Err(io::Error::from_raw_os_error(self.1))
+            }
+        }
     }
-    let level = [
-        (total * 100.0).round() as u8,
-        (warmth * 100.0).round() as u8,
-    ];
-    LAMP.with(|lamp| {
-        lamp.borrow_mut()
-            .as_mut()
-            .ok_or(io::ErrorKind::NotConnected)?
-            .write_all(&level)
-    })
+
+    #[test]
+    fn one_error_per_session() {
+        for errno in [5, 108, 4, 0] {
+            let mut count = 0;
+            let mut lamp = Session::Ready(Fake(&mut count, errno));
+            assert!(lamp.send(0.2, 0.0).is_err());
+            assert!(matches!(lamp, Session::Stopped));
+            for level in [0.2, 0.5, 0.0] {
+                lamp.send(level, 1.0).unwrap();
+            }
+            assert_eq!(count, 1);
+        }
+    }
 }

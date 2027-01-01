@@ -1,6 +1,6 @@
 # Kobo Libra 2 revision B — compatibility specification
 
-**Status:** USB RAM lifeline, verified stock backup, Elan touch and repeated E-Ink UI updates accepted on one E70K10B0x00. Frontlight and page buttons await physical validation. Physical recovery remains open. No installation.
+**Status:** USB RAM lifeline, verified stock backup, Elan touch and repeated E-Ink UI updates accepted on one E70K10B0x00. Page events and frontlight calibration passed. Physical illumination remains blocked by a first-enable error. Physical recovery remains open. No installation.
 **Evidence date:** 2026-12-31.  
 **Baseline:** InkHub 1.0.1, [source import `18e254cc`](https://github.com/taichikuji/inkhub-sc/commit/18e254cc0e0eee1b2f78d8205f35f5b18b8c3145), mainline kernel pinned to [`8c68d420`](https://github.com/akemnade/linux/tree/8c68d420f2a30cfdd6673d971e8ae325e9835fe6).
 
@@ -116,15 +116,21 @@ These are stock driver/sysfs codes observed during normal UI operation, **not** 
 
 The pinned [binding](https://github.com/akemnade/linux/blob/8c68d420f2a30cfdd6673d971e8ae325e9835fe6/Documentation/devicetree/bindings/leds/backlight/lm3630a-backlight.yaml) and driver use LED-bank children, one enable GPIO, two fixed 0x1f selectors and a low-code cutoff. The [light DT](../mainline/dts/imx6sll-kobo-libra2-b-light.dts) instead binds one dedicated RAM module to I²C1 (Linux bus 0) address 0x36. The separate regulator and mainline LM3630A driver remain inactive. On cb8bd0d the owner verified HWEN and FL_POWER_ON against stock. The ARM guard repeats the address, GPIO and polarity checks against the signed DT slot.
 
-The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) checks the board identity, NTX item chain, types 6/7, 844-byte rows, direction of the measured endpoints and a common row for the two approximate centre samples. More than one match is possible. The [RAM helper](../mainline/phase2/try-b/light-table.rs) uses only the rehashed HWCONFIG and catalogue windows. The actual catalogue at sector 1030 still needs confirmation on this unit. A missing table, absent selector, out-of-range current or sample mismatch blocks startup before any light I/O. No need to remount the backup.
+The [B decoder](../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs) checks the board identity, NTX item chain, types 6/7, 844-byte rows, direction of the measured endpoints and a common row for the two approximate centre samples. More than one match is possible. The [RAM helper](../mainline/phase2/try-b/light-table.rs) uses only the rehashed HWCONFIG and catalogue windows. On [64881d7](https://github.com/taichikuji/inkhub-sc/commit/64881d7c23837a217141cd302d33bca666c75a2b) the owner confirmed the real catalogue at sector 1030, 11 colour rows and exactly one match for both approximate centre samples. The stock bus and pin checks passed and the launcher opened the calibrated interface. Binding does not establish an I²C response because the chip is powered only on demand. A missing table, absent selector, out-of-range current or sample mismatch blocks startup before any light I/O. No need to remount the backup.
 
 InkHub sends brightness and warmth percentages in one write. Brightness zero cuts power. Other values select a whole percent and the nearest stock colour row. Selectors resolve per point, per colour, then per header. Stock 255 enables a bank at selector zero. The normal AW99703 path remains separate. No linear interpolation of codes or currents, fallback currents or private firmware in the package.
 
 The [sequence](../mainline/phase2/try-b/panel/lm3630-b.h) follows Kobo GPL lm3630a_bl.c, lm3630a_chip_init and _lm3630a_set_FL, and [TI SNVS974B](https://www.ti.com/lit/ds/symlink/lm3630a.pdf), tables 3–13 and 19–20. Power precedes HWEN by program order, followed by 50 ms and the chip-init delay. Before writing, require revision 0x02 and documented reset state. Use the vendor filter, feedback with PWM disabled, zero ramps for PCB 101, boost byte 0x63 and logarithmic banks. As an additional guard, keep both banks disabled while updating the pair and verify each register before enabling the outputs. Check interrupt status for OCP, OVP and thermal shutdown. Off lowers HWEN before FL_POWER_ON. Faults latch off. Close, stop, shutdown and a 60-second inactivity limit end the light session. A one-second monitor checks status while lit. The timeout deliberately requires reboot before reuse and may leave the UI switch showing the last request.
 
+**Physical result.** The first light request returned EIO (−5) with no visible light. The latch correctly rejected later attempts with ESHUTDOWN (−108). Both GPIOs and light level read zero, stopped=1 and fault=−5. Touch, USB/SSH and the display stayed operational. The display stopped cleanly at 19 frames with busy=0 and fault=0, and all four block devices remained read-only.
+
+**Fault isolation.** In that build, an initial register check normally returned −19 and an invalid point −22. GPIO errors, later writes, readback or status faults and even a cleanup failure could return −5. The physical log cannot identify which one occurred. The previous single wake check also returned −5 in a fixture with CTRL still at 0x40. TI §7.3.4.2 (Figure 79) gives a 1 ms I²C wait after HWEN. SLEEP_STATUS is a separate read-only indication (table 4). Brightness writes require it clear (tables 7–8). After the stock 1–2 ms interval, the driver now allows up to ten reads in total only while that exact pending state persists on initial wake. Banks stay off and status must remain clear. No failed transfer is retried. Current A uses the stock five-bit mask and preserves the sampler bits, with full-byte readback.
+
+The first failure survives shutdown in `kobo ui-status` and the kernel log. The bus and address identify the client. Register number, expected and observed are decimal, with −1 for unavailable fields. A failed transfer preserves its errno. A mismatch records the byte read by the original check. Register 9 bits 2/1/0 indicate OCP/OVP/thermal shutdown. Report the first stage and operation, including any shutdown error separately. The launcher closes its descriptor on the first write error, resets the switch and ignores subsequent changes for this boot.
+
 ### Page buttons
 
-Kobo's imx6sll-e70k14b00-base.dts defines active-low PageUp on GPIO4_2 (F23) and PageDown on GPIO4_0 (F24). The key nodes take precedence over the reversed pin comments. Only those two inputs are enabled in the light DT. Power and lid remain excluded. InkHub uses its existing orientation and page event handling. Short presses are logged for acceptance even on a page without a focused item. Reader navigation still requires a separate app test.
+Kobo's imx6sll-e70k14b00-base.dts defines active-low PageUp on GPIO4_2 (F23) and PageDown on GPIO4_0 (F24). The key nodes take precedence over the reversed pin comments. Only those two inputs are enabled in the light DT. Power and lid remain excluded. InkHub uses its existing orientation and page event handling. The owner confirmed two short presses of each button on 64881d7, logged as page up and page down. Reader navigation still requires a separate app test.
 
 ## E-Ink panel
 
@@ -200,6 +206,7 @@ python3 -B tests/libra2-b/stock.py --fat --bundle /tmp/libra2-b-light
 python3 -B tests/libra2-b/panel.py /tmp/libra2-b-light ROOT
 cc -Wall -Wextra -Werror -I/tmp/ink-touch/drivers/gpu/drm/mxc-epdc tests/libra2-b/refresh.c -o /tmp/refresh-test && /tmp/refresh-test
 cc -Wall -Wextra -Werror tests/libra2-b/panel.c -o /tmp/panel-test && /tmp/panel-test
+rustc --edition 2021 --test mainline/src/libra2-launcher2/libra2-launcher/src/libra_b_light.rs -o /tmp/latch-test && /tmp/latch-test
 cc -Wall -Wextra -Werror tests/libra2-b/light.c -o /tmp/light-test && /tmp/light-test
 python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
@@ -207,7 +214,7 @@ python3 tests/libra2-b/probe.py
 
 For light builds use Rust 1.101.0 with armv7-unknown-linux-gnueabihf, Cargo.lock, static armhf libc and enough memory for the generated Slint UI. Add gh (with access to upstream assets), e2fsprogs, xz and Debian common licenses. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets, extracts release metadata with read-only debugfs, and includes upstream notices and the source link. The upstream partition image stays on the build host. The ui build option retains the original prebuilt launcher. The light option rebuilds the launcher from source.
 
-To test the prepared UI filesystem in QEMU use the extracted Debian armmp kernel tree ARMROOT and matching configured headers HEADERS. The test substitutes a guest init, synthetic Elan and a frame counter for the hardware callback, simulated keys and a percentage sink for the light. It exercises the packaged launcher, RAM framebuffer, touch navigation and stop command. The VM cannot verify the Kobo bootloader, physical orientation, PG or optical quality.
+To test the prepared UI filesystem in QEMU use the extracted Debian armmp kernel tree ARMROOT and matching configured headers HEADERS. The test substitutes a guest init, synthetic Elan and a frame counter for the hardware callback, simulated keys and a percentage sink for the light. It exercises the packaged launcher, RAM framebuffer, touch navigation and stop command. After normal light commands the VM injects EIO and checks for a single failed write across three taps. The VM cannot verify the Kobo bootloader, physical orientation, PG or optical quality.
 
 ```sh
 T=$(mktemp -d)
@@ -242,9 +249,9 @@ Use the new bundle in a fresh private directory. **With a signed record skip dir
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-light.tar.gz
-tar -xzf libra2-b-light.tar.gz
-cd libra2-b-light
+shasum -a 256 libra2-b-light-check.tar.gz
+tar -xzf libra2-b-light-check.tar.gz
+cd libra2-b-light-check
 shasum -a 256 -c SHA256SUMS     # Linux can use sha256sum -c SHA256SUMS
 ssh-keygen -t ed25519 -f ./owner  # first setup only
 ssh-add ./owner                 # needed for a passphrase in batch mode
@@ -343,9 +350,9 @@ Use a charged reader, a direct USB cable and room temperature (15–30 °C). Lea
 ```sh
 cd ~/Documents/projects/inkhub-testing
 umask 077
-shasum -a 256 libra2-b-light.tar.gz    # compare with the handoff before extraction
-tar -xzf libra2-b-light.tar.gz
-cd libra2-b-light
+shasum -a 256 libra2-b-light-check.tar.gz    # compare with the handoff before extraction
+tar -xzf libra2-b-light-check.tar.gz
+cd libra2-b-light-check
 shasum -a 256 -c SHA256SUMS
 KEY=../libra2-b-checkpoint/owner
 RECORD="$HOME/.inkhub/libra2-b.json"
@@ -361,8 +368,8 @@ kobo status
 
 Require configured UDC and four ro=1 flags. Run **`kobo ui` once**. This command checks the signed windows and stock DT, validates the light calibration, finds Elan at 1-0010 (04f3), loads the modules and starts the rebuilt InkHub launcher as UID 1000. No automatic frontlight on. The switch is initially off with the first requested level preset to 20% cold. No separate power, refresh or touch test. Battery, radios, reader apps, sleep and updates remain outside this trial.
 
-1. With buttons on the right, wait for Welcome. Check `kobo ui-status` for Launcher running, busy=0 after settling, stopped=0 and fault=0, with hwen=0 power=0. Press each page button briefly once. Check `kobo logs | grep 'libra-b: page'` for up then down. Do not hold either key.
-2. Go through Skip setup → Settings → Frontlight. Leave Auto off. Turn on the frontlight. Check that the light is cold, hwen=1 power=1 and fault=0. Tap the warm end of the slider. Compare colour and the A/B codes against the table above. Use `kobo logs | grep 'libra-light:'` locally.
+1. Go directly through Skip setup → Settings → Frontlight. Leave Auto off. Check `kobo ui-status` for the launcher running, display idle, light hwen=0 power=0, both stopped=0 and fault=0. No page button or other regression sweep is needed.
+2. Switch on **once** at the preset 20% cold. Check `kobo ui-status` and `kobo logs | grep -E 'libra-light:|LM3630A'`. Expect visible cool light, A=0 B=149, hwen=1 power=1 and fault=0. If dark or refused, stop immediately and save the first failure. Never move a slider or try the switch again after a failure. Only on success, tap the warm end and compare against A=148 B=0.
 3. At 50% brightness check warm, cold and near centre. Use individual taps, wait for settling, and record the actual percentages. Avoid repeated adjustments to chase an exact percentage. The centre need not coincide with 50% warmth. Turn off and check both GPIOs low before stopping. Keep below 32 completed panel frames and 60 seconds between changes while lit.
 4. On an unexpected brightness, flicker, stalled display, protection trip, stopped=1 or nonzero fault, stop immediately. No retries. If the calibration check refuses startup, save the refusal text without private data and skip stop if fb0 was never created. End the session over SSH.
 
@@ -381,9 +388,9 @@ Use the verified panel package in a new directory. No backup, mounted DMG, key g
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-light.tar.gz     # compare with the handoff first
-tar -xzf libra2-b-light.tar.gz
-cd libra2-b-light
+shasum -a 256 libra2-b-light-check.tar.gz     # compare with the handoff first
+tar -xzf libra2-b-light-check.tar.gz
+cd libra2-b-light-check
 shasum -a 256 -c SHA256SUMS
 KEY=../libra2-b-checkpoint/owner
 RECORD="$HOME/.inkhub/libra2-b.json"
@@ -466,7 +473,8 @@ Use a new directory per run. Success creates report.tsv (schema inkhub.kobo/1, t
 - [x] Elan touch, stock backup, independent encrypted copy and synthetic offline recovery.
 - [x] One-shot SY7636 power cycle, INIT, full GC16 and return to Nickel.
 - [x] Repeated display updates, portrait orientation and touch navigation in the RAM launcher.
-- [ ] Physical acceptance: light, controls, battery/charging, RTC, sleep/wake, shutdown, connectivity, applications and peripherals; regression acceptance of both profiles.
+- [x] Per-unit LM3630A catalogue decoding and both physical page key events.
+- [ ] Physical acceptance: visible light, remaining controls, battery/charging, RTC, sleep/wake, shutdown, connectivity, applications and peripherals; regression acceptance of both profiles.
 - [ ] Physical recovery on a replacement card, subject to separate explicit approval.
 - [ ] Only consider local installation or an installable release after the preceding gates and owner approval.
 
