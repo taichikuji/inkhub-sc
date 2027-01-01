@@ -146,6 +146,25 @@ static int seed_clock(void)
 	return 0;
 }
 
+// CHGSTATE mapping from rn5t618_power.c. Never start the gauge.
+static int energy(void)
+{
+	if (sample(0xff, 1))
+		return 1;
+	int chg = sample(0xbd, 1), state = chg & 31;
+	if (!(chg & 0x80) || (state > 5 && state != 14))
+		return 1;
+	int fg = sample(0xe0, 1);
+	if (fg == 0xff || sample(0xff, 1))
+		return 1;
+	const char *status = state == 4 ? "full" :
+		(state == 2 || state == 3) ? "charging" :
+		(state == 0 || state == 5) ? "discharging" : "not charging";
+	printf("Battery USB present, charger=%s, gauge=%s, percentage unavailable\n",
+	       status, (fg & 1) ? "enabled" : "disabled");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	fd = open("/dev/i2c-2", O_RDONLY | O_CLOEXEC);
@@ -153,6 +172,8 @@ int main(int argc, char **argv)
 		perror("Ricoh adapter");
 		return 1;
 	}
+	if (argc == 2 && !strcmp(argv[1], "energy"))
+		return energy();
 	if (argc == 2 && !strcmp(argv[1], "clock")) {
 		if (!seed_clock())
 			return 0;

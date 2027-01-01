@@ -38,6 +38,12 @@ if [ -e /vm-light ] || [ -x /bin/light-table ]; then
     done
     SSH_ORIGINAL_COMMAND=ui-status touch-command
 fi
+if [ -x /bin/radio-ui ]; then
+    # The real UID must reach the queue, but a guest with no USB must fail closed.
+    if busybox start-stop-daemon -S -c 1000:1000 -x /bin/ui-wifi -- on; then exit 1; fi
+    [ -e /radio-ui/done ] && [ ! -e /tmp/air/profile ] || exit 1
+    echo 'Radio worker refused missing UDC'
+fi
 cat /tmp/launcher.log
 SSH_ORIGINAL_COMMAND=stop touch-command
 busybox poweroff -f

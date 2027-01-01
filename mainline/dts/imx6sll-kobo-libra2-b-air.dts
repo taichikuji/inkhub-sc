@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 // Passive at boot. Kobo imx6sll-e70k14b00-base.dts, default groups
 // checked against the signed E70K10B slot. No regulator voltage programming.
+#ifdef LIBRA_B_RAM_UI
+#include "imx6sll-kobo-libra2-b-ui.dts"
+#else
 #include "imx6sll-kobo-libra2-b.dts"
+#endif
 
 / {
 	radio-test {

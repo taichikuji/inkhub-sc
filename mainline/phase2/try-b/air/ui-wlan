@@ -1,0 +1,65 @@
+# Sourced in the guarded radio cycle only. WPA2-PSK/CCMP, no routing.
+. /bin/radio-ui
+id=$1
+stage=wifi-ui
+ctrl=/tmp/air/ctrl
+wpa=/tmp/air/wpa
+cli() { wpa_cli -i wlan0 -p "$ctrl" "$@"; }
+wifi_status() {
+    printf 'switch\ton\nradio\tloaded\nsupplicant\trunning\nstate\t%s\nssid\t%s\nip\t-\n' "$1" "$2" |
+        publish wifi-status
+}
+printf 'ctrl_interface=%s\nupdate_config=0\n' "$ctrl" >"$wpa"
+wpa_supplicant -Dnl80211 -iwlan0 -c"$wpa" </dev/null >/dev/null 2>&1 &
+supplicant=$!
+wait_for "$ctrl/wlan0"
+rm -f "$wpa"
+cli ping | grep -qx PONG
+wifi_status DISCONNECTED -
+: | answer
+while :; do
+    next wifi
+    case "$verb" in
+        wifi-scan)
+            cli scan >/dev/null
+            sleep 3
+            cli scan_results | busybox awk -F '\t' '
+                NF == 5 && $4 ~ /\[WPA2-PSK-CCMP\]/ && length($5) <= 32 &&
+                $5 ~ /^[ -~]+$/ && $5 !~ /\\/ && !seen[$5]++ && n++ < 32 {
+                    print $5 "\t" $3 "\twpa2\tnew"
+                }' >/tmp/air/nets
+            answer </tmp/air/nets ;;
+        wifi-join)
+            stage=wifi-join
+            case "$arg$key" in *[!0-9a-f]*) exit 1 ;; esac
+            [ "${#arg}" -le 64 ] && [ "${#key}" -ge 16 ] && [ "${#key}" -le 126 ]
+            ssid=$(printf %s "$arg" | busybox xxd -r -p)
+            busybox cut -f1 /tmp/air/nets | grep -Fxq -e "$ssid"
+            psk=$(printf %s "$key" | busybox xxd -r -p | wpa_passphrase "$ssid" |
+                sed -n 's/^[[:space:]]*psk=\([a-f0-9]\{64\}\)$/\1/p')
+            unset key
+            [ "${#psk}" = 64 ]
+            printf 'ctrl_interface=%s\nupdate_config=0\nnetwork={\n ssid=%s\n psk=%s\n proto=RSN\n key_mgmt=WPA-PSK\n pairwise=CCMP\n}\n' "$ctrl" "$arg" "$psk" >"$wpa"
+            unset psk
+            cli reconfigure | grep -qx OK
+            rm -f "$wpa"
+            n=0
+            until cli status | grep -qx wpa_state=COMPLETED; do
+                [ "$n" -lt 40 ] || exit 1
+                n=$((n+1))
+                usleep 250000
+            done
+            echo 'WiFi WPA2 association complete'
+            stage=dhcp
+            busybox timeout 8 busybox udhcpc -f -q -n -R -i wlan0 -t 3 -T 2 -s /bin/lease >/dev/null 2>&1
+            [ -e /tmp/air/bound ]
+            echo 'WiFi DHCP ACK verified, no routes installed'
+            wifi_status COMPLETED "$ssid"
+            : | answer
+            break ;;
+        *) exit 1 ;;
+    esac
+done
+# End the one-shot session on disconnect or expiry. Do not retain a profile.
+next wifi
+exit 1

@@ -5,6 +5,14 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     ui) [ -x /bin/ui-start ] || exit 1 ;;
     ui-status)
         cat "$state"
+        if [ -d /radio-ui ]; then
+            if [ -e /tmp/air/report ]; then
+                grep -E '^(WiFi |Bluetooth |Radio result |SBC |Failed at |Audio stopped at |Battery |stopped=)' /tmp/air/report || :
+            fi
+            if [ -e /sys/bus/platform/devices/radio-test/cycle ]; then
+                cat /sys/bus/platform/devices/radio-test/cycle
+            fi
+        fi
         [ -s /tmp/ui.pid ] && kill -0 "$(cat /tmp/ui.pid)" && echo 'Launcher running'
         exit ;;
     stop) [ -e "$state" ] || exit 1 ;;
@@ -21,6 +29,18 @@ mkdir /tmp/panel-busy || { echo "Command in progress" >&2; exit 1; }
 trap 'busybox rmdir /tmp/panel-busy' EXIT
 case "$SSH_ORIGINAL_COMMAND" in
     stop|reboot)
+        if [ -d /radio-ui ]; then
+            : >/tmp/air/stop
+            n=0
+            while [ ! -e /radio-ui/done ] && [ "$n" -lt 56 ]; do
+                n=$((n+1))
+                sleep 1
+            done
+            if [ -e /sys/bus/platform/devices/radio-test/cycle ]; then
+                echo stop >/sys/bus/platform/devices/radio-test/cycle
+                cat /sys/bus/platform/devices/radio-test/cycle
+            fi
+        fi
         if [ -e "$state" ]; then
             echo stop >"$state"
             cat "$state"

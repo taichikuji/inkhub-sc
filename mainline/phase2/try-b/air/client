@@ -1,0 +1,45 @@
+#!/bin/sh
+# InkHub helper ABI. No privileges, daemon sockets or persistent settings.
+set -eu
+dir=/radio-ui
+kind=${0##*/ui-}
+fail() { echo 'RAM radio session unavailable or finished' >&2; exit 1; }
+hex() { busybox xxd -p | tr -d '\n'; }
+arg=- secret=-
+case "$kind-$1" in
+    wifi-status|bt-status|bt-paired)
+        if [ -e "$dir/$kind-$1" ] && [ ! -e "$dir/done" ]; then
+            cat "$dir/$kind-$1"
+        elif [ "$1" = status ]; then
+            if [ "$kind" = wifi ]; then
+                printf 'switch\toff\nradio\tunloaded\nsupplicant\tstopped\nstate\t-\nssid\t-\nip\t-\n'
+            else
+                printf 'switch\toff\ndaemon\tstopped\nadapter\tnone\npowered\tno\n'
+            fi
+        fi
+        exit ;;
+    wifi-known) exit 0 ;;
+    bt-power) verb=bt-$2 ;;
+    wifi-on|wifi-off|wifi-scan|bt-scan|wifi-disconnect) verb=$kind-$1 ;;
+    bt-pair|bt-trust|bt-connect|bt-disconnect)
+        verb=bt-$1
+        arg=$2
+        echo "$arg" | grep -Eq '^([0-9A-F]{2}:){5}[0-9A-F]{2}$' || fail ;;
+    wifi-join)
+        verb=wifi-join
+        arg=$(printf %s "$2" | hex)
+        secret=$(head -c 64 | hex)
+        [ "${#arg}" -le 64 ] && [ "${#secret}" -ge 16 ] && [ "${#secret}" -le 126 ] || fail ;;
+    *) fail ;;
+esac
+[ -p "$dir/in" ] && [ ! -e "$dir/done" ] || fail
+printf '%s %s %s %s\n' "$$" "$verb" "$arg" "$secret" |
+    busybox timeout 2 sh -c 'cat >/radio-ui/in' || fail
+unset secret
+n=0
+while [ ! -f "$dir/r$$" ]; do
+    [ "$n" -lt 260 ] && [ ! -e "$dir/done" ] || fail
+    n=$((n+1))
+    usleep 100000
+done
+cat "$dir/r$$"

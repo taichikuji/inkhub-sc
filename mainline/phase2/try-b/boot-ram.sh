@@ -1,6 +1,7 @@
 #!/bin/sh
 # Start this before connecting the powered-off reader. No fastboot writes.
 set -eu
+if [ -f integrated.cpio.xz ]; then [ "${1:-}" = ui ] || exit 2; fi
 if [ -f radio.cpio.gz ]; then [ "${1:-}" = radio ] || exit 2; fi
 if [ -f air.cpio.gz ]; then [ "${1:-}" = air ] || exit 2; fi
 if [ -f power.cpio.gz ]; then [ "${1:-}" = power ] || exit 2; fi

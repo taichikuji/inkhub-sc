@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run in the verified bundle directory with ONE local Ed25519 public key.
 set -eu
+if [ -f integrated.cpio.xz ]; then [ "${2:-}" = ui ] || exit 2; fi
 if [ -f radio.cpio.gz ]; then [ "${2:-}" = radio ] || exit 2; fi
 if [ -f air.cpio.gz ]; then [ "${2:-}" = air ] || exit 2; fi
 if [ -f power.cpio.gz ]; then [ "${2:-}" = power ] || exit 2; fi
@@ -29,7 +30,7 @@ case "${2:-try}" in
             kernel=zImage.touch
             dtb=imx6sll-kobo-libra2-b-$2.dtb
         fi
-        cp "$2.cpio.gz" "$work/extra"
+        if [ ! -f integrated.cpio.xz ]; then cp "$2.cpio.gz" "$work/extra"; fi
         echo etc >>"$work/dirs"
         for name in unit stock-dtb hw catalogue wave; do
             echo "etc/$name file mode=0400 src=$work/$name" >>"$work/spec"
@@ -41,7 +42,11 @@ case "${2:-try}" in
     *) exit 1 ;;
 esac
 python3 mkcpio.py from-spec "$work/spec" --provided "$work/dirs" -o "$work/key.cpio.gz"
-cat base.cpio.gz "$work/extra" "$work/key.cpio.gz" >"$work/ram.gz"
+if [ -f integrated.cpio.xz ]; then
+    cat integrated.cpio.xz "$work/key.cpio.gz" >"$work/ram.gz"
+else
+    cat base.cpio.gz "$work/extra" "$work/key.cpio.gz" >"$work/ram.gz"
+fi
 . ./fastboot.conf
 . ./backup.conf
 test $((FASTBOOT_KERNEL_ADDR + $(wc -c <"$kernel"))) -lt $((FASTBOOT_SECOND_ADDR))

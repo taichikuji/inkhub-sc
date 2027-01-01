@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio|air|power|handoff]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|integrated|radio|air|power|handoff]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -10,6 +10,9 @@ touch_tree=
 if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
 case "${5:-}" in
     radio|air|power|handoff) test -z "$touch_tree" ;;
+    integrated) test "$kernel" = "$touch_tree"
+        grep -qx CONFIG_RD_XZ=y "$kernel/.config"
+        grep -qx CONFIG_XZ_DEC_ARM=y "$kernel/.config" ;;
     ""|panel|ui) ;;
     *) echo 'Unknown or retired Try mode' >&2; exit 2 ;;
 esac
@@ -19,9 +22,9 @@ cache=${3:-$work}
 mkdir "$out/notices"
 locks=("$here/armhf.lock")
 board=imx6sll-kobo-libra2-b
-if [ "${5:-}" = air ]; then
+if [ "${5:-}" = air ] || [ "${5:-}" = integrated ]; then
     locks+=("$here/air.lock" "$here/audio.lock")
-    board=$board-air
+    if [ "$5" = air ]; then board=$board-air; fi
 elif [ "${5:-}" = power ]; then
     board=$board-power
     for option in I2C_IMX=m I2C_CHARDEV=y MODULE_UNLOAD=y; do
@@ -165,8 +168,8 @@ SPEC
         cp "$dts/imx6sll-kobo-libra2-b-panel.dtb" "$out/"
         echo "libra_panel.ko file mode=0400 src=$touch_tree/libra-panel/libra_panel.ko" >>extra
         python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/panel.cpio.gz"
-        if [ "$5" = ui ]; then
-            cp "$dts/imx6sll-kobo-libra2-b-ui.dtb" "$out/"
+        if [ "$5" = ui ] || [ "$5" = integrated ]; then
+            cp "$dts/imx6sll-kobo-libra2-b-$5.dtb" "$out/imx6sll-kobo-libra2-b-ui.dtb"
             grep -qx CONFIG_I2C_CHARDEV=y "$touch_tree/.config"
             build_gate
             build_ricoh
@@ -184,7 +187,14 @@ bin/radio-check file mode=0755 src=radio-check
 bin/ricoh-read file mode=0755 src=ricoh-read
 bin/ui-start file mode=0755 src=$here/ui-start
 SPEC
-            python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/$5.cpio.gz"
+            if [ "$5" = integrated ]; then
+                . "$here/air/pack.sh"
+                python3 "$out/mkcpio.py" from-spec extra --provided dirs -o ui.cpio
+                { gzip -dc "$out/base.cpio.gz"; cat ui.cpio; } |
+                    xz -T1 --check=crc32 --arm --lzma2=preset=9 >"$out/integrated.cpio.xz"
+            else
+                python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/ui.cpio.gz"
+            fi
         fi
     fi
 fi

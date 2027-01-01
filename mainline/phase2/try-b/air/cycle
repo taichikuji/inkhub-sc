@@ -10,6 +10,10 @@ cleanup() {
     trap - EXIT
     set +e
     if [ "$rc" != 0 ]; then echo "Failed at $stage"; fi
+    if [ -n "${supplicant:-}" ]; then
+        kill "$supplicant" 2>/dev/null
+        wait "$supplicant"
+    fi
     if [ -e "$state" ]; then
         if [ -e /sys/class/net/wlan0 ]; then ip link set wlan0 down; fi
         echo stop >"$state" || rc=1
@@ -84,9 +88,13 @@ busybox insmod /rtw88_8723ds.ko
 wait_for /sys/class/net/wlan0
 [ "$(readlink -f /sys/class/net/wlan0/device)" = "$(readlink -f "$sd")" ]
 [ "$(readlink -f "$sd/driver/module")" = /sys/module/rtw88_8723ds ]
-if [ "$SSH_ORIGINAL_COMMAND" != audio ]; then
+if [ "$SSH_ORIGINAL_COMMAND" != audio ] && [ "$SSH_ORIGINAL_COMMAND" != ui-bt ]; then
     ip link set wlan0 up
     echo 'WiFi driver and interface up'
+fi
+if [ "$SSH_ORIGINAL_COMMAND" = ui-wifi ]; then
+    . /bin/ui-wlan
+    exit 1
 fi
 if [ "$SSH_ORIGINAL_COMMAND" = link ]; then
     stage=wifi-link
@@ -133,4 +141,7 @@ if [ "$wifi_ok" != 1 ]; then stage=wifi-link; exit 1; fi
 if [ "$SSH_ORIGINAL_COMMAND" = audio ]; then
     stage=audio
     echo "$peer" | busybox timeout -k 2 32 /bin/air-audio 2>/dev/null
+elif [ "$SSH_ORIGINAL_COMMAND" = ui-bt ]; then
+    stage=ui-audio
+    busybox timeout -k 2 39 /bin/air-audio "$1"
 fi

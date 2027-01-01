@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: GPL-2.0
+#define LIBRA_B_RAM_UI
+#include "imx6sll-kobo-libra2-b-air.dts"

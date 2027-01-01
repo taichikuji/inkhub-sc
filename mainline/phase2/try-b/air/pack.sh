@@ -2,15 +2,28 @@
 grep -qx CONFIG_OF_DYNAMIC=y "$kernel/.config"
 grep -qx CONFIG_RTW88_8723DS=m "$kernel/.config"
 grep -qx CONFIG_BT_HCIUART=m "$kernel/.config"
-cp "$here/air/connect.py" "$here/air.lock" "$here/../firmware.lock" "$out/"
+cp "$here/air.lock" "$here/../firmware.lock" "$out/"
 cp /usr/share/common-licenses/{GPL-2,LGPL-2.1} "$out/notices/"
 "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
     "$here/air/bt-info.c" -o bt-info
-sed -i 's@-c /bin/radio-command@-c /bin/air-command@' radio-init
-grep -q ' -c /bin/air-command$' radio-init
-printf 'etc\nlib\n' >>dirs
+if [ "$5" = integrated ]; then
+    cat >>extra <<SPEC
+bin/radio-command file mode=0755 src=$here/radio-command
+bin/radio-ui file mode=0755 src=$here/air/ui
+bin/ui-wlan file mode=0400 src=$here/air/ui-wlan
+bin/ui-wifi file mode=0755 src=$here/air/client
+bin/ui-bt symlink target=ui-wifi
+bin/wpa_passphrase file mode=0755 src=root/usr/bin/wpa_passphrase
+SPEC
+else
+    cp "$here/air/connect.py" "$out/"
+    sed -i 's@-c /bin/radio-command@-c /bin/air-command@' radio-init
+    grep -q ' -c /bin/air-command$' radio-init
+    printf 'etc\nlib\n' >>dirs
+    echo 'lib/firmware dir mode=0700' >>extra
+    echo "bin/air-command file mode=0755 src=$here/air/command" >>extra
+fi
 cat >>extra <<SPEC
-bin/air-command file mode=0755 src=$here/air/command
 bin/air-cycle file mode=0755 src=$here/air/cycle
 bin/bt-info file mode=0755 src=bt-info
 bin/air-wifi file mode=0755 src=$here/air/wifi
@@ -20,7 +33,6 @@ bin/wpa_cli file mode=0755 src=root/usr/sbin/wpa_cli
 bin/debugfs file mode=0755 src=root/usr/sbin/debugfs
 etc/bt.allow file mode=0400 src=bt.allow
 etc/wifi.sha256 file mode=0400 src=wifi.sha256
-lib/firmware dir mode=0700
 lib/firmware/rtw88 dir mode=0700
 lib/firmware/rtl_bt dir mode=0700
 SPEC

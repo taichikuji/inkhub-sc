@@ -85,13 +85,15 @@ The RC5T619 MFD creates regulator, watchdog, power, ADC and RTC children. The po
 
 The [power DT](../mainline/dts/imx6sll-kobo-libra2-b-power.dts) enables only the I²C3 controller node and removes its client. The modular i2c-imx driver is absent at boot. The [forced command](../mainline/phase2/try-b/power-command) checks RAM, USB, all four RO flags, signed unit/HWCONFIG/DT windows, Ricoh GPIO declarations and both B00 pin tuples including input select, default group and 100 kHz before loading it once. It requires adapter 2 under 21a8000.i2c with no bound client at 0x32 and unloads the module on exit. Neither the MFD nor a power supply driver is attached.
 
-The [reader](../mainline/phase2/try-b/ricoh-read.c) uses only combined transfers to 0x32. The first message selects a register with one byte, the second reads one or two bytes. It never writes register data, selects a bank, starts an ADC conversion, acknowledges an interrupt or enables the gauge. Require bank zero (0xFF) and report raw DC2/DC5 selectors (0x37/0x3A), not rail measurements. Decode 0xBD per Kobo ricoh619_battery.h and pinned rn5t618_power.c. Bits 6 and 7 indicate adapter and USB inputs. States 0/1/2/3/4/5/14 mean off, adapter ready, trickle, rapid, complete, suspended and USB ready. Stop on other states. A cable or input flag does not demonstrate battery charging.
+The [reader](../mainline/phase2/try-b/ricoh-read.c) uses only combined transfers to 0x32. The first message selects a register with one byte, the second reads one or two bytes for power or seven for the calendar. It never writes register data, selects a bank, starts an ADC conversion, acknowledges an interrupt or enables the gauge. Require bank zero (0xFF) and report raw DC2/DC5 selectors (0x37/0x3A), not rail measurements. Decode 0xBD per Kobo ricoh619_battery.h and pinned rn5t618_power.c. Bits 6 and 7 indicate adapter and USB inputs. States 0/1/2/3/4/5/14 mean off, adapter ready, trickle, rapid, complete, suspended and USB ready. Stop on other states. A cable or input flag does not demonstrate battery charging.
 
 If FG_CTRL bit 0 is clear, skip gauge values. Otherwise report SOC, voltage, signed temperature and signed average current using the pinned driver units and stable register pairs. This is a raw observation, not Nickel's filtered capacity or proof the gauge has settled. Compare BCD seconds at 0xA0 across 1.2 s, including minute wrap. No date or clock time is logged. A ticking RTC does not verify its date, alarm or wake support. A zero result means the observation and adapter cleanup completed. It does not authorize charger, DVFS, suspend or shutdown changes.
 
 **Physical inspection accepted on [23ebcd3](https://github.com/taichikuji/inkhub-sc/commit/23ebcd3f3fb0c07abb3ac8a85ffaf9b812cf0f57).** Ricoh IRQ, charge, battery-low and I²C3 100 kHz declarations matched. DC2 selector 32 and DC5 selector 40 decode to 1,000,000 and 1,100,000 µV, the upper ends of the stock constraints. These RAM settings differ from the earlier Nickel snapshots and do not measure actual voltages. CHGSTATE=0x83 reported ADP=0, USB=1, state 3 (rapid). FG_CTRL=0x10 had enable clear, so there was no gauge sample. RTC advanced one second. Power result 0 and Nickel returned with 100% and the full indicator. These observations occurred at different times under different software. They do not validate charge current, InkHub percentage, suspend or shutdown. Keep a missing gauge unavailable rather than displaying zero, copying Nickel's value or substituting a voltage curve.
 
-**RAM UI clock.** The UI DT enables I²C3 without any client. After the signed window and Ricoh wiring gates, the [reader](../mainline/phase2/try-b/ricoh-read.c) uses only bank and RTC reads on the verified adapter. Following Linux rtc-rc5t619.c, it checks PON, 12/24-hour mode and the century bit. Two valid calendar snapshots 1.2 seconds apart must advance by one or two seconds. Invalid data or a failed check blocks UI startup before panel initialization. Only CLOCK_REALTIME in RAM is set. No PMIC register data, alarms, gauge or charging settings are written. UTC is an assumption pending comparison on the reader. The unprivileged launcher has no adapter access.
+**RAM UI clock.** The UI DT enables I²C3 without any client. After the signed window and Ricoh wiring gates, the [reader](../mainline/phase2/try-b/ricoh-read.c) uses only bank and RTC reads on the verified adapter. Following Linux rtc-rc5t619.c, it checks PON, 12/24-hour mode and the century bit. Two valid calendar snapshots 1.2 seconds apart must advance by one or two seconds. Invalid data or a failed check blocks UI startup before panel initialization. Only CLOCK_REALTIME in RAM is set. No PMIC register data, alarms, gauge or charging settings are written. On [16557f6](https://github.com/taichikuji/inkhub-sc/commit/16557f681e8d7dee3606dd108fd1794b14c4ddb8) InkHub displayed 20:48, matching Fractal at 20:48 UTC to the minute (Barcelona 21:48). Shutdown of the UI finished at ten frames, busy=0 stopped=1 fault=0, all four devices read-only. Nickel returned normally. No alarm, drift or sleep validation follows from this result. The unprivileged launcher has no adapter access.
+
+**Integrated radio power gate.** Before the first radio enable the same helper requires Ricoh bank zero before and after the read, USB input in CHGSTATE, a recognized non-fault state and a readable FG_CTRL. It follows rn5t618_power.c for charging (2 or 3), full (4), discharging (0 or 5) and ready (1 or 14). The snapshot in `kobo ui-status` reports charger state and gauge enable at activation. USB presence alone cannot establish positive battery current. The UI leaves percentage unavailable. There is no gauge start, charging policy change, regulator adjustment, suspend or PMIC shutdown.
 
 ## Frontlight
 
@@ -271,6 +273,10 @@ The [air DT](../mainline/dts/imx6sll-kobo-libra2-b-air.dts) starts with both hos
 * The [RAM-only driver](../mainline/phase2/try-b/air/libra_air.c) owns the shared enable independently of MMC runtime PM. It starts with all controls low and interrupt lines as inputs. It enables WiFi after the common rail, waits 20 ms, then enables only the fixed MMC1 host through a kernel OF changeset. SDIO is non-removable with no 1.8 V switch, memory-card probe or cap-power-off-card. UART2 is enabled only in the second phase. No arbitrary DT, GPIO or voltage writes are exposed. Unlike a full suspend-capable port, this cycle does not support independent power policies.
 * Shutdown removes the UART client and reclaims BT_DIS low, removes SDIO while still powered, lowers WiFi DIS, selects the B00 idle pads and drops the common enable last. These host removals allow driver teardown before loss of communication. The shell cleanup, delayed kernel work at 60 seconds and reboot notifier cover different exit paths. The deadline is a software safeguard, not a hardware watchdog. Verify all digital readbacks and the return to Nickel. Physical supply behavior, radio coexistence under load and sustained connectivity remain unconfirmed.
 
+**Integrated UI.** The [combined tree](../mainline/dts/imx6sll-kobo-libra2-b-integrated.dts) includes the UI and both inactive hosts. InkHub 1.0.1 uses its existing LIBRA2_WIFI and LIBRA2_BT [helper interface](../mainline/phase2/try-b/air/client) as UID 1000. A [root worker](../mainline/phase2/try-b/air/ui) receives bounded launcher requests on a private FIFO. The first explicit ON selects the radio for this boot. The worker repeats the signed air checks, retains the shared rail sequence, limits requests to the selected mode and cleans up on exit. The idle wait ends at 46 seconds from selection, the outer command has a 51-second timeout and the kernel retains its independent 60-second cutoff. Bluetooth has a 39-second userspace session after controller setup. No rearming after stop. The SSH entry point exposes the UI commands, with no direct radio verbs.
+
+The [WiFi path](../mainline/phase2/try-b/air/ui-wlan) accepts a visible, printable ASCII SSID without backslashes from a WPA2-PSK-CCMP scan. The passphrase travels via stdin and the private queue. Only a temporary root-only RAM file carries a PSK during reconfiguration. The connection result follows association and DHCP acknowledgement. The lease is released without configuring addresses, routes or DNS. The Bluetooth page selects a discovered Classic peer and requests pairing, trust and connection. The helper submits the two existing test pulses after the SBC checks and removes local bonding state on cleanup. The headset may remember the pairing. UI answers are session snapshots. Keep the launcher logs private as they can identify nearby devices or networks.
+
 ## Implementation and delivery requirements
 
 ### Hardware profiles and build
@@ -287,10 +293,21 @@ Build on Linux with ARM hard-float GCC 14, binutils, bc, flex, bison, m4, dtc, l
 pin=$(awk '$1=="kernel" {print $2}' mainline/sources.lock)
 curl -fL "https://codeload.github.com/akemnade/linux/tar.gz/$pin" -o linux.tar.gz
 bash mainline/phase2/try-b/kernel.sh linux.tar.gz /tmp/ink-kernel
+# Integrated RAM UI. Use the same tree for all modules and the kernel.
+B=mainline/phase2/try-b
+K=/tmp/ink-combined
+cp -a /tmp/ink-kernel "$K"
+(cd "$K" && scripts/config -e RD_XZ)
+bash "$B/touch-kernel.sh" "$K"
+bash "$B/radio-build.sh" "$K"
+bash "$B/panel/configure.sh" "$K"
+mkdir -p /tmp/ink-debs
+bash "$B/bundle.sh" "$K" /tmp/libra2-b-integrated /tmp/ink-debs "$K" integrated
+python3 -B tests/libra2-b/integrated.py /tmp/libra2-b-integrated
 # Separate passive light build. Requires rustc with armv7-unknown-linux-gnueabihf.
 cp -a /tmp/ink-kernel /tmp/ink-handoff
 bash mainline/phase2/try-b/handoff/build.sh /tmp/ink-handoff
-mkdir /tmp/ink-debs
+mkdir -p /tmp/ink-debs
 bash mainline/phase2/try-b/bundle.sh /tmp/ink-handoff /tmp/libra2-b-handoff /tmp/ink-debs "" handoff
 python3 -B tests/libra2-b/panel.py /tmp/libra2-b-handoff ROOT
 # Other modes for regression only
@@ -300,6 +317,7 @@ bash mainline/phase2/try-b/bundle.sh /tmp/ink-touch /tmp/libra2-b-power /tmp/ink
 python3 -B tests/libra2-b/panel.py /tmp/libra2-b-power ROOT
 cc -Wall -Werror tests/libra2-b/rtc.c -o /tmp/rtc-test && /tmp/rtc-test
 cc -Wall -Werror tests/libra2-b/ricoh.c -o /tmp/ricoh-test
+/tmp/ricoh-test 10
 for i in 0 1 2 3 4 5 6; do
     rc=0
     /tmp/ricoh-test "$i" || rc=$?
@@ -322,7 +340,7 @@ python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
 ```
 
-The air bundle uses a separate B kernel, [additional locked armhf tools](../mainline/phase2/try-b/air.lock), [audio packages](../mainline/phase2/try-b/audio.lock) and Debian common licenses. Skip the optional touch and panel builds for this trial. Signed fixtures, a disposable ext4 image and simulated controller responses check packaging, firmware handling and error paths. The light fixture runs on the build host only.
+The integrated initramfs uses a single ARM-filtered XZ stream with CRC32 followed by the owner-specific gzip member. This keeps the original fastboot addresses and image ceiling. The helper fixtures need BusyBox ash on the host. The air bundle uses a separate B kernel, [additional locked armhf tools](../mainline/phase2/try-b/air.lock), [audio packages](../mainline/phase2/try-b/audio.lock) and Debian common licenses. Skip the optional touch and panel builds for this trial. Signed fixtures, a disposable ext4 image and simulated controller responses check packaging, firmware handling and error paths. The light fixture runs on the build host only.
 
 For the separate UI clock bundle use `bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-ui /tmp/ink-debs /tmp/ink-touch ui`. This requires gh, e2fsprogs and access to upstream assets. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets and extracts the upstream launcher and metadata with read-only debugfs. The upstream partition image stays on the build host. The UI-only package also supports the touch and synthetic stock test suites. The air package accepts only air mode.
 
@@ -333,7 +351,7 @@ T=$(mktemp -d)
 cp mainline/phase2/try-b/panel/ui-fb.h tests/libra2-b/ui-test.c "$T/"
 echo 'obj-m := ui-test.o' > "$T/Kbuild"
 make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- -C "$HEADERS" M="$T" modules
-python3 -B tests/libra2-b/panel.py /tmp/libra2-b-ui ROOT "$ARMROOT" "$T/ui-test.ko"
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-integrated ROOT "$ARMROOT" "$T/ui-test.ko"
 # Rebuilt launcher and virtual lamp in the VM only. No physical light image.
 bash mainline/phase2/try-b/build-light.sh
 PYTHONPATH=tools python3 -B tests/libra2-b/ui.py /tmp/libra2-b-ui "$ARMROOT" "$T/ui-test.ko" \
@@ -459,29 +477,35 @@ Registration reads and verifies both complete archives once, refuses shared file
 
 Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. On macOS Iván validated registration and generated the 6,561,792-byte touch image on 96269a0 with the encrypted copy unmounted. No Kobo boot was needed. Physical operations require separate explicit SSH commands.
 
-#### UI with Ricoh clock
+#### Integrated RAM UI
 
-Use only the new UI clock bundle in a fresh directory with the existing key and signed record. Verify the archive digest before extraction. No registration, backup or lamp command is needed.
+Use one verified image for both sessions. Prepare it once in a fresh directory with the existing key and signed record. Verify the archive digest before extraction. No mounted backup or new registration. Keep USB connected and start with a charged reader.
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-ui-clock.tar.gz
-tar -xzf libra2-b-ui-clock.tar.gz && cd libra2-b-ui-clock
+shasum -a 256 libra2-b-integrated.tar.gz
+tar -xzf libra2-b-integrated.tar.gz && cd libra2-b-integrated
 shasum -a 256 -c SHA256SUMS
 KEY=../libra2-b-checkpoint/owner
 RECORD="$HOME/.inkhub/libra2-b.json"
-sh prepare.sh "$KEY.pub" ui "$RECORD" && sh boot-ram.sh ui
+sh prepare.sh "$KEY.pub" ui "$RECORD"
+sh boot-ram.sh ui
 ```
 
-Use the printed entry steps and [USB host procedure](#owner-procedure-macos-or-linux) with the existing key. Require configured USB and all four ro=1 flags before starting.
+Follow the five printed steps and assign the [USB host address](#owner-procedure-macos-or-linux). Each RAM boot generates a new SSH host key. Choose a fresh host file per boot and retain it across cable reconnects within that boot.
 
 ```sh
-kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=./try.hosts -i "$KEY" root@192.168.2.2 "$@"; }
+HOSTS=$(mktemp ./try.hosts.XXXXXX)
+kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile="$HOSTS" -i "$KEY" root@192.168.2.2 "$@"; }
 kobo status
-kobo ui
 ```
 
-Expect `RAM clock initialized from Ricoh RTC (UTC assumed)` before UI startup. If startup fails, keep the short error and reboot without retrying. Once the launcher is running, skip setup if necessary to see the clock. Compare the displayed time with host `date -u` without changing time or zone. Report agreement or the offset only. Do not exercise the lamp. Finish with `kobo ui-status`, then `kobo stop` and check for busy=0 stopped=1 fault=0. Use `kobo reboot` and remove the temporary address as above.
+Require configured USB and all four ro=1 flags. Run `kobo ui` once. Skip setup and open Settings. Use one radio switch per boot. Prepare the network or headphones before turning the switch on. No separate clock, panel, touch, button, light or SSH radio test.
+
+1. **WiFi.** Turn WiFi on, scan and select an owner-controlled visible 2.4 GHz WPA2-Personal AES network. Use a short temporary ASCII passphrase of 8–63 characters. Confirm the UI connection and `WiFi DHCP ACK verified, no routes installed` in `kobo ui-status`. No Internet service is expected.
+2. **Bluetooth.** After completing shutdown below, reuse the same image with `sh boot-ram.sh ui` and repeat the USB and UI start only. Leave WiFi off. Put the headphones in pairing mode, set low volume, enable Bluetooth, select the intended device and pair. Confirm whether two pulses are audible. Check `kobo ui-status` for bonding and SBC submission. Do not retry on failure.
+
+For each session record the charger summary, switch off the selected radio and run `kobo ui-status`. Expect Radio result 0 and stopped=1 power=0 wlan=0 bt=0 fault=0 after cleanup. Use `kobo stop` and check busy=0 stopped=1 fault=0 on the display. Check `kobo status`, then `kobo reboot`. Confirm Nickel and remove the temporary address. On failure collect the short stage only and finish shutdown. Do not switch to the other radio after a power fault.
 
 #### Passive handoff Try (completed, do not repeat)
 

@@ -18,8 +18,8 @@ static int mock(struct i2c_rdwr_ioctl_data *x)
 	case 0xff: v = mode == 1; break;
 	case 0x37: v = 31; break;
 	case 0x3a: v = 37; break;
-	case 0xbd: v = mode == 2 ? 0x89 : 0x83; break;
-	case 0xe0: v = mode != 3; break;
+	case 0xbd: v = mode == 2 ? 0x89 : mode == 7 ? 0x03 : mode == 8 ? 0x84 : 0x83; break;
+	case 0xe0: v = mode == 9 ? 0xff : mode != 3; break;
 	case 0xe1: assert(mode != 3); v = 98; break;
 	case 0xeb: v = mode == 6 ? reads : 3401; break;
 	case 0xed: v = 0xfff0; break;
@@ -42,6 +42,15 @@ int main(int argc, char **argv)
 {
 	assert(argc == 2);
 	mode = atoi(argv[1]);
+	if (mode == 10) {
+		for (mode = 0; mode < 10; mode++) {
+			if (mode == 5) continue; // short transfer exits in sample()
+			reads = 0;
+			assert(energy() == (mode == 1 || mode == 2 || mode == 7 || mode == 9));
+			assert(reads <= 4);
+		}
+		return 0;
+	}
 	int rc = observe();
 	assert(rc == (mode != 0 && mode != 3));
 	if (mode == 1) assert(reads == 1);

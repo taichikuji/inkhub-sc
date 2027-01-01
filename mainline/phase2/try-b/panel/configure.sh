@@ -17,3 +17,7 @@ mkdir -p libra-panel
 cp "$here"/{Kbuild,sy7636-b.c,libra_panel.c,cycle.h,ui-fb.h} libra-panel/
 python3 "$here/settings.py" >libra-panel/settings.h
 make M="$PWD/libra-panel" modules
+if grep -qx CONFIG_RTW88_8723DS=m .config; then
+    cp "$repo/mainline/dts/imx6sll-kobo-libra2-b-"{air,integrated}.dts "$dir/"
+    make nxp/imx/imx6sll-kobo-libra2-b-integrated.dtb
+fi

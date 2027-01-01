@@ -2,6 +2,7 @@
 import gzip
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import struct
 import subprocess as sp
@@ -22,6 +23,7 @@ def stock(src):
 
 bundle = Path(sys.argv[1]).resolve()
 fixture = Path(__file__).with_name('stock-fixture.dts').read_text()
+integrated = (bundle/'integrated.cpio.xz').exists()
 air = (bundle/'air.cpio.gz').exists()
 power = (bundle/'power.cpio.gz').exists()
 handoff = (bundle/'handoff.cpio.gz').exists()
@@ -63,7 +65,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert image[2048:2048+k] == (bundle/('zImage' if radio else 'zImage.touch')).read_bytes()
     nodes = tree(image[dt:dt+d])
     assert next(v for n,v in nodes.items() if n.endswith('/backlight@36'))['status'] == b'disabled\0'
-    if (bundle/'ui.cpio.gz').exists():
+    if integrated or (bundle/'ui.cpio.gz').exists():
         ui = tree((bundle/'imx6sll-kobo-libra2-b-ui.dtb').read_bytes())
         assert ui['/gpio-keys']['status'] == b'okay\0'
         assert next(v for n,v in ui.items() if n.endswith('/i2c@21a0000'))['status'] == b'disabled\0'
@@ -76,7 +78,29 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not any(n.endswith('/'+name) for n in nodes)
             continue
         assert next(v for n, v in nodes.items() if n.endswith('/'+name))['status'] == b'disabled\0'
-    files = {n: b for n, _, _, _, _, b in walk(gzip.decompress(image[start:start+r]), 'panel')}
+    ram = image[start:start+r]
+    if integrated:
+        for forbidden in ('system', 'touch', 'light', 'air', 'panel', 'install'):
+            assert sp.run(['sh', 'prepare.sh', './owner.pub', forbidden, 'record'], cwd=tmp).returncode == 2
+            assert sp.run(['sh', 'boot-ram.sh', forbidden], cwd=tmp).returncode == 2
+        assert mode == 'ui' and len(image) < 0x1800000
+        assert ram.startswith((bundle/'integrated.cpio.xz').read_bytes())
+        decoder = lzma.LZMADecompressor()
+        raw = decoder.decompress(ram) + gzip.decompress(decoder.unused_data)
+        for label in ('mmc@2198000', 'serial@2024000'):
+            assert next(v for n, v in nodes.items() if n.endswith('/'+label))['status'] == b'disabled\0'
+        assert nodes['/radio-test']['compatible'] == b'inkhub,libra2-b-air\0'
+    else:
+        raw = gzip.decompress(ram)
+    files = {n: b for n, _, _, _, _, b in walk(raw, 'panel')}
+    if integrated:
+        for name in ['bin/radio-ui', 'bin/ui-wifi', 'bin/air-audio', 'bin/air-cycle',
+                     'bin/wpa_passphrase', 'libra_air.ko', 'bin/bluetoothctl', 'bin/ui-wlan']:
+            assert name in files, name
+        assert b'-c /bin/touch-command' in files['init']
+        assert 'bin/air-command' not in files
+        assert not any(n.startswith('lib/firmware/rtl_bt/') for n in files)
+        assert not any(n.endswith('.ko') and b'vermagic=7.1.10 ' not in data for n,data in files.items())
     assert 'etc/export-mode' not in files and b'insmod' not in files['init']
     for name in FIELDS - {'manifest'}:
         assert files['etc/'+name] == values[name].encode()

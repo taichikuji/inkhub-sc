@@ -19,8 +19,13 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' TERM INT
-IFS= read -r peer
-echo "$peer" | grep -Eq '^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
+if [ "$#" = 0 ]; then
+    IFS= read -r peer
+    echo "$peer" | grep -Eq '^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
+else
+    . /bin/radio-ui
+    id=$1
+fi
 stage=dbus
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/air/bus
 mkdir -p /var/lib/bluetooth /var/lib/bluealsa
@@ -53,7 +58,28 @@ sleep 1
 kill -0 "$alsa"
 bluealsa-cli status >/dev/null
 stage=discovery
-bluetoothctl --timeout 7 scan bredr >/dev/null || :
+if [ "$#" = 0 ]; then
+    bluetoothctl --timeout 7 scan bredr >/dev/null || :
+else
+    bluetoothctl show | grep -Eq '^[[:space:]]*Powered: yes$'
+    printf 'switch\ton\ndaemon\trunning\nadapter\thci0\npowered\tyes\n' | publish bt-status
+    : | answer
+    while :; do
+        next bt
+        [ "$verb" = bt-scan ] || break
+        bluetoothctl --timeout 7 scan bredr >/dev/null || :
+        bluetoothctl devices | busybox awk '
+            $1 == "Device" && NF >= 3 && length($2) == 17 && n++ < 24 {
+                name=substr($0,26); gsub(/[[:cntrl:]]/, "", name)
+                print $2 "\t" substr(name,1,64) "\t-"
+            }' >/tmp/air/devices
+        answer </tmp/air/devices
+    done
+    [ "$verb" = bt-pair ]
+    peer=$arg
+    echo "$peer" | grep -Eq '^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
+    busybox cut -f1 /tmp/air/devices | grep -Fxq "$peer"
+fi
 bluetoothctl info "$peer" >/dev/null
 echo 'Selected Classic device found'
 stage=pair
@@ -64,6 +90,15 @@ bluetoothctl --agent NoInputNoOutput --timeout 10 pair "$peer" >/dev/null
 bluetoothctl pairable off >/dev/null
 bluetoothctl info "$peer" | grep -Eq '^[[:blank:]]*Bonded: yes$'
 echo 'Bluetooth pairing confirmed'
+if [ "$#" != 0 ]; then
+    echo 'pair ok' | answer
+    next bt
+    [ "$verb" = bt-trust ] && [ "$arg" = "$peer" ] || exit 1
+    bluetoothctl trust "$peer" >/dev/null
+    echo 'trust ok' | answer
+    next bt
+    [ "$verb" = bt-connect ] && [ "$arg" = "$peer" ] || exit 1
+fi
 stage=a2dp
 bluetoothctl info "$peer" | grep -F '0000110b-0000-1000-8000-00805f9b34fb' >/dev/null
 pcm=/org/bluealsa/hci0/dev_$(echo "$peer" | tr : _)/a2dpsrc/sink
@@ -83,5 +118,14 @@ bluealsa-cli info "$pcm" | grep -Fxq 'Running: true'
 wait "$player"
 player=
 echo 'SBC stereo PCM submitted; confirm two audible pulses'
+if [ "$#" != 0 ]; then
+    busybox awk -F '\t' -v peer="$peer" '$1==peer {print peer "\t" $2 "\tconnected"}' /tmp/air/devices | publish bt-paired
+    echo 'connect ok' | answer
+    while :; do
+        next bt
+        [ "$verb" = bt-scan ] || exit 1
+        answer </tmp/air/devices
+    done
+fi
 stage=disconnect
 bluetoothctl --timeout 3 disconnect "$peer" >/dev/null
