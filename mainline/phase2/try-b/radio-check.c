@@ -96,6 +96,12 @@ int main(void)
 		return 1;
 	}
 	printf("HWCONFIG bWifi=%u bBT=%u\n", hw[20], hw[21]);
+	// U-Boot common/ntx_hw.c and ntx_comm.c. Only named branch bits.
+	if (hw[15] >= 64)
+		printf("Boot flags touch=%u alternate_reset=%u ISD_light=%u active_high=%u FL_PWM=%u\n",
+		       hw[24], hw[79] & 1, hw[52] & 1, (hw[52] >> 2) & 1, hw[61]);
+	else
+		puts("Boot flags unavailable");
 	report("Kobo shared control branch", hw[20] == 11 || hw[20] == 12 || hw[20] == 14);
 	int mmc = host("wifi-host", 0x2198000);
 	int serial = host("fsl,bt-port-host", 0x2024000);

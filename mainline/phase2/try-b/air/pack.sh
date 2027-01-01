@@ -2,7 +2,7 @@
 grep -qx CONFIG_OF_DYNAMIC=y "$kernel/.config"
 grep -qx CONFIG_RTW88_8723DS=m "$kernel/.config"
 grep -qx CONFIG_BT_HCIUART=m "$kernel/.config"
-cp "$here/air.lock" "$here/../firmware.lock" "$out/"
+cp "$here/air/connect.py" "$here/air.lock" "$here/../firmware.lock" "$out/"
 cp /usr/share/common-licenses/{GPL-2,LGPL-2.1} "$out/notices/"
 "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
     "$here/air/bt-info.c" -o bt-info
@@ -13,7 +13,10 @@ cat >>extra <<SPEC
 bin/air-command file mode=0755 src=$here/air/command
 bin/air-cycle file mode=0755 src=$here/air/cycle
 bin/bt-info file mode=0755 src=bt-info
-bin/iw file mode=0755 src=root/usr/sbin/iw
+bin/air-wifi file mode=0755 src=$here/air/wifi
+bin/lease file mode=0755 src=$here/air/lease
+bin/wpa_supplicant file mode=0755 src=root/usr/sbin/wpa_supplicant
+bin/wpa_cli file mode=0755 src=root/usr/sbin/wpa_cli
 bin/debugfs file mode=0755 src=root/usr/sbin/debugfs
 etc/bt.allow file mode=0400 src=bt.allow
 etc/wifi.sha256 file mode=0400 src=wifi.sha256
@@ -21,7 +24,9 @@ lib/firmware dir mode=0700
 lib/firmware/rtw88 dir mode=0700
 lib/firmware/rtl_bt dir mode=0700
 SPEC
-for lib in libblkid.so.1 libuuid.so.1 libcom_err.so.2 libe2p.so.2 libext2fs.so.2 libss.so.2 libnl-3.so.200 libnl-genl-3.so.200; do
+for lib in libblkid.so.1 libuuid.so.1 libcom_err.so.2 libe2p.so.2 libext2fs.so.2 libss.so.2 libnl-3.so.200 libnl-genl-3.so.200 \
+    libm.so.6 libnl-route-3.so.200 libpcsclite.so.1 libssl.so.3 libcrypto.so.3 libzstd.so.1 \
+    libdbus-1.so.3 libsystemd.so.0 libcap.so.2 libreadline.so.8 libtinfo.so.6; do
     echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>extra
 done
 # Use the installer's reviewed pair list, never the installer itself.

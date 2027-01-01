@@ -10,16 +10,17 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
         fi
         exec /bin/rescue ;;
     radio-result) exec cat /tmp/air/report ;;
-    radios) ;;
-    *) echo 'Use radios, radio-result, status, logs or reboot' >&2; exit 1 ;;
+    radios|link) ;;
+    *) echo 'Use connect.py, radios, radio-result, status, logs or reboot' >&2; exit 1 ;;
 esac
+ulimit -c 0
 umask 077
 mkdir /tmp/air || { echo 'Already attempted. Use radio-result.' >&2; exit 1; }
 # The child inherits no SSH output pipe. A lost session cannot leave the
 # rail up indefinitely: kernel deadline and reboot notifier also apply.
 trap '' HUP
 rc=0
-/bin/air-cycle </dev/null >/tmp/air/report 2>&1 || rc=$?
+/bin/air-cycle >/tmp/air/report 2>&1 || rc=$?
 echo "Cycle result $rc" >>/tmp/air/report
 : >/tmp/air/done
 cat /tmp/air/report

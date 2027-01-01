@@ -1,0 +1,43 @@
+#!/bin/sh
+# No network configuration is accepted from SSH. The two inputs are hex data.
+set -eu
+umask 077
+dir=/tmp/air
+pid=
+finish() {
+    rm -f "$dir/wpa"
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" || :
+    fi
+}
+trap finish EXIT
+trap 'exit 1' TERM INT
+IFS= read -r name
+IFS= read -r key
+case "$name$key" in *[!0-9a-f]*) exit 1 ;; esac
+[ "${#name}" -ge 2 ] && [ "${#name}" -le 64 ] && [ $((${#name} % 2)) -eq 0 ] || exit 1
+[ "${#key}" = 64 ]
+# ash builtin. Only a mode-0600 file in initramfs, unlinked as soon as read.
+printf 'ctrl_interface=%s/ctrl\nupdate_config=0\nnetwork={\n ssid=%s\n psk=%s\n proto=RSN\n key_mgmt=WPA-PSK\n pairwise=CCMP\n}\n' \
+    "$dir" "$name" "$key" >"$dir/wpa"
+unset key name
+wpa_supplicant -Dnl80211 -iwlan0 -c"$dir/wpa" </dev/null >/dev/null 2>&1 &
+pid=$!
+n=0
+while :; do
+    kill -0 "$pid" 2>/dev/null || exit 1
+    if [ -S "$dir/ctrl/wlan0" ]; then
+        rm -f "$dir/wpa"
+        if wpa_cli -p "$dir/ctrl" -i wlan0 status 2>/dev/null | grep -qx 'wpa_state=COMPLETED'; then
+            break
+        fi
+    fi
+    n=$((n+1))
+    [ "$n" -lt 40 ] || exit 1
+    usleep 250000
+done
+echo 'WiFi WPA2 association complete'
+busybox timeout 8 busybox udhcpc -f -q -n -R -i wlan0 -t 3 -T 2 -s /bin/lease >/dev/null 2>&1
+[ -f "$dir/bound" ]
+echo 'WiFi DHCP ACK verified, no routes installed'

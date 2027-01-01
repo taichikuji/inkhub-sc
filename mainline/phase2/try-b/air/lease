@@ -1,0 +1,8 @@
+#!/bin/sh
+# DHCP confirmation only. Leave addresses, routes and DNS untouched.
+set -eu
+[ "$1" = bound ] || exit 0
+[ "$interface" = wlan0 ]
+case "$ip" in ''|0.*|127.*|169.254.*|255.*|*[!0-9.]*) exit 1 ;; esac
+case "$lease" in ''|0|*[!0-9]*) exit 1 ;; esac
+: >/tmp/air/bound

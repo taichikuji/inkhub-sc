@@ -54,11 +54,18 @@ def exercise(path, files, nodes, root, fixture, stock):
     def arm(name, *args, **kw):
         return sp.run(['qemu-arm', '-L', path, path/'bin'/name, *args],
                       check=True, capture_output=True, **kw).stdout
-    assert b'iw version' in arm('iw', '--version')
+    assert 'bin/iw' not in files
+    assert b'wpa_supplicant' in arm('wpa_supplicant', '-v')
+    assert b'wpa_cli' in arm('wpa_cli', '-v')
     hw = bytearray(1024)
     hw[:16] = b'HW CONFIG v3.8\0-'
     hw[16], hw[20], hw[21], hw[43], hw[58], hw[60] = 101, 14, 8, 10, 1, 1
-    assert arm('radio-check', input=hw+stock(fixture)).count(b' match\n') == 7
+    slot = stock(fixture)
+    result = arm('radio-check', input=hw+slot)
+    assert result.count(b' match\n') == 7 and b'Boot flags unavailable' in result
+    hw[15], hw[24], hw[79], hw[52], hw[61] = 64, 3, 1, 5, 2
+    assert b'touch=3 alternate_reset=1 ISD_light=1 active_high=1 FL_PWM=2' in arm(
+        'radio-check', input=hw+slot)
     # No real card, backup or proprietary Bluetooth bytes.
     lib = path/'synthetic/lib/firmware/rtlbt'
     lib.mkdir(parents=True)
@@ -70,10 +77,12 @@ def exercise(path, files, nodes, root, fixture, stock):
     for f in lib.iterdir():
         assert arm('debugfs', '-R', 'cat /lib/firmware/rtlbt/'+f.name, image) == f.read_bytes()
     assert sha(image.read_bytes()) == before
-    for name in ('air-command', 'air-cycle'):
+    for name in ('air-command', 'air-cycle', 'air-wifi', 'lease'):
         arm('busybox', 'sh', '-n', path/'bin'/name)
     check_command(path, files)
     mock_cycle(files)
+    from wifi import exercise as wifi
+    wifi(files)
 
 
 def check_command(path, files):
@@ -97,7 +106,7 @@ def check_command(path, files):
 def mock_cycle(files):
     # Execute the shipped shell logic with simulated system paths and buses.
     for fault in ('ok', 'wrong-board', 'bad-wifi', 'unknown-bt', 'wrong-sdio',
-                  'no-beacons', 'bad-hci', 'stuck'):
+                  'link-failed', 'bad-hci', 'stuck'):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
             for name in ('tmp/air', 'etc', 'lib/firmware/rtl_bt', 'sys/class/bluetooth/hci0',
@@ -116,15 +125,14 @@ def mock_cycle(files):
                 target = p/'bin'/name
                 target.write_text('#!/bin/sh\n'+code+'\n')
                 target.chmod(0o700)
-            mock('radio-command', 'echo HWCONFIG bWifi=14 bBT='+('7' if fault == 'wrong-board' else '8'))
+            mock('radio-command', 'echo Boot flags unavailable; echo HWCONFIG bWifi=14 bBT='+('7' if fault == 'wrong-board' else '8'))
             mock('ip', 'exit 0')
             mock('debugfs', 'printf test')
             mock('sha256sum', 'if [ "$1" = -c ]; then exit '+('1' if fault == 'bad-wifi' else '0')+
                  '; fi; exec /usr/bin/sha256sum "$@"')
             mock('dmesg', 'echo "hci0: RTL: fw version 0x00010001"')
             mock('bt-info', 'echo bt-query >>trace; exit '+('1' if fault == 'bad-hci' else '0'))
-            mock('iw', '[ "$*" = "dev wlan0 scan passive" ] || exit 1\n'+
-                 ('exit 0' if fault == 'no-beacons' else 'echo "BSS PRIVATE"'))
+            mock('air-wifi', 'echo link >>trace; exit '+('1' if fault == 'link-failed' else '0'))
             mock('readlink', '''case "$2" in
                 */driver/module) echo $PWD/sys/module/rtw88_8723ds ;;
                 */hci0) echo /path/2024000.serial/serial0/hci0 ;;
@@ -139,15 +147,16 @@ def mock_cycle(files):
             mock('cat', '''if [ "$1" = "$state" ]; then
                 if grep -q stop "$state"; then
                     echo "stopped=1 power=$stuck wlan=0 bt=0 fault=0"
+                elif grep -q wifi "$state"; then echo "stopped=0 power=1 wlan=1 bt=0 fault=0"
                 else echo "stopped=0 power=0 wlan=0 bt=0 fault=0"; fi
             else exec /bin/cat "$@"; fi''')
             script = files['bin/air-cycle'].decode()
-            for prefix in ('/sys/', '/lib/firmware', '/etc/', '/tmp/air/', '/bin/radio-command', '/dev/mmcblk0p1'):
+            for prefix in ('/sys/', '/lib/firmware', '/etc/', '/tmp/air/', '/bin/radio-command', '/bin/air-wifi', '/dev/mmcblk0p1'):
                 script = script.replace(prefix, tmp+prefix)
             state = p/'sys/bus/platform/devices/radio-test/cycle'
             result = sp.run(['bash', '-c', script], cwd=p, capture_output=True,
                             env=dict(os.environ, PATH=tmp+'/bin:/usr/bin:/bin',
-                                     state=str(state), stuck=str(int(fault == 'stuck'))))
+                                     state=str(state), SSH_ORIGINAL_COMMAND='link', stuck=str(int(fault == 'stuck'))))
             assert (result.returncode == 0) == (fault == 'ok'), (fault, result.stdout, result.stderr)
             assert b'PRIVATE' not in result.stdout+result.stderr
             if fault in ('wrong-board', 'bad-wifi'):
@@ -159,5 +168,5 @@ def mock_cycle(files):
                     assert 'hci_uart' not in trace and 'bt-query' not in trace
                 if fault == 'wrong-sdio':
                     assert 'rtw88_8723ds.ko' not in trace
-                if fault in ('ok', 'no-beacons'):
+                if fault in ('ok', 'link-failed'):
                     assert 'bt-query' in trace
