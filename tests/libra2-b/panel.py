@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for key, code in [('pageup', 193), ('pagedown', 194)]:
             assert ui['/gpio-keys/key-'+key]['linux,code'] == struct.pack('>I', code)
     for name in ['pmic@62', 'pmic@32', 'regulator-epd-in', 'regulator-light']:
-        if power and name == 'pmic@32':
+        if (power or mode == 'ui') and name == 'pmic@32':
             assert not any(n.endswith('/'+name) for n in nodes)
             continue
         assert next(v for n, v in nodes.items() if n.endswith('/'+name))['status'] == b'disabled\0'
@@ -117,7 +117,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert ('inkhub,ram-ui' in epdc) == (mode != 'panel')
     if mode == 'ui':
         from ui import exercise
-        assert 'bin/ui-start' in files
+        bus = next(n for n in nodes if n.endswith('/i2c@21a8000'))
+        assert nodes[bus]['status'] == b'okay\0'
+        assert not any(n.startswith(bus+'/') for n in nodes)
+        assert b'inkhub-light' not in files['bin/ui-start']
+        command = files['bin/touch-command']
+        assert command.index(b'radio-check power') < command.index(b'insmod /i2c-imx.ko')
+        assert command.index(b'ricoh-read clock') < command.index(b'insmod /libra_panel.ko')
+        assert 'bin/ricoh-read' in files and 'bin/radio-check' in files
         assert hashlib.sha256(files['usr/bin/libra2-launcher2']).hexdigest() == (
             '88798623a5542d9618bf5010236a3d2b70c54e799e0d285905bd10ba6fbad612')
         exercise(path, image[start:start+r], *sys.argv[3:])

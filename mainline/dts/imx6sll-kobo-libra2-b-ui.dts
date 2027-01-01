@@ -24,3 +24,9 @@
 		MX6SLL_PAD_KEY_COL5__GPIO4_IO02 0x17059
 	>;
 };
+
+/* Read the RTC only after the signed gates. Never probe the MFD. */
+&i2c3 {
+	status = "okay";
+	/delete-node/ pmic@32;
+};

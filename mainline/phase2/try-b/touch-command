@@ -56,6 +56,12 @@ if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
         echo 'INIT and full GC16 complete, panel power off'
         exit
     fi
+    if [ "$SSH_ORIGINAL_COMMAND" = ui ]; then
+        {
+            dd if=/dev/mmcblk0 bs=512 skip=1024 count=2 2>/dev/null
+            dd if=/dev/mmcblk0 bs=512 skip=1286 count=250 2>/dev/null
+        } | radio-check power
+    fi
     mkdir /tmp/power-attempt
     dd if=/dev/mmcblk0 bs=512 skip=1024 count=2 of=/lib/firmware/b-hw 2>/dev/null
     dd if=/dev/mmcblk0 bs=512 skip=14335 count=20481 of=/lib/firmware/b-wave 2>/dev/null
@@ -66,6 +72,15 @@ if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
 fi
 if [ ! -d /sys/module/i2c_imx ]; then
     busybox insmod /i2c-imx.ko
+fi
+if [ "$SSH_ORIGINAL_COMMAND" = ui ]; then
+    case "$(readlink -f /sys/bus/i2c/devices/i2c-2)" in
+        */21a8000.i2c/i2c-2) ;;
+        *) echo 'Unexpected I2C3 path'; exit 1 ;;
+    esac
+    [ ! -e /sys/bus/i2c/devices/2-0032 ]
+    [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+    busybox timeout 6 /bin/ricoh-read clock
 fi
 if [ "$SSH_ORIGINAL_COMMAND" = power ]; then
     busybox insmod /libra_panel.ko

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 // RC5T619 bank 0 only. See rn5t618_power.c, rtc-rc5t619.c and
 // Kobo ricoh619_battery.h. No device scan, register data writes or bank switch.
+#define _TIME_BITS 64
+#define _FILE_OFFSET_BITS 64
+#include <string.h>
+#include <time.h>
 #include <fcntl.h>
 #include <linux/i2c.h>
 #include <linux/i2c-dev.h>
@@ -11,9 +15,8 @@
 
 static int fd;
 
-static int sample(unsigned char reg, int len)
+static void read_block(unsigned char reg, unsigned char *data, int len)
 {
-	unsigned char data[2];
 	struct i2c_msg msg[] = {
 		{ .addr = 0x32, .len = 1, .buf = &reg },
 		{ .addr = 0x32, .flags = I2C_M_RD, .len = len, .buf = data }
@@ -24,6 +27,12 @@ static int sample(unsigned char reg, int len)
 		fprintf(stderr, "Ricoh read failed at 0x%02x\n", reg);
 		exit(1);
 	}
+}
+
+static int sample(unsigned char reg, int len)
+{
+	unsigned char data[2];
+	read_block(reg, data, len);
 	return len == 1 ? data[0] : data[0] * 256 + data[1];
 }
 
@@ -89,12 +98,66 @@ static int observe(void)
 	return (delta != 1 && delta != 2) || sample(0xff, 1) != 0;
 }
 
-int main(void)
+// rc5t619_rtc_read_time: reject PON and pre-2000 dates. UTC in RAM only.
+static time_t decode(const unsigned char *raw, int mode)
+{
+	int v[7];
+	for (int i = 0; i < 7; i++) {
+		int b = raw[i];
+		if (i == 5)
+			b &= 0x7f;
+		if (i == 2 && !(mode & 0x20))
+			b &= ~0x20;
+		if (b > 0x99 || (b & 15) > 9)
+			return -1;
+		v[i] = (b >> 4) * 10 + (b & 15);
+	}
+	if (!(raw[5] & 0x80) || v[3] > 6 || v[5] < 1 || v[5] > 12 ||
+	    v[0] > 59 || v[1] > 59 || v[2] > 23)
+		return -1;
+	if (!(mode & 0x20)) {
+		if (!v[2] || v[2] > 12)
+			return -1;
+		v[2] = v[2] % 12 + ((raw[2] & 0x20) ? 12 : 0);
+	}
+	struct tm tm = { .tm_year = v[6] + 100, .tm_mon = v[5] - 1, .tm_mday = v[4],
+			 .tm_hour = v[2], .tm_min = v[1], .tm_sec = v[0] };
+	time_t t = timegm(&tm);
+	return tm.tm_mday == v[4] && v[4] ? t : -1;
+}
+
+static int seed_clock(void)
+{
+	unsigned char raw[7];
+	if (sample(0xff, 1) || (sample(0xaf, 1) & 0x10))
+		return 1;
+	int mode = sample(0xae, 1);
+	read_block(0xa0, raw, sizeof(raw));
+	time_t first = decode(raw, mode);
+	usleep(1200000);
+	read_block(0xa0, raw, sizeof(raw));
+	time_t now = decode(raw, mode);
+	if (first < 0 || (now - first != 1 && now - first != 2) ||
+	    sample(0xae, 1) != mode || (sample(0xaf, 1) & 0x10) || sample(0xff, 1))
+		return 1;
+	if (clock_settime(CLOCK_REALTIME, &(struct timespec){ .tv_sec = now }))
+		return 1;
+	puts("RAM clock initialized from Ricoh RTC (UTC assumed)");
+	return 0;
+}
+
+int main(int argc, char **argv)
 {
 	fd = open("/dev/i2c-2", O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || ioctl(fd, I2C_SLAVE, 0x32) < 0) {
 		perror("Ricoh adapter");
 		return 1;
 	}
-	return observe();
+	if (argc == 2 && !strcmp(argv[1], "clock")) {
+		if (!seed_clock())
+			return 0;
+		fputs("RTC or bank check failed, UI stopped before panel start\n", stderr);
+		return 1;
+	}
+	return argc == 1 ? observe() : 1;
 }

@@ -88,14 +88,21 @@ for lib in ld-linux-armhf.so.3 libtomcrypt.so.1 libtommath.so.1 libz.so.1 libcry
     echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>spec
 done
 python3 "$out/mkcpio.py" from-spec spec -o "$out/base.cpio.gz"
+build_gate() {
+    "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
+        -I"$fdt" "$here/radio-check.c" "$fdt"/{fdt,fdt_ro}.c -o radio-check
+}
+build_ricoh() {
+    "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
+        "$here/ricoh-read.c" -o ricoh-read
+}
 if [ "${5:-}" = radio ] || [ "${5:-}" = air ] || [ "${5:-}" = power ] || [ "${5:-}" = handoff ]; then
     if [ "$5" != air ]; then
         grep -qx '# CONFIG_WLAN is not set' "$kernel/.config"
         grep -qx '# CONFIG_BT is not set' "$kernel/.config"
     fi
     fdt=$kernel/scripts/dtc/libfdt
-    "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
-        -I"$fdt" "$here/radio-check.c" "$fdt"/{fdt,fdt_ro}.c -o radio-check
+    build_gate
     cp "$fdt"/{fdt,fdt_ro}.c "$out/notices/"
     cp "$kernel/LICENSES/preferred/GPL-2.0" "$out/notices/kernel-GPL-2.0"
     sed 's@-c /bin/rescue@-c /bin/radio-command@' "$here/init" >radio-init
@@ -118,8 +125,7 @@ SPEC
     fi
     if [ "$5" = power ]; then
         sed -i 's@-c /bin/radio-command@-c /bin/power-command@' radio-init
-        "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
-            "$here/ricoh-read.c" -o ricoh-read
+        build_ricoh
         cat >>extra <<SPEC
 bin/power-command file mode=0755 src=$here/power-command
 bin/ricoh-read file mode=0755 src=ricoh-read
@@ -161,6 +167,9 @@ SPEC
         python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/panel.cpio.gz"
         if [ "$5" = ui ]; then
             cp "$dts/imx6sll-kobo-libra2-b-ui.dtb" "$out/"
+            grep -qx CONFIG_I2C_CHARDEV=y "$touch_tree/.config"
+            build_gate
+            build_ricoh
             bash "$here/launcher.sh" "$cache" "$out" "$repo"
             echo 'inkhub:x:1000:1000:InkHub:/tmp/inkhub:/bin/false' >>passwd
             echo 'inkhub:x:1000:' >>group
@@ -171,6 +180,8 @@ etc/group file src=group
 etc/libra2-linux-release file src=release
 usr/bin dir mode=0755
 usr/bin/libra2-launcher2 file mode=0755 src=launcher
+bin/radio-check file mode=0755 src=radio-check
+bin/ricoh-read file mode=0755 src=ricoh-read
 bin/ui-start file mode=0755 src=$here/ui-start
 SPEC
             python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/$5.cpio.gz"

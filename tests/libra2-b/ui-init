@@ -7,6 +7,10 @@ mount -t devtmpfs dev /dev
 mount -t tmpfs tmpfs /tmp
 for i in /mod*; do busybox insmod "$i"; done
 export LIBRA2_TOUCH_DEBUG=1
+if [ -e /vm-light ]; then
+    busybox chown 1000:1000 /dev/inkhub-light
+    export INKHUB_LIBRA_B_LIGHT=1
+fi
 ui-start /dev/input/event1
 sleep 8
 SSH_ORIGINAL_COMMAND=ui-status touch-command

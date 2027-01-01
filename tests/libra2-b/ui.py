@@ -39,6 +39,7 @@ def exercise(path, ram, kernel, module, launcher=None):
     sp.run(['fdtput', '-t', 's', dt, '/', 'model', 'Kobo Libra 2'], check=True)
     log = sp.check_output(vm+['-machine', 'virt', '-dtb', dt], timeout=120)
     print(log.decode(errors='replace'))
+    assert b'Page buttons available' in log
     assert log.count(b'UI FRAME dark=') >= 3
     assert b'Launcher running' in log and b'busy=0 stopped=1 fault=0' in log
     assert b'portrait 1264x1680' in log and b'touch axes x 0..1700 y 0..1300' in log
