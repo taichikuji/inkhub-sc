@@ -198,13 +198,22 @@ The driver snapshots 8-bit paints into 16 gray levels, merges pending requests a
 
 Bluetooth functionality, charging under cable, suspend/resume and the other runtime capabilities still require acceptance on the new build. Preserve the device-owned Bluetooth firmware using the existing recovery/backup mechanism.
 
-### Passive radio and PMIC checks
+### Radio and PMIC evidence
 
-Kobo's imx6sll-e70k14b00-base.dts routes four-bit SDIO through USDHC3 and Bluetooth through UART2 with RTS/CTS. The [passive comparator](../mainline/phase2/try-b/radio-check.c) follows the stock host markers and default pinctrl phandles, checks all 15 mux/pad tuples against B00 and the pinned imx6sll-pinfunc.h, and resolves GPIO controllers by address. UART2 is serial@2024000 in the pinned imx6sll.dtsi. Do not infer the address from the original board's comment about 021e8000. The independent Ricoh check compares only the three stock GPIO declarations. It cannot establish battery, charging or RTC operation.
+**Physical result.** On [8486346](https://github.com/taichikuji/inkhub-sc/commit/848634678bdb8bbcd38cc6c85c4dce855db721c4) Iván verified package integrity, RAM boot over USB and all four devices read-only. HWCONFIG reported `bWifi=14 bBT=8`. All seven comparisons matched on this E70K10B unit. They cover Kobo's shared control branch, USDHC3 SDIO, the common supply declaration, WiFi power/DIS/INT, Bluetooth DIS/INT, UART2 RTS/CTS and Ricoh IRQ/charge/battery-low. This confirms declarations only. Neither silicon IDs nor battery, charging, RTC or radio operation can be inferred from those matches.
 
-In arch/arm/mach-imx/ntx_hwconfig.h, bWifi and bBT are bytes 20 and 21. In imx_ntx_io.c, ntx_wifi_bt_power_init and _ntx_wifi_bt_power_ctrl use bWifi 11, 12 or 14 for the shared control branch. GPIO4_29 feeds both functions. WiFi uses GPIO5_0 and GPIO4_31, Bluetooth uses GPIO5_11 and GPIO5_8. The vendor raises the common enable before the individual lines, applies a 20 ms WiFi delay and changes card detection on the first user and last release. It drops the supply only after both users release it. The fixed regulator declares 3000000 µV and gpio-open-drain despite the vendor's 3V3 label. Neither is a measurement or permission to program a voltage. Verify polarity, off state, rail ownership, UART sleep mux and clock dependencies before any active DT. Do not assume a WiFi-only regulator consumer will protect Bluetooth.
+Kobo's imx6sll-e70k14b00-base.dts routes four-bit SDIO through USDHC3 and Bluetooth through UART2 with RTS/CTS. The [comparator](../mainline/phase2/try-b/radio-check.c) follows the stock host markers and default pinctrl phandles, checks all 15 mux/pad tuples against B00 and the pinned imx6sll-pinfunc.h, and resolves GPIO controllers by address. UART2 is serial@2024000 in the pinned imx6sll.dtsi. Do not infer the address from the original board's comment about 021e8000.
 
-The pinned rtw88 SDIO driver matches Realtek d723/d724 and requests rtw88/rtw8723d_fw.bin. H5 serdev matches realtek,rtl8723ds-bt. btrtl identifies the controller and may request rtl_bt/rtl8723ds_fw.bin and rtl_bt/rtl8723ds_config.bin. Use the existing device-owned firmware allowlist before any future load. Neither the HWCONFIG branch nor a DTS match proves silicon ID, antenna count or firmware compatibility. ARM objects compile separately. No enumeration, transmission, pairing or power transition is part of this checkpoint.
+In arch/arm/mach-imx/ntx_hwconfig.h, bWifi and bBT are bytes 20 and 21. In imx_ntx_io.c, ntx_wifi_bt_power_init and _ntx_wifi_bt_power_ctrl use bWifi 11, 12 or 14 for the shared control branch. GPIO4_29 feeds both functions. WiFi uses GPIO5_0 and GPIO4_31, Bluetooth uses GPIO5_11 and GPIO5_8. The vendor raises the common enable before the individual lines, applies a 20 ms WiFi delay and changes card detection on the first user and last release. It drops the supply only after both users release it. The fixed regulator declares 3000000 µV and gpio-open-drain despite the vendor's 3V3 label. The vendor control path uses wifipwr-gpio as a digital output. No measured voltage or programmable setpoint follows from those declarations.
+
+### Radio RAM trial
+
+The [air DT](../mainline/dts/imx6sll-kobo-libra2-b-air.dts) starts with both hosts disabled. The [forced SSH command](../mainline/phase2/try-b/air/command) runs a single [cycle](../mainline/phase2/try-b/air/cycle). It reuses the RAM, RO, USB and B identity gates and the signed unit, HWCONFIG and DT windows. All seven comparisons and the exact 14/8 codes must pass. No stock partition is mounted. There is no module autoload, launcher, installer, writable USB storage or powered light path.
+
+* WiFi requires the [pinned linux-firmware binary and license](../mainline/phase2/firmware.lock). Verify both at build time and in RAM. Accept only the pinned driver's SDIO IDs 024c:d723 or 024c:d724 on USDHC3 before binding rtw88_8723ds. Require wlan0 under that function. Request a passive scan with iw and retain only whether any beacons were observed. No association, DHCP, credentials, SSIDs or peer addresses are needed.
+* Bluetooth uses read-only debugfs (e2fsprogs, without -w) against the protected p1 block device for only /lib/firmware/rtlbt/rtl8723d_fw and rtl8723d_config. Check each size and SHA-256 against the [existing allowlist](../installer/harvest-bt-firmware.sh) before loading H5. Neither blob ships with the bundle. An unknown pair blocks Bluetooth and leaves the WiFi check available. The approved 33-byte config specifies 1,500,000 baud and flow control off. The pinned hci_h5 driver owns BT_DIS during H5 startup (115200, even parity, 100 ms low and 500 ms wake delay). btrtl identifies the controller and selects the UART settings and firmware. Require its post-download local version response and a successful [management Read Controller Information](../mainline/phase2/try-b/air/bt-info.c) for Realtek, HCI 4.2, BR/EDR and LE. Only controller readiness is tested. No discovery, pairing, audio or Bluetooth RF link is exercised.
+* The [RAM-only driver](../mainline/phase2/try-b/air/libra_air.c) owns the shared enable independently of MMC runtime PM. It starts with all controls low and interrupt lines as inputs. It enables WiFi after the common rail, waits 20 ms, then enables only the fixed MMC1 host through a kernel OF changeset. SDIO is non-removable with no 1.8 V switch, memory-card probe or cap-power-off-card. UART2 is enabled only in the second phase. No arbitrary DT, GPIO or voltage writes are exposed. Unlike a full suspend-capable port, this cycle does not support independent power policies.
+* Shutdown removes the UART client and reclaims BT_DIS low, removes SDIO while still powered, lowers WiFi DIS, selects the B00 idle pads and drops the common enable last. These host removals allow driver teardown before loss of communication. The shell cleanup, delayed kernel work at 60 seconds and reboot notifier cover different exit paths. The deadline is a software safeguard, not a hardware watchdog. Verify all digital readbacks and the return to Nickel. Physical supply behavior, radio coexistence under load and connectivity remain unconfirmed.
 
 ## Implementation and delivery requirements
 
@@ -216,7 +225,7 @@ Maintain the existing supported BD71828/AW99703/JD9930 hardware configuration an
 - [Kernel config](../mainline/config/libra2.fragment)
 - [Launcher sysfs access](../mainline/src/libra2-launcher2/libra2-ui/src/sysfs.rs)
 
-Build on Linux with ARM hard-float GCC 14, binutils, bc, flex, bison, m4, dtc, libssl-dev, make, xz, dpkg-deb, Python 3, OpenSSH and curl. Use fresh output directories. The scripts use the pinned Git archive, its embedded commit, the project patch series except 0062 (references the suspend-only gSleep_Mode_Suspend from gpio_keys_shutdown), and SHA-256 locked Debian armhf packages. The original build retains 0062. The USB kernel keeps the boot clock and omits suspend, mass storage, graphics and radios. Its two board DTBs are compared offline. Only B is bundled.
+Build on Linux with ARM hard-float GCC 14, binutils, bc, flex, bison, m4, dtc, libssl-dev, make, xz, dpkg-deb, Python 3, OpenSSH and curl. Use fresh output directories. The scripts use the pinned Git archive, its embedded commit, the project patch series except 0062 (references the suspend-only gSleep_Mode_Suspend from gpio_keys_shutdown), and SHA-256 locked Debian armhf packages. The original build retains 0062. The base USB kernel keeps the boot clock and omits suspend, mass storage, graphics and radios. Its two board DTBs are compared offline. Only B is bundled.
 
 ```sh
 pin=$(awk '$1=="kernel" {print $2}' mainline/sources.lock)
@@ -226,12 +235,13 @@ cp -a /tmp/ink-kernel /tmp/ink-touch
 bash mainline/phase2/try-b/touch-kernel.sh /tmp/ink-touch
 bash mainline/phase2/try-b/panel/configure.sh /tmp/ink-touch
 mkdir /tmp/ink-debs
-bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-radio /tmp/ink-debs "" radio
-# ROOT is the armhf sysroot for qemu-arm.
-python3 -B tests/libra2-b/panel.py /tmp/libra2-b-radio ROOT
-# Compile-only on a separate tree. Do not package this tree.
 cp -a /tmp/ink-kernel /tmp/ink-radio-build
 bash mainline/phase2/try-b/radio-build.sh /tmp/ink-radio-build
+bash mainline/phase2/try-b/bundle.sh /tmp/ink-radio-build /tmp/libra2-b-air /tmp/ink-debs "" air
+# ROOT is the armhf sysroot for qemu-arm. Include mke2fs on PATH.
+python3 -B tests/libra2-b/panel.py /tmp/libra2-b-air ROOT
+python3 -B tests/libra2-b/air-power.py
+cc -Wall -Werror tests/libra2-b/bt-info.c -o /tmp/bt-info-test && /tmp/bt-info-test
 cc -Wall -Wextra -Werror -I/tmp/ink-touch/drivers/gpu/drm/mxc-epdc tests/libra2-b/refresh.c -o /tmp/refresh-test && /tmp/refresh-test
 cc -Wall -Wextra -Werror tests/libra2-b/panel.c -o /tmp/panel-test && /tmp/panel-test
 rustc --edition 2021 --test mainline/src/libra2-launcher2/libra2-launcher/src/libra_b_light.rs -o /tmp/latch-test && /tmp/latch-test
@@ -240,9 +250,9 @@ python3 tests/libra2-b/boot.py
 python3 tests/libra2-b/probe.py
 ```
 
-The passive bundle uses the base kernel and B DTB. It does not need the optional touch and panel builds. The signed fixture tests exercise the ARM parser with altered identities, supply references, hosts, pads and GPIOs. The light fixture runs on the build host only.
+The air bundle uses a separate B kernel, [additional locked armhf tools](../mainline/phase2/try-b/air.lock) and Debian common licenses. Skip the optional touch and panel builds for this trial. Signed fixtures, a disposable ext4 image and simulated controller responses check packaging, firmware handling and error paths. The light fixture runs on the build host only.
 
-For a separate UI-only regression bundle use `bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-ui /tmp/ink-debs /tmp/ink-touch ui`. This requires gh, e2fsprogs and access to upstream assets. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets and extracts the upstream launcher and metadata with read-only debugfs. The upstream partition image stays on the build host. The UI-only package also supports the touch and synthetic stock test suites. The radio package accepts only radio mode.
+For a separate UI-only regression bundle use `bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-ui /tmp/ink-debs /tmp/ink-touch ui`. This requires gh, e2fsprogs and access to upstream assets. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets and extracts the upstream launcher and metadata with read-only debugfs. The upstream partition image stays on the build host. The UI-only package also supports the touch and synthetic stock test suites. The air package accepts only air mode.
 
 To test the prepared UI filesystem in QEMU use the extracted Debian armmp kernel tree ARMROOT and matching configured headers HEADERS. The test substitutes a guest init, synthetic Elan and a frame counter for the hardware callback, simulated keys and a percentage sink for the light. It exercises the packaged launcher, RAM framebuffer, touch navigation and stop command. The VM cannot verify the Kobo bootloader, physical orientation, PG or optical quality.
 
@@ -275,7 +285,7 @@ Iván validated [25862eb](https://github.com/taichikuji/inkhub-sc/commit/25862eb
 
 #### Owner procedure (macOS or Linux)
 
-Use the new bundle in a fresh private directory. **With a signed record skip directly to [Passive radio Try](#passive-radio-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
+Use the new bundle in a fresh private directory. **With a signed record skip directly to [Radio Try](#radio-try-with-an-existing-signed-record). With verified archives but no record use [one-time registration](#one-time-registration).** Charge in Nickel first. Use a direct data cable, no hub. Check for conflicting routes to 192.168.2.0/24. Use Python 3 and OpenSSH with ssh-keygen -Y support. boot-ram.sh finds fastboot on PATH or in `~/Documents/projects/inkhub-testing/platform-tools`. Reuse the portable tools. Check the package digest against the handoff before extraction. Stop at any unexpected result. Do not use the installed-root ramboot tool, installer, bootenv changes or flash commands.
 
 ```sh
 umask 077
@@ -373,20 +383,20 @@ Registration reads and verifies both complete archives once, refuses shared file
 
 Unmount both archives after registration. Subsequent Try preparation needs only the public key and record. A failed signature, wrong owner, missing record or changed calibration blocks use. Investigate changes before registering a newly verified pair in a new file. Registration never replaces a record or changes the original archives. On macOS Iván validated registration and generated the 6,561,792-byte touch image on 96269a0 with the encrypted copy unmounted. No Kobo boot was needed. Physical operations require separate explicit SSH commands.
 
-#### Passive radio Try with an existing signed record
+#### Radio Try with an existing signed record
 
-Use a charged reader, a direct USB cable and room temperature (15–30 °C). Leave the archives offline. Use the existing owner key and private record. Only radio.img is needed. Stop at any unexpected result.
+Use a charged reader, a direct USB cable and room temperature (15–30 °C). Leave the archives offline. Use the existing owner key and private record. Only air.img is needed. Stop at any unexpected result.
 
 ```sh
 cd ~/Documents/projects/inkhub-testing
 umask 077
-shasum -a 256 libra2-b-radio.tar.gz    # compare with the handoff before extraction
-tar -xzf libra2-b-radio.tar.gz
-cd libra2-b-radio
+shasum -a 256 libra2-b-air.tar.gz    # compare with the handoff before extraction
+tar -xzf libra2-b-air.tar.gz
+cd libra2-b-air
 shasum -a 256 -c SHA256SUMS
 KEY=../libra2-b-checkpoint/owner
 RECORD="$HOME/.inkhub/libra2-b.json"
-sh prepare.sh "$KEY.pub" radio "$RECORD" && sh boot-ram.sh radio
+sh prepare.sh "$KEY.pub" air "$RECORD" && sh boot-ram.sh air
 ```
 
 Follow the five [fastboot steps](#physical-usb-result-and-entry-sequence) in English. Use the [temporary IP and SSH host-key procedure](#owner-procedure-macos-or-linux). The screen should remain unchanged.
@@ -396,14 +406,20 @@ kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=./try.hosts -i "$KEY
 kobo status
 ```
 
-Require configured UDC and four ro=1 flags. Run only the passive comparison, then reboot even if it reports an unconfirmed field.
+Require configured UDC and four ro=1 flags. Use a location with an existing 2.4 GHz access point in range. No password is needed. This is a powered radio test. Run once and leave USB connected.
 
 ```sh
-kobo radio-check
+kobo radios
+```
+
+The expected report confirms WiFi beacon reception, the Bluetooth firmware response and controller capabilities, both interfaces present, `stopped=1 power=0 wlan=0 bt=0 fault=0` and `Cycle result 0`. No beacons leaves reception unconfirmed but permits the Bluetooth phase after a successful scan. An unexpected bus, driver or hardware error stops progression. Never retry a failed cycle. If interrupted, restore the temporary ECM address and use only the saved report. Reboot after success or failure. Prioritize reboot on any incomplete power-down.
+
+```sh
+kobo radio-result   # optional, cached only
 kobo reboot
 ```
 
-The [forced command](../mainline/phase2/try-b/radio-command) rechecks RAM, identity and RO gates, then verifies the unit, HWCONFIG and stock DT windows against the existing signed hashes in RAM. No partitions are mounted or exported. The image has no radio firmware, loadable modules, launcher or light command. An unconfirmed field stops acceptance. Share only the two HWCONFIG codes and comparison lines. Keep local files private and remove the temporary ECM address as above.
+Share the short report and whether Nickel returned normally. The USB logs may contain identifiers and must stay private. Remove the temporary ECM address as above.
 
 #### Panel Try for regression diagnosis only
 

@@ -1,0 +1,48 @@
+# Sourced only by bundle.sh in its private working directory.
+grep -qx CONFIG_OF_DYNAMIC=y "$kernel/.config"
+grep -qx CONFIG_RTW88_8723DS=m "$kernel/.config"
+grep -qx CONFIG_BT_HCIUART=m "$kernel/.config"
+cp "$here/air.lock" "$here/../firmware.lock" "$out/"
+cp /usr/share/common-licenses/{GPL-2,LGPL-2.1} "$out/notices/"
+"${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
+    "$here/air/bt-info.c" -o bt-info
+sed -i 's@-c /bin/radio-command@-c /bin/air-command@' radio-init
+grep -q ' -c /bin/air-command$' radio-init
+printf 'etc\nlib\n' >>dirs
+cat >>extra <<SPEC
+bin/air-command file mode=0755 src=$here/air/command
+bin/air-cycle file mode=0755 src=$here/air/cycle
+bin/bt-info file mode=0755 src=bt-info
+bin/iw file mode=0755 src=root/usr/sbin/iw
+bin/debugfs file mode=0755 src=root/usr/sbin/debugfs
+etc/bt.allow file mode=0400 src=bt.allow
+etc/wifi.sha256 file mode=0400 src=wifi.sha256
+lib/firmware dir mode=0700
+lib/firmware/rtw88 dir mode=0700
+lib/firmware/rtl_bt dir mode=0700
+SPEC
+for lib in libblkid.so.1 libuuid.so.1 libcom_err.so.2 libe2p.so.2 libext2fs.so.2 libss.so.2 libnl-3.so.200 libnl-genl-3.so.200; do
+    echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>extra
+done
+# Use the installer's reviewed pair list, never the installer itself.
+awk '/^BT_(FW|CONFIG)_KNOWN_GOOD="/ { allow=1; next }
+     /^"/ { allow=0 }
+     allow && length($1)==64 && $3 ~ /^rtl8723d_(fw|config)$/ { print $1,$2,$3 }' \
+    "$repo/installer/harvest-bt-firmware.sh" >bt.allow
+grep -q ' rtl8723d_fw$' bt.allow
+grep -q ' rtl8723d_config$' bt.allow
+while read -r sha name url; do
+    src=$cache/${name##*/}
+    [ -f "$src" ] || curl -fsSL "$url" -o "$src"
+    echo "$sha  $src" | sha256sum -c -
+    echo "lib/firmware/$name file mode=0400 src=$src" >>extra
+    echo "$sha  /lib/firmware/$name" >>wifi.sha256
+    if [[ $name == *.txt ]]; then cp "$src" "$out/notices/"; fi
+done < <(grep '  rtw88/' "$out/firmware.lock")
+grep -q '/rtw8723d_fw.bin$' wifi.sha256
+grep -q '/LICENCE.rtlwifi_firmware.txt$' wifi.sha256
+for obj in drivers/net/wireless/realtek/rtw88/rtw88_{core,sdio,8723x,8723d,8723ds} \
+           lib/crc/crc-ccitt drivers/bluetooth/{btrtl,hci_uart} libra-air/libra_air; do
+    "${CROSS_COMPILE:-arm-linux-gnueabihf-}strip" --strip-debug "$kernel/$obj.ko" -o "${obj##*/}.ko"
+    echo "${obj##*/}.ko file mode=0400 src=${obj##*/}.ko" >>extra
+done

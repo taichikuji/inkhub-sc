@@ -2,6 +2,7 @@
 # Run in the verified bundle directory with ONE local Ed25519 public key.
 set -eu
 if [ -f radio.cpio.gz ]; then [ "${2:-}" = radio ] || exit 2; fi
+if [ -f air.cpio.gz ]; then [ "${2:-}" = air ] || exit 2; fi
 umask 077
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -15,10 +16,12 @@ dtb=imx6sll-kobo-libra2-b.dtb
 : >"$work/extra"
 case "${2:-try}" in
     try) ;;
-    touch|panel|ui|radio)
+    touch|panel|ui|radio|air)
         test "$#" -eq 3
         python3 -B profile_b.py load "$3" "$work/key" "$work"
-        if [ "$2" != radio ]; then
+        if [ "$2" = air ]; then
+            dtb=imx6sll-kobo-libra2-b-air.dtb
+        elif [ "$2" != radio ]; then
             kernel=zImage.touch
             dtb=imx6sll-kobo-libra2-b-$2.dtb
         fi

@@ -1,5 +1,5 @@
 #!/bin/bash
-# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio]
+# bash bundle.sh KERNEL_TREE NEW_OUTPUT_DIR [cached .deb directory] [prepared touch tree] [panel|ui|radio|air]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -9,7 +9,7 @@ out=$(realpath "$2")
 touch_tree=
 if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
 case "${5:-}" in
-    radio) test -z "$touch_tree" ;;
+    radio|air) test -z "$touch_tree" ;;
     ""|panel|ui) ;;
     *) echo 'Unknown or retired Try mode' >&2; exit 2 ;;
 esac
@@ -17,17 +17,23 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cache=${3:-$work}
 mkdir "$out/notices"
+locks=("$here/armhf.lock")
+board=imx6sll-kobo-libra2-b
+if [ "${5:-}" = air ]; then
+    locks+=("$here/air.lock")
+    board=$board-air
+fi
 while read -r sha name url; do
     deb=$cache/$name.deb
     [ -f "$deb" ] || curl -fsSL "$url" -o "$deb"
     echo "$sha  $deb" | sha256sum -c -
     dpkg-deb -x "$deb" "$work/root"
     cp "$work/root/usr/share/doc/$name/copyright" "$out/notices/$name"
-done < "$here/armhf.lock"
+done < <(cat "${locks[@]}")
 cp "$repo/mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs" "$out/"
 sed '/^#\[path = /d' "$repo/tools/libra2-b-light.rs" >"$out/libra2-b-light.rs"
 cp "$repo"/{NOTICE,LICENSE} "$here"/{armhf.lock,prepare.sh,stock.py,profile_b.py,inspect_stock.py,boot-ram.sh} "$repo"/tools/mk{bootimg,cpio}.py "$out/"
-cp "$kernel/arch/arm/boot/zImage" "$kernel/arch/arm/boot/dts/nxp/imx/imx6sll-kobo-libra2-b.dtb" "$out/"
+cp "$kernel/arch/arm/boot/zImage" "$kernel/arch/arm/boot/dts/nxp/imx/${board}.dtb" "$out/"
 cp "$kernel/.config" "$out/kernel.config"
 cp "$repo/mainline/phase2/"{backup,fastboot}.conf "$out/"
 cd "$work"
@@ -77,9 +83,11 @@ for lib in ld-linux-armhf.so.3 libtomcrypt.so.1 libtommath.so.1 libz.so.1 libcry
     echo "lib/$lib file mode=0755 src=root/usr/lib/arm-linux-gnueabihf/$lib" >>spec
 done
 python3 "$out/mkcpio.py" from-spec spec -o "$out/base.cpio.gz"
-if [ "${5:-}" = radio ]; then
-    grep -qx '# CONFIG_WLAN is not set' "$kernel/.config"
-    grep -qx '# CONFIG_BT is not set' "$kernel/.config"
+if [ "${5:-}" = radio ] || [ "${5:-}" = air ]; then
+    if [ "$5" = radio ]; then
+        grep -qx '# CONFIG_WLAN is not set' "$kernel/.config"
+        grep -qx '# CONFIG_BT is not set' "$kernel/.config"
+    fi
     fdt=$kernel/scripts/dtc/libfdt
     "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
         -I"$fdt" "$here/radio-check.c" "$fdt"/{fdt,fdt_ro}.c -o radio-check
@@ -93,7 +101,8 @@ init file mode=0755 src=radio-init
 bin/radio-command file mode=0755 src=$here/radio-command
 bin/radio-check file mode=0755 src=radio-check
 SPEC
-    python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/radio.cpio.gz"
+    if [ "$5" = air ]; then . "$here/air/pack.sh"; fi
+    python3 "$out/mkcpio.py" from-spec extra --provided dirs -o "$out/$5.cpio.gz"
 elif [ -n "$touch_tree" ]; then
     grep -qx CONFIG_I2C_IMX=m "$touch_tree/.config"
     cp "$touch_tree/arch/arm/boot/zImage" "$out/zImage.touch"

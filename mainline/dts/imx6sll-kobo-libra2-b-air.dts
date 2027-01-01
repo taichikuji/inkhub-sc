@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0
+// Passive at boot. Kobo imx6sll-e70k14b00-base.dts, default groups
+// checked against the signed E70K10B slot. No regulator voltage programming.
+#include "imx6sll-kobo-libra2-b.dts"
+
+/ {
+	radio-test {
+		compatible = "inkhub,libra2-b-air";
+		pinctrl-names = "default", "off";
+		pinctrl-0 = <&radio_ctrl>;
+		pinctrl-1 = <&radio_ctrl &sd3_idle &uart2_idle>;
+		power-gpios = <&gpio4 29 GPIO_ACTIVE_HIGH>;
+		wlan-gpios = <&gpio5 0 GPIO_ACTIVE_HIGH>;
+		wlan-int-gpios = <&gpio4 31 GPIO_ACTIVE_HIGH>;
+		bt-gpios = <&gpio5 11 GPIO_ACTIVE_HIGH>;
+		bt-int-gpios = <&gpio5 8 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&iomuxc {
+	radio_ctrl: radio-ctrl-grp {
+		fsl,pins = <
+			MX6SLL_PAD_SD2_DATA7__GPIO5_IO00 0x10059
+			MX6SLL_PAD_SD2_DATA5__GPIO4_IO31 0x10059
+			MX6SLL_PAD_SD2_DATA6__GPIO4_IO29 0x10059
+			MX6SLL_PAD_SD1_DATA0__GPIO5_IO11 0x10059
+			MX6SLL_PAD_SD1_DATA1__GPIO5_IO08 0x10059
+		>;
+	};
+	sd3_radio: sd3-radio-grp {
+		fsl,pins = <
+			MX6SLL_PAD_SD3_CMD__SD3_CMD 0x11059
+			MX6SLL_PAD_SD3_CLK__SD3_CLK 0x11059
+			MX6SLL_PAD_SD3_DATA0__SD3_DATA0 0x11059
+			MX6SLL_PAD_SD3_DATA1__SD3_DATA1 0x11059
+			MX6SLL_PAD_SD3_DATA2__SD3_DATA2 0x11059
+			MX6SLL_PAD_SD3_DATA3__SD3_DATA3 0x11059
+		>;
+	};
+	sd3_idle: sd3-idle-grp {
+		fsl,pins = <
+			MX6SLL_PAD_SD3_CMD__GPIO5_IO21 0x100c1
+			MX6SLL_PAD_SD3_CLK__GPIO5_IO18 0x100c1
+			MX6SLL_PAD_SD3_DATA0__GPIO5_IO19 0x100c1
+			MX6SLL_PAD_SD3_DATA1__GPIO5_IO20 0x100c1
+			MX6SLL_PAD_SD3_DATA2__GPIO5_IO16 0x100c1
+			MX6SLL_PAD_SD3_DATA3__GPIO5_IO17 0x100c1
+		>;
+	};
+	uart2_radio: uart2-radio-grp {
+		fsl,pins = <
+			MX6SLL_PAD_LCD_ENABLE__UART2_DCE_RX 0x1b0b1
+			MX6SLL_PAD_LCD_HSYNC__UART2_DCE_TX 0x1b0b1
+			MX6SLL_PAD_LCD_VSYNC__UART2_DCE_RTS 0x1b0b1
+			MX6SLL_PAD_LCD_RESET__UART2_DCE_CTS 0x1b0b1
+		>;
+	};
+	uart2_idle: uart2-idle-grp {
+		fsl,pins = <
+			MX6SLL_PAD_LCD_ENABLE__GPIO2_IO16 0x10059
+			MX6SLL_PAD_LCD_HSYNC__GPIO2_IO17 0x10059
+			MX6SLL_PAD_LCD_VSYNC__GPIO2_IO18 0x10059
+			MX6SLL_PAD_LCD_RESET__GPIO2_IO19 0x10059
+		>;
+	};
+};
+
+&usdhc3 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sd3_radio>;
+	pinctrl-1 = <&sd3_idle>;
+	non-removable;
+	no-1-8-v;
+	no-mmc;
+	no-sd;
+	status = "disabled";
+};
+
+&uart2 {
+	pinctrl-names = "default", "idle", "sleep";
+	pinctrl-0 = <&uart2_radio>;
+	pinctrl-1 = <&uart2_idle>;
+	pinctrl-2 = <&uart2_idle>;
+	uart-has-rtscts;
+	status = "disabled";
+
+	bluetooth {
+		compatible = "realtek,rtl8723ds-bt";
+		enable-gpios = <&gpio5 11 GPIO_ACTIVE_HIGH>;
+		host-wake-gpios = <&gpio5 8 GPIO_ACTIVE_HIGH>;
+	};
+};

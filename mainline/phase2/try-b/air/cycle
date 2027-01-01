@@ -1,0 +1,111 @@
+#!/bin/sh
+# One-shot. Run only through the air command in the signed RAM Try.
+set -eu
+set -o pipefail
+state=/sys/bus/platform/devices/radio-test/cycle
+fw=/lib/firmware
+stage=identity
+cleanup() {
+    rc=$?
+    trap - EXIT
+    set +e
+    if [ "$rc" != 0 ]; then echo "Failed at $stage"; fi
+    if [ -e "$state" ]; then
+        if [ -e /sys/class/net/wlan0 ]; then ip link set wlan0 down; fi
+        echo stop >"$state" || rc=1
+        final=$(cat "$state")
+        echo "$final"
+        [ "$final" = 'stopped=1 power=0 wlan=0 bt=0 fault=0' ] || rc=1
+    fi
+    rm -f "$fw"/rtl_bt/*.bin
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' TERM INT
+SSH_ORIGINAL_COMMAND=radio-check /bin/radio-command >/tmp/air/profile
+grep -qx 'HWCONFIG bWifi=14 bBT=8' /tmp/air/profile
+echo 'Signed B profile and radio wiring OK'
+stage=wifi-firmware
+sha256sum -c /etc/wifi.sha256
+# Read exactly two known stock files via libext2fs, no mount or journal replay.
+# debugfs can return zero for a missing file. Size AND digest must match.
+stock_blob() {
+    file=$fw/rtl_bt/rtl8723ds_$1.bin
+    busybox timeout 5 debugfs -R "cat /lib/firmware/rtlbt/rtl8723d_$1" /dev/mmcblk0p1 2>/dev/null |
+        head -c 58809 >"$file" || return 1
+    sum=$(sha256sum "$file") || return 1
+    len=$(busybox stat -c %s "$file") || return 1
+    grep -Fxq "${sum%% *} $len rtl8723d_$1" /etc/bt.allow
+}
+bt=0
+if stock_blob fw && stock_blob config; then
+    echo 'BT firmware and UART config verified'
+    bt=1
+else
+    echo 'BT blocked: stock pair unavailable or outside allowlist'
+    rm -f "$fw"/rtl_bt/*.bin
+fi
+stage=modules
+for mod in rtw88_core rtw88_sdio rtw88_8723x rtw88_8723d; do
+    busybox insmod "/$mod.ko"
+done
+if [ "$bt" = 1 ]; then
+    for mod in crc-ccitt btrtl hci_uart; do busybox insmod "/$mod.ko"; done
+fi
+stage=controls
+busybox insmod /libra_air.ko
+[ "$(cat "$state")" = 'stopped=0 power=0 wlan=0 bt=0 fault=0' ]
+[ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+stage=sdio
+echo wifi >"$state"
+wait_for() {
+    n=0
+    while [ ! -e "$1" ]; do
+        [ "$n" -lt 50 ] || return 1
+        usleep 100000
+        n=$((n+1))
+    done
+}
+sd=/sys/bus/sdio/devices/mmc1:0001:1
+wait_for "$sd/device"
+case "$(readlink -f "$sd")" in */2198000.mmc/mmc_host/mmc1/mmc1:0001/mmc1:0001:1) ;; *) exit 1 ;; esac
+[ "$(cat "$sd/vendor")" = 0x024c ]
+id=$(cat "$sd/device")
+case "$id" in 0xd723|0xd724) ;; *) echo 'Unexpected SDIO device'; exit 1 ;; esac
+echo "SDIO 024c:$id"
+stage=rtw88
+busybox insmod /rtw88_8723ds.ko
+wait_for /sys/class/net/wlan0
+[ "$(readlink -f /sys/class/net/wlan0/device)" = "$(readlink -f "$sd")" ]
+[ "$(readlink -f "$sd/driver/module")" = /sys/module/rtw88_8723ds ]
+ip link set wlan0 up
+echo 'WiFi driver and interface up'
+stage=passive-scan
+# No SSIDs or probe requests. Reduce scan results before any logging.
+seen=$(busybox timeout 12 iw dev wlan0 scan passive |
+    busybox awk '/^BSS / {seen=1} END {print seen+0}')
+if [ "$seen" = 1 ]; then
+    echo 'WiFi beacons received'
+else
+    echo 'WiFi reception unconfirmed'
+fi
+if [ "$bt" = 0 ]; then stage=bt-firmware; exit 1; fi
+stage=uart-h5
+echo bt >"$state"
+wait_for /sys/class/bluetooth/hci0
+case "$(readlink -f /sys/class/bluetooth/hci0)" in */2024000.serial/*) ;; *) exit 1 ;; esac
+stage=bt-firmware-response
+# btrtl prints this only after the last fragment and READ_LOCAL_VERSION.
+n=0
+until dmesg | grep 'hci0: RTL: fw version 0x' >/dev/null; do
+    [ "$n" -lt 60 ] || exit 1
+    usleep 200000
+    n=$((n+1))
+done
+echo 'BT H5 firmware version response received'
+stage=bt-controller
+bt-info
+stage=coexistence
+[ -e /sys/class/net/wlan0 ] && [ -e /sys/class/bluetooth/hci0 ] || exit 1
+echo 'WiFi interface and Bluetooth controller present'
+if [ "$seen" != 1 ]; then stage=wifi-reception; exit 1; fi

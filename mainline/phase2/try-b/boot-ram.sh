@@ -2,7 +2,8 @@
 # Start this before connecting the powered-off reader. No fastboot writes.
 set -eu
 if [ -f radio.cpio.gz ]; then [ "${1:-}" = radio ] || exit 2; fi
-case "${1:-}" in system|personal|touch|panel|ui|radio|try) ;; *) exit 2 ;; esac
+if [ -f air.cpio.gz ]; then [ "${1:-}" = air ] || exit 2; fi
+case "${1:-}" in system|personal|touch|panel|ui|radio|air|try) ;; *) exit 2 ;; esac
 image=$1.img
 test -s "$image"
 PATH="$PATH:$HOME/Documents/projects/inkhub-testing/platform-tools"

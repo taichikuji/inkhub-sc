@@ -22,7 +22,8 @@ def stock(src):
 
 bundle = Path(sys.argv[1]).resolve()
 fixture = Path(__file__).with_name('stock-fixture.dts').read_text()
-radio = (bundle/'radio.cpio.gz').exists()
+air = (bundle/'air.cpio.gz').exists()
+radio = air or (bundle/'radio.cpio.gz').exists()
 if radio:
     fixture += Path(__file__).with_name('radio-fixture.dtsi').read_text()
 with tempfile.TemporaryDirectory() as tmp:
@@ -40,11 +41,11 @@ with tempfile.TemporaryDirectory() as tmp:
     rec.chmod(0o600)
     mode = 'panel'
     if radio:
-        mode = 'radio'
-        for other in ['dark', 'ui', 'touch', 'light', 'panel', 'system', 'personal', 'try']:
+        mode = 'air' if air else 'radio'
+        for other in ['radio' if air else 'air', 'dark', 'ui', 'touch', 'light', 'panel', 'system', 'personal', 'try']:
             for script in [['prepare.sh', 'owner.pub', other, 'record'], ['boot-ram.sh', other]]:
                 assert sp.run(['sh', *script], cwd=tmp).returncode == 2
-        assert sp.run(['sh', 'prepare.sh', 'owner.pub', 'radio', 'missing'], cwd=tmp,
+        assert sp.run(['sh', 'prepare.sh', 'owner.pub', mode, 'missing'], cwd=tmp,
                       capture_output=True).returncode != 0
     elif len(sys.argv) == 5:
         mode = 'ui'
@@ -73,6 +74,11 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in FIELDS - {'manifest'}:
         assert files['etc/'+name] == values[name].encode()
     assert 'libra_light.ko' not in files
+    if air:
+        from air import exercise
+        exercise(path, files, nodes, sys.argv[2], fixture, stock)
+        print('Air RAM image and gates OK:', len(image), 'bytes')
+        sys.exit(0)
     if radio:
         from radio import exercise
         exercise(path, files, nodes, sys.argv[2], fixture, stock)
