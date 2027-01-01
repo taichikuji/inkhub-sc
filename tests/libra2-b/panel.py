@@ -36,7 +36,14 @@ with tempfile.TemporaryDirectory() as tmp:
     rec.write_text(json.dumps([SCHEMA, values, sig.decode()]))
     rec.chmod(0o600)
     mode = 'panel'
-    if len(sys.argv) == 5:
+    if (bundle/'dark.cpio.gz').exists():
+        mode = 'dark'
+        for other in ['ui', 'touch', 'light', 'panel', 'system', 'personal', 'try']:
+            for script in [['prepare.sh', 'owner.pub', other, 'record'], ['boot-ram.sh', other]]:
+                assert sp.run(['sh', *script], cwd=tmp).returncode == 2
+        assert sp.run(['sh', 'prepare.sh', 'owner.pub', 'dark', 'missing'], cwd=tmp,
+                      capture_output=True).returncode != 0
+    elif len(sys.argv) == 5:
         mode = 'light' if (bundle/'light.cpio.gz').exists() else 'ui'
     cmd = ['sh', 'prepare.sh', './owner.pub', mode, 'record']
     sp.run(cmd, check=True, cwd=tmp)
@@ -49,13 +56,15 @@ with tempfile.TemporaryDirectory() as tmp:
     nodes = tree(image[dt:dt+d])
     epdc = next(v for n, v in nodes.items() if n.endswith('/epdc@20f4000'))
     assert epdc['compatible'] == b'inkhub,libra2-b-panel-test\0'
-    assert epdc['status'] == b'okay\0'
-    if mode == 'light':
+    assert epdc['status'] == (b'disabled\0' if mode == 'dark' else b'okay\0')
+    if mode in ('light', 'dark'):
         lm = next(v for n, v in nodes.items() if n.endswith('/backlight@36'))
-        assert lm['compatible'] == b'inkhub,libra2-b-light\0' and lm['status'] == b'okay\0'
+        assert lm['compatible'] == f'inkhub,libra2-b-{mode}\0'.encode() and lm['status'] == b'okay\0'
         assert lm['power-gpios'][4:] == struct.pack('>II', 13, 0)
         assert lm['enable-gpios'][4:] == struct.pack('>II', 10, 0)
-        assert nodes['/gpio-keys']['status'] == b'okay\0'
+        assert nodes['/gpio-keys']['status'] == (b'disabled\0' if mode == 'dark' else b'okay\0')
+        if mode == 'dark':
+            assert next(v for n,v in nodes.items() if n.endswith('/i2c@21a4000'))['status'] == b'disabled\0'
         assert {k for k in nodes if k.startswith('/gpio-keys/')} == {
             '/gpio-keys/key-pageup', '/gpio-keys/key-pagedown'}
         for key, code in [('pageup', 193), ('pagedown', 194)]:
@@ -74,7 +83,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'etc/export-mode' not in files and b'insmod' not in files['init']
     for name in FIELDS - {'manifest'}:
         assert files['etc/'+name] == values[name].encode()
-    for module in ['libra_panel.ko', 'i2c-imx.ko']:
+    if mode == 'dark':
+        for name in ['libra_panel.ko', 'bin/ui-start', 'bin/touch-events', 'usr/bin/libra2-launcher2']:
+            assert name not in files
+        assert b'dark-once' in files['bin/touch-command']
+        assert b'inkhub,libra2-b-dark' in files['libra_light.ko']
+    for module in ['libra_light.ko' if mode == 'dark' else 'libra_panel.ko', 'i2c-imx.ko']:
         assert b'depends=\0' in files[module] and b'vermagic=7.1.10 ' in files[module]
     arm = path/'check-stock'
     arm.write_bytes(files['bin/check-stock'])
@@ -84,7 +98,7 @@ with tempfile.TemporaryDirectory() as tmp:
         result = sp.run(['qemu-arm', '-L', sys.argv[2], arm], input=stock(fixture.replace(a, b)))
         assert result.returncode == (1 if a else 0)
     assert ('inkhub,ram-ui' in epdc) == (mode != 'panel')
-    if mode == 'light':
+    if mode in ('light', 'dark'):
         assert b'depends=\0' in files['libra_light.ko']
         for a, b in [('', ''), ('gpio2 10 0', 'gpio2 11 0'), ('gpio5 13 0', 'gpio5 13 1')]:
             result = sp.run(['qemu-arm', '-L', sys.argv[2], arm, 'light'],
@@ -92,7 +106,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result.returncode == (1 if a else 0)
         from light import check
         check(path, files['bin/light-table'])
-    if mode != 'panel':
+    if mode in ('ui', 'light'):
         from ui import exercise
         assert 'bin/ui-start' in files
         if mode == 'ui':

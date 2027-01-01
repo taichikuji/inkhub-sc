@@ -1,7 +1,8 @@
 #!/bin/sh
 # Start this before connecting the powered-off reader. No fastboot writes.
 set -eu
-case "${1:-}" in system|personal|touch|panel|ui|light|try) ;; *) exit 2 ;; esac
+if [ -f dark.cpio.gz ]; then [ "${1:-}" = dark ] || exit 2; fi
+case "${1:-}" in system|personal|touch|panel|ui|dark|try) ;; *) exit 2 ;; esac
 image=$1.img
 test -s "$image"
 PATH="$PATH:$HOME/Documents/projects/inkhub-testing/platform-tools"

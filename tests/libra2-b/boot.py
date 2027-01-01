@@ -10,19 +10,21 @@ with tempfile.TemporaryDirectory() as tmp:
     (path/'system.img').write_bytes(b'test')
     (path/'ui.img').write_bytes(b'test')
     (path/'light.img').write_bytes(b'test')
+    (path/'dark.img').write_bytes(b'test')
     fastboot = path/'fastboot'
     fastboot.write_text('''#!/bin/sh
 echo "$*" >>calls
 case "$*" in
     "getvar max-download-size") echo "max-download-size: $LIMIT" >&2 ;;
     devices) printf '%s\\n' "$DEVICES" ;;
-    "-s fixture boot system.img" | "-s fixture boot ui.img" | "-s fixture boot light.img") exit 0 ;;
+    "-s fixture boot system.img" | "-s fixture boot ui.img" | "-s fixture boot dark.img") exit 0 ;;
     *) exit 99 ;;
 esac
 ''')
     fastboot.chmod(0o700)
     for mode, devices, limit, ok in [
-        ('light', 'fixture fastboot', '0x19000000', True),
+        ('light', 'fixture fastboot', '0x19000000', False),
+        ('dark', 'fixture fastboot', '0x19000000', True),
         ('ui', 'fixture fastboot', '0x19000000', True),
         ('system', 'fixture fastboot', '0x19000000', True),
         ('system', 'fixture fastboot', '0x19000001', False),

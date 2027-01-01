@@ -2,14 +2,12 @@
 /* E70K10B. Kobo GPL drivers/video/backlight/lm3630a_bl.c
  * (Texas Instruments, 2012), chip_init and _lm3630a_set_FL.
  * TI SNVS974B tables 3-13,19-20. No default current or PWM. */
-struct point {
-	u8 a, b, ia, ib;
-};
-
 struct lamp {
 	struct gpio_desc *power, *enable;
 	struct regmap *map;
-	struct point last;
+	bool attempted;
+	unsigned int control, status, samples;
+	bool have_control, have_status;
 	bool on;
 	int fault;
 	const char *stage, *op;
@@ -29,8 +27,6 @@ static int reject(struct lamp *l, const char *stage, const char *op, int err,
 		l->expected = expected;
 		l->observed = observed;
 	}
-	pr_err("libra-light: bus=0 addr=0x36 stage=%s op=%s errno=%d reg=%d expected=%d observed=%d\n",
-	       stage, op, err, reg, expected, observed);
 	return l->fault;
 }
 
@@ -62,6 +58,10 @@ static int cut(struct lamp *l)
 	l->on = false;
 	pin(l, l->enable, "hwen-off", 0, false);
 	pin(l, l->power, "power-off", 0, false);
+	/* Never block on a console before cutting power. */
+	if (l->fault)
+		pr_err("libra-light: bus=0 addr=0x36 stage=%s op=%s errno=%d reg=%d expected=%d observed=%d\n",
+		       l->stage, l->op, l->fault, l->reg, l->expected, l->observed);
 	return l->fault;
 }
 
@@ -70,7 +70,18 @@ static int read_byte(struct lamp *l, const char *stage, u8 reg, int expected,
 {
 	int ret = regmap_read(l->map, reg, actual);
 
-	return ret ? reject(l, stage, "read", ret, reg, expected, -1) : 0;
+	if (ret)
+		return reject(l, stage, "read", ret, reg, expected, -1);
+	if (reg == 0) {
+		l->control = *actual;
+		l->have_control = true;
+	} else if (reg == 9) {
+		/* TI table 13: read clears flags only outside sleep. */
+		l->status = *actual;
+		l->have_status = true;
+		l->samples++;
+	}
+	return 0;
 }
 
 static int verify(struct lamp *l, const char *stage, u8 reg, u8 value)
@@ -98,7 +109,7 @@ static int put_checked(struct lamp *l, const char *stage, u8 reg, u8 value)
 	return verify(l, stage, reg, value);
 }
 
-static int wake(struct lamp *l)
+static int setup_asleep(struct lamp *l)
 {
 	l->on = true;
 	if (pin(l, l->power, "power-on", 1, true) ||
@@ -115,6 +126,7 @@ static int wake(struct lamp *l)
 	if (verify(l, "revision", 0x1f, 2) || verify(l, "reset", 0, 0xc0) ||
 	    verify(l, "reset", 1, 0x18) || verify(l, "reset", 2, 0x38) ||
 	    verify(l, "reset", 3, 0) || verify(l, "reset", 4, 0) ||
+	    verify(l, "interrupt-enable", 10, 0) ||
 	    verify(l, "reset-status", 9, 0))
 		return l->fault;
 	if (put_checked(l, "filter", 0x50, 3) || put_checked(l, "config", 1, 0x18) ||
@@ -124,66 +136,56 @@ static int wake(struct lamp *l)
 	return 0;
 }
 
-/* TI table 4: SLEEP_CMD is writable, SLEEP_STATUS is asynchronous.
- * Keep Kobo's initial 1-2 ms wait. Only the exact pending state on first
- * wake merits another read. Never retry a write, NACK or invalid state. */
-static int banks_off(struct lamp *l, bool waking)
+/* Match Kobo chip_init with both brightness codes held at reset zero.
+ * Selector zero is the vendor initialization code, NOT a zero-current
+ * guarantee. Never write a brightness register or change feedback/OVP
+ * from the values used by the stock driver. */
+static int dark_cycle(struct lamp *l)
 {
-	unsigned int value, i;
+	unsigned int a, ctrl, i;
 
-	if (send_byte(l, "banks-off", 0, 0))
-		return l->fault;
-	for (i = 0; i < 10; i++) {
-		usleep_range(1000, 2000);
-		if (read_byte(l, "banks-off", 0, 0, &value))
-			return l->fault;
-		if (!value) {
-			if (i)
-				pr_info("libra-light: SLEEP_STATUS cleared after %u reads\n", i + 1);
-			return 0;
-		}
-		if (!waking || value != 0x40)
-			return reject(l, "banks-off", "mismatch", -EIO, 0, 0, value);
-		if (verify(l, "wake-status", 9, 0))
-			return l->fault;
-	}
-	return reject(l, "wake", "timeout", -ETIMEDOUT, 0, 0, value);
-}
-
-static int illuminate(struct lamp *l, const struct point *p)
-{
-	bool waking = !l->on;
-	unsigned int a;
-
+	if (l->attempted)
+		return -EALREADY;
+	l->attempted = true;
 	if (l->fault)
 		return l->fault;
-	if (!p)
-		return cut(l);
-	if (p->ia > 31 || p->ib > 31 || !(p->a | p->b)) {
-		reject(l, "calibration", "point", -EINVAL, -1, -1, -1);
-		return cut(l);
-	}
-	if (!waking && !memcmp(&l->last, p, sizeof(*p))) {
-		if (verify(l, "repeat-status", 9, 0) || verify(l, "repeat-control", 0, 6))
-			return cut(l);
-		return 0;
-	}
-	if (waking && wake(l))
-		return cut(l);
-	/* Hold both banks off across the whole pair. Kobo masks I_A to five
-	 * bits (TI table 9). Preserve sampler fields and check the full byte. */
-	if (verify(l, "pre-status", 9, 0) || banks_off(l, waking) ||
+	if (setup_asleep(l) || verify(l, "setup-status", 9, 0) ||
 	    read_byte(l, "current-a-before", 5, -1, &a) ||
-	    put_checked(l, "brightness-a", 3, p->a) ||
-	    put_checked(l, "current-a", 5, (a & 0xe0) | p->ia) ||
-	    put_checked(l, "brightness-b", 4, p->b) ||
-	    put_checked(l, "current-b", 6, p->ib) ||
-	    verify(l, "pre-enable-status", 9, 0) ||
-	    put_checked(l, "enable", 0, 6))
+	    put_checked(l, "current-a-init", 5, a & 0xe0) ||
+	    put_checked(l, "current-b-init", 6, 0) ||
+	    verify(l, "sleep", 0, 0xc0) ||
+	    send_byte(l, "arm-a", 0, 0x84) || verify(l, "arm-a", 0, 0xc4) ||
+	    send_byte(l, "arm-b", 0, 0x86) || verify(l, "arm-b", 0, 0xc6))
 		return cut(l);
-	msleep(10);
-	if (verify(l, "active-status", 9, 0) || verify(l, "active-control", 0, 6))
+	usleep_range(1000, 2000);
+	if (verify(l, "armed-control", 0, 0xc6) ||
+	    verify(l, "armed-a", 3, 0) || verify(l, "armed-b", 4, 0) ||
+	    verify(l, "armed-feedback", 1, 0x18) || verify(l, "armed-boost", 2, 0x63) ||
+	    verify(l, "armed-status", 9, 0) || send_byte(l, "wake", 0, 6))
 		return cut(l);
-	l->last = *p;
-	return 0;
+
+	/* No more writes. Sample once per boundary. Any flag cuts both
+	 * GPIOs immediately, even if it might have been transient. */
+	for (i = 0; i < 10; i++) {
+		usleep_range(1000, 2000);
+		if (read_byte(l, "wake", 0, 6, &ctrl))
+			return cut(l);
+		if (ctrl != 0x46 && ctrl != 6) {
+			reject(l, "wake", "mismatch", -EIO, 0, 6, ctrl);
+			return cut(l);
+		}
+		if (verify(l, ctrl == 6 ? "awake-status" : "pending-status", 9, 0))
+			return cut(l);
+		if (ctrl == 6) {
+			if (verify(l, "awake-a", 3, 0) || verify(l, "awake-b", 4, 0) ||
+			    verify(l, "awake-feedback", 1, 0x18) ||
+			    verify(l, "awake-boost", 2, 0x63) ||
+			    verify(l, "final-control", 0, 6))
+				return cut(l);
+			verify(l, "final-status", 9, 0);
+			return cut(l);
+		}
+	}
+	reject(l, "wake", "timeout", -ETIMEDOUT, 0, 6, ctrl);
+	return cut(l);
 }

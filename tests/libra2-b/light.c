@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+/* Mock the LM3630A sleep flag and table 13 read-to-clear semantics. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -9,17 +10,16 @@ typedef uint8_t u8;
 struct gpio_desc { int high; };
 struct regmap { u8 bytes[81]; };
 static struct gpio_desc enable, power;
-static int elapsed, transfers, fail_at, writes;
-static int pending, bad_read, stuck_pin, fail_cut, gpio_writes;
+static int elapsed, transfers, fail_at, writes, gpio_writes, stuck, pending;
+static int irq_at, reads, stopped_at, irq, reassert, bad_reg;
+static struct regmap map;
 #define pr_err(...) ((void)0)
-#define pr_info(...) ((void)0)
 
 static int gpiod_get_value_cansleep(struct gpio_desc *pin)
 {
-	if (pin == &power && stuck_pin && pin->high)
-		return 0;
-	return pin->high;
+	return pin == &power && stuck ? 0 : pin->high;
 }
+
 static int gpiod_set_value_cansleep(struct gpio_desc *pin, int v)
 {
 	if (pin == &enable && v)
@@ -28,101 +28,103 @@ static int gpiod_set_value_cansleep(struct gpio_desc *pin, int v)
 		assert(!enable.high);
 	gpio_writes++;
 	pin->high = v;
-	if (fail_cut && !v)
-		return -EIO;
 	return 0;
 }
+
 static void msleep(int n) { elapsed += n; }
 static void usleep_range(int a, int b) { assert(a == 1000 && b == 2000); }
+
 static int regmap_read(struct regmap *m, u8 r, unsigned int *v)
 {
-	assert(enable.high && power.high && elapsed >= 50);
-	*v = m->bytes[r];
-	if (r == 0 && !*v && pending > 0) {
-		*v = 0x40;
-		pending--;
-	}
-	if (r == 0x50 && bad_read)
-		*v = 1;
-	return ++transfers == fail_at ? -ENXIO : 0;
-}
-static int regmap_write(struct regmap *m, u8 r, u8 v)
-{
-	assert(enable.high && power.high && elapsed >= 50);
-	writes++;
-	if (r >= 3 && r <= 6)
-		assert(m->bytes[0] == 0);
+	assert(enable.high && power.high && elapsed >= 50 && !stopped_at);
 	if (++transfers == fail_at)
-		return -EREMOTEIO;
-	m->bytes[r] = v;
+		return -ENXIO;
+	if (!r && m->bytes[0] == 0x46 && pending-- <= 0)
+		m->bytes[0] = 6;
+	if (r == 9 && ++reads == irq_at)
+		m->bytes[9] = irq;
+	*v = m->bytes[r];
+	if (r == 9 && *v) {
+		stopped_at = transfers;
+		if (!(m->bytes[0] & 0x40) && !reassert)
+			m->bytes[9] = 0;
+	}
+	if (r == bad_reg)
+		*v ^= 1;
 	return 0;
 }
+
+static int regmap_write(struct regmap *m, u8 r, u8 v)
+{
+	static const u8 expected[][2] = {
+		{0x50, 3}, {1, 0x18}, {7, 0}, {8, 0}, {2, 0x63},
+		{5, 0}, {6, 0}, {0, 0x84}, {0, 0x86}, {0, 6}
+	};
+
+	assert(enable.high && power.high && elapsed >= 50 && !stopped_at);
+	assert((m->bytes[0] & 0xc0) == 0xc0 && !m->bytes[3] && !m->bytes[4]);
+	assert(writes < 10 && expected[writes][0] == r && expected[writes][1] == v);
+	writes++;
+	if (++transfers == fail_at)
+		return -EREMOTEIO;
+	m->bytes[r] = r ? v : v | 0x40; /* read-only SLEEP_STATUS */
+	return 0;
+}
+
 #include "../../mainline/phase2/try-b/panel/lm3630-b.h"
+
+static struct lamp run(int bus_fault, int flag_at, int flag, int delay, int mismatch)
+{
+	struct lamp l = {.power = &power, .enable = &enable, .map = &map};
+	int ret, total;
+
+	map = (struct regmap){.bytes = {0xc0, 0x18, 0x38, 0, 0, 31, 31, [31] = 2}};
+	writes = elapsed = gpio_writes = reads = transfers = stopped_at = 0;
+	fail_at = bus_fault;
+	irq_at = flag_at;
+	irq = flag;
+	pending = delay;
+	bad_reg = mismatch;
+	ret = dark_cycle(&l);
+	assert(ret == l.fault && !enable.high && !power.high && !l.on);
+	total = transfers + gpio_writes;
+	assert(dark_cycle(&l) == -EALREADY && transfers + gpio_writes == total);
+	return l;
+}
 
 int main(void)
 {
-	const struct regmap reset = {.bytes = {0xc0, 0x18, 0x38, [31] = 2}};
-	struct regmap map = reset;
-	struct lamp l = {.power = &power, .enable = &enable, .map = &map};
-	const struct point cold = {0, 149, 0, 5}, mixed = {168, 169, 7, 3};
-	int i, count;
+	struct lamp l = run(0, 0, 0, 1, -1);
+	int count = transfers;
 
-	assert(!illuminate(&l, &cold));
-	assert(map.bytes[0] == 6 && map.bytes[2] == 0x63 && map.bytes[4] == 149);
-	assert(!illuminate(&l, &mixed));
-	assert(map.bytes[3] == 168 && map.bytes[4] == 169 &&
-	       map.bytes[5] == 7 && map.bytes[6] == 3);
-	writes = 0;
-	assert(!illuminate(&l, &mixed) && !writes);
-	count = transfers;
-	assert(!illuminate(&l, NULL) && !enable.high && !power.high);
-	for (i = 1; i <= count; i++) {
-		map = reset;
-		l.fault = elapsed = transfers = 0;
-		fail_at = i;
-		if (!illuminate(&l, &cold) && !illuminate(&l, &mixed))
-			assert(illuminate(&l, &mixed));
-		assert(l.fault && !power.high && !enable.high);
-		assert(l.stage && l.observed == -1 && l.reg >= 0);
+	assert(!l.fault && l.samples == 6 && l.control == 6 && writes == 10);
+	for (int i = 1; i <= count; i++) {
+		l = run(i, 0, 0, 1, -1);
+		assert(l.fault && transfers == i && l.observed == -1);
 		assert((!strcmp(l.op, "read") && l.fault == -ENXIO) ||
 		       (!strcmp(l.op, "write") && l.fault == -EREMOTEIO));
-		writes = gpio_writes = 0;
-		assert(illuminate(&l, &cold) && transfers == i);
-		assert(!writes && !gpio_writes);
 	}
-	for (i = 0; i < 3; i++) {
-		struct point bad = cold;
-		map = reset;
-		l.fault = fail_at = elapsed = transfers = 0;
-		if (!i) map.bytes[31] = 0;
-		if (i == 1) map.bytes[9] = 4;
-		if (i == 2) bad.ib = 32;
-		assert(illuminate(&l, &bad) && !enable.high && !power.high);
+	for (int i = 1; i <= 6; i++)
+		for (int flag = 1; flag <= 4; flag *= 2) {
+			l = run(0, i, flag, 1, -1);
+			assert(l.fault == -EIO && l.reg == 9 && l.observed == flag);
+			assert(l.status == (unsigned)flag && reads == i && stopped_at == transfers);
+			assert(map.bytes[9] == (i <= 4 ? flag : 0));
+		}
+	reassert = 1;
+	l = run(0, 4, 2, 0, -1);
+	assert(l.fault && !strcmp(l.stage, "awake-status") && map.bytes[9] == 2);
+	l = run(0, 0, 0, 10, -1);
+	assert(l.fault == -ETIMEDOUT && reads == 13 && l.observed == 0x46);
+	stuck = 1;
+	l = run(0, 0, 0, 0, -1);
+	assert(l.fault && !transfers && !strcmp(l.stage, "power-on"));
+	stuck = 0;
+	for (int r = 0; r <= 4; r++) {
+		l = run(0, 0, 0, 0, r);
+		assert(l.fault && !writes);
 	}
-	map = reset;
-	l.fault = writes = 0;
-	stuck_pin = 1;
-	assert(illuminate(&l, &cold) == -EIO && !strcmp(l.stage, "power-on"));
-	assert(!writes && !power.high && !enable.high);
-	stuck_pin = 0;
-	l.fault = 0;
-	bad_read = fail_cut = 1;
-	assert(illuminate(&l, &cold) == -EIO && !strcmp(l.stage, "filter"));
-	assert(l.reg == 0x50 && l.observed == 1 && l.expected == 3 && writes == 1);
-	bad_read = fail_cut = 0;
-	map = reset;
-	pending = 10;
-	l.fault = writes = 0;
-	assert(illuminate(&l, &cold) == -ETIMEDOUT && !strcmp(l.stage, "wake"));
-	assert(l.observed == 0x40 && writes == 6 && !enable.high && !power.high);
-	map = reset;
-	map.bytes[5] = 0xc0;
-	pending = 1;
-	l.fault = writes = 0;
-	assert(!illuminate(&l, &cold) && writes == 11 && !pending);
-	assert(map.bytes[5] == 0xc0 && map.bytes[4] == 149);
-	map.bytes[9] = 4;
-	assert(illuminate(&l, &cold) == -EIO && !strcmp(l.stage, "repeat-status"));
-	assert(l.reg == 9 && l.observed == 4 && !enable.high && !power.high);
-	printf("LM3630A power, codes, selectors, off and %d bus aborts OK\n", count);
+	l = run(0, 0, 0, 0, 10);
+	assert(l.fault && !writes);
+	printf("Dark cycle: %d bus aborts, 18 flag injections, reassertion, GPIO, timeout and one-shot guards OK\n", count);
 }

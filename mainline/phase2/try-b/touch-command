@@ -3,10 +3,11 @@ set -eu
 state=/sys/class/misc/fb0/state
 lamp=/sys/bus/i2c/devices/0-0036/state
 case "${SSH_ORIGINAL_COMMAND:-}" in
+    light-dark-once) [ -f /libra_light.ko ] && [ -x /bin/light-table ] || exit 1 ;;
+    light-result) [ -e "$lamp" ] || exit 1; exec cat "$lamp" ;;
     ui) [ -x /bin/ui-start ] || exit 1 ;;
     ui-status)
         cat "$state"
-        if [ -e "$lamp" ]; then cat "$lamp"; fi
         [ -s /tmp/ui.pid ] && kill -0 "$(cat /tmp/ui.pid)" && echo 'Launcher running'
         exit ;;
     stop) [ -e "$state" ] || exit 1 ;;
@@ -15,7 +16,7 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
         exec /bin/rescue ;;
     power|refresh)
         [ ! -x /bin/ui-start ] && [ -f /libra_panel.ko ] || exit 1 ;;
-    touch) [ ! -x /bin/ui-start ] || exit 1 ;;
+    touch) [ -x /bin/touch-events ] && [ ! -x /bin/ui-start ] || exit 1 ;;
     reboot) ;;
     *) exec /bin/rescue ;;
 esac
@@ -23,10 +24,6 @@ mkdir /tmp/panel-busy || { echo "Command in progress" >&2; exit 1; }
 trap 'busybox rmdir /tmp/panel-busy' EXIT
 case "$SSH_ORIGINAL_COMMAND" in
     stop|reboot)
-        if [ -e "$lamp" ]; then
-            echo stop >"$lamp"
-            cat "$lamp"
-        fi
         if [ -e "$state" ]; then
             echo stop >"$state"
             cat "$state"
@@ -66,8 +63,12 @@ if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
     fi
     mkdir /tmp/power-attempt
     dd if=/dev/mmcblk0 bs=512 skip=1024 count=2 of=/lib/firmware/b-hw 2>/dev/null
-    dd if=/dev/mmcblk0 bs=512 skip=14335 count=20481 of=/lib/firmware/b-wave 2>/dev/null
-    for part in hw wave; do
+    parts=hw
+    if [ "$check" != light ]; then
+        dd if=/dev/mmcblk0 bs=512 skip=14335 count=20481 of=/lib/firmware/b-wave 2>/dev/null
+        parts="hw wave"
+    fi
+    for part in $parts; do
         digest=$(sha256sum "/lib/firmware/b-$part")
         [ "${digest%% *}" = "$(cat "/etc/$part")" ]
     done
@@ -75,11 +76,19 @@ if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
         dd if=/dev/mmcblk0 bs=512 skip=1030 count=256 of=/lib/firmware/b-catalogue 2>/dev/null
         digest=$(sha256sum /lib/firmware/b-catalogue)
         [ "${digest%% *}" = "$(cat /etc/catalogue)" ]
-        light-table >/lib/firmware/b-light
+        light-table >/dev/null
     fi
 fi
 if [ ! -d /sys/module/i2c_imx ]; then
     busybox insmod /i2c-imx.ko
+fi
+if [ "$SSH_ORIGINAL_COMMAND" = light-dark-once ]; then
+    busybox insmod /libra_light.ko
+    [ -e "$lamp" ] || { echo 'Dark probe failed' >&2; exit 1; }
+    rc=0
+    echo dark-once >"$lamp" || rc=1
+    cat "$lamp"
+    exit "$rc"
 fi
 if [ "$SSH_ORIGINAL_COMMAND" = power ]; then
     busybox insmod /libra_panel.ko
@@ -98,14 +107,6 @@ while [ "$n" -lt 8 ]; do
                 [ "$(cat "$node/device/id/vendor")" = 04f3 ] || continue
                 if [ "$SSH_ORIGINAL_COMMAND" = ui ]; then
                     busybox insmod /libra_panel.ko
-                    if [ -x /bin/light-table ]; then
-                        busybox insmod /libra_light.ko
-                        [ -c /dev/inkhub-light ] && [ -e "$lamp" ] || {
-                            echo 'Light probe failed, collect logs and reboot' >&2
-                            exit 1
-                        }
-                        cat "$lamp"
-                    fi
                     /bin/ui-start "/dev/input/${node##*/}"
                     echo 'UI started. Wait for Welcome, then check ui-status.'
                 else
