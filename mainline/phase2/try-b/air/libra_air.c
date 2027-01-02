@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// One bounded E70K10B radio cycle, with no power transition on probe.
+// Supervised E70K10B radio cycles, with no power transition on probe.
 // GPIO order from Kobo imx_ntx_io.c, _ntx_wifi_bt_power_ctrl (bWifi 14).
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -93,7 +93,7 @@ static void expire(struct work_struct *work)
 	struct radio *r = container_of(to_delayed_work(work), struct radio, timeout);
 
 	mutex_lock(&r->lock);
-	if (r->state != STOPPED) {
+	if (r->state == WIFI || r->state == BOTH) {
 		record(r, "deadline", -ETIMEDOUT);
 		stop(r);
 	}
@@ -119,7 +119,17 @@ static ssize_t cycle_store(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&r->lock);
 	if (sysfs_streq(buf, "stop")) {
 		stop(r);
+	} else if ((r->state == WIFI || r->state == BOTH) && sysfs_streq(buf, "renew")) {
+		/* Extend only a live cycle. A queued expiry still wins the race. */
+		mod_delayed_work(system_wq, &r->timeout, 60 * HZ);
+	} else if ((r->state == WIFI || r->state == BOTH) && sysfs_streq(buf, "idle")) {
+		stop(r);
+		if (!r->fault)
+			r->state = READY;
 	} else if (r->state == READY && sysfs_streq(buf, "wifi")) {
+		record(r, "control pads", pinctrl_select_default_state(dev));
+		if (r->fault)
+			goto finish;
 		r->state = WIFI;
 		schedule_delayed_work(&r->timeout, 60 * HZ);
 		record(r, "rail on", drive(r->power, 1));
@@ -144,6 +154,7 @@ static ssize_t cycle_store(struct device *dev, struct device_attribute *attr,
 	} else {
 		err = -EPERM;
 	}
+finish:
 	if (err || r->fault)
 		stop(r);
 	if (r->fault)
@@ -223,11 +234,11 @@ static struct platform_driver air_driver = {
 	.driver = { .name = "libra-air", .of_match_table = air_ids,
 		    .suppress_bind_attrs = true },
 };
-// No unload or rearm in this initramfs.
+// Only a clean idle transition is reusable. Stop and faults are terminal.
 static int __init air_init(void)
 {
 	return platform_driver_register(&air_driver);
 }
 module_init(air_init);
-MODULE_DESCRIPTION("Kobo Libra 2 B one-shot RAM radio power control");
+MODULE_DESCRIPTION("Kobo Libra 2 B supervised RAM radio power control");
 MODULE_LICENSE("GPL");

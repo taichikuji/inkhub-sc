@@ -3,6 +3,13 @@
 set -eu
 [ -c /dev/fb0 ] && [ -c "$1" ] && [ -e /sys/class/misc/fb0/state ]
 mkdir -p /run /var/lib/libra2 /tmp/inkhub /mnt/onboard/books
+if [ -x /bin/reader-stage ]; then
+    busybox start-stop-daemon -S -c 1000:1000 -x /bin/library -- timers
+    mount -t tmpfs -o size=48m,nosuid,nodev,noexec tmpfs /var/lib/libra2
+    mkdir /tmp/ui-logs
+    mount -t tmpfs -o size=4m,nosuid,nodev,noexec tmpfs /tmp/ui-logs
+    ln -s /tmp/ui-logs/launcher.log /tmp/launcher.log
+fi
 busybox chmod 1777 /tmp
 busybox chown 1000:1000 /dev/fb0 /var/lib/libra2 /tmp/inkhub /run
 busybox chmod 0600 /dev/fb0

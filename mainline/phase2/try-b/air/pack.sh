@@ -7,10 +7,29 @@ cp /usr/share/common-licenses/{GPL-2,LGPL-2.1} "$out/notices/"
 "${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" ${CFLAGS:-} -Os -Wall -Werror -static-libgcc -s \
     "$here/air/bt-info.c" -o bt-info
 if [ "$5" = integrated ]; then
+    # launcher.sh already checked the complete upstream partition digest.
+    mkdir -p reader/apps reader/usr/share/fonts
+    debugfs -R 'rdump /apps/reader reader/apps' stock-release.ext4 2>reader.log
+    debugfs -R 'rdump /usr/share/fonts/reader reader/usr/share/fonts' stock-release.ext4 2>>reader.log
+    debugfs -R 'rdump /usr/share/crengine-ng reader/usr/share' stock-release.ext4 2>>reader.log
+    (
+        cd reader
+        digest=$(find apps usr -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+        test "${digest%% *}" = 5d2b2fe88c92f80732e0f69d8616b2192c7785ef780bade16252811d4c3d9437
+        tar --sort=name --mtime=@0 --owner=0 --group=0 --mode='u+rwX,go+rX' -czf "$out/reader.tar.gz" \
+            apps/reader usr/share/fonts/reader usr/share/crengine-ng
+    )
+    sed -i 's/the launcher$/the launcher, Reader, fonts, styles/' "$out/notices/launcher.txt"
+    (cd "$out"; sha256sum reader.tar.gz | sed 's@  reader@  /tmp/reader@') >reader.sha256
+    cp "$here/session.py" "$out/"
     cat >>extra <<SPEC
+etc/reader.sha256 file mode=0400 src=reader.sha256
+bin/reader-stage file mode=0700 src=$here/reader-stage
+bin/library file mode=0755 src=$here/library
 bin/radio-command file mode=0755 src=$here/radio-command
 bin/radio-ui file mode=0755 src=$here/air/ui
 bin/ui-wlan file mode=0400 src=$here/air/ui-wlan
+bin/ui-lease file mode=0700 src=$here/air/ui-lease
 bin/ui-wifi file mode=0755 src=$here/air/client
 bin/ui-bt symlink target=ui-wifi
 bin/wpa_passphrase file mode=0755 src=root/usr/bin/wpa_passphrase

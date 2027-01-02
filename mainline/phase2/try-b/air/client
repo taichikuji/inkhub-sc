@@ -38,6 +38,7 @@ printf '%s %s %s %s\n' "$$" "$verb" "$arg" "$secret" |
 unset secret
 n=0
 while [ ! -f "$dir/r$$" ]; do
+    if [ -f "$dir/e$$" ]; then cat "$dir/e$$" >&2; exit 1; fi
     [ "$n" -lt 260 ] && [ ! -e "$dir/done" ] || fail
     n=$((n+1))
     usleep 100000

@@ -9,7 +9,6 @@
 
 #define SEND_V1 0x4040462e
 #define WAIT_V1 0x4004462f
-#define FRAME_LIMIT 32
 
 struct ui_fb {
 	struct miscdevice node;
@@ -43,8 +42,8 @@ static void ui_render(struct work_struct *work)
 		fb->stopped = true;
 	} else {
 		swap(fb->next, fb->last);
-		if (++fb->frames >= FRAME_LIMIT)
-			fb->stopped = true;
+		if (fb->frames != U32_MAX)
+			fb->frames++;
 	}
 	fb->busy = false;
 	pr_info("libra-ui: frames=%u result=%d stopped=%d\n",

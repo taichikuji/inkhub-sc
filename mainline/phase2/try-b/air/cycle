@@ -1,5 +1,5 @@
 #!/bin/sh
-# One-shot. Run only through the air command in the signed RAM Try.
+# One supervised radio cycle in the signed RAM Try.
 set -eu
 set -o pipefail
 state=/sys/bus/platform/devices/radio-test/cycle
@@ -10,18 +10,27 @@ cleanup() {
     trap - EXIT
     set +e
     if [ "$rc" != 0 ]; then echo "Failed at $stage"; fi
+    if [ -n "${dhcp:-}" ]; then
+        kill "$dhcp" 2>/dev/null
+        wait "$dhcp"
+        interface=wlan0 /bin/ui-lease deconfig || rc=1
+    fi
     if [ -n "${supplicant:-}" ]; then
         kill "$supplicant" 2>/dev/null
         wait "$supplicant"
     fi
     if [ -e "$state" ]; then
         if [ -e /sys/class/net/wlan0 ]; then ip link set wlan0 down; fi
-        echo stop >"$state" || rc=1
+        expected=1
+        case "$SSH_ORIGINAL_COMMAND:$rc" in
+            ui-*:0) expected=0; echo idle >"$state" || rc=1 ;;
+            *) echo stop >"$state" || rc=1 ;;
+        esac
         final=$(cat "$state")
         echo "$final"
-        [ "$final" = 'stopped=1 power=0 wlan=0 bt=0 fault=0' ] || rc=1
+        [ "$final" = "stopped=$expected power=0 wlan=0 bt=0 fault=0" ] || rc=1
     fi
-    rm -f "$fw"/rtl_bt/*.bin /tmp/air/wpa
+    rm -f "$fw"/rtl_bt/*.bin /tmp/air/wpa /tmp/air/bound /tmp/air/nets /tmp/air/devices
     exit "$rc"
 }
 trap cleanup EXIT
@@ -57,13 +66,17 @@ else
 fi
 stage=modules
 for mod in rtw88_core rtw88_sdio rtw88_8723x rtw88_8723d; do
-    busybox insmod "/$mod.ko"
+    [ -d "/sys/module/$mod" ] || busybox insmod "/$mod.ko"
 done
 if [ "$bt" = 1 ]; then
-    for mod in crc-ccitt btrtl hci_uart; do busybox insmod "/$mod.ko"; done
+    for mod in crc-ccitt btrtl hci_uart; do
+        [ -d "/sys/module/$(echo "$mod" | tr - _)" ] || busybox insmod "/$mod.ko"
+    done
 fi
 stage=controls
-busybox insmod /libra_air.ko
+[ -d /sys/module/libra_air ] || busybox insmod /libra_air.ko
+# Never let a previous driver bind before checking the new SDIO identity.
+if [ -d /sys/module/rtw88_8723ds ]; then busybox rmmod rtw88_8723ds; fi
 [ "$(cat "$state")" = 'stopped=0 power=0 wlan=0 bt=0 fault=0' ]
 [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
 stage=sdio
@@ -112,13 +125,17 @@ if [ "$bt" = 0 ]; then stage=bt-firmware; exit 1; fi
 [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
 [ "$(cat "$state")" = 'stopped=0 power=1 wlan=1 bt=0 fault=0' ]
 stage=uart-h5
+previous=
+if [ "$SSH_ORIGINAL_COMMAND" = ui-bt ]; then previous=$(dmesg | grep 'hci0: RTL: fw version 0x' | sed -n '$p' || :); fi
 echo bt >"$state"
 wait_for /sys/class/bluetooth/hci0
 case "$(readlink -f /sys/class/bluetooth/hci0)" in */2024000.serial/*) ;; *) exit 1 ;; esac
 stage=bt-firmware-response
 # btrtl prints this only after the last fragment and READ_LOCAL_VERSION.
 n=0
-until dmesg | grep 'hci0: RTL: fw version 0x' >/dev/null; do
+while :; do
+    current=$(dmesg | grep 'hci0: RTL: fw version 0x' | sed -n '$p' || :)
+    if [ -n "$current" ] && [ "$current" != "$previous" ]; then break; fi
     [ "$n" -lt 60 ] || exit 1
     usleep 200000
     n=$((n+1))
@@ -128,7 +145,7 @@ stage=bt-rom
 dmesg | grep -E 'hci0: RTL: examining hci_ver=08 hci_rev=000d lmp_ver=[0-9a-f]{2} lmp_subver=8723$' >/dev/null
 dmesg | grep -E 'hci0: RTL: rom_version status=0 version=[0-9a-f]+$' >/dev/null
 dmesg | grep -F 'hci0: RTL: loading rtl_bt/rtl8723ds_fw.bin' >/dev/null
-revision=$(dmesg | sed -n 's/^.*hci0: RTL: fw version 0x\([0-9a-f]\{8\}\)$/\1/p')
+revision=$(echo "$current" | sed -n 's/^.*hci0: RTL: fw version 0x\([0-9a-f]\{8\}\)$/\1/p')
 [ "${#revision}" = 8 ] && [ "$revision" != 00000000 ] && [ "$revision" != 000d8723 ] || exit 1
 echo "BT UART RTL8723DS ROM 08/000d/8723, patched revision 0x$revision"
 stage=bt-controller
@@ -143,5 +160,5 @@ if [ "$SSH_ORIGINAL_COMMAND" = audio ]; then
     echo "$peer" | busybox timeout -k 2 32 /bin/air-audio 2>/dev/null
 elif [ "$SSH_ORIGINAL_COMMAND" = ui-bt ]; then
     stage=ui-audio
-    busybox timeout -k 2 39 /bin/air-audio "$1"
+    /bin/air-audio "$1"
 fi

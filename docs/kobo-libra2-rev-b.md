@@ -173,6 +173,8 @@ In kernel.tar.bz2, drivers/video/backlight/lm3630a_bl.c:1918 commands power then
 
 For those three direct starts the relevant synthetic first-code bound is +1.27 ms, 0.45 ms before the synthetic dark status sample. The B-only bound describes none of them. Actual waits and transfer delays can reverse that ordering. The strongest sequence difference is the interval from waking with feedback enabled to effective sink load. Neither trace measures it. A subminimum code cannot explain the dark event by itself because that run never issued one.
 
+With CTRL=0x06 both banks are enabled. TI §7.3.3.1 describes regulation to at least 300 mV at the active sink inputs. A register enable alone does not establish feedback current during the zero-code interval. A wake transient before the first active sink is plausible. Neither an open string nor a safe way to shorten this interval follows from these data. Disabling feedback would remove protection for that sink. Leave I²C1 disabled in the combined tree and retain the calibrated mapping offline.
+
 The missing discriminator is a time-aligned record of **OVP-pin voltage, LED sink current and the first awake status** relative to HWEN, supply, wake and the first brightness transfer, with the actual boost and interrupt settings. It would distinguish a threshold excursion before load from a persistent regulation problem. TI clarification of masked status on this silicon is needed to interpret a flag without such an excursion. No software request count can supply either observation.
 
 TI SNVS974B tables 7–8 say brightness registers do not update while SLEEP_STATUS is high. The explicit stock zero writes before wake are therefore not evidence of an effective preload. Section 8.3.1 puts bank control before brightness. Neither trying to preload a nonzero pair in sleep nor racing the first awake alarm is a justified workaround. Section 7.3.3 and table 14 describe INTN gating, while the paragraph after table 13 also mentions status setting. The observed 0x02 despite verified 0x0A=0 must remain a stop condition. The normal stock path does not sample INT_STATUS. Absence of I²C errors or IRQ logs cannot resolve that discrepancy. Before a powered change, resolve the masked flag semantics and startup behaviour with TI or equivalent electrical evidence for the fitted part. No new powered experiment is authorized.
@@ -224,7 +226,7 @@ The driver reuses the hash-checked register setup from the patched epdc_hw.c wit
 
 The [UI DT](../mainline/dts/imx6sll-kobo-libra2-b-ui.dts) retains the B compatible and supplies the product name InkHub expects. This DT selects the [RAM framebuffer](../mainline/phase2/try-b/panel/ui-fb.h). Native (0,0) at bottom left implies a clockwise 90° paint transform to 1680 × 1264. Elan corner samples imply logical portrait (x,y) approximately (rawY × 1263/1300, rawX × 1679/1700). Iván confirmed upright Welcome with buttons on the right and touch navigation through Skip setup → Home → Settings → Home on [a986782](https://github.com/taichikuji/inkhub-sc/commit/a986782601ae087d50715934005fed9816627fa6). The launcher was running with four completed frames and busy=0 stopped=0 fault=0. All four refresh cycles returned 0 at 24–25 °C in waveform range 8 with PG low and no faults. Stop preserved the frame count and set stopped=1 with no error, then terminated the process. All four block devices stayed read-only and reboot returned to Nickel.
 
-The driver snapshots 8-bit paints into 16 gray levels, merges pending requests and skips identical frames. The first frame uses INIT then full GC16. Each subsequent full GC16 uses the last completed gray as CP and the requested gray as NP. Each update repeats calibration, thermal and PG checks and powers down, with at least one second off between successful cycles. A fault or 32 completed frames ends updates for this boot. No partial waveforms or generic DRM path are enabled.
+The driver snapshots 8-bit paints into 16 gray levels, merges pending requests and skips identical frames. The first frame uses INIT then full GC16. Each subsequent full GC16 uses the last completed gray as CP and the requested gray as NP. Each update repeats calibration, thermal and PG checks and powers down, with at least one second off between successful cycles. A fault or explicit stop ends updates for this boot. The completed-frame count saturates at UINT_MAX without limiting the session. No partial waveforms or generic DRM path are enabled.
 
 ## Other observed hardware and software
 
@@ -273,9 +275,13 @@ The [air DT](../mainline/dts/imx6sll-kobo-libra2-b-air.dts) starts with both hos
 * The [RAM-only driver](../mainline/phase2/try-b/air/libra_air.c) owns the shared enable independently of MMC runtime PM. It starts with all controls low and interrupt lines as inputs. It enables WiFi after the common rail, waits 20 ms, then enables only the fixed MMC1 host through a kernel OF changeset. SDIO is non-removable with no 1.8 V switch, memory-card probe or cap-power-off-card. UART2 is enabled only in the second phase. No arbitrary DT, GPIO or voltage writes are exposed. Unlike a full suspend-capable port, this cycle does not support independent power policies.
 * Shutdown removes the UART client and reclaims BT_DIS low, removes SDIO while still powered, lowers WiFi DIS, selects the B00 idle pads and drops the common enable last. These host removals allow driver teardown before loss of communication. The shell cleanup, delayed kernel work at 60 seconds and reboot notifier cover different exit paths. The deadline is a software safeguard, not a hardware watchdog. Verify all digital readbacks and the return to Nickel. Physical supply behavior, radio coexistence under load and sustained connectivity remain unconfirmed.
 
-**Integrated UI.** The [combined tree](../mainline/dts/imx6sll-kobo-libra2-b-integrated.dts) includes the UI and both inactive hosts. InkHub 1.0.1 uses its existing LIBRA2_WIFI and LIBRA2_BT [helper interface](../mainline/phase2/try-b/air/client) as UID 1000. A [root worker](../mainline/phase2/try-b/air/ui) receives bounded launcher requests on a private FIFO. The first explicit ON selects the radio for this boot. The worker repeats the signed air checks, retains the shared rail sequence, limits requests to the selected mode and cleans up on exit. The idle wait ends at 46 seconds from selection, the outer command has a 51-second timeout and the kernel retains its independent 60-second cutoff. Bluetooth has a 39-second userspace session after controller setup. No rearming after stop. The SSH entry point exposes the UI commands, with no direct radio verbs.
+**Integrated UI.** The [combined tree](../mainline/dts/imx6sll-kobo-libra2-b-integrated.dts) includes the UI and both inactive hosts. InkHub 1.0.1 uses its existing LIBRA2_WIFI and LIBRA2_BT [helper interface](../mainline/phase2/try-b/air/client) as UID 1000. A [root worker](../mainline/phase2/try-b/air/ui) receives bounded launcher requests on a private FIFO. On [d607f3d](https://github.com/taichikuji/inkhub-sc/commit/d607f3d89edb84590f194ef2205e344a24a08696) both RAM boots succeeded, the UI discovered WiFi networks and initialized the Bluetooth controller. The previous 32-frame and 60-second limits interrupted human interaction. Both radios powered down, the panel remained fault-free and stock stayed read-only. Ricoh reported USB present, charger full and gauge disabled. This establishes neither a charge percentage nor autonomous runtime.
 
-The [WiFi path](../mainline/phase2/try-b/air/ui-wlan) accepts a visible, printable ASCII SSID without backslashes from a WPA2-PSK-CCMP scan. The passphrase travels via stdin and the private queue. Only a temporary root-only RAM file carries a PSK during reconfiguration. The connection result follows association and DHCP acknowledgement. The lease is released without configuring addresses, routes or DNS. The Bluetooth page selects a discovered Classic peer and requests pairing, trust and connection. The helper submits the two existing test pulses after the SBC checks and removes local bonding state on cleanup. The headset may remember the pairing. UI answers are session snapshots. Keep the launcher logs private as they can identify nearby devices or networks.
+Only one radio mode may be selected at once. Each ON rechecks the signed profile, rail state, firmware, host path and controller identity. Clean OFF tears down the hosts and checks all control lines before acknowledging the request and allowing another selection. The kernel deadline remains 60 seconds. While waiting for input the active worker checks USB and renews about every 12 seconds only with a live launcher, healthy panel and successful read-only Ricoh energy check. No independent heartbeat can renew a stuck operation. Timeout, terminal stop or hardware failure prevents rearming. Cable loss ends the active cycle. Repeated host enumeration under physical load still needs validation.
+
+The [WiFi path](../mainline/phase2/try-b/air/ui-wlan) accepts a visible, printable ASCII SSID without backslashes from a WPA2-PSK-CCMP scan. The passphrase travels via stdin and the private queue. Only a temporary root-only RAM file carries a PSK during reconfiguration. The integrated [DHCP hook](../mainline/phase2/try-b/air/ui-lease) accepts private IPv4 LANs with an on-link gateway and IPv4 DNS, excluding overlap with the rescue subnet. It maintains the address, default route and resolver in RAM until disconnect. SSH stays bound to usb0. The earlier DHCP ACK test did not verify routing, renewal or Internet access. The Bluetooth page selects a discovered Classic peer and requests pairing, trust and connection. The helper submits two test pulses after the SBC checks and removes local bonding state on cleanup. The headset may remember the pairing. Keep logs private.
+
+**Books and timeouts.** Fastboot loads the launcher. The authenticated [session client](../mainline/phase2/try-b/session.py) streams the unmodified InkHub 1.0.1 Reader, fonts and styles separately. The RAM image pins their archive digest and checks it before extraction. No executable comes from an EPUB or a progress archive. UID 1000 loads books on a 64 MiB noexec tmpfs at /mnt/onboard. The cache and launcher log have separate 48 and 4 MiB limits. The client accepts up to 48 MiB and 1024 files combined. Progress exports include private Reader metadata and annotations only from libra2-linux/reader. They exclude WiFi settings and Bluetooth keys. Keep the original books separately. No writes survive a reboot on the reader. Timers default to Never in RAM. There is no power daemon, suspend, verified wake source or PMIC shutdown in this image. The panel rails turn off between paints. Keep the device supervised and powered over USB. Multi-day stability has not been measured.
 
 ## Implementation and delivery requirements
 
@@ -303,7 +309,8 @@ bash "$B/radio-build.sh" "$K"
 bash "$B/panel/configure.sh" "$K"
 mkdir -p /tmp/ink-debs
 bash "$B/bundle.sh" "$K" /tmp/libra2-b-integrated /tmp/ink-debs "$K" integrated
-python3 -B tests/libra2-b/integrated.py /tmp/libra2-b-integrated
+LONG_SESSION=1 python3 -B tests/libra2-b/integrated.py /tmp/libra2-b-integrated
+python3 -B tests/libra2-b/reader.py /tmp/libra2-b-integrated
 # Separate passive light build. Requires rustc with armv7-unknown-linux-gnueabihf.
 cp -a /tmp/ink-kernel /tmp/ink-handoff
 bash mainline/phase2/try-b/handoff/build.sh /tmp/ink-handoff
@@ -344,7 +351,7 @@ The integrated initramfs uses a single ARM-filtered XZ stream with CRC32 followe
 
 For the separate UI clock bundle use `bash mainline/phase2/try-b/bundle.sh /tmp/ink-kernel /tmp/libra2-b-ui /tmp/ink-debs /tmp/ink-touch ui`. This requires gh, e2fsprogs and access to upstream assets. [launcher.sh](../mainline/phase2/try-b/launcher.sh) verifies pinned InkHub 1.0.1 assets and extracts the upstream launcher and metadata with read-only debugfs. The upstream partition image stays on the build host. The UI-only package also supports the touch and synthetic stock test suites. The air package accepts only air mode.
 
-To test the prepared UI filesystem in QEMU use the extracted Debian armmp kernel tree ARMROOT and matching configured headers HEADERS. The test substitutes a guest init, synthetic Elan and a frame counter for the hardware callback, simulated keys and a percentage sink for the light. It exercises the packaged launcher, RAM framebuffer, touch navigation and stop command. Guest init bypasses the physical RTC and adapter gates. The VM cannot verify the Kobo bootloader, clock convention, physical orientation, PG or optical quality.
+To test the prepared UI filesystem in QEMU use the extracted Debian armmp kernel tree ARMROOT and matching configured headers HEADERS. The test substitutes a guest init, synthetic Elan and a frame counter for the hardware callback, simulated keys and a percentage sink for the light. It exercises the packaged launcher and Reader, RAM framebuffer, touch navigation, page turns past 32 frames, progress export and stop command. A dummy interface checks route setup and cleanup without contacting a network. Guest init bypasses the physical RTC and adapter gates. The VM cannot verify the Kobo bootloader, clock convention, physical orientation, PG or optical quality.
 
 ```sh
 T=$(mktemp -d)
@@ -479,33 +486,39 @@ Unmount both archives after registration. Subsequent Try preparation needs only 
 
 #### Integrated RAM UI
 
-Use one verified image for both sessions. Prepare it once in a fresh directory with the existing key and signed record. Verify the archive digest before extraction. No mounted backup or new registration. Keep USB connected and start with a charged reader.
+Use a fresh directory, a charged reader and the existing owner key and signed record. Verify the archive digest before extraction. No backup mount, registration or installation is required.
 
 ```sh
 umask 077
-shasum -a 256 libra2-b-integrated.tar.gz
-tar -xzf libra2-b-integrated.tar.gz && cd libra2-b-integrated
+shasum -a 256 libra2-b-session.tar.gz
+tar -xzf libra2-b-session.tar.gz && cd libra2-b-session
 shasum -a 256 -c SHA256SUMS
 KEY=../libra2-b-checkpoint/owner
 RECORD="$HOME/.inkhub/libra2-b.json"
-sh prepare.sh "$KEY.pub" ui "$RECORD"
-sh boot-ram.sh ui
+sh prepare.sh "$KEY.pub" ui "$RECORD" && sh boot-ram.sh ui
 ```
 
-Follow the five printed steps and assign the [USB host address](#owner-procedure-macos-or-linux). Each RAM boot generates a new SSH host key. Choose a fresh host file per boot and retain it across cable reconnects within that boot.
+Follow the five printed steps and assign the [USB host address](#owner-procedure-macos-or-linux). Keep USB connected. Start once per boot. Accept the new SSH host key only over the direct cable. Supply trusted DRM-free EPUBs as separate arguments or omit them. On a subsequent boot append `--resume progress-….tar` with the same books and filenames.
 
 ```sh
-HOSTS=$(mktemp ./try.hosts.XXXXXX)
-kobo() { ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile="$HOSTS" -i "$KEY" root@192.168.2.2 "$@"; }
-kobo status
+python3 -B session.py start "$KEY" "/path/to/book.epub"
+python3 -B session.py check "$KEY"
 ```
 
-Require configured USB and all four ro=1 flags. Run `kobo ui` once. Skip setup and open Settings. Use one radio switch per boot. Prepare the network or headphones before turning the switch on. No separate clock, panel, touch, button, light or SSH radio test.
+Skip setup. Explore in any order, with no global deadline. After unplugging, restore the host address and use check with the same session.hosts file.
 
-1. **WiFi.** Turn WiFi on, scan and select an owner-controlled visible 2.4 GHz WPA2-Personal AES network. Use a short temporary ASCII passphrase of 8–63 characters. Confirm the UI connection and `WiFi DHCP ACK verified, no routes installed` in `kobo ui-status`. No Internet service is expected.
-2. **Bluetooth.** After completing shutdown below, reuse the same image with `sh boot-ram.sh ui` and repeat the USB and UI start only. Leave WiFi off. Put the headphones in pairing mode, set low volume, enable Bluetooth, select the intended device and pair. Confirm whether two pulses are audible. Check `kobo ui-status` for bonding and SBC submission. Do not retry on failure.
+* Open the Library, read at your own pace and return Home. Check reports frames, launcher, memory, USB, all four read-only flags, charger and radio state. Try continuing beyond 32 frames during normal use.
+* Use a trusted 2.4 GHz WPA2-Personal AES network with an 8–63 character ASCII passphrase. Confirm the IP remains visible after a minute. Disconnect before switching modes. Expect Radio result 0 and power=0 wlan=0 bt=0 fault=0.
+* At low volume, put your headphones in pairing mode. Enable Bluetooth, select your headphones, pair and connect. Listen for two pulses. Turn Bluetooth off. Report audible output separately from SBC submission. General audio playback is outside this candidate.
 
-For each session record the charger summary, switch off the selected radio and run `kobo ui-status`. Expect Radio result 0 and stopped=1 power=0 wlan=0 bt=0 fault=0 after cleanup. Use `kobo stop` and check busy=0 stopped=1 fault=0 on the display. Check `kobo status`, then `kobo reboot`. Confirm Nickel and remove the temporary address. On failure collect the short stage only and finish shutdown. Do not switch to the other radio after a power fault.
+After closing the book, optionally save its state privately on the computer before ending the session. Unsaved RAM changes will be lost.
+
+```sh
+python3 -B session.py save "$KEY"
+python3 -B session.py finish "$KEY"
+```
+
+Finish requests a clean stop, checks the panel and radio readbacks and requests a reboot. The SSH link can drop during reboot. Confirm Nickel and remove the temporary address. If a fault blocks normal shutdown, retain the stage privately, stop testing and use the explicit recovery command `ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=session.hosts -i "$KEY" root@192.168.2.2 reboot`. No firmware or storage changes are needed.
 
 #### Passive handoff Try (completed, do not repeat)
 

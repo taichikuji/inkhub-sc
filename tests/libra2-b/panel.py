@@ -151,5 +151,5 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 'bin/ricoh-read' in files and 'bin/radio-check' in files
         assert hashlib.sha256(files['usr/bin/libra2-launcher2']).hexdigest() == (
             '88798623a5542d9618bf5010236a3d2b70c54e799e0d285905bd10ba6fbad612')
-        exercise(path, image[start:start+r], *sys.argv[3:])
+        exercise(path, image[start:start+r], *sys.argv[3:], bundle=bundle)
     print(mode, 'image and ARM guard OK:', len(image), 'bytes')

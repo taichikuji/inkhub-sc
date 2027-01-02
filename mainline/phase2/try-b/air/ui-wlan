@@ -1,4 +1,4 @@
-# Sourced in the guarded radio cycle only. WPA2-PSK/CCMP, no routing.
+# Sourced in the guarded radio cycle only. WPA2-PSK/CCMP, USB management stays separate.
 . /bin/radio-ui
 id=$1
 stage=wifi-ui
@@ -6,7 +6,7 @@ ctrl=/tmp/air/ctrl
 wpa=/tmp/air/wpa
 cli() { wpa_cli -i wlan0 -p "$ctrl" "$@"; }
 wifi_status() {
-    printf 'switch\ton\nradio\tloaded\nsupplicant\trunning\nstate\t%s\nssid\t%s\nip\t-\n' "$1" "$2" |
+    printf 'switch\ton\nradio\tloaded\nsupplicant\trunning\nstate\t%s\nssid\t%s\nip\t%s\n' "$1" "$2" "${3:--}" |
         publish wifi-status
 }
 printf 'ctrl_interface=%s\nupdate_config=0\n' "$ctrl" >"$wpa"
@@ -31,6 +31,7 @@ while :; do
             answer </tmp/air/nets ;;
         wifi-join)
             stage=wifi-join
+            if [ -n "${dhcp:-}" ]; then echo "Disconnect first" | publish "e$id"; continue; fi
             case "$arg$key" in *[!0-9a-f]*) exit 1 ;; esac
             [ "${#arg}" -le 64 ] && [ "${#key}" -ge 16 ] && [ "${#key}" -le 126 ]
             ssid=$(printf %s "$arg" | busybox xxd -r -p)
@@ -45,21 +46,30 @@ while :; do
             rm -f "$wpa"
             n=0
             until cli status | grep -qx wpa_state=COMPLETED; do
-                [ "$n" -lt 40 ] || exit 1
+                if [ "$n" -ge 40 ]; then
+                    cli remove_network all >/dev/null
+                    wifi_status DISCONNECTED -
+                    echo 'Association failed' | publish "e$id"
+                    continue 2
+                fi
                 n=$((n+1))
                 usleep 250000
             done
             echo 'WiFi WPA2 association complete'
             stage=dhcp
-            busybox timeout 8 busybox udhcpc -f -q -n -R -i wlan0 -t 3 -T 2 -s /bin/lease >/dev/null 2>&1
-            [ -e /tmp/air/bound ]
-            echo 'WiFi DHCP ACK verified, no routes installed'
-            wifi_status COMPLETED "$ssid"
+            busybox udhcpc -f -n -R -i wlan0 -t 3 -T 2 -s /bin/ui-lease >/dev/null 2>&1 &
+            dhcp=$!
+            n=0
+            until [ -s /tmp/air/bound ]; do
+                [ "$n" -lt 36 ] && kill -0 "$dhcp" || exit 1
+                n=$((n+1))
+                usleep 250000
+            done
+            read -r address gateway </tmp/air/bound
+            echo 'WiFi DHCP active in RAM'
+            wifi_status COMPLETED "$ssid" "${address%/*}"
             : | answer
-            break ;;
+            ;;
         *) exit 1 ;;
     esac
 done
-# End the one-shot session on disconnect or expiry. Do not retain a profile.
-next wifi
-exit 1

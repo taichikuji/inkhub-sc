@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runs only as the launcher user, on a fresh noexec tmpfs.
+set -eu
+[ "$(busybox id -u)" = 1000 ]
+cd /mnt/onboard
+grep -q ' /mnt/onboard tmpfs ' /proc/mounts
+case "$1" in
+    timers)
+        mkdir -p libra2-linux
+        printf 'idle_minutes = 0\npower_off_minutes = 0\n' >libra2-linux/power.conf ;;
+    load) exec busybox tar -xf - ;;
+    save) exec busybox tar -cf - libra2-linux/reader ;;
+    *) exit 1 ;;
+esac

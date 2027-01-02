@@ -1,0 +1,43 @@
+#!/bin/sh
+# RAM only. Accept an ordinary private LAN, never DHCP scripts or extra routes.
+set -eu
+[ "$interface" = wlan0 ]
+clear_lease() {
+    rm -f /tmp/air/bound
+    ip route del default dev wlan0 2>/dev/null || :
+    ip -4 addr flush dev wlan0
+    : >/etc/resolv.conf
+}
+case "$1" in
+    deconfig) clear_lease; exit ;;
+    bound|renew) ;;
+    *) exit 0 ;;
+esac
+export gateway=${router%% *} resolver=${dns%% *}
+busybox awk '
+function addr(s, a,i,n) {
+    if (split(s,a,"[.]") != 4) exit 1
+    for (i=1;i<=4;i++) {
+        if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i]>255) exit 1
+        n=n*256+a[i]
+    }
+    return n
+}
+BEGIN {
+    m=ENVIRON["mask"]
+    if (m !~ /^[0-9]+$/ || m<8 || m>30 || ENVIRON["lease"] !~ /^[1-9][0-9]*$/) exit 1
+    host=addr(ENVIRON["ip"]); gw=addr(ENVIRON["gateway"]); ns=addr(ENVIRON["resolver"])
+    size=1; for (i=m;i<32;i++) size*=2
+    base=int(host/size)*size
+    if (!(int(host/16777216)==10 || (m>=12 && int(host/1048576)==2753) ||
+          (m>=16 && int(host/65536)==49320))) exit 1
+    if (int(addr("192.168.2.2")/size)*size==base || gw==host || ns==0) exit 1
+    if (host<=base || gw<=base || host>=base+size-1 || gw>=base+size-1) exit 1
+}'
+if [ "$(cat /tmp/air/bound 2>/dev/null || :)" != "$ip/$mask $gateway" ]; then
+    clear_lease
+    ip addr add "$ip/$mask" dev wlan0
+    ip route add default via "$gateway" dev wlan0 metric 200
+fi
+printf 'nameserver %s\n' "$resolver" >/etc/resolv.conf
+echo "$ip/$mask $gateway" >/tmp/air/bound

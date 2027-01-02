@@ -1,0 +1,16 @@
+#!/bin/sh
+# Authenticated SSH stdin carries the pinned release payload, never a stock mount.
+set -eu
+umask 077
+file=/tmp/reader.tar.gz
+trap 'rm -f "$file"' EXIT
+[ ! -e /tmp/ui.pid ] && [ ! -e /apps ] || exit 1
+busybox timeout 120 head -c 41943041 >"$file"
+[ "$(sha256sum "$file")" = "$(cat /etc/reader.sha256)" ] || {
+    echo 'Reader payload mismatch. Send reader.tar.gz on stdin.' >&2
+    exit 1
+}
+umask 022
+busybox tar -C / -xzf "$file"
+[ -x /apps/reader/libra2-reader ]
+echo 'InkHub Reader verified in RAM'

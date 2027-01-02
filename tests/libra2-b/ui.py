@@ -10,7 +10,7 @@ import subprocess as sp
 from mkcpio import Writer
 
 
-def exercise(path, ram, kernel, module, launcher=None):
+def exercise(path, ram, kernel, module, launcher=None, bundle=None):
     root = Path(kernel)
     buf = io.BytesIO()
     w = Writer(buf)
@@ -20,6 +20,23 @@ def exercise(path, ram, kernel, module, launcher=None):
         ('test', Path(__file__).with_name('ui-init').read_bytes()),
     ]:
         w.entry(name, stat.S_IFREG | 0o755, data=data)
+    if bundle and (bundle/'reader.tar.gz').exists():
+        from session import library
+        w.entry('mod2', stat.S_IFREG | 0o400, data=lzma.open(next(root.rglob('dummy.ko.xz'))).read())
+        import zipfile
+        title = path/'Test.epub'
+        with zipfile.ZipFile(title, 'w') as z:
+            z.writestr('mimetype', 'application/epub+zip')
+            z.writestr('META-INF/container.xml', '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+            z.writestr('book.opf', """<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">sample</dc:identifier>
+              <dc:title>Test</dc:title><dc:language>en</dc:language></metadata>
+              <manifest><item id="page" href="page.xhtml" media-type="application/xhtml+xml"/></manifest>
+              <spine><itemref idref="page"/></spine></package>""")
+            z.writestr('page.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Test</title></head><body>' +
+                       '<p>A new page to read.</p>' * 500 + '</body></html>')
+        w.entry('sample.tar', stat.S_IFREG | 0o400, data=library([title], None))
+        w.entry('reader.tgz', stat.S_IFREG | 0o400, data=(bundle/'reader.tar.gz').read_bytes())
     if launcher:
         # Only the VM sees this overlay. No device driver for real LEDs.
         source = Path(__file__).resolve().parents[2]/'mainline/phase2/try-b'
@@ -30,17 +47,21 @@ def exercise(path, ram, kernel, module, launcher=None):
         w.entry('vm-light', stat.S_IFREG | 0o400, data=b'1')
     w.close()
     init = path/'init.gz'
-    init.write_bytes(ram + gzip.compress(buf.getvalue()))
+    init.write_bytes(ram + gzip.compress(buf.getvalue(), compresslevel=1))
     dt = path/'virt.dtb'
     vm = ['qemu-system-arm', '-cpu', 'cortex-a15', '-m', '512', '-nographic',
           '-nodefaults', '-serial', 'stdio', '-kernel', next((root/'boot').glob('vmlinuz-*armmp')),
           '-initrd', init, '-append', 'console=ttyAMA0 rdinit=/test panic=-1', '-no-reboot']
     sp.run(vm+['-machine', f'virt,dumpdtb={dt}'], check=True)
     sp.run(['fdtput', '-t', 's', dt, '/', 'model', 'Kobo Libra 2'], check=True)
-    log = sp.check_output(vm+['-machine', 'virt', '-dtb', dt], timeout=120)
+    log = sp.check_output(vm+['-machine', 'virt', '-dtb', dt], timeout=320)
     print(log.decode(errors='replace'))
     assert b'Page buttons available' in log
     if ram.startswith(b'\xfd7zXZ'):
+        assert b'libra2-reader: page 2, turn 1' in log
+        assert b'Reader state exported' in log
+        assert b'power: sleep after never, power off after never' in log
+        assert max(map(int, re.findall(rb'frames=(\d+) busy=0 stopped=1 fault=0', log))) > 32
         assert b'page keys /dev/input/' in log
         assert b'cannot run /bin/ui-' not in log
         assert b'Radio worker refused missing UDC' in log

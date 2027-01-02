@@ -3,6 +3,7 @@
 set -eu
 umask 077
 dir=/radio-ui
+rail=/sys/bus/platform/devices/radio-test/cycle
 publish() {
     cat >"$dir/new"
     busybox chown 0:1000 "$dir/new"
@@ -10,25 +11,40 @@ publish() {
     busybox mv "$dir/new" "$dir/$1"
 }
 answer() { publish "r$id"; }
+supervise() {
+    [ ! -e /tmp/air/stop ] || exit 0
+    [ "$0" != /bin/radio-ui ] || return 0
+    # Called by the active worker itself, never by an independent timer.
+    # A stalled operation cannot keep the kernel watchdog alive.
+    [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ] || exit 0
+    read -r now rest </proc/uptime
+    [ "${now%.*}" -ge "${check_at:-0}" ] || return 0
+    kill -0 "$(cat /tmp/ui.pid)"
+    grep -q 'stopped=0 fault=0$' /sys/class/misc/fb0/state
+    busybox timeout 4 /bin/ricoh-read energy >/dev/null
+    if [ -n "${dhcp:-}" ]; then
+        kill -0 "$dhcp" && [ -s /tmp/air/bound ] && cli status | grep -qx wpa_state=COMPLETED || exit 0
+    fi
+    echo renew >"$rail"
+    check_at=$((${now%.*} + 12))
+}
 receive() {
-    while ! read -r -t 1 id verb arg key <&3; do
-        [ ! -e /tmp/air/stop ] || exit 0
-        if [ -n "${deadline:-}" ]; then
-            read -r now rest </proc/uptime
-            [ "${now%.*}" -lt "$deadline" ] || exit 0
-            [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ] || exit 1
-        fi
-    done
+    while ! read -r -t 2 id verb arg key <&3; do supervise; done
     case "$id" in ''|*[!0-9]*) exit 1 ;; esac
     [ "${#id}" -le 10 ]
-    [ ! -e /tmp/air/stop ] && [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ] || exit 1
+    # The launcher serializes requests. Bound reply storage even after PID wrap.
+    rm -f "$dir"/[re][0-9]*
+    supervise
 }
 next() {
     while :; do
         receive
         case "$verb" in
-            "$1-off"|wifi-disconnect|bt-disconnect) : | answer; exit 0 ;;
+            "$1-off"|"$1-disconnect")
+                echo "$id" >/tmp/air/off-request
+                exit 0 ;;
             "$1-"*) return ;;
+            *) echo 'Switch the other radio off first' | publish "e$id" ;;
         esac
     done
 }
@@ -37,20 +53,26 @@ if [ "$0" = /bin/radio-ui ]; then
     trap '' HUP
     trap ': >"$dir/done"' EXIT
     exec 3<>"$dir/in"
-    receive
-    case "$verb" in wifi-on|bt-on) ;; *) exit 1 ;; esac
-    export SSH_ORIGINAL_COMMAND=ui-${verb%-on}
-    /bin/ricoh-read energy || { echo 'Failed at battery or USB gate'; exit 1; }
-    echo "$SSH_ORIGINAL_COMMAND starting"
-    read -r now rest </proc/uptime
-    export deadline=$((${now%.*} + 46))
-    rc=0
-    busybox timeout -k 3 51 /bin/air-cycle "$id" || rc=$?
-    state=/sys/bus/platform/devices/radio-test/cycle
-    if [ -e "$state" ]; then
-        echo stop >"$state"
-        cat "$state"
-    fi
-    echo "Radio result $rc"
-    exit "$rc"
+    while :; do
+        receive
+        [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+        case "$verb" in
+            wifi-on|bt-on) ;;
+            *) echo 'Turn the radio on first' | publish "e$id"; continue ;;
+        esac
+        export SSH_ORIGINAL_COMMAND=ui-${verb%-on}
+        busybox timeout 4 /bin/ricoh-read energy || { echo 'Failed at battery or USB gate'; exit 1; }
+        echo "$SSH_ORIGINAL_COMMAND starting"
+        rc=0
+        /bin/air-cycle "$id" || rc=$?
+        rm -f "$dir/wifi-status" "$dir/bt-status" "$dir/bt-paired"
+        echo "Radio result $rc"
+        [ "$rc" = 0 ] || exit 1
+        if [ -f /tmp/air/off-request ]; then
+            read -r id </tmp/air/off-request
+            rm -f /tmp/air/off-request
+            : | answer
+        fi
+        [ ! -e /tmp/air/stop ] || exit 0
+    done
 fi

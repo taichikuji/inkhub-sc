@@ -34,6 +34,8 @@ struct of_changeset { struct device_node *node; };
 #define PTR_ERR(p) (-EIO)
 #define HZ 100
 #define schedule_delayed_work(p,t) assert((t)==6000)
+#define mod_delayed_work(q,p,t) assert((t)==6000)
+#define pinctrl_select_default_state(d) 0
 #define cancel_delayed_work(p) ((void)0)
 #define msleep(t) assert((t)==20)
 #define of_device_is_available(n) ((n)->enabled)
@@ -75,6 +77,16 @@ int main(void) {
         fail=*f;
         if (cycle_store(&d,NULL,"wifi",4)==4)
             cycle_store(&d,NULL,"bt",2);
+        if (fail=='-') {
+            for (int i=0; i<100; i++) {
+                assert(cycle_store(&d,NULL,"renew",5)==5);
+                assert(cycle_store(&d,NULL,"idle",4)==4 && r.state==READY);
+                assert(!strcmp(trace,"PWSTtbswip"));
+                memset(trace,0,sizeof(trace));
+                assert(cycle_store(&d,NULL,"wifi",4)==4);
+                assert(cycle_store(&d,NULL,"bt",2)==2);
+            }
+        }
         if (fail=='!') expire(&r.timeout.work);
         else if (fail=='@') restarting(&r.reboot,0,NULL);
         else cycle_store(&d,NULL,"stop",4);
@@ -85,6 +97,8 @@ int main(void) {
         if (fail=='-' || fail=='!' || fail=='@') assert(!strcmp(trace,"PWSTtbswip"));
         size_t n=strlen(trace);
         assert(cycle_store(&d,NULL,"wifi",4)<0 && strlen(trace)==n);
+        assert(cycle_store(&d,NULL,"renew",5)<0 && r.state==STOPPED);
+        assert(cycle_store(&d,NULL,"idle",4)<0 && r.state==STOPPED);
     }
     puts("Radio sequence, error cutoffs, timeout, reboot and latch OK");
 }
