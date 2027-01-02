@@ -49,12 +49,15 @@ def check(path, data):
         assert result.returncode and not result.stdout
 
 
-def signed_windows(a=3, b=2):
+def signed_windows(a=3, b=2, warm_first=True):
     hw = bytearray(1024)
     hw[:16] = b'HW CONFIG v3.0\0E'
     hw[16], hw[43], hw[58], hw[60], hw[61] = 101, 10, 1, 1, 2
     cat = catalogue(11)
     cat[180+135+20], cat[180+335+20] = a, b
+    cat[180+235+24] = 24  # synthetic index, not a measured code
+    if warm_first:
+        cat[180:] = b''.join(cat[i:i+844] for i in range(180+10*844, 179, -844))
     return hw + cat.ljust(256*512, b'\0')
 
 
@@ -73,7 +76,7 @@ if __name__ == '__main__':
     windows = signed_windows()
     wrong_pwm = bytearray(windows)
     wrong_pwm[61] = 0
-    for invalid in [windows[:-1], windows + b'\0', wrong_pwm]:
+    for invalid in [windows[:-1], windows + b'\0', wrong_pwm, signed_windows(warm_first=False)]:
         check = sp.run([sys.argv[1], '--windows'], input=invalid, capture_output=True)
         assert check.returncode and not check.stdout
     print('Nickel reference and independent NTX selector mismatches OK')

@@ -25,9 +25,15 @@ fn main() -> io::Result<()> {
     let matches =
         cold.codes() == (0, 149) && cold.warm.current == Some(3) && cold.cool.current == Some(2);
     if windows {
-        if rows != 11 || !matches {
+        if rows != 11 || table.raw_color(100) != Some(0) || !matches {
             return Err(io::Error::other("Nickel 20% cold reference mismatch"));
         }
+        let first = table.lookup(24, 0).unwrap();
+        if first.codes() == (0, 0) {
+            return Err(io::Error::other("Empty NTX cold start point"));
+        }
+        println!("NTX warm row 0. First nonzero bank at 24% cold: {}",
+            if first.warm.brightness != 0 { "A" } else { "B" });
         println!("Nickel 20% cold codes and both selectors match NTX. Light blocked.");
         return Ok(());
     }

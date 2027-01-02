@@ -27,6 +27,7 @@ impl Light {
 pub struct Calibration {
     // One row per stock colour, ordered from cold to warm.
     rows: Vec<[Light; 100]>,
+    warm_first: bool,
 }
 
 fn bank(row: &[u8], header: &[u8], channel: usize, index: usize) -> Option<Bank> {
@@ -95,7 +96,8 @@ impl Calibration {
         }
         // Infer direction from the measured extrema. The manually centred
         // samples must share a row, but need not be the exact middle row.
-        if rows[0][99].codes() == (246, 0) {
+        let warm_first = rows[0][99].codes() == (246, 0);
+        if warm_first {
             rows.reverse();
         }
         let cold = rows.first()?;
@@ -105,7 +107,7 @@ impl Calibration {
                 return None;
             }
         }
-        let table = Self { rows };
+        let table = Self { rows, warm_first };
         (table.centre_candidates() > 0).then_some(table)
     }
 
@@ -130,6 +132,16 @@ impl Calibration {
             .iter()
             .filter(|r| r[49].codes() == (168, 169) && r[99].codes() == (220, 221))
             .count()
+    }
+
+    /// Vendor color is a raw row number, not a warmth percentage.
+    pub fn raw_color(&self, warmth: u8) -> Option<usize> {
+        if warmth > 100 {
+            return None;
+        }
+        let max = self.rows.len() - 1;
+        let row = (usize::from(warmth) * max + 50) / 100;
+        Some(if self.warm_first { max - row } else { row })
     }
 
     /// Nearest discrete stock colour. No interpolation of current or codes.
@@ -198,6 +210,11 @@ mod tests {
         for reversed in [false, true] {
             let c = Calibration::parse(&fixture(reversed)).unwrap();
             assert_eq!(c.centre_candidates(), 1);
+            for w in 0..=100 {
+                let row = (usize::from(w) * 4 + 50) / 100;
+                assert_eq!(c.raw_color(w), Some(if reversed { 4 - row } else { row }));
+            }
+            assert_eq!(c.raw_color(101), None);
             assert_eq!(c.mainline_differences(), (5, 1000, 990));
             assert_eq!(c.lookup(0, 50), Some(Light::default()));
             assert_eq!(c.lookup(20, 0).unwrap().codes(), (0, 149));
