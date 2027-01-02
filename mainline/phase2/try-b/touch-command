@@ -71,7 +71,15 @@ match() {
 match 1 1 /etc/unit
 match 1286 250 /etc/stock-dtb
 match 1024 2 /etc/hw
-match 1030 256 /etc/catalogue
+if [ "$SSH_ORIGINAL_COMMAND" = ui ] && [ -x /bin/reader-stage ]; then
+    # Retain exactly the bytes checked here until the one-shot UI start.
+    catalogue=/lib/firmware/b-catalogue
+    dd if=/dev/mmcblk0 bs=512 skip=1030 count=256 of="$catalogue" 2>/dev/null
+    sum=$(sha256sum "$catalogue")
+    [ "${sum%% *}" = "$(cat /etc/catalogue)" ] || exit 1
+else
+    match 1030 256 /etc/catalogue
+fi
 match 14335 20481 /etc/wave
 case "$SSH_ORIGINAL_COMMAND" in
     load|ui)
@@ -117,6 +125,11 @@ if [ "$SSH_ORIGINAL_COMMAND" != touch ]; then
         digest=$(sha256sum "/lib/firmware/b-$part")
         [ "${digest%% *}" = "$(cat "/etc/$part")" ]
     done
+    if [ -n "${catalogue:-}" ]; then
+        cat /lib/firmware/b-hw "$catalogue" | /bin/light-reference --windows ||
+            echo 'Unverified Nickel reference. Light blocked.'
+        rm -f "$catalogue"
+    fi
 fi
 if [ ! -d /sys/module/i2c_imx ]; then
     busybox insmod /i2c-imx.ko

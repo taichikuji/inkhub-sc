@@ -25,6 +25,8 @@ if [ -f /reader.tgz ]; then
     busybox start-stop-daemon -S -c 1000:1000 -x /bin/library -- load </sample.tar
     [ -s /mnt/onboard/books/Test.epub ]
     reader-stage </reader.tgz
+    light-reference --windows </windows
+    if head -c 1024 /windows | light-reference --windows; then exit 1; fi
 fi
 export LIBRA2_TOUCH_DEBUG=1
 if [ -e /vm-light ]; then

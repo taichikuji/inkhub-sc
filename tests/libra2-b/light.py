@@ -49,19 +49,31 @@ def check(path, data):
         assert result.returncode and not result.stdout
 
 
+def signed_windows(a=3, b=2):
+    hw = bytearray(1024)
+    hw[:16] = b'HW CONFIG v3.0\0E'
+    hw[16], hw[43], hw[58], hw[60], hw[61] = 101, 10, 1, 1, 2
+    cat = catalogue(11)
+    cat[180+135+20], cat[180+335+20] = a, b
+    return hw + cat.ljust(256*512, b'\0')
+
+
 if __name__ == '__main__':
     # Offline only. Same brightness codes, different per-point selectors.
     import sys
-    head = bytearray(1286*512)
-    hw = 1024*512
-    head[hw:hw+16] = b'HW CONFIG v3.0\0E'
-    head[hw+16], head[hw+43], head[hw+58], head[hw+60] = 101, 10, 1, 1
-    cat = catalogue(11)
     for a, b, expected in [(3, 2, 'true'), (255, 2, 'false'), (3, 4, 'false')]:
-        cat[180+135+20], cat[180+335+20] = a, b
-        head[1030*512:1030*512+len(cat)] = cat
+        windows = signed_windows(a, b)
+        head = bytes(1024*512) + windows[:1024] + bytes(4*512) + windows[1024:]
+        check = sp.run([sys.argv[1], '--windows'], input=windows, capture_output=True)
+        assert (check.returncode == 0) == (expected == 'true')
         result = sp.check_output([sys.argv[1]], input=head).decode()
         assert 'codes and selectors match=' + expected in result
         assert '20% warmth 0% warm/cool (0, 149)' in result
         assert '20% warmth 100% warm/cool (148, 0)' in result
+    windows = signed_windows()
+    wrong_pwm = bytearray(windows)
+    wrong_pwm[61] = 0
+    for invalid in [windows[:-1], windows + b'\0', wrong_pwm]:
+        check = sp.run([sys.argv[1], '--windows'], input=invalid, capture_output=True)
+        assert check.returncode and not check.stdout
     print('Nickel reference and independent NTX selector mismatches OK')

@@ -160,6 +160,13 @@ int main(void)
 	int b = a + READ_US + WRITE_US;
 	assert(a == 1270 && b == 1900 && b + WRITE_US == 2170);
 	assert(a < wake_us && wake_us < b);
+	// Nickel 20% cold, I_A changed. A last masked CTRL update reads
+	// but need not write. Table 11 gives a 4 ms startup even at code 0.
+	int b_code = b + WRITE_US;
+	int b_selector = b_code + WRITE_US;
+	int first_status = b_selector + 2 * READ_US;
+	assert(b_selector == 2440 && first_status == 3160);
+	assert(first_status < b_code + 4000); /* no grace period inferred */
 	l = run(0, 0, 0, 10, -1);
 	assert(l.fault == -ETIMEDOUT && reads == 13 && l.observed == 0x46);
 	stuck = 1;

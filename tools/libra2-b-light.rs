@@ -1,4 +1,4 @@
-//! Read only the catalogue window of a local verified stock head.
+//! Decode a verified head locally or just its signed HWCONFIG and NTX windows in RAM.
 #[path = "../mainline/src/libra2-launcher2/libra2-ui/src/libra2_b.rs"]
 mod libra2_b;
 
@@ -6,17 +6,34 @@ use std::io::{self, Read};
 
 fn main() -> io::Result<()> {
     let mut prefix = vec![0; 1286 * 512];
-    io::stdin().read_exact(&mut prefix)?;
+    let mut input = io::stdin().lock();
+    let windows = std::env::args().nth(1).as_deref() == Some("--windows");
+    if windows {
+        input.read_exact(&mut prefix[1024 * 512..1026 * 512])?;
+        input.read_exact(&mut prefix[1030 * 512..])?;
+        if input.read(&mut [0])? != 0 || prefix[1024 * 512 + 61] != 2 {
+            return Err(io::Error::other("Expected B dual-colour windows"));
+        }
+    } else {
+        input.read_exact(&mut prefix)?;
+    }
     let table = libra2_b::Calibration::parse(&prefix)
         .ok_or_else(|| io::Error::other("unrecognized E70K10B light calibration"))?;
     let (rows, current, cutoff) = table.mainline_differences();
-    println!(
-        "{rows} rows. Bank samples differing from fixed current: {current}, below cutoff: {cutoff}"
-    );
     // Reference only. Never substitute this unit's selectors for NTX data.
     let cold = table.lookup(20, 0).unwrap();
     let matches =
         cold.codes() == (0, 149) && cold.warm.current == Some(3) && cold.cool.current == Some(2);
+    if windows {
+        if rows != 11 || !matches {
+            return Err(io::Error::other("Nickel 20% cold reference mismatch"));
+        }
+        println!("Nickel 20% cold codes and both selectors match NTX. Light blocked.");
+        return Ok(());
+    }
+    println!(
+        "{rows} rows. Bank samples differing from fixed current: {current}, below cutoff: {cutoff}"
+    );
     println!(
         "Nickel 20% cold reference: codes and selectors match={matches} (no electrical clearance)"
     );

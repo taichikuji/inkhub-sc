@@ -8,7 +8,12 @@ cp /usr/share/common-licenses/{GPL-2,LGPL-2.1} "$out/notices/"
     "$here/air/bt-info.c" -o bt-info
 if [ "$5" = integrated ]; then
     # launcher.sh already checked the complete upstream partition digest.
-    mkdir -p reader/apps reader/usr/share/fonts
+    # Send the passive NTX checker with the pinned payload, outside fastboot.
+    mkdir -p reader/apps reader/usr/share/fonts reader/bin
+    rustc --edition 2021 --target armv7-unknown-linux-gnueabihf \
+        -C linker="${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" \
+        ${CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS:-} \
+        -C panic=abort -C opt-level=s -C strip=symbols "$out/libra2-b-light.rs" -o reader/bin/light-reference
     debugfs -R 'rdump /apps/reader reader/apps' stock-release.ext4 2>reader.log
     debugfs -R 'rdump /usr/share/fonts/reader reader/usr/share/fonts' stock-release.ext4 2>>reader.log
     debugfs -R 'rdump /usr/share/crengine-ng reader/usr/share' stock-release.ext4 2>>reader.log
@@ -17,7 +22,7 @@ if [ "$5" = integrated ]; then
         digest=$(find apps usr -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
         test "${digest%% *}" = 5d2b2fe88c92f80732e0f69d8616b2192c7785ef780bade16252811d4c3d9437
         tar --sort=name --mtime=@0 --owner=0 --group=0 --mode='u+rwX,go+rX' -czf "$out/reader.tar.gz" \
-            apps/reader usr/share/fonts/reader usr/share/crengine-ng
+            apps/reader usr/share/fonts/reader usr/share/crengine-ng bin/light-reference
     )
     sed -i 's/the launcher$/the launcher, Reader, fonts, styles/' "$out/notices/launcher.txt"
     (cd "$out"; sha256sum reader.tar.gz | sed 's@  reader@  /tmp/reader@') >reader.sha256

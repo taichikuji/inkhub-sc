@@ -22,6 +22,8 @@ def exercise(path, ram, kernel, module, launcher=None, bundle=None):
         w.entry(name, stat.S_IFREG | 0o755, data=data)
     if bundle and (bundle/'reader.tar.gz').exists():
         from session import library
+        from light import signed_windows
+        w.entry('windows', stat.S_IFREG | 0o400, data=signed_windows())
         w.entry('mod2', stat.S_IFREG | 0o400, data=lzma.open(next(root.rglob('dummy.ko.xz'))).read())
         import zipfile
         title = path/'Test.epub'
@@ -58,6 +60,7 @@ def exercise(path, ram, kernel, module, launcher=None, bundle=None):
     print(log.decode(errors='replace'))
     assert b'Page buttons available' in log
     if ram.startswith(b'\xfd7zXZ'):
+        assert b'both selectors match NTX. Light blocked.' in log
         assert b'libra2-reader: page 2, turn 1' in log
         assert b'Reader state exported' in log
         assert b'power: sleep after never, power off after never' in log
