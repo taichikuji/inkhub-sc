@@ -21,9 +21,16 @@ def body(path, signature, code):
     path.write_bytes((text[:start] + '\n' + code + text[end:]).encode('latin1'))
 
 
-# Registration must fail before any board GPIO, regulator or I2C transaction.
-edit(mach / 'mach-imx6sl.c', 'parent = imx_soc_device_init();',
-     'panic("RAM Try: unverified NTX memory handoff");\n\tparent = imx_soc_device_init();')
+for name in ('early.h', 'handoff.h'):
+    copyfile(here / name, mach / name)
+edit(mach / 'common.c', 'static int ntxfw_item_proc(', '#include "early.h"\nstatic int ntxfw_item_proc(')
+edit(mach / 'mach-imx6sl.c', 'parent = imx_soc_device_init();', """extern int libra_b_handoff(void);
+
+	if (libra_b_handoff())
+		panic("RAM Try: missing or invalid NTX data");
+	panic("RAM Try: physical storage identity not established");
+	parent = imx_soc_device_init();""")
+edit(mach / 'mach-imx6sl.c', 'ntx_parse_cmdline();', '/* No unchecked physical pointers. */')
 block = Path('drivers/mmc/card/block.c')
 edit(block, 'md->read_only = mmc_blk_readonly(card);', 'md->read_only = 1;')
 for fn in ('static int mmc_blk_ioctl(', 'static ssize_t power_ro_lock_store(',

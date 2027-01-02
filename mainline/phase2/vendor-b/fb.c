@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /* E70K10B portrait surface. Build with the Kobo 4.1 UAPI. No device discovery,
- * mode changes or activation here. Caller owns the validated mapping and fd. */
+ * mode changes or activation here. Caller retains the authenticated framebuffer fd. */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <string.h>
@@ -40,6 +41,37 @@ static int portrait(const struct fb_var_screeninfo *v, const struct fb_fix_scree
 		f->line_length == STRIDE * 4 && f->smem_len >= f->line_length * 1792 &&
 		channel(v->red, 16) && channel(v->green, 8) &&
 		channel(v->blue, 0) && channel(v->transp, 24);
+}
+
+static int geometry(int fd)
+{
+	struct fb_var_screeninfo v;
+	struct fb_fix_screeninfo f;
+	if (ioctl(fd, FBIOGET_FSCREENINFO, &f) || ioctl(fd, FBIOGET_VSCREENINFO, &v))
+		return -EIO;
+	return portrait(&v, &f) ? 0 : -ENODEV;
+}
+
+/* Begin once with a zeroed surface. No mode setting or implicit rearm. */
+int vendor_map(struct surface *s, int fd)
+{
+	if (s->stopped || s->pixels) return -EBUSY;
+	int rc = geometry(fd);
+	if (rc) return rc;
+	size_t bytes = STRIDE * HEIGHT * sizeof(uint32_t);
+	void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) return -errno;
+	*s = (struct surface){.fd = fd, .pixels = map, .bytes = bytes};
+	return 0;
+}
+
+int vendor_unmap(struct surface *s)
+{
+	s->stopped = 1;
+	if (s->pixels && munmap(s->pixels, s->bytes)) return -errno;
+	s->pixels = NULL;
+	s->bytes = 0;
+	return 0;
 }
 
 /* Keep potentially blocking send/wait ioctls out of the supervising process.
@@ -81,8 +113,6 @@ static int submit(int fd, struct mxcfb_update_data *req, int timeout_ms)
 /* Called serially by a single-threaded supervisor. */
 int vendor_frame(struct surface *s, const uint8_t *gray, size_t count, int timeout_ms)
 {
-	struct fb_var_screeninfo v;
-	struct fb_fix_screeninfo f;
 	struct mxcfb_update_data req = {
 		.update_region = { .width = WIDTH, .height = HEIGHT },
 		.waveform_mode = 2, /* NTX_WFM_MODE_GC16 */
@@ -90,15 +120,13 @@ int vendor_frame(struct surface *s, const uint8_t *gray, size_t count, int timeo
 		.temp = TEMP_USE_AMBIENT
 	};
 
-
 	if (s->stopped) return -ESHUTDOWN;
 	s->stopped = 1;
 	if (timeout_ms <= 0 || !gray || count != WIDTH * HEIGHT || !s->pixels ||
 	    s->bytes < STRIDE * HEIGHT * 4 || s->marker == UINT32_MAX)
 		return -EINVAL;
-	if (ioctl(s->fd, FBIOGET_FSCREENINFO, &f) || ioctl(s->fd, FBIOGET_VSCREENINFO, &v))
-		return -EIO;
-	if (!portrait(&v, &f)) return -ENODEV;
+	int rc = geometry(s->fd);
+	if (rc) return rc;
 	for (unsigned y = 0; y < HEIGHT; y++)
 		for (unsigned x = 0; x < WIDTH; x++)
 			s->pixels[y * STRIDE + x] = 0xff000000u | (*gray++ * 0x010101u);

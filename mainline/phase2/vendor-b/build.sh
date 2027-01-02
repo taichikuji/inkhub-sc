@@ -11,6 +11,6 @@ cd kernel
 python3 -B "$here/prepare.py"
 bash "$here/make.sh" imx_v7_kobo_defconfig
 bash "$here/configure.sh"
-bash "$here/test.sh" .
 bash "$here/make.sh" zImage imx6sll-e70k14b00.dtb
+bash "$here/test.sh" .
 sha256sum arch/arm/boot/{zImage,dts/imx6sll-e70k14b00.dtb}

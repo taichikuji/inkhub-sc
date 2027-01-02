@@ -34,3 +34,5 @@ rustc --edition 2021 -A dead_code "$here/test-table.rs" -o reference
 arm-linux-gnueabihf-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -I. "$here/test-light.c" -o arm-mixer
 PYTHONPATH="$here/../../../tests/libra2-b" python3 -B -c 'import light,sys; sys.stdout.buffer.write(light.signed_windows())' |
     ./reference | qemu-arm ./arm-mixer
+arm-linux-gnueabihf-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror "$here/test-handoff.c" -o handoff
+python3 -B "$here/test-handoff.py" "$kernel/arch/arm/boot/dts/imx6sll-e70k14b00.dtb" "$tmp/handoff"

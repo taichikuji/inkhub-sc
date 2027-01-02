@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <stdio.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
 static int fake(int, unsigned long, ...);
 #define ioctl fake
 #include "fb.c"
 
-static int calls, fail, hang, rotate = FB_ROTATE_CW;
+static int expected_fd = 7, calls, fail, hang, rotate = FB_ROTATE_CW;
 static int fake(int fd, unsigned long op, ...)
 {
 	va_list args;
 	va_start(args, op);
-	assert(fd == 7);
+	assert(fd == expected_fd);
 	if (op == FBIOGET_FSCREENINFO) {
 		*va_arg(args, struct fb_fix_screeninfo *) = (struct fb_fix_screeninfo){
 			.id="mxc_epdc_fb", .visual=FB_VISUAL_TRUECOLOR,
@@ -32,7 +33,7 @@ static int fake(int fd, unsigned long op, ...)
 	}
 	va_end(args);
 	if (hang && op == MXCFB_WAIT_FOR_UPDATE_COMPLETE_V3) pause();
-	return ++calls == (fail > 2 ? 2 : fail) ? -1 : 0;
+	return ++calls == fail ? -1 : 0;
 }
 
 int main(void)
@@ -56,4 +57,20 @@ int main(void)
 	rotate = FB_ROTATE_UR;
 	s.stopped = 0;
 	assert(vendor_frame(&s, gray, sizeof gray, 3000) == -ENODEV);
+
+	FILE *mem = tmpfile();
+	assert(mem);
+	expected_fd = fileno(mem);
+	assert(!ftruncate(expected_fd, sizeof pixels));
+	struct surface mapped = {0};
+	assert(vendor_map(&mapped, expected_fd) == -ENODEV);
+	rotate = FB_ROTATE_CW;
+	hang = 0;
+	assert(!vendor_map(&mapped, expected_fd));
+	assert(!vendor_frame(&mapped, gray, sizeof gray, 3000));
+	assert(!vendor_unmap(&mapped) && !vendor_unmap(&mapped));
+	assert(vendor_map(&mapped, expected_fd) == -EBUSY);
+	uint32_t pixel;
+	assert(fread(&pixel, sizeof pixel, 1, mem) == 1 && pixel == pixels[0]);
+	fclose(mem);
 }
