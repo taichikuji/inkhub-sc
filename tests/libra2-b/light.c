@@ -102,6 +102,28 @@ static struct lamp run(int bus_fault, int flag_at, int flag, int delay, int mism
 	return l;
 }
 
+/* Replay the already captured Nickel state, without a new wake. Both
+ * possible post-read states produce exactly the same first observation. */
+static void replay_nickel(int recurring)
+{
+	struct regmap stock = {.bytes = {
+		[0] = 6, [1] = 0x18, [2] = 0x63, [3] = 0, [4] = 149,
+		[5] = 3, [6] = 2, [9] = 2, [11] = 0, [31] = 2, [0x50] = 3
+	}};
+	struct lamp l = {.map = &stock, .power = &power, .enable = &enable, .on = true};
+
+	enable.high = power.high = 1;
+	elapsed = 50;
+	transfers = writes = stopped_at = reads = irq_at = fail_at = 0;
+	bad_reg = -1;
+	reassert = recurring;
+	assert(!verify(&l, "loaded", 0, 6));
+	assert(verify(&l, "loaded-status", 9, 0) == -EIO);
+	assert(cut(&l) == -EIO && !enable.high && !power.high);
+	assert(!strcmp(l.op, "ovp-event") && l.observed == 2 && l.samples == 1);
+	assert(!writes && stopped_at == transfers && stock.bytes[9] == 2 * recurring);
+}
+
 int main(void)
 {
 	struct lamp l = run(0, 0, 0, 1, -1);
@@ -121,6 +143,13 @@ int main(void)
 			assert(l.status == (unsigned)flag && reads == i && stopped_at == transfers);
 			assert(map.bytes[9] == (i <= 4 ? flag : 0));
 		}
+	for (int flags = 1; flags <= 255; flags++) {
+		l = run(0, 4, flags, 0, -1);
+		assert(l.fault == -EIO && l.observed == flags && transfers == stopped_at);
+		assert(!strcmp(l.op, flags == 2 ? "ovp-event" : "status-event"));
+	}
+	replay_nickel(0);
+	replay_nickel(1);
 	reassert = 1;
 	l = run(0, 4, 2, 0, -1);
 	assert(l.fault && !strcmp(l.stage, "awake-status") && map.bytes[9] == 2);
@@ -143,5 +172,5 @@ int main(void)
 	}
 	l = run(0, 0, 0, 0, 10);
 	assert(l.fault && !writes);
-	printf("Dark cycle: %d bus aborts, 18 flag injections, reassertion, GPIO, timeout and one-shot guards OK\n", count);
+	printf("Dark cycle: %d bus aborts, all nonzero wake bytes, Nickel replay, GPIO, timeout and one-shot guards OK\n", count);
 }

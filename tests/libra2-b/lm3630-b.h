@@ -91,6 +91,11 @@ static int verify(struct lamp *l, const char *stage, u8 reg, u8 value)
 
 	if (read_byte(l, stage, reg, value, &actual))
 		return l->fault;
+	/* Table 13 reports events, not a live voltage or a failed transfer.
+	 * Preserve mixed and unknown bits. Never poll for a clear to proceed. */
+	if (reg == 9 && actual)
+		return reject(l, stage, actual == 2 ? "ovp-event" : "status-event",
+			      -EIO, reg, value, actual);
 	if (actual != value)
 		return reject(l, stage, "mismatch", -EIO, reg, value, actual);
 	return 0;

@@ -47,3 +47,21 @@ def check(path, data):
         slot.write_bytes(bad.ljust(256*512, b'\0'))
         result = sp.run(cmd, stdout=sp.PIPE)
         assert result.returncode and not result.stdout
+
+
+if __name__ == '__main__':
+    # Offline only. Same brightness codes, different per-point selectors.
+    import sys
+    head = bytearray(1286*512)
+    hw = 1024*512
+    head[hw:hw+16] = b'HW CONFIG v3.0\0E'
+    head[hw+16], head[hw+43], head[hw+58], head[hw+60] = 101, 10, 1, 1
+    cat = catalogue(11)
+    for a, b, expected in [(3, 2, 'true'), (255, 2, 'false'), (3, 4, 'false')]:
+        cat[180+135+20], cat[180+335+20] = a, b
+        head[1030*512:1030*512+len(cat)] = cat
+        result = sp.check_output([sys.argv[1]], input=head).decode()
+        assert 'codes and selectors match=' + expected in result
+        assert '20% warmth 0% warm/cool (0, 149)' in result
+        assert '20% warmth 100% warm/cool (148, 0)' in result
+    print('Nickel reference and independent NTX selector mismatches OK')
