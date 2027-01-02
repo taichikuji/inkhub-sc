@@ -1,0 +1,21 @@
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -255,0 +256,2 @@
++	return -EROFS; /* No raw commands or protection changes in RAM Try. */
++
+@@ -317,0 +320,2 @@
++	return -EROFS; /* No raw commands or protection changes in RAM Try. */
++
+@@ -809,0 +814,2 @@
++	return -EROFS; /* No raw commands or protection changes in RAM Try. */
++
+@@ -2519 +2525 @@
+-	md->read_only = mmc_blk_readonly(card);
++	md->read_only = true; /* RAM Try, before add_disk and partition scan. */
+--- a/drivers/mmc/core/queue.c
++++ b/drivers/mmc/core/queue.c
+@@ -246,0 +247,4 @@
++	/* Also cover discard, erase, passthrough and attempts to clear BLKRO. */
++	if (req_op(req) != REQ_OP_READ)
++		return BLK_STS_IOERR;
++

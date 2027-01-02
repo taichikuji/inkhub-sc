@@ -3,9 +3,21 @@ set -eu
 state=/sys/class/misc/fb0/state
 case "${SSH_ORIGINAL_COMMAND:-}" in
     ui) [ -x /bin/ui-start ] || exit 1 ;;
-    load|save) [ -x /bin/library ] || exit 1 ;;
+    phase)
+        if [ -s /tmp/ui.pid ]; then echo running
+        elif [ -d /tmp/power-attempt ] || [ -e /apps ]; then echo incomplete
+        else echo waiting; fi
+        exit ;;
+    load-*)
+        digest=${SSH_ORIGINAL_COMMAND#load-}
+        [ "${#digest}" = 64 ] && [ -x /bin/library ] || exit 1
+        case "$digest" in *[!0-9a-f]*) exit 1 ;; esac
+        SSH_ORIGINAL_COMMAND=load ;;
+    pause|resume|save) [ -x /bin/library ] || exit 1 ;;
     ui-status)
         cat "$state"
+        [ ! -e /tmp/air/paused ] || echo 'Launcher paused'
+        echo 'Frontlight disabled (OVP safety lock)'
         if [ -d /radio-ui ]; then
             SSH_ORIGINAL_COMMAND=status /bin/rescue
             grep -E '^(MemAvailable|Shmem):' /proc/meminfo
@@ -34,7 +46,32 @@ esac
 mkdir /tmp/panel-busy || { echo "Command in progress" >&2; exit 1; }
 trap 'busybox rmdir /tmp/panel-busy' EXIT
 case "$SSH_ORIGINAL_COMMAND" in
+    pause|resume)
+        [ -d /tmp/air ] && [ -s /tmp/ui.pid ] && [ ! -e /tmp/air/stop ] || exit 1
+        pid=$(cat /tmp/ui.pid)
+        if [ "$SSH_ORIGINAL_COMMAND" = pause ]; then
+            if [ ! -e /tmp/air/paused ]; then
+                mkdir /tmp/air/exclusive || { echo 'Turn radios off first' >&2; exit 1; }
+                trap 'kill -CONT "$pid" 2>/dev/null || :; busybox rmdir /tmp/air/exclusive /tmp/panel-busy' EXIT
+                kill -STOP "$pid"
+                if busybox pidof libra2-reader >/dev/null; then echo 'Close Reader first' >&2; exit 1; fi
+                sleep 2
+                grep -q 'busy=0 stopped=0 fault=0$' "$state"
+                : >/tmp/air/paused
+                trap 'busybox rmdir /tmp/panel-busy' EXIT
+            fi
+            echo 'Launcher paused. Keep USB connected. CPU remains awake.'
+        else
+            if [ -e /tmp/air/paused ]; then
+                kill -CONT "$pid"
+                busybox rmdir /tmp/air/exclusive
+                rm -f /tmp/air/paused
+            fi
+            echo 'Launcher active'
+        fi
+        exit ;;
     stop|reboot)
+        if [ -e /tmp/air/paused ]; then kill -CONT "$(cat /tmp/ui.pid)" || :; fi
         if [ -d /radio-ui ]; then
             : >/tmp/air/stop
             n=0
@@ -54,7 +91,10 @@ case "$SSH_ORIGINAL_COMMAND" in
             if [ -x /apps/reader/libra2-reader ]; then busybox start-stop-daemon -K -o -x /apps/reader/libra2-reader; fi
             busybox start-stop-daemon -K -o -p /tmp/ui.pid -x /usr/bin/libra2-launcher2
         fi
-        [ "$SSH_ORIGINAL_COMMAND" = stop ] || exec /bin/rescue
+        if [ "$SSH_ORIGINAL_COMMAND" = reboot ]; then
+            echo 'Rebooting to Nickel'
+            exec /bin/rescue
+        fi
         exit ;;
 esac
 [ ! -e /etc/export-mode ]
@@ -95,7 +135,19 @@ case "$SSH_ORIGINAL_COMMAND" in
     load|save)
         if [ "$SSH_ORIGINAL_COMMAND" = load ]; then
             [ ! -e /tmp/power-attempt ] && [ ! -e /tmp/ui.pid ] || exit 1
-            mkdir /tmp/library-load
+            if [ -f /tmp/library-load ]; then
+                [ "$(cat /tmp/library-load)" = "$digest" ] || exit 1
+                exit 0
+            fi
+            umask 077
+            file=/tmp/import.tar
+            trap 'rm -f "$file"; busybox rmdir /tmp/panel-busy' EXIT
+            busybox timeout 120 head -c 51380225 >"$file"
+            actual=$(sha256sum "$file")
+            [ "${actual%% *}" = "$digest" ] || { echo 'Incomplete library transfer' >&2; exit 1; }
+            busybox start-stop-daemon -S -c 1000:1000 -x /bin/library -- load <"$file"
+            echo "$digest" >/tmp/library-load
+            exit 0
         fi
         busybox start-stop-daemon -S -c 1000:1000 -x /bin/library -- "$SSH_ORIGINAL_COMMAND"
         exit ;;

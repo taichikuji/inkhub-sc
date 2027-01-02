@@ -55,17 +55,25 @@ if [ "$0" = /bin/radio-ui ]; then
     exec 3<>"$dir/in"
     while :; do
         receive
-        [ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+        if [ "$(cat /sys/class/udc/ci_hdrc.0/state 2>/dev/null)" != configured ]; then
+            echo 'Reconnect USB' | publish "e$id"
+            continue
+        fi
         case "$verb" in
             wifi-on|bt-on) ;;
             *) echo 'Turn the radio on first' | publish "e$id"; continue ;;
         esac
+        if ! mkdir /tmp/air/exclusive; then
+            echo 'Session paused' | publish "e$id"
+            continue
+        fi
         export SSH_ORIGINAL_COMMAND=ui-${verb%-on}
         busybox timeout 4 /bin/ricoh-read energy || { echo 'Failed at battery or USB gate'; exit 1; }
         echo "$SSH_ORIGINAL_COMMAND starting"
         rc=0
         /bin/air-cycle "$id" || rc=$?
         rm -f "$dir/wifi-status" "$dir/bt-status" "$dir/bt-paired"
+        busybox rmdir /tmp/air/exclusive
         echo "Radio result $rc"
         [ "$rc" = 0 ] || exit 1
         if [ -f /tmp/air/off-request ]; then

@@ -84,6 +84,13 @@ def exercise(tmp):
     assert 'switch\toff' in run('status')
     with sp.Popen([p / 'worker'], env=env, stdout=sp.PIPE, text=True) as worker:
         try:
+            (p/'udc').write_text('not attached')
+            run('on', ok=False)
+            assert worker.poll() is None
+            (p/'udc').write_text('configured')
+            (p/'air/exclusive').mkdir()
+            run('on', ok=False)
+            (p/'air/exclusive').rmdir()
             run('on')
             assert 'Test AP\t-43\twpa2\tnew' in run('scan')
             run('join', 'Test AP', data='synthetic only')
@@ -104,10 +111,19 @@ def exercise(tmp):
             run('power', 'off')
             assert (p/'state').read_text() == 'renew\n'
             run('power', 'on')
+            # Loss while active must end the cycle without killing the queue.
+            (p/'udc').write_text('not attached')
+            for _ in range(60):
+                if not (p/'air/exclusive').exists():
+                    break
+                time.sleep(0.1)
+            assert not (p/'air/exclusive').exists() and worker.poll() is None
+            (p/'udc').write_text('configured')
+            run('power', 'on')
             run('power', 'off')
             (p/'air/stop').touch()
             report = worker.communicate(timeout=4)[0]
-            assert report.count('Radio result 0') == 3 and peer not in report and 'synthetic' not in report
+            assert report.count('Radio result 0') == 4 and peer not in report and 'synthetic' not in report
             assert 'switch\toff' in run('status')
             run('scan', ok=False)
         finally:

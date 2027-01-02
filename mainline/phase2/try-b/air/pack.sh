@@ -13,7 +13,7 @@ if [ "$5" = integrated ]; then
     rustc --edition 2021 --target armv7-unknown-linux-gnueabihf \
         -C linker="${CROSS_COMPILE:-arm-linux-gnueabihf-}gcc" \
         ${CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS:-} \
-        -C panic=abort -C opt-level=s -C strip=symbols "$out/libra2-b-light.rs" -o reader/bin/light-reference
+        --remap-path-prefix="$out=inkhub" -C panic=abort -C opt-level=s -C strip=symbols "$out/libra2-b-light.rs" -o reader/bin/light-reference
     debugfs -R 'rdump /apps/reader reader/apps' stock-release.ext4 2>reader.log
     debugfs -R 'rdump /usr/share/fonts/reader reader/usr/share/fonts' stock-release.ext4 2>>reader.log
     debugfs -R 'rdump /usr/share/crengine-ng reader/usr/share' stock-release.ext4 2>>reader.log
@@ -21,12 +21,15 @@ if [ "$5" = integrated ]; then
         cd reader
         digest=$(find apps usr -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
         test "${digest%% *}" = 5d2b2fe88c92f80732e0f69d8616b2192c7785ef780bade16252811d4c3d9437
+        mkdir -p usr/bin
+        install -m 0755 ../launcher usr/bin/libra2-launcher2
         tar --sort=name --mtime=@0 --owner=0 --group=0 --mode='u+rwX,go+rX' -czf "$out/reader.tar.gz" \
-            apps/reader usr/share/fonts/reader usr/share/crengine-ng bin/light-reference
+            apps/reader usr/share/fonts/reader usr/share/crengine-ng bin/light-reference usr/bin/libra2-launcher2
     )
     sed -i 's/the launcher$/the launcher, Reader, fonts, styles/' "$out/notices/launcher.txt"
     (cd "$out"; sha256sum reader.tar.gz | sed 's@  reader@  /tmp/reader@') >reader.sha256
-    cp "$here/session.py" "$out/"
+    sed -i '/^usr\/bin\/libra2-launcher2 file /d' extra
+    cp "$here/session.py" "$here/SESSION.md" "$out/"
     cat >>extra <<SPEC
 etc/reader.sha256 file mode=0400 src=reader.sha256
 bin/reader-stage file mode=0700 src=$here/reader-stage

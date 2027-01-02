@@ -149,7 +149,15 @@ with tempfile.TemporaryDirectory() as tmp:
         assert command.index(b'radio-check power') < command.index(b'insmod /i2c-imx.ko')
         assert command.index(b'ricoh-read clock') < command.index(b'insmod /libra_panel.ko')
         assert 'bin/ricoh-read' in files and 'bin/radio-check' in files
-        assert hashlib.sha256(files['usr/bin/libra2-launcher2']).hexdigest() == (
+        if integrated:
+            import tarfile
+            assert 'usr/bin/libra2-launcher2' not in files
+            with tarfile.open(bundle/'reader.tar.gz') as payload:
+                assert payload.getmember('usr/bin/libra2-launcher2').mode & 0o111
+                launcher = payload.extractfile('usr/bin/libra2-launcher2').read()
+        else:
+            launcher = files['usr/bin/libra2-launcher2']
+        assert hashlib.sha256(launcher).hexdigest() == (
             '88798623a5542d9618bf5010236a3d2b70c54e799e0d285905bd10ba6fbad612')
         exercise(path, image[start:start+r], *sys.argv[3:], bundle=bundle)
     print(mode, 'image and ARM guard OK:', len(image), 'bytes')

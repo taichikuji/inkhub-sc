@@ -68,7 +68,7 @@ def exercise(path, ram, kernel, module, launcher=None, bundle=None):
         assert b'page keys /dev/input/' in log
         assert b'cannot run /bin/ui-' not in log
         assert b'Radio worker refused missing UDC' in log
-        assert log.count(b'RAM radio session unavailable') == 1
+        assert log.count(b'Launcher paused.') == 2 and log.count(b'Launcher active') == 2
     assert log.count(b'UI FRAME dark=') >= 3
     assert b'Launcher running' in log and b'busy=0 stopped=1 fault=0' in log
     assert b'portrait 1264x1680' in log and b'touch axes x 0..1700 y 0..1300' in log

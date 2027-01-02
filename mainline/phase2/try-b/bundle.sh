@@ -11,6 +11,7 @@ if [ -n "${4:-}" ]; then touch_tree=$(realpath "$4"); fi
 case "${5:-}" in
     radio|air|power|handoff) test -z "$touch_tree" ;;
     integrated) test "$kernel" = "$touch_tree"
+        (cd "$kernel" && sha256sum -c "$here/mmc-ro.sha256")
         grep -qx CONFIG_RD_XZ=y "$kernel/.config"
         grep -qx CONFIG_XZ_DEC_ARM=y "$kernel/.config" ;;
     ""|panel|ui) ;;

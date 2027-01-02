@@ -172,6 +172,8 @@ Both banks were enabled despite A=0. The [reference check](../tools/libra2-b-lig
 * A first flag with unknown history is unclassified until there is independent evidence of what followed. On 6b87247 a zero immediately before wake bounds a **new event** to that transition. It cannot be an old flag surviving from before the zero. Its duration is unknown. A flag returning after a known awake clear in a continuous session is recurrent or persistent. It does not by itself prove continuously high voltage.
 * The [retired host model](../tests/libra2-b/lm3630-b.h) records the first sample and cuts immediately on any nonzero byte. Its two possible post-read states explain why a first sample alone cannot justify waiting under power. The independent stock series supplies evidence for the loaded state only.
 
+**Why software timing cannot clear the alarm.** TI §§6.1, 6.5 and 7.3.3.1 give 39/41/44 V minimum/typical/maximum trip levels for the nominal 40 V option, 1 V typical hysteresis and 45 V absolute maximum on SW, OVP and both LED pins. The 1 V difference between maximum trip and the stress rating is not a guaranteed overshoot margin. The converter can stop and restart in hardware before an awake I²C read. Neither the status bit nor the 1 s and 3 s Nickel samples record peaks or count switching interruptions. Even a clean re-read cannot bound stress at the pins. Keep both paths blocked, including test modes and retries.
+
 **Sequence comparison.** The B00 DTS and signed stock DT agree on active-high GPIO5_13 (FL_POWER_ON) and GPIO2_10 (HWEN). On a direct cold request Kobo commands power before HWEN and waits 50 ms plus the chip initialization delay. TI Figure 79 specifies 1 ms after HWEN. Both paths use CONFIG=0x18 with feedback enabled and PWM off. Both program BOOST=0x63 while asleep, replacing reset 0x38. TI tables 5–6 decode this as the stock 40 V protection selection with the 600 mA boost switch limit. These are protection settings, not measured voltage or LED currents. Do not increase the threshold or disable feedback.
 
 | Phase | Kobo GPL direct path | 8315a5d light | 6b87247 dark |
@@ -222,12 +224,7 @@ With CTRL=0x06 both banks are enabled. TI §7.3.3.1 describes regulation to at l
 
 **Release criterion for the first powered path.** Determine whether the first awake 02 on a vendor-equivalent cold start occurs before effective sink load and whether the converter returns to regulation within a documented safe bound. The decisive evidence is a synchronized stock cold-start trace of OVP-pin voltage and LED sink current relative to HWEN, wake, B brightness and I_B, with the actual interrupt settings and event timing, or equivalent manufacturer qualification for this circuit. It must bound the peak, duration and any retriggering through ramp completion. A stable three-second series cannot bound a millisecond excursion or provide a safe software response deadline. If equivalent stock wake produces no flag, keep the zero-only check and qualify that exact sequence. If it produces an isolated flag, any future exception must be limited to that characterized transition and verified settings, with an immediate hardware-safe follow-up deadline and no intervening writes. A second assertion ends the cycle. Never extend such an exception to steady operation, a different colour row or an unmeasured starting condition. Until qualification no live path, including the previous light and dark images, is authorized.
 
-**Temporary vendor kernel option.** A separate GPL 4.1.15 RAM target could retain the native NTX mixer without libnickel. An unmodified kernel plus an ioctl wrapper cannot meet the current safety contract.
-
-* The [GPL replay](../tests/libra2-b/vendor-light.sh) compiles the pinned dispatch, mixer and sysfs handlers against simulated GPIO and regmap operations, using synthetic intermediate points. The dispatch ignores the return from ntx_set_fl_percent, which itself ignores the mixer result. The inner setter is void and the color store returns count. A failed B write left the old code in the mock even though both APIs reported success. After power-off the mock rejected six register calls, including a wake update, and another six on a repeated zero. These count attempted driver operations, not measured physical transactions. A fallback needs an in-kernel checked path, a return immediately after power cut, serialized controls and the same fault latch. Reading regs after each userspace call would consume alarms too late.
-* `imx_v7_kobo_defconfig` builds in LM3630A, NTX backlight, Ricoh and MMC. Probe can change hardware before initramfs identity checks. Defer side-effecting probes until validated, protect the stock block device before exposing it, disable mass storage and keep the raw multi-purpose ntx_io device inaccessible to apps. A narrow, model-specific service could validate percent 0–100 and row 0–max_color and submit a single paired request via a patched mixer. Leave mainline and the original board on their existing paths.
-* Verify the stock DT and bootloader memory reservations first. `arch/arm/mach-imx/common.c` parses hwcfg_sz, hwcfg_p, ntxfw_sz and ntxfw_p. The current RAM cmdline does not provide these explicitly. Fastboot handoff cannot be inferred from normal Nickel boot. Require the signed windows and the same contents in the vendor parser. Never invent physical addresses.
-* The reference config supports gzip, lacks RD_XZ and builds ConfigFS/ECM as modules. For 64d1a3a, recompressing just the integrated CPIO with gzip -9 yielded 27,240,207 bytes, already above the 25,165,824-byte fastboot staging gap before kernel and DT. Rebuild with compatible XZ support or stage more payload over USB, and verify ECM/SSH, UDC discovery, RO and reboot before any light enablement. The launcher, Reader, BusyBox, Dropbear and libc ARM ELF notes specify Linux 3.2.0. That leaves 4.1 plausible at the ABI level. It does not validate ioctls, input, display, radio modules or runtime syscalls. The 7.1.10 modules cannot be reused.
+**Vendor fallback.** The separate [GPL 4.1.15 branch](https://github.com/taichikuji/inkhub-sc/tree/libra2-rev-b-vendor/mainline/phase2/vendor-b) contains the checked mixer, pre-probe NTX handoff, MMC protection, staged userspace and experimental fbdev adapter. Its machine initialization stays blocked pending independent physical identity verification. Only the mainline path below is packaged for the owner.
 
 **Passive handoff observation.** The [diagnostic patch](../mainline/phase2/try-b/handoff/observe.patch) is applied only to a separate rescue kernel. At ordinary Linux pinctrl probe it reads the i.MX6SLL IOMUXC mux and pad configuration of EPDC_PWR_CTRL3 (HWEN) and SD1_DATA2 (POWER). At ordinary gpio-mxc probe, with the bank clock already running, it reports the cached direction, output latch and digital sample for GPIO2_10 and GPIO5_13 only. It adds no pin request, clock transition or writes. The two probe sites are not simultaneous. Mux mode 5 selects GPIO. Interpret a latch as a commanded level only with GPIO mux and output direction. A sample is not a rail measurement, and these snapshots cannot show a prior pulse, Nickel's startup path or the converter voltage. GPIO3_29 in U-Boot's adjacent E80K02 comment is not the B00 supply pin.
 
@@ -331,7 +328,7 @@ Only one radio mode may be selected at once. Each ON rechecks the signed profile
 
 The [WiFi path](../mainline/phase2/try-b/air/ui-wlan) accepts a visible, printable ASCII SSID without backslashes from a WPA2-PSK-CCMP scan. The passphrase travels via stdin and the private queue. Only a temporary root-only RAM file carries a PSK during reconfiguration. The integrated [DHCP hook](../mainline/phase2/try-b/air/ui-lease) accepts private IPv4 LANs with an on-link gateway and IPv4 DNS, excluding overlap with the rescue subnet. It maintains the address, default route and resolver in RAM until disconnect. SSH stays bound to usb0. The earlier DHCP ACK test did not verify routing, renewal or Internet access. The Bluetooth page selects a discovered Classic peer and requests pairing, trust and connection. The helper submits two test pulses after the SBC checks and removes local bonding state on cleanup. The headset may remember the pairing. Keep logs private.
 
-**Books and timeouts.** Fastboot loads the launcher. The authenticated [session client](../mainline/phase2/try-b/session.py) streams the unmodified InkHub 1.0.1 Reader, fonts and styles separately. The archive includes the local passive NTX reference checker outside the fastboot address range. The RAM image pins the combined archive digest and checks it before extraction. No executable comes from an EPUB or a progress archive. UID 1000 loads books on a 64 MiB noexec tmpfs at /mnt/onboard. The cache and launcher log have separate 48 and 4 MiB limits. The client accepts up to 48 MiB and 1024 files combined. Progress exports include private Reader metadata and annotations only from libra2-linux/reader. They exclude WiFi settings and Bluetooth keys. Keep the original books separately. No writes survive a reboot on the reader. Timers default to Never in RAM. There is no power daemon, suspend, verified wake source or PMIC shutdown in this image. The panel rails turn off between paints. Keep the device supervised and powered over USB. Multi-day stability has not been measured.
+**Books and timeouts.** Fastboot starts the USB lifeline. The authenticated [session client](../mainline/phase2/try-b/session.py) streams the unmodified InkHub 1.0.1 launcher, Reader, fonts and styles after the four RO checks. The archive includes the local passive NTX reference checker outside the fastboot address range. The RAM image pins the combined archive digest and checks it before extraction. No executable comes from an EPUB or a progress archive. UID 1000 loads books on a 64 MiB noexec tmpfs at /mnt/onboard. The cache and launcher log have separate 48 and 4 MiB limits. The client accepts up to 48 MiB and 1024 files combined. Progress exports include private Reader metadata and annotations only from libra2-linux/reader. They exclude WiFi settings and Bluetooth keys. Keep the original books separately. No writes survive a reboot on the reader. Timers default to Never in RAM. There is no power daemon, suspend, verified wake source or PMIC shutdown in this image. The panel rails turn off between paints. Keep the device supervised and powered over USB. Multi-day stability has not been measured.
 
 ## Implementation and delivery requirements
 
@@ -362,6 +359,9 @@ mkdir -p /tmp/ink-debs
 bash "$B/bundle.sh" "$K" /tmp/libra2-b-integrated /tmp/ink-debs "$K" integrated
 LONG_SESSION=1 python3 -B tests/libra2-b/integrated.py /tmp/libra2-b-integrated
 python3 -B tests/libra2-b/reader.py /tmp/libra2-b-integrated
+python3 -B tests/libra2-b/mmc-ro.py "$K"
+python3 -B tests/libra2-b/session_test.py /tmp/libra2-b-integrated
+bash "$B/package.sh" /tmp/libra2-b-integrated /tmp/libra2-b-session-ro.tar.gz
 # Separate passive light build. Requires rustc with armv7-unknown-linux-gnueabihf.
 cp -a /tmp/ink-kernel /tmp/ink-handoff
 bash mainline/phase2/try-b/handoff/build.sh /tmp/ink-handoff
@@ -541,39 +541,11 @@ Unmount both archives after registration. Subsequent Try preparation needs only 
 
 #### Integrated RAM UI
 
-Use a fresh directory, a charged reader and the existing owner key and signed record. Verify the archive digest before extraction. No backup mount, registration or installation is required.
+Use the [session instructions and acceptance checklist](../mainline/phase2/try-b/SESSION.md) included in the archive. Keep the existing signed profile and owner key. No backup access is needed. The B-only [MMC filter](../mainline/phase2/try-b/mmc-ro.patch) marks disks read-only before partition discovery, rejects raw MMC commands and protection changes, and accepts only block reads. The build pins the input and result of the patch. The original model and installation kernel do not use it.
 
-```sh
-umask 077
-shasum -a 256 libra2-b-session.tar.gz
-tar -xzf libra2-b-session.tar.gz && cd libra2-b-session
-shasum -a 256 -c SHA256SUMS
-KEY=../libra2-b-checkpoint/owner
-RECORD="$HOME/.inkhub/libra2-b.json"
-sh prepare.sh "$KEY.pub" ui "$RECORD" && sh boot-ram.sh ui
-```
+The client pins the USB host key across retries and verifies the library digest before extraction. A repeated start reconnects to an existing launcher. A partial application startup after hardware access requires recovery. Pause stops the launcher with Reader closed and the radio worker idle. Resume continues it. These operations preserve USB and do not enter PMIC sleep. Keep the device powered and supervised.
 
-Follow the five printed steps and assign the [USB host address](#owner-procedure-macos-or-linux). Keep USB connected. Start once per boot. Accept the new SSH host key only over the direct cable. Supply trusted DRM-free EPUBs as separate arguments or omit them. On a subsequent boot append `--resume progress-….tar` with the same books and filenames.
-
-```sh
-python3 -B session.py start "$KEY" "/path/to/book.epub"
-python3 -B session.py check "$KEY"
-```
-
-Skip setup. Explore in any order, with no global deadline. After unplugging, restore the host address and use check with the same session.hosts file.
-
-* Open the Library, read at your own pace and return Home. Check reports frames, launcher, memory, USB, all four read-only flags, charger and radio state. Try continuing beyond 32 frames during normal use.
-* Use a trusted 2.4 GHz WPA2-Personal AES network with an 8–63 character ASCII passphrase. Confirm the IP remains visible after a minute. Disconnect before switching modes. Expect Radio result 0 and power=0 wlan=0 bt=0 fault=0.
-* At low volume, put your headphones in pairing mode. Enable Bluetooth, select your headphones, pair and connect. Listen for two pulses. Turn Bluetooth off. Report audible output separately from SBC submission. General audio playback is outside this candidate.
-
-After closing the book, optionally save its state privately on the computer before ending the session. Unsaved RAM changes will be lost.
-
-```sh
-python3 -B session.py save "$KEY"
-python3 -B session.py finish "$KEY"
-```
-
-Finish requests a clean stop, checks the panel and radio readbacks and requests a reboot. The SSH link can drop during reboot. Confirm Nickel and remove the temporary address. If a fault blocks normal shutdown, retain the stage privately, stop testing and use the explicit recovery command `ssh -T -o IdentitiesOnly=yes -o UserKnownHostsFile=session.hosts -i "$KEY" root@192.168.2.2 reboot`. No firmware or storage changes are needed.
+The ARM VM exercised the staged launcher, page input, two pause/resume calls, EPUB navigation through page 34, state export and clean stop after 45 simulated refreshes. The host fixtures check USB loss, pinning, transfer truncation, radio exclusion and shutdown errors. They cannot establish optical refresh, real suspend, audible output, runtime or charger safety on a physical reader.
 
 #### Passive handoff Try (completed, do not repeat)
 

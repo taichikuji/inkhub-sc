@@ -37,6 +37,10 @@ ui-start /dev/input/event1
 sleep 8
 if [ -e /reader.tgz ]; then
     kill -0 "$(cat /tmp/ui.pid)" && echo 'Launcher running'
+    SSH_ORIGINAL_COMMAND=pause touch-command
+    SSH_ORIGINAL_COMMAND=pause touch-command
+    SSH_ORIGINAL_COMMAND=resume touch-command
+    SSH_ORIGINAL_COMMAND=resume touch-command
 else
     SSH_ORIGINAL_COMMAND=ui-status touch-command
 fi
@@ -83,7 +87,7 @@ fi
 if [ -x /bin/radio-ui ]; then
     # The real UID must reach the queue, but a guest with no USB must fail closed.
     if busybox start-stop-daemon -S -c 1000:1000 -x /bin/ui-wifi -- on; then exit 1; fi
-    [ -e /radio-ui/done ] && [ ! -e /tmp/air/profile ] || exit 1
+    [ ! -e /radio-ui/done ] && [ ! -e /tmp/air/profile ] || exit 1
     echo 'Radio worker refused missing UDC'
 fi
 cat /tmp/launcher.log

@@ -12,5 +12,5 @@ busybox timeout 120 head -c 41943041 >"$file"
 }
 umask 022
 busybox tar -C / -xzf "$file"
-[ -x /apps/reader/libra2-reader ]
+[ -x /apps/reader/libra2-reader ] && [ -x /usr/bin/libra2-launcher2 ] || exit 1
 echo 'InkHub Reader verified in RAM'
