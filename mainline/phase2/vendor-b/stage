@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+case "${1:-}:${SSH_ORIGINAL_COMMAND:-}" in
+    verify:) ;;
+    :status|:reboot) exec /bin/rescue ;;
+    :vendor-stage) ;;
+    *) exit 1 ;;
+esac
+umask 077
+ram-boot-gate >/dev/null
+hwcfg-gate >/dev/null
+for part in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3; do
+    [ "$(blockdev --getro "$part")" = 1 ]
+done
+match() {
+    sum=$(dd if=/dev/mmcblk0 bs=512 skip="$1" count="$2" 2>/dev/null | sha256sum)
+    [ "${sum%% *}" = "$(cat "/etc/$3")" ]
+}
+match 1 1 unit
+match 1286 250 stock-dtb
+match 1024 2 hw
+match 1030 256 catalogue
+match 14335 20481 wave
+[ "${1:-}" != verify ] || exit 0
+[ "$(cat /sys/class/udc/ci_hdrc.0/state)" = configured ]
+mkdir /tmp/vendor
+cd /tmp/vendor
+trap 'rm -f bundle' EXIT
+busybox timeout 120 head -c 50331649 >bundle
+sha256sum -c /etc/vendor.sha256 >/dev/null
+busybox tar -xzf bundle
+[ -x usr/bin/libra2-launcher2 ] && [ -x apps/reader/libra2-reader ] || exit 1
+echo 'Verified userspace staged in RAM. Launch blocked.'

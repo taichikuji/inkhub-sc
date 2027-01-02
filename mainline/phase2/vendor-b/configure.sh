@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+scripts/config -d KERNEL_LZO -e KERNEL_GZIP -e RD_GZIP -e USB_CONFIGFS -e USB_CONFIGFS_ECM \
+    -e CONFIGFS_FS -d USB_CONFIGFS_MASS_STORAGE -d USB_MASS_STORAGE -d USB_FILE_STORAGE \
+    -d USB_GADGETFS -d MMC_BLOCK_BOUNCE -d LOCALVERSION_AUTO -d WERROR -d USB_G_MULTI \
+    -d USB_G_ACM_MS -d MMC_TEST -d DEBUG_FS -d USB_ZERO -d USB_ETH -d USB_G_NCM -d USB_G_SERIAL
+bash "$(dirname "$0")/make.sh" olddefconfig
+for key in USB_CONFIGFS USB_F_ECM CONFIGFS_FS RD_GZIP MMC_BLOCK BACKLIGHT_LM3630A; do
+    grep -qx "CONFIG_$key=y" .config
+done
+if grep -E '^CONFIG_(USB_.*MASS_STORAGE|USB_FILE_STORAGE|USB_G_MULTI|USB_G_ACM_MS|MMC_TEST)=' .config; then exit 1; fi

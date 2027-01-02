@@ -156,4 +156,5 @@ int main(void)
 	l = reset();
 	assert(!lamp_select(&l, NULL, 0, 0, 101) && !bus && !gpio);
 	assert(lamp_select(&l, NULL, 0, 1, 0) == -EINVAL);
+	return 0;
 }

@@ -45,7 +45,7 @@ def library(books, resume):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['start', 'check', 'save', 'finish'])
+    parser.add_argument('action', choices=['vendor-stage', 'start', 'check', 'save', 'finish'])
     parser.add_argument('key', type=Path)
     parser.add_argument('books', type=Path, nargs='*')
     parser.add_argument('--resume', type=Path)
@@ -54,7 +54,7 @@ def main():
         parser.error('Books and progress are accepted only at start')
     os.umask(0o077)
     hosts = Path('session.hosts')
-    if args.action == 'start' and hosts.exists():
+    if args.action in ('start', 'vendor-stage') and hosts.exists():
         hosts.rename('session.hosts.' + str(time.time_ns()))
 
     def ssh(command, data=None, binary=False):
@@ -88,6 +88,9 @@ def main():
     expected = [('/dev/mmcblk0' + part + ' ro=1').encode() for part in ('', 'p1', 'p2', 'p3')]
     if status != [b'configured', *expected]:
         raise SystemExit('Unexpected USB or storage status')
+    if args.action == 'vendor-stage':
+        ssh('vendor-stage', Path('vendor.tar.gz').read_bytes())
+        return
     if args.action == 'start':
         if args.books or args.resume:
             ssh('load', library(args.books, args.resume))
